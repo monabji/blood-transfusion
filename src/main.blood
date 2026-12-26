@@ -1,0 +1,198 @@
+namespace transfusion
+
+pub fn version_banner() -> str {
+    "transfusion 0.1.0 (blood)\n"
+}
+
+priv fn parse_port_arg(s: str) -> u16 fails { std.Malformed } {
+    let parsed: u64 = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail std.Malformed { at: 0 }
+    }
+    if parsed == 0 || parsed > 65535 {
+        fail std.Malformed { at: 0 }
+    }
+    parsed.to_u16()
+}
+
+priv fn run_bench_spike() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let body_b = std.bytes.Bytes.with_capacity(204_800)
+    body_b.push_str("{\"model\":\"claude-sonnet-4-20250514\",\"messages\":[{\"role\":\"user\",\"content\":\"")
+    while body_b.len() < 204_700 {
+        body_b.push_str("fn parse_headers(buf: [u8]) -> u64 { return buf.len }\n")
+    }
+    body_b.push_str("\"}]}")
+    let body_len = body_b.len()
+
+    let req_b = std.bytes.Bytes.with_capacity(body_len + 512)
+    req_b.push_str("POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nContent-Type: application/json\r\nx-api-key: sk-test\r\nanthropic-version: 2023-06-01\r\nanthropic-beta: prompt-caching-2024-07-31\r\nContent-Length: ")
+    req_b.push_u64(body_len)
+    req_b.push_str("\r\n\r\n")
+    req_b.push_bytes(body_b)
+    let raw: Vec<u8> = req_b.into_vec()
+
+    let cfg = ProxyConfig {}
+    let limits = http.ConnLimits {
+        max_head: MAX_REQUEST_HEAD_BYTES,
+        max_headers: MAX_REQUEST_HEADERS,
+        max_body: MAX_REQUEST_BODY_BYTES,
+    }
+
+    let iters: u64 = 500
+    let samples: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let i: u64 = 0
+    while i < iters {
+        let t0: u64 = std.perf.now_ns()
+        let scan_pos: u64 = 0
+        let ok: bool = try {
+            let head_end = http.scan_head(raw.view_of(), mut scan_pos)?
+            let head = http.parse_head(raw.view_of(), head_end, limits)?
+            let body_copy = std.bytes.Bytes.with_capacity(body_len)
+            body_copy.push_bytes(raw.view_of()[head_end..head_end + body_len])
+            let up_req = build_upstream_request(cfg, head, raw.view_of(), body_copy.into_vec())
+            let resp_head = std.bytes.Bytes.with_capacity(512)
+            build_downstream_response_head(
+                200,
+                up_req.headers,
+                ResponseFraming { use_chunked: true, keep_alive: true },
+                mut resp_head,
+            )
+            let chunk_buf = std.bytes.Bytes.with_capacity(2048)
+            encode_http_chunk(mut chunk_buf, "event: content_block_delta\ndata: {\"delta\":{\"text\":\"ok\"}}\n\n")
+            resp_head.len() > 0 && chunk_buf.len() > 0
+        } catch {
+            std.NotFound { .. } | http.Rejected { .. } => false
+        }
+        let elapsed: u64 = std.perf.now_ns() - t0
+        if ok {
+            samples.push(elapsed)
+        }
+        i += 1
+    }
+
+    samples.sort()
+    let n = samples.len()
+    let p50_us: u64 = if n > 0 { samples[n / 2] / 1000u64 } else { 0 }
+    let p95_us: u64 = if n > 0 { samples[(n * 95) / 100] / 1000u64 } else { 0 }
+    let p99_us: u64 = if n > 0 { samples[(n * 99) / 100] / 1000u64 } else { 0 }
+    std.sys.Stdio.write_out(
+        "bench-spike (200KB payload, n=$n): p50=${p50_us}us p95=${p95_us}us p99=${p99_us}us\n"
+    )?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--version" {
+            return try {
+                std.sys.Stdio.write_out(version_banner())?
+                0u8
+            } catch {
+                std.sys.IoError { .. } => 1u8
+            }
+        }
+        if args.len() > 0 && args[0] == "bench-spike" {
+            return try {
+                run_bench_spike()?
+                0u8
+            } catch {
+                std.sys.IoError { .. } => 1u8
+            }
+        }
+        if args.len() > 0 && args[0] == "probe" {
+            let ok_ant: bool = try {
+                let st = probe_upstream(
+                    "anthropic",
+                    "https://api.anthropic.com/v1/messages",
+                    r#"{"model":"claude-sonnet-4-20250514","max_tokens":1,"messages":[{"role":"user","content":"ping"}]}"#,
+                )?
+                st >= 200 && st < 500
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("[probe] anthropic FAILED: ${e.describe()}")
+                    false
+                }
+            }
+            let ok_oai: bool = try {
+                let st = probe_upstream(
+                    "openai",
+                    "https://api.openai.com/v1/responses",
+                    r#"{"model":"gpt-4.1-mini","input":"ping"}"#,
+                )?
+                st >= 200 && st < 500
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("[probe] openai FAILED: ${e.describe()}")
+                    false
+                }
+            }
+            return if ok_ant && ok_oai { 0u8 } else { 1u8 }
+        }
+
+        let port: u16 = DEFAULT_PORT
+        if std.sys.Env.var("TRANSFUSION_PORT") is .Some(p_env) {
+            port = try { parse_port_arg(p_env)? } catch { std.Malformed { .. } => DEFAULT_PORT }
+        }
+        let force_upstream: Option<str> = std.sys.Env.var("TRANSFUSION_UPSTREAM")
+        let allow_http: bool = false
+        let allow_private: bool = false
+        let quiet: bool = false
+
+        let i: u64 = 0
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--port" && i + 1 < args.len() {
+                i += 1
+                port = try {
+                    parse_port_arg(args[i])?
+                } catch {
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("transfusion: invalid --port value")
+                        return 2u8
+                    }
+                }
+            } else if arg == "--upstream" && i + 1 < args.len() {
+                i += 1
+                force_upstream = Option.Some(args[i].clone())
+            } else if arg == "--allow-http" {
+                allow_http = true
+                allow_private = true
+            } else if arg == "--quiet" {
+                quiet = true
+            } else if arg == "--help" || arg == "-h" {
+                return try {
+                    std.sys.Stdio.write_out(
+                        "usage: transfusion [--port PORT] [--upstream URL] [--allow-http] [--quiet]\n       transfusion probe\n       transfusion bench-spike\n"
+                    )?
+                    0u8
+                } catch {
+                    std.sys.IoError { .. } => 1u8
+                }
+            }
+            i += 1
+        }
+
+        let cfg = ProxyConfig {
+            port,
+            force_upstream,
+            allow_http,
+            allow_private_ips: allow_private,
+            quiet,
+        }
+
+        try {
+            run_proxy_server(cfg)?
+            0u8
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("transfusion: server error: $e")
+                1u8
+            }
+        }
+    }
+}
+
+test "version banner" {
+    assert version_banner() == "transfusion 0.1.0 (blood)\n"
+}

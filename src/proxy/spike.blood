@@ -1,0 +1,766 @@
+namespace transfusion
+
+pub const DEFAULT_PORT: u16 = 7777
+pub const DEFAULT_ANTHROPIC_UPSTREAM: str = "https://api.anthropic.com"
+pub const DEFAULT_OPENAI_UPSTREAM: str = "https://api.openai.com"
+pub const MAX_REQUEST_HEAD_BYTES: u64 = 65_536
+pub const MAX_REQUEST_HEADERS: u64 = 128
+pub const MAX_REQUEST_BODY_BYTES: u64 = 20_971_520 // 20 MiB
+priv const WORKER_COUNT: u64 = 16
+
+pub struct ProxyConfig {
+    pub port: u16 = DEFAULT_PORT,
+    pub anthropic_upstream: str = DEFAULT_ANTHROPIC_UPSTREAM,
+    pub openai_upstream: str = DEFAULT_OPENAI_UPSTREAM,
+    pub force_upstream: Option<str> = Option.None,
+    pub allow_http: bool = false,
+    pub allow_private_ips: bool = false,
+    pub quiet: bool = false,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct RequestMetrics {
+    pub status: u16,
+    pub req_bytes: u64,
+    pub resp_bytes: u64,
+    pub sse_events: u64,
+    pub parse_prep_ns: u64,
+    pub stream_local_ns: u64,
+    pub ttft_ns: u64,
+    pub total_ns: u64,
+}
+
+/// ASCII case-insensitive equality between a raw byte slice and an ASCII lowercase needle.
+pub fn ascii_eq_lower(bytes: [u8], lower: str) -> bool {
+    let lb: [u8] = lower
+    if bytes.len != lb.len {
+        return false
+    }
+    let i: u64 = 0
+    while i < bytes.len {
+        let c: u8 = bytes[i]
+        let folded: u8 = if c >= 65 && c <= 90 { c + 32 } else { c }
+        if folded != lb[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// ASCII case-insensitive substring check against a lowercase needle.
+pub fn ascii_contains_lower(haystack: str, lower_needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = lower_needle
+    if nb.len == 0 { return true }
+    if nb.len > hb.len { return false }
+    let limit: u64 = hb.len - nb.len
+    let i: u64 = 0
+    while i <= limit {
+        let j: u64 = 0
+        let matched: bool = true
+        while j < nb.len {
+            let c: u8 = hb[i + j]
+            let folded: u8 = if c >= 65 && c <= 90 { c + 32 } else { c }
+            if folded != nb[j] {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched { return true }
+        i += 1
+    }
+    false
+}
+
+/// True if `name` is an HTTP/1.1 hop-by-hop header that a proxy must not forward blindly.
+pub fn is_hop_by_hop_header(name: [u8]) -> bool {
+    ascii_eq_lower(name, "host")
+        || ascii_eq_lower(name, "connection")
+        || ascii_eq_lower(name, "keep-alive")
+        || ascii_eq_lower(name, "proxy-connection")
+        || ascii_eq_lower(name, "transfer-encoding")
+        || ascii_eq_lower(name, "te")
+        || ascii_eq_lower(name, "trailer")
+        || ascii_eq_lower(name, "upgrade")
+        || ascii_eq_lower(name, "content-length")
+        || ascii_eq_lower(name, "expect")
+}
+
+/// True if `name` is a sensitive credential header that must never be logged or persisted.
+pub fn is_sensitive_header(name: [u8]) -> bool {
+    ascii_eq_lower(name, "x-api-key")
+        || ascii_eq_lower(name, "authorization")
+        || ascii_eq_lower(name, "proxy-authorization")
+        || ascii_eq_lower(name, "cookie")
+        || ascii_eq_lower(name, "set-cookie")
+}
+
+/// Reads a response/request header value safely for logging, redacting any sensitive credential header.
+pub fn safe_header_for_log(headers: http.ClientHeaders, name: str, fallback: str) -> str {
+    let nb: [u8] = name
+    if is_sensitive_header(nb) {
+        return "<redacted>"
+    }
+    headers.get(name) ?? fallback
+}
+pub fn resolve_upstream_url(cfg: ProxyConfig, target: str) -> str {
+    let base: str = if cfg.force_upstream is .Some(forced) {
+        forced.clone()
+    } else if target.starts_with("/v1/responses") || target.starts_with("/v1/chat/completions") {
+        cfg.openai_upstream.clone()
+    } else {
+        cfg.anthropic_upstream.clone()
+    }
+    let clean_base: str = if base.ends_with("/") {
+        let b: [u8] = base
+        std.text.from_utf8_lossy(b[0..b.len - 1])
+    } else {
+        base
+    }
+    if target.starts_with("/") {
+        "$clean_base$target"
+    } else {
+        "$clean_base/$target"
+    }
+}
+
+/// Appends lowercase hex representation of `n` (at least 1 digit) to `out`.
+pub fn push_hex_u64(mut out: std.bytes.Bytes, n: u64) {
+    if n == 0 {
+        out.push_byte(48) // '0'
+        return
+    }
+    let digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    let buf: [u8; 16] = [0; 16]
+    let count: u64 = 0
+    let v: u64 = n
+    while v > 0 {
+        buf[count] = digits[(v & 15u64)]
+        v = v >> 4
+        count += 1
+    }
+    let idx: u64 = count
+    while idx > 0 {
+        idx -= 1
+        out.push_byte(buf[idx])
+    }
+}
+
+/// Encodes one HTTP/1.1 chunked-transfer frame (`<hex>\r\n<payload>\r\n`) into `out`.
+pub fn encode_http_chunk(mut out: std.bytes.Bytes, payload: [u8]) {
+    if payload.len == 0 { return }
+    push_hex_u64(mut out, payload.len)
+    out.push_str("\r\n")
+    out.push_bytes(payload)
+    out.push_str("\r\n")
+}
+
+/// Parses raw HTTP/1.1 header lines from `rx[headers.off..headers.off+headers.len]` into `ClientHeaders`,
+/// skipping hop-by-hop headers while preserving all auth/provider headers verbatim.
+pub fn copy_forward_headers(rx: [u8], headers: std.bytes.Span) -> http.ClientHeaders {
+    let out = http.ClientHeaders.new()
+    let start: u64 = headers.off.to_u64()
+    let end: u64 = start + headers.len.to_u64()
+    if end > rx.len || start >= end {
+        return out
+    }
+    let pos: u64 = start
+    while pos < end {
+        let line_end: u64 = std.bytes.find_byte(rx, pos, end, 10u8) // '\n'
+        let content_end: u64 = if line_end > pos && rx[line_end - 1] == 13u8 {
+            line_end - 1
+        } else {
+            line_end
+        }
+        if content_end > pos {
+            let colon: u64 = std.bytes.find_byte(rx, pos, content_end, 58u8) // ':'
+            if colon > pos && colon < content_end {
+                let name_bytes: [u8] = rx[pos..colon]
+                if !is_hop_by_hop_header(name_bytes) {
+                    let val_start: u64 = colon + 1
+                    while val_start < content_end && (rx[val_start] == 32u8 || rx[val_start] == 9u8) {
+                        val_start += 1
+                    }
+                    let val_end: u64 = content_end
+                    while val_end > val_start && (rx[val_end - 1] == 32u8 || rx[val_end - 1] == 9u8) {
+                        val_end -= 1
+                    }
+                    let name_str: str = std.text.from_utf8_lossy(name_bytes)
+                    let _ = try {
+                        out.append_bytes(name_str, rx[val_start..val_end])?
+                        true
+                    } catch {
+                        http.InvalidHeader.EmptyName
+                        | http.InvalidHeader.BadNameByte { .. }
+                        | http.InvalidHeader.BadValueByte { .. }
+                        | http.InvalidHeader.EmptyBearerToken => false
+                    }
+                }
+            }
+        }
+        if line_end >= end { break }
+        pos = line_end + 1
+    }
+    out
+}
+
+/// Builds an upstream `http.ClientRequest` from a parsed local request head and body bytes.
+/// Pure function (no network/fs/clock effects) so it is deterministic and microbenchmarkable.
+pub fn build_upstream_request(
+    cfg: ProxyConfig,
+    head: http.RequestHead,
+    rx: [u8],
+    move body: Vec<u8>,
+) -> http.ClientRequest {
+    let t_off: u64 = head.target.off.to_u64()
+    let t_end: u64 = t_off + head.target.len.to_u64()
+    let target: str = if t_end <= rx.len {
+        std.text.from_utf8_lossy(rx[t_off..t_end])
+    } else {
+        "/"
+    }
+    let url: str = resolve_upstream_url(cfg, target)
+    let req = http.ClientRequest.new(head.method, url)
+        .with_timeout(http.ClientTimeout.streaming())
+    req.headers = copy_forward_headers(rx, head.headers)
+    if body.len() > 0 {
+        req.with_bytes_body(move body)
+    } else {
+        req
+    }
+}
+
+/// Framing options for the downstream HTTP/1.1 response head.
+@derive(std.Eq, std.Show, Copy)
+pub struct ResponseFraming {
+    pub use_chunked: bool,
+    pub keep_alive: bool,
+}
+
+/// Builds the downstream HTTP/1.1 response head (status line + filtered headers + chunked/close framing).
+pub fn build_downstream_response_head(
+    status: u16,
+    up_headers: http.ClientHeaders,
+    framing: ResponseFraming,
+    mut out: std.bytes.Bytes,
+) {
+    let line: str = http.status_line(status)
+    if line.len() > 0 {
+        out.push_str(line)
+    } else {
+        out.push_str("HTTP/1.1 ")
+        out.push_u64(status.to_u64())
+        out.push_str(" \r\n")
+    }
+    let entries = up_headers.entries()
+    let i: u64 = 0
+    while i < entries.len {
+        let h = entries[i]
+        let nb: [u8] = h.name
+        if !is_hop_by_hop_header(nb) {
+            out.push_str(h.name)
+            out.push_str(": ")
+            out.push_bytes(h.value)
+            out.push_str("\r\n")
+        }
+        i += 1
+    }
+    if framing.use_chunked {
+        out.push_str("Transfer-Encoding: chunked\r\n")
+    } else {
+        out.push_str("Content-Length: 0\r\n")
+    }
+    if framing.keep_alive {
+        out.push_str("Connection: keep-alive\r\n")
+    } else {
+        out.push_str("Connection: close\r\n")
+    }
+    out.push_str("\r\n")
+}
+
+priv fn response_has_body(method: http.Method, status: u16) -> bool {
+    if method == http.Method.Head { return false }
+    if status < 200 || status == 204 || status == 304 { return false }
+    true
+}
+
+priv fn send_error_response(fd: std.os.Fd, status: u16, message: str) -> bool needs { std.sys.Net } {
+    let body: str = "{\"error\":{\"type\":\"transfusion_proxy_error\",\"message\":\"$message\"}}"
+    let out = std.bytes.Bytes.with_capacity(256 + body.len())
+    let line: str = http.status_line(status)
+    if line.len() > 0 {
+        out.push_str(line)
+    } else {
+        out.push_str("HTTP/1.1 ")
+        out.push_u64(status.to_u64())
+        out.push_str(" Error\r\n")
+    }
+    out.push_str("Content-Type: application/json\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    out.push_str(body)
+    try {
+        std.sys.Net.send(fd, out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv enum ReadReqResult {
+    Eof,
+    Error { status: u16, msg: str },
+    Ready {
+        head: http.RequestHead,
+        head_end: u64,
+        head_bytes: Vec<u8>,
+        body: Vec<u8>,
+    },
+}
+
+/// Reads one complete HTTP/1.1 request (head + body, supporting Content-Length, chunked, and 100-continue)
+/// from `fd`, preserving any trailing pipelined bytes in `rx`.
+priv fn read_one_request(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> ReadReqResult needs { std.sys.Net } {
+    let scan_pos: u64 = 0
+    let head_end: u64 = 0
+    while true {
+        let found: bool = try {
+            head_end = http.scan_head(rx, mut scan_pos)?
+            true
+        } catch {
+            std.NotFound {} => false
+        }
+        if found { break }
+        if rx.len() > MAX_REQUEST_HEAD_BYTES {
+            return .Error { status: 431, msg: "request headers too large" }
+        }
+        let n: u64 = try {
+            std.sys.Net.recv(fd, mut rx)?
+        } catch {
+            std.sys.IoError { .. } => return .Eof
+        }
+        if n == 0 {
+            if rx.len() == 0 {
+                return .Eof
+            }
+            return .Error { status: 400, msg: "truncated request headers" }
+        }
+    }
+
+    let limits = http.ConnLimits {
+        max_head: MAX_REQUEST_HEAD_BYTES,
+        max_headers: MAX_REQUEST_HEADERS,
+        max_body: MAX_REQUEST_BODY_BYTES,
+    }
+    let head_res: Result<http.RequestHead, http.Rejected> = try {
+        http.parse_head(rx, head_end, limits)?
+    }
+    let head: http.RequestHead = match head_res {
+        .Ok(h) => h,
+        .Err(rej) => return .Error { status: rej.status, msg: "invalid HTTP request head" },
+    }
+
+    // Preserve head bytes before consuming from rx
+    let head_buf = std.bytes.Bytes.with_capacity(head_end)
+    head_buf.push_bytes(rx.view_range(0, head_end))
+    let head_bytes: Vec<u8> = head_buf.into_vec()
+    rx.consume(head_end)
+
+    if head.expect_continue {
+        try {
+            std.sys.Net.send(fd, "HTTP/1.1 100 Continue\r\n\r\n")?
+        } catch {
+            std.sys.IoError { .. } => return .Eof
+        }
+    }
+
+    if head.chunked {
+        let dec = http.ChunkedDecoder.new()
+        let body_out = std.bytes.Bytes.with_capacity(4096)
+        while !dec.is_done() {
+            if rx.len() > 0 {
+                let consumed: u64 = try {
+                    dec.feed_bounded(rx, mut body_out, MAX_REQUEST_BODY_BYTES)?
+                } catch {
+                    http.BadReply { .. } => return .Error { status: 400, msg: "malformed chunked request body" },
+                    http.BodyTooLarge { .. } => return .Error { status: 413, msg: "request body exceeds 20 MiB limit" },
+                }
+                if consumed > 0 {
+                    rx.consume(consumed)
+                }
+                if dec.is_done() { break }
+            }
+            let n: u64 = try {
+                std.sys.Net.recv(fd, mut rx)?
+            } catch {
+                std.sys.IoError { .. } => return .Error { status: 400, msg: "connection closed during chunked body" }
+            }
+            if n == 0 {
+                return .Error { status: 400, msg: "unexpected EOF in chunked body" }
+            }
+        }
+        let body_vec: Vec<u8> = body_out.into_vec()
+        return .Ready { head, head_end, head_bytes, body: body_vec }
+    }
+
+    if head.content_length > MAX_REQUEST_BODY_BYTES {
+        return .Error { status: 413, msg: "request body exceeds 20 MiB limit" }
+    }
+
+    let need: u64 = head.content_length
+    while rx.len() < need {
+        let n: u64 = try {
+            std.sys.Net.recv(fd, mut rx)?
+        } catch {
+            std.sys.IoError { .. } => return .Error { status: 400, msg: "connection closed during request body" }
+        }
+        if n == 0 {
+            return .Error { status: 400, msg: "unexpected EOF in request body" }
+        }
+    }
+
+    let body_out = std.bytes.Bytes.with_capacity(need)
+    if need > 0 {
+        body_out.push_bytes(rx.view_range(0, need))
+        rx.consume(need)
+    }
+    let body_vec: Vec<u8> = body_out.into_vec()
+    .Ready { head, head_end, head_bytes, body: body_vec }
+}
+
+/// Handles one local TCP client connection (supporting HTTP/1.1 keep-alive and zero-buffer SSE streaming).
+pub fn handle_client_connection(
+    cfg: ProxyConfig,
+    move client_fd: std.os.Fd,
+) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    defer std.sys.Net.close_quiet(move client_fd)
+    let rx = std.bytes.Bytes.with_capacity(8192)
+    let head_out = std.bytes.Bytes.with_capacity(2048)
+    let chunk_out = std.bytes.Bytes.with_capacity(16_384)
+
+    while true {
+        let req_res = read_one_request(client_fd, mut rx)
+        match move req_res {
+            .Eof => return,
+            .Error { status, msg } => {
+                let _ = send_error_response(client_fd, status, msg)
+                return
+            },
+            .Ready { head, head_end: _, head_bytes, body } => {
+                let t_start: u64 = std.perf.now_ns()
+                let req_len: u64 = body.len()
+                let t_off: u64 = head.target.off.to_u64()
+                let t_end: u64 = t_off + head.target.len.to_u64()
+                let target_path: str = if t_end <= head_bytes.len() {
+                    std.text.from_utf8_lossy(head_bytes.view_of()[t_off..t_end])
+                } else {
+                    "/"
+                }
+                let method_str: str = http.method_name(head.method)
+                let keep_alive: bool = head.keep_alive
+
+                let up_req = build_upstream_request(cfg, head, head_bytes.view_of(), move body)
+                let t_prep_done: u64 = std.perf.now_ns()
+                let parse_prep_ns: u64 = t_prep_done - t_start
+
+                let stream_cfg = http.StreamConfig {
+                    allow_http: cfg.allow_http,
+                    allow_private_ips: cfg.allow_private_ips,
+                    read_chunk_bytes: 16_384,
+                    max_head_bytes: 65_536,
+                    max_body_bytes: Option.None,
+                }
+
+                let open_res: Result<http.HttpStream, http.ClientError> = try {
+                    http.HttpStream.open(up_req, stream_cfg)?
+                }
+                let stream: http.HttpStream = match move open_res {
+                    .Ok(s) => s,
+                    .Err(err) => {
+                        if !cfg.quiet {
+                            let desc: str = err.describe()
+                            std.sys.Stdio.eprintln("[transfusion] upstream error $method_str $target_path: $desc")
+                        }
+                        let _ = send_error_response(client_fd, 502, "upstream request failed")
+                        return
+                    },
+                }
+                defer http.HttpStream.close(move stream)
+
+                let t_head_local_start: u64 = std.perf.now_ns()
+                let up_status: u16 = stream.status()
+                let up_headers = stream.headers()
+                let has_body: bool = response_has_body(head.method, up_status)
+                let is_sse: bool = match up_headers.get("content-type") {
+                    .Some(ct) => ascii_contains_lower(ct, "text/event-stream"),
+                    .None => false,
+                }
+                let is_encoded: bool = up_headers.contains("content-encoding")
+                let enc_name: str = safe_header_for_log(up_headers, "content-encoding", "identity")
+                let ct_name: str = safe_header_for_log(up_headers, "content-type", "none")
+
+                head_out.clear()
+                build_downstream_response_head(
+                    up_status,
+                    up_headers,
+                    ResponseFraming { use_chunked: has_body, keep_alive },
+                    mut head_out,
+                )
+                let head_local_ns: u64 = std.perf.now_ns() - t_head_local_start
+
+                let sent_head: bool = try {
+                    std.sys.Net.send(client_fd, head_out)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !sent_head { return }
+
+                let resp_bytes: u64 = 0
+                let chunk_count: u64 = 0
+                let sse_events: u64 = 0
+                let stream_local_ns: u64 = head_local_ns
+                let ttft_ns: u64 = 0
+                let sse_parser = http.SseParser.new()
+                let stream_ok: bool = true
+
+                if has_body {
+                    while true {
+                        let chunk_res: Result<Option<Vec<u8>>, http.ClientError> = try {
+                            stream.next_chunk()?
+                        }
+                        match move chunk_res {
+                            .Err(err) => {
+                                if !cfg.quiet {
+                                    let desc: str = err.describe()
+                                    std.sys.Stdio.eprintln("[transfusion] stream error $method_str $target_path: $desc")
+                                }
+                                stream_ok = false
+                                break
+                            },
+                            .Ok(.None) => break,
+                            .Ok(.Some(chunk)) => {
+                                let clen: u64 = chunk.len()
+                                if clen > 0 {
+                                    let t_c0: u64 = std.perf.now_ns()
+                                    if ttft_ns == 0 {
+                                        ttft_ns = t_c0 - t_start
+                                    }
+                                    resp_bytes += clen
+                                    chunk_count += 1
+
+                                    // Encode and send immediately (zero-buffer SSE pass-through)
+                                    chunk_out.clear()
+                                    encode_http_chunk(mut chunk_out, chunk.view_of())
+                                    let t_c1: u64 = std.perf.now_ns()
+                                    stream_local_ns += (t_c1 - t_c0)
+
+                                    let wrote: bool = try {
+                                        std.sys.Net.send(client_fd, chunk_out)?
+                                        true
+                                    } catch {
+                                        std.sys.IoError { .. } => false
+                                    }
+                                    if !wrote {
+                                        return
+                                    }
+
+                                    // Passively count SSE events after forwarding bytes
+                                    if is_sse && !is_encoded {
+                                        let t_p0: u64 = std.perf.now_ns()
+                                        let at: u64 = 0
+                                        while at < clen {
+                                            let ev_opt: Option<http.SseEvent> = try {
+                                                sse_parser.step(chunk.view_of(), mut at)?
+                                            } catch {
+                                                http.BadReply { .. } => Option.None
+                                            }
+                                            if ev_opt is .Some(_) {
+                                                sse_events += 1
+                                            } else {
+                                                break
+                                            }
+                                        }
+                                        stream_local_ns += (std.perf.now_ns() - t_p0)
+                                    }
+                                }
+                            },
+                        }
+                    }
+
+                    if stream_ok {
+                        let sent_end: bool = try {
+                            std.sys.Net.send(client_fd, "0\r\n\r\n")?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        if !sent_end { return }
+                    } else {
+                        return
+                    }
+                }
+
+                let total_ns: u64 = std.perf.now_ns() - t_start
+                let local_us: u64 = (parse_prep_ns + stream_local_ns) / 1000u64
+                let ttft_ms: u64 = ttft_ns / 1_000_000u64
+                let total_ms: u64 = total_ns / 1_000_000u64
+                if !cfg.quiet {
+                    std.sys.Stdio.eprintln(
+                        "[transfusion] $method_str $target_path -> $up_status | ct=$ct_name enc=$enc_name | req=${req_len}B resp=${resp_bytes}B chunks=$chunk_count sse=$sse_events | local=${local_us}us ttft=${ttft_ms}ms total=${total_ms}ms"
+                    )
+                }
+
+                if !keep_alive {
+                    return
+                }
+            },
+        }
+    }
+}
+
+/// Runs the local HTTP/1.1 -> HTTPS/TLS 1.3 streaming proxy bound strictly to `127.0.0.1:<port>`.
+pub fn run_proxy_server(
+    cfg: ProxyConfig,
+) needs {
+    http.Tls,
+    http.HostLookup,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let listener = http.listen(cfg.port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let bound_port: u16 = std.sys.Net.local_port(listener)?
+
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let listener_tok = std.sys.Token { raw: 1 }
+    let signal_tok = std.sys.Token { raw: 2 }
+    let r_interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), listener_tok, r_interest)?
+    if std.sys.Signals.poll_fd(signals) is .Some(sig_fd) {
+        std.sys.Poll.register_fd(mut poller, sig_fd, signal_tok, r_interest)?
+    }
+
+    if !cfg.quiet {
+        std.sys.Stdio.eprintln("transfusion proxy listening on http://127.0.0.1:$bound_port")
+        std.sys.Stdio.eprintln("  anthropic upstream -> ${cfg.anthropic_upstream}")
+        std.sys.Stdio.eprintln("  openai upstream    -> ${cfg.openai_upstream}")
+        std.sys.Stdio.eprintln("  export ANTHROPIC_BASE_URL=http://127.0.0.1:$bound_port")
+    }
+
+    let ch: std.sync.Channel<i32> = std.sync.Channel.new<i32>(64)
+
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let w: u64 = 0
+        while w < WORKER_COUNT {
+            let t = fork {
+                while true {
+                    let fd_opt: Option<i32> = try {
+                        Option.Some(ch.recv()?)
+                    } catch {
+                        std.sync.ChannelClosed {} => Option.None
+                    }
+                    let .Some(raw_fd) = fd_opt else { break }
+                    let client_fd = std.os.from_raw(raw_fd)
+                    handle_client_connection(cfg, move client_fd)
+                }
+            }
+            workers.push_linear(move t)
+            w += 1
+        }
+
+        let events: Vec<std.sys.PollEvent> = []
+        let running: bool = true
+        while running {
+            events.clear()
+            let _ = try {
+                std.sys.Poll.wait(mut poller, mut events, Option.Some(500_000_000u64))?
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+
+            let sig_opt: Option<std.sys.Signal> = try {
+                std.sys.Signals.try_recv(signals)?
+            } catch {
+                std.sys.IoError { .. } => Option.None
+            }
+            if sig_opt is .Some(_) {
+                running = false
+                break
+            }
+
+            let ei: u64 = 0
+            while ei < events.len() {
+                let ev = events[ei]
+                if ev.token.raw == 2 {
+                    running = false
+                    break
+                }
+                if ev.token.raw == 1 {
+                    while true {
+                        let acc_res: Result<std.os.Fd, std.sys.IoError> = try {
+                            std.sys.Net.accept(listener)?
+                        }
+                        match move acc_res {
+                            .Ok(client_fd) => {
+                                let raw_fd: i32 = std.os.into_raw(move client_fd)
+                                let sent = ch.try_send(raw_fd)
+                                if sent is .Err(_) {
+                                    std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+                                }
+                            },
+                            .Err(_) => break,
+                        }
+                    }
+                }
+                ei += 1
+            }
+        }
+
+        std.sync.Channel.close(ch)
+        workers.drain_with { move task =>
+            let _ = std.tasks.Task.join_ok(move task)
+        }
+    }
+    std.sync.Channel.release(move ch)
+
+    if !cfg.quiet {
+        std.sys.Stdio.eprintln("[transfusion] shutdown complete")
+    }
+}
+
+/// Probes live TLS 1.3 + SNI + HTTP/1.1 connectivity to an HTTPS endpoint using `http.HttpStream`.
+pub fn probe_upstream(
+    label: str,
+    url: str,
+    body_json: str,
+) -> u16 needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { http.ClientError } {
+    let t0: u64 = std.perf.now_ns()
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body_json)
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 15_000, total_ms: 20_000, idle_ms: 10_000 })
+    let cfg = http.StreamConfig.default()
+    let stream = http.HttpStream.open(req, cfg)?
+    defer http.HttpStream.close(move stream)
+    let status: u16 = stream.status()
+    let tls_used: bool = stream.is_tls()
+    let ttft_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+    let body = stream.read_all_bytes()?
+    let total_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+    std.sys.Stdio.eprintln(
+        "[probe] $label -> status=$status tls=$tls_used bytes=${body.len()} ttft=${ttft_ms}ms total=${total_ms}ms"
+    )
+    status
+}

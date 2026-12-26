@@ -1,0 +1,128 @@
+namespace transfusion
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct ProbeMessage {
+    pub model: str,
+    pub max_tokens: u64,
+    pub stream: bool,
+}
+
+@derive(sql.Row, std.Eq, std.Show)
+priv struct CachedBlockRow {
+    pub session_id: str,
+    pub tool_use_id: str,
+    pub orig_bytes: i64,
+    pub comp_bytes: i64,
+}
+
+test "std.json derive roundtrip and zero-copy cursor" {
+    let msg = ProbeMessage {
+        model: "claude-sonnet-4-20250514",
+        max_tokens: 1024,
+        stream: true,
+    }
+    let encoded = std.json.encode(msg)
+    let decoded = std.json.decode<ProbeMessage>(encoded)?
+    assert decoded == msg
+
+    let cur = std.json.Cursor.new(encoded)
+    assert cur.field("max_tokens")?.as_u64()? == 1024
+}
+
+test "sql.sqlite memory and WAL file-backed bsqlite persistence" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script("""
+            CREATE TABLE compressed_blocks (
+                session_id TEXT NOT NULL,
+                tool_use_id TEXT NOT NULL,
+                orig_bytes INTEGER NOT NULL,
+                comp_bytes INTEGER NOT NULL,
+                PRIMARY KEY (session_id, tool_use_id)
+            );
+        """)?
+        let inserted = sql.returning_one<CachedBlockRow>(
+            "INSERT INTO compressed_blocks(session_id, tool_use_id, orig_bytes, comp_bytes) VALUES(?, ?, ?, ?) RETURNING session_id, tool_use_id, orig_bytes, comp_bytes",
+            [sql.text("sess-1"), sql.text("toolu_01"), sql.int(4096), sql.int(512)],
+        )?
+        assert inserted.orig_bytes == 4096
+        assert inserted.comp_bytes == 512
+
+        let fetched = sql.query_one<CachedBlockRow>(
+            "SELECT session_id, tool_use_id, orig_bytes, comp_bytes FROM compressed_blocks WHERE session_id = ? AND tool_use_id = ?",
+            [sql.text("sess-1"), sql.text("toolu_01")],
+        )?
+        assert fetched == inserted
+    }
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-db-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("transfusion.sqlite")?
+
+        provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            sql.exec_script("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);")?
+            let _ = sql.exec("INSERT INTO kv(k, v) VALUES(?, ?)", [sql.text("hello"), sql.text("blood")])?
+        }
+
+        // Reopen directly with bsqlite reader to verify WAL/file durability
+        let db = bsqlite.Database.open(db_path)?
+        defer bsqlite.Database.close(move db)
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Text(std.bytes.of_str("hello"))]
+        let rows = db.query_params("SELECT v FROM kv WHERE k = ?", params.view_of())?
+        assert rows.len() == 1
+        if rows.cell(0, 0) is .Some(val) {
+            if val is bsqlite.OwnedVal.Text(bytes) {
+                assert std.text.from_utf8_slice(bytes)? == "blood"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "http request parsing, chunked decoding, SSE parsing, and stub client" {
+    // 1. Parse an HTTP/1.1 request head
+    let raw_req = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+    let scan_pos: u64 = 0
+    let head_end = http.scan_head(raw_req, mut scan_pos)?
+    let head = http.parse_head(raw_req, head_end)?
+    assert head.method == http.Method.Post
+    assert head.content_length == 2
+    assert !head.chunked
+
+    // 2. Decode a chunked payload
+    let dec = http.ChunkedDecoder.new()
+    let out = std.bytes.Bytes.new()
+    let chunked_wire = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    let _ = dec.feed(chunked_wire, mut out)?
+    dec.finish()?
+    assert out.to_str()? == "hello world"
+
+    // 3. Parse WHATWG SSE events (Anthropic-style stream)
+    let sse_wire = "event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hi\"}}\n\n"
+    let parser = http.SseParser.new()
+    let at: u64 = 0
+    let events: Vec<http.SseEvent> = []
+    while at < sse_wire.len() {
+        if parser.step(sse_wire, mut at)? is .Some(ev) {
+            events.push(move ev)
+        } else {
+            break
+        }
+    }
+    assert events.len() == 2
+    assert events[0].event == "message_start"
+    assert events[1].event == "content_block_delta"
+
+    // 4. Stub HTTP client verification
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/messages", 200, r#"{"id":"msg_01","type":"message"}"#)
+        let req = http.ClientRequest.post("https://api.anthropic.com/v1/messages")
+            .with_json_body(r#"{"model":"claude-sonnet-4-20250514"}"#)
+        let resp = http.Client.execute(req)?
+        assert resp.status == 200
+        assert resp.text()?.contains("msg_01")
+    }
+}
