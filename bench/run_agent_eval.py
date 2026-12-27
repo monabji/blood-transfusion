@@ -128,6 +128,10 @@ def _build_agent_cmd(
     db_path: Path,
     prompt: str,
 ) -> List[str]:
+    low_effort = mode.endswith("-low")
+    if low_effort and driver != "claude":
+        raise ValueError("The -low variant requires the claude driver")
+    mode = mode.removesuffix("-low")
     short_cache = mode.endswith("-5m")
     proxy_mode = mode.removesuffix("-5m")
     base = [transfusion_bin, "run", f"--mode={proxy_mode}", "--db", str(db_path), "--quiet"]
@@ -154,6 +158,7 @@ def _build_agent_cmd(
             "-p",
             "--model",
             model,
+            *(["--effort", "low"] if low_effort else []),
             "--dangerously-skip-permissions",
             "--output-format",
             "stream-json",

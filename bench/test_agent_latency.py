@@ -16,6 +16,19 @@ class AgentLatencyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             runner._build_agent_cmd("tf", "opencode-nvidia", "model", "safe-5m", Path("db"), "prompt")
 
+    def test_effort_only_changes_the_requested_claude_invocation(self):
+        args = ("tf", "claude", "model")
+        cmd = runner._build_agent_cmd(*args, "balanced-5m-low", Path("db"), "prompt")
+        self.assertIn("--mode=balanced", cmd)
+        self.assertLess(cmd.index("--short-cache"), cmd.index("--"))
+        i = cmd.index("--effort")
+        self.assertGreater(i, cmd.index("claude"))
+        self.assertEqual(cmd[i + 1], "low")
+        self.assertEqual(cmd[:i] + cmd[i+2:], runner._build_agent_cmd(
+            *args, "balanced-5m", Path("db"), "prompt"))
+        with self.assertRaises(ValueError):
+            runner._build_agent_cmd("tf", "opencode-nvidia", "model", "safe-low", Path("db"), "prompt")
+
     def test_latency_pools_requests_and_counts_missing_streams(self):
         rows = [
             dict(mode="safe", task_id="a", request_proxy_us=[100] * 20, stream_ttft_ms=[90, 0, 100]),
