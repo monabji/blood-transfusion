@@ -15,7 +15,9 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import bill_breakdown
 
 BUCKET_ORDER = [
     "10kb-25kb",
@@ -26,6 +28,8 @@ BUCKET_ORDER = [
     "1mb-2mb",
 ]
 TARGET_1MS_BUCKETS = ("10kb-25kb", "25kb-100kb", "100kb-250kb")
+
+MODES = ("passthrough", "safe", "balanced", "aggressive")
 
 MODE_LABELS = {
     "passthrough": "Passthrough",
@@ -171,6 +175,67 @@ def _power_state_str(meta: Dict[str, Any]) -> str:
     return ", ".join(bits) if bits else "not recorded in `bench1_microbench.json` metadata"
 
 
+def _change(new: Optional[float], base: Optional[float]) -> str:
+    if new is None or not base:
+        return "n/a"
+    return f"{(new / base - 1) * 100:+.1f}%"
+
+
+def _audit_totals(part_b: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    out = {}
+    for m in MODES:
+        entry = part_b.get(m)
+        if isinstance(entry, dict) and isinstance(entry.get("totals"), dict):
+            out[m] = entry["totals"]
+    return out
+
+
+def _attempt_cost(s: Dict[str, Any]) -> Optional[float]:
+    """Cost of every recorded attempt, including discarded transport retries."""
+    return safe_float(s.get("total_attempt_actual_billed_usd"), None)
+
+
+def _attempt_wall(s: Dict[str, Any]) -> Optional[float]:
+    return safe_float(s.get("total_attempt_wall_s"), None)
+
+
+def _audit_wall(t: Dict[str, Any]) -> Optional[float]:
+    ms = safe_float(t.get("wall_ms"), None)
+    return ms / 1000.0 if ms is not None else None
+
+
+def _per_mode(values: Dict[str, str]) -> str:
+    return " · ".join(f"`{m}` {values[m]}" for m in MODES if m in values)
+
+
+def _cost_time_summary(
+    rows: Dict[str, Dict[str, Any]],
+    cost: Callable[[Dict[str, Any]], Optional[float]],
+    wall: Callable[[Dict[str, Any]], Optional[float]],
+) -> str:
+    base = rows.get("passthrough", {})
+    out = {}
+    for m, row in rows.items():
+        c, w = cost(row), wall(row)
+        if c is None:
+            continue
+        w_str = f"{w:.1f} s" if w is not None else "n/a"
+        if m == "passthrough":
+            out[m] = f"**${c:.4f}** / {w_str}"
+        else:
+            out[m] = f"**{_change(c, cost(base))}** / {_change(w, wall(base))}"
+    return _per_mode(out)
+
+
+def _bill_table(path: Path, summarize: Callable[..., Dict[str, Any]]) -> List[str]:
+    """Token-type cost split, or the reason it cannot be reconciled."""
+    try:
+        rates = bill_breakdown.load_rates()
+        return bill_breakdown.cost_table(summarize(bill_breakdown.read_rows(path), rates), rates)
+    except (bill_breakdown.BreakdownError, OSError, KeyError) as exc:
+        return [f"*Breakdown not available from `{md_cell(path.name)}`: {md_cell(exc)}.*"]
+
+
 def _render_live_audit_section(
     title: str,
     part_b: Dict[str, Any],
@@ -222,6 +287,34 @@ def _render_live_audit_section(
         out.append(cost_note)
         out.append("")
 
+    totals = _audit_totals(part_b)
+    base = totals.get("passthrough", {})
+    base_cost, base_wall = safe_float(base.get("cost_usd"), None), _audit_wall(base)
+    out.append("| Mode | Cost vs passthrough | Command wall | Wall vs passthrough | Summed request time | Mean TTFT/request | First-turn cache read |")
+    out.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for m, t in totals.items():
+        reqs = safe_float(t.get("requests"), None)
+        ttft = safe_float(t.get("ttft_ms"), None)
+        req_ms = safe_float(t.get("total_ms"), None)
+        wall = _audit_wall(t)
+        ttft_str = f"{ttft / reqs:,.0f} ms" if reqs and ttft is not None else "n/a"
+        req_str = f"{req_ms / 1000.0:.1f} s" if req_ms is not None else "n/a"
+        wall_str = f"{wall:.1f} s" if wall is not None else "n/a"
+        is_base = m == "passthrough"
+        out.append(
+            f"| {md_cell(MODE_LABELS.get(m, m))} | "
+            f"{'baseline' if is_base else _change(safe_float(t.get('cost_usd'), None), base_cost)} | {wall_str} | "
+            f"{'baseline' if is_base else _change(wall, base_wall)} | {req_str} | {ttft_str} | "
+            f"{fmt_int(part_b[m].get('first_turn_cache_read'))} |"
+        )
+    out.append("")
+    out.append(
+        "Totals include every recorded proxy request. Command wall includes agent and proxy startup. "
+        "First-turn cache read shows how warm the provider cache was before a mode started, "
+        "so unequal values mean the modes did not start from the same cache state."
+    )
+    out.append("")
+
     # Optional turn-by-turn table
     rows = turns_csv if turns_csv else []
     if not rows:
@@ -232,18 +325,24 @@ def _render_live_audit_section(
         out.append("<details>")
         out.append("<summary>Turn-by-turn live cache telemetry</summary>")
         out.append("")
-        out.append("| Mode | Turn | Reqs | API Input | Cache Read | Output | Hit % | Proxy µs | TTFT ms | New Stripped |")
-        out.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        out.append("| Mode | Turn | Reqs | API Input | Cache Read | Cache Write | Output | Hit % | Proxy µs | Mean TTFT ms | Command wall ms | New Stripped | Usage-priced USD |")
+        out.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for r in rows:
             ai = safe_float(r.get("api_input"), 0.0) or 0.0
             cr = safe_float(r.get("api_cache_read"), 0.0) or 0.0
             cw = safe_float(r.get("api_cache_write"), 0.0) or 0.0
             den = ai + cr + cw
+            # The recorder sums TTFT over the turn's requests.
+            reqs = safe_float(r.get("requests"), None)
+            ttft = safe_float(r.get("ttft_ms"), None)
+            mean_ttft = ttft / reqs if reqs and ttft is not None else None
+            usd = safe_float(r.get("cost_usd"), None)
+            usd_str = f"${usd:.6f}" if usd is not None else "n/a"
             out.append(
                 f"| {md_cell(r.get('mode', ''))} | {md_cell(r.get('turn', ''))} | {md_cell(r.get('requests', ''))} | "
-                f"{fmt_int(ai)} | {fmt_int(cr)} | {fmt_int(r.get('api_output', 0))} | "
+                f"{fmt_int(ai)} | {fmt_int(cr)} | {fmt_int(cw)} | {fmt_int(r.get('api_output', 0))} | "
                 f"{fmt_pct(cr, den)} | {fmt_int(r.get('proxy_us'))} | "
-                f"{fmt_int(r.get('ttft_ms'))} | {fmt_bytes(r.get('new_stripped_bytes'))} |"
+                f"{fmt_int(mean_ttft)} | {fmt_int(r.get('wall_ms'))} | {fmt_bytes(r.get('new_stripped_bytes'))} | {usd_str} |"
             )
         out.append("")
         out.append("</details>")
@@ -266,6 +365,10 @@ def build_report(
     bench3 = load_json_optional(bench3_override if bench3_override else res_dir / "bench3_agent_eval.json")
     anth_path = anthropic_override if anthropic_override else res_dir / "bench2_cache_audit_anthropic.json"
     anthropic_audit = load_json_optional(anth_path)
+    anth_turns_path = anth_path.with_name(
+        anth_path.name.replace("bench2_cache_audit", "bench2_cache_turns")
+    ).with_suffix(".csv")
+    eval_csv_path = (bench3_override if bench3_override else res_dir / "bench3_agent_eval.json").with_suffix(".csv")
 
     today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
     chart_base = out_path.parent
@@ -392,29 +495,17 @@ def build_report(
 
     anth_pb = anthropic_audit.get("part_b", {}) if isinstance(anthropic_audit, dict) and isinstance(anthropic_audit.get("part_b"), dict) else {}
     anth_live = bool(anth_pb) and not bool(anth_pb.get("skipped", False))
-    anth_cw_delta_pct: Optional[float] = None
-    anth_cost_delta_pct: Optional[float] = None
-    if anth_live:
-        ap_pt = anth_pb.get("passthrough", {}).get("totals", {}) if isinstance(anth_pb.get("passthrough"), dict) else {}
-        ap_bl = anth_pb.get("balanced", {}).get("totals", {}) if isinstance(anth_pb.get("balanced"), dict) else {}
-        if isinstance(ap_bl, dict) and ap_bl:
-            den_a = (safe_float(ap_bl.get("api_input"), 0.0) or 0.0) + (safe_float(ap_bl.get("api_cache_read"), 0.0) or 0.0) + (safe_float(ap_bl.get("api_cache_write"), 0.0) or 0.0)
-            extra_a = ""
-            if isinstance(ap_pt, dict) and ap_pt:
-                cw_pt = safe_float(ap_pt.get("api_cache_write"), 0.0) or 0.0
-                cw_bl = safe_float(ap_bl.get("api_cache_write"), 0.0) or 0.0
-                c_pt = safe_float(ap_pt.get("cost_usd"), 0.0) or 0.0
-                c_bl = safe_float(ap_bl.get("cost_usd"), 0.0) or 0.0
-                if cw_pt > 0:
-                    anth_cw_delta_pct = ((cw_bl - cw_pt) / cw_pt) * 100.0
-                    extra_a += f" · **{anth_cw_delta_pct:+.1f}%** cache writes"
-                if c_pt > 0:
-                    anth_cost_delta_pct = ((c_bl - c_pt) / c_pt) * 100.0
-                    extra_a += f" · **{anth_cost_delta_pct:+.1f}%** usage-priced USD (`${c_pt:.4f}` → `${c_bl:.4f}`)"
-            lines.append(
-                f"| Live Anthropic prompt-cache (`balanced`, `{md_cell(anth_pb.get('driver', 'claude'))}`) | "
-                f"**{fmt_pct(safe_float(ap_bl.get('api_cache_read'), 0.0) or 0.0, den_a)}** hit rate{extra_a} | Benchmark 2C |"
-            )
+    anth_totals = _audit_totals(anth_pb) if anth_live else {}
+    if anth_totals:
+        hits = {}
+        for m, t in anth_totals.items():
+            read = safe_float(t.get("api_cache_read"), 0.0) or 0.0
+            hits[m] = f"**{fmt_pct(read, sum(safe_float(t.get(k), 0.0) or 0.0 for k in ('api_input', 'api_cache_read', 'api_cache_write')))}**"
+        lines.append(f"| Live Anthropic prompt-cache hit rate (`{md_cell(anth_pb.get('driver', 'claude'))}`) | {_per_mode(hits)} | Benchmark 2C |")
+        lines.append(
+            f"| Live Anthropic session cost / command wall (change vs `passthrough`) | "
+            f"{_cost_time_summary(anth_totals, lambda t: safe_float(t.get('cost_usd'), None), _audit_wall)} | Benchmark 2C |"
+        )
 
     b3_summary = bench3.get("summary", {}) if isinstance(bench3, dict) and isinstance(bench3.get("summary"), dict) else {}
     b3_modes = [m for m in ("passthrough", "safe", "balanced", "aggressive") if m in b3_summary and isinstance(b3_summary[m], dict)]
@@ -424,22 +515,19 @@ def build_report(
     b3_is_proxy_priced = b3_cost_prov == "proxy_priced"
 
     if bench3 and b3_summary:
-        pt = b3_summary.get("passthrough", {})
-        bl = b3_summary.get("balanced", {})
-        if isinstance(pt, dict) and pt and isinstance(bl, dict) and bl:
+        b3_rows = {m: b3_summary[m] for m in b3_modes}
+        passes = {
+            m: f"**{safe_int(e.get('tasks_passed'))}/{safe_int(e.get('tasks_evaluated', e.get('tasks_total')))}**"
+            for m, e in b3_rows.items()
+        }
+        lines.append(f"| Agent Pass@1 (single run per task and mode) | {_per_mode(passes)} | Benchmark 3 |")
+        if b3_is_proxy_priced:
             lines.append(
-                f"| Agent Pass@1 (`passthrough` → `balanced`) | "
-                f"**{safe_float(pt.get('pass_at_1_pct'), 0.0):.1f}%** ({safe_int(pt.get('tasks_passed'))}/{safe_int(pt.get('tasks_total'))}) → "
-                f"**{safe_float(bl.get('pass_at_1_pct'), 0.0):.1f}%** ({safe_int(bl.get('tasks_passed'))}/{safe_int(bl.get('tasks_total'))}) | Benchmark 3 |"
+                f"| Agent eval cost / summed task wall, all attempts incl. retries (change vs `passthrough`) | "
+                f"{_cost_time_summary(b3_rows, _attempt_cost, _attempt_wall)} | Benchmark 3 |"
             )
-            if b3_is_proxy_priced:
-                base = safe_float(pt.get("total_attempt_actual_billed_usd", pt.get("actual_billed_usd")), 0.0)
-                cost = safe_float(bl.get("total_attempt_actual_billed_usd", bl.get("actual_billed_usd")), 0.0)
-                change = f" ({(cost / base - 1) * 100:+.1f}%)" if base > 0 else ""
-                cost_val = f"`${base:.4f}` → **${cost:.4f}**{change} across all recorded attempts"
-            else:
-                cost_val = f"unpriced / free-tier (not billed) · **${safe_float(bl.get('equiv_sonnet4_usd'), 0.0):.4f}** Sonnet 4 equiv."
-            lines.append(f"| Usage-priced cost (`passthrough` → `balanced`) | {cost_val} | Benchmark 3 |")
+        else:
+            lines.append("| Agent eval cost | unpriced / free-tier (not billed) | Benchmark 3 |")
 
     lines.extend([
         "",
@@ -449,6 +537,59 @@ def build_report(
         f"![Per-Pass Attribution]({c_pass})",
         "",
     ])
+
+    # ------------------------------------------------------------------
+    # Targets
+    # ------------------------------------------------------------------
+    targets: List[Tuple[str, str, Optional[bool]]] = []
+    for bkt, p95 in bucket_1ms_status.items():
+        targets.append((
+            f"Compression p95 below 1 ms on `{bkt}` (`balanced`)", fmt_us(p95),
+            None if p95 is None else p95 < 1000.0,
+        ))
+    if part_a_all:
+        targets.append((
+            "No prefix breaks or fail-open events in the deterministic audit",
+            f"{total_prefix_breaks} breaks, {total_fail_open_a} fail-open",
+            total_prefix_breaks == 0 and total_fail_open_a == 0,
+        ))
+
+    def add_vs_passthrough(name: str, rows: Dict[str, Dict[str, Any]], get: Callable[[Dict[str, Any]], Optional[float]]) -> None:
+        base_v = get(rows.get("passthrough", {}))
+        for mode in MODES[1:]:
+            if mode in rows:
+                v = get(rows[mode])
+                ok = None if v is None or not base_v else v < base_v
+                targets.append((f"{name} (`{mode}`)", _change(v, base_v), ok))
+
+    add_vs_passthrough("Live session cost below passthrough", anth_totals, lambda t: safe_float(t.get("cost_usd"), None))
+    add_vs_passthrough("Live session wall below passthrough", anth_totals, _audit_wall)
+    if b3_summary:
+        b3_rows = {m: b3_summary[m] for m in b3_modes}
+        if b3_is_proxy_priced:
+            add_vs_passthrough("Agent eval all-attempt cost below passthrough", b3_rows, _attempt_cost)
+        add_vs_passthrough("Agent eval all-attempt wall below passthrough", b3_rows, _attempt_wall)
+        base_pass = safe_float(b3_rows.get("passthrough", {}).get("pass_at_1_pct"), None)
+        for m in MODES[1:]:
+            if m in b3_rows:
+                got = safe_float(b3_rows[m].get("pass_at_1_pct"), None)
+                targets.append((
+                    f"Agent Pass@1 not below passthrough (`{m}`)",
+                    "n/a" if got is None or base_pass is None else f"{got:.1f}% vs {base_pass:.1f}%",
+                    None if got is None or base_pass is None else got >= base_pass,
+                ))
+    if targets:
+        lines.extend([
+            "## Targets",
+            "",
+            "Met or missed describes these recorded runs only. The live comparisons are single runs, so a small difference in either direction may be noise.",
+            "",
+            "| Target | Measured | Result |",
+            "| :--- | ---: | :--- |",
+        ])
+        for name, measured, ok in targets:
+            lines.append(f"| {name} | {measured} | {'n/a' if ok is None else 'met' if ok else '**missed**'} |")
+        lines.append("")
 
     # ------------------------------------------------------------------
     # Environment & Reproducibility
@@ -606,13 +747,15 @@ def build_report(
                 cost_note="> *Note: `$0.0000` reflects unpriced/free-tier `opencode-nvidia` runs (not verified zero-cost invoices); contrast with `proxy_priced` Anthropic billing in Part C.*",
             ))
         else:
-            lines.extend(["### Part B — Live Server-Side KV Cache Audit", "", "*Live audit was skipped.*", ""])
+            lines.extend(["### Part B — Live OpenCode / NVIDIA KV Cache Audit", "", "*Not run for this artifact set, so no NVIDIA result is reported. See `bench/README.md` for the reason.*", ""])
     else:
         lines.extend(["*Benchmark 2 results not found.*", ""])
 
     # Optional Part C — lifted outside `if bench2:` so it renders even when bench2 is absent
     if anthropic_audit and isinstance(anthropic_audit.get("part_b"), dict):
         lines.extend(_render_live_audit_section("Part C — Live Anthropic Prompt-Cache Audit", anthropic_audit["part_b"], None))
+        if anth_live:
+            lines.extend(["#### Cost by token type", "", *_bill_table(anth_turns_path, bill_breakdown.summarize_turns), ""])
 
     # ------------------------------------------------------------------
     # Benchmark 3
@@ -656,26 +799,36 @@ def build_report(
         lines.append("")
 
         if b3_is_proxy_priced:
+            lines.extend([
+                "### Cost and Time Including Retries",
+                "",
+                "| Mode | All-attempt USD | Cost vs passthrough | Discarded-attempt USD | Retries | Summed task wall | Wall vs passthrough |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ])
             pt_s = b3_summary.get("passthrough", {})
-            bl_s = b3_summary.get("balanced", {})
-            pt_turns = safe_float(pt_s.get("avg_turns"), None) if isinstance(pt_s, dict) else None
-            bl_turns = safe_float(bl_s.get("avg_turns"), None) if isinstance(bl_s, dict) else None
-            pt_cost = safe_float(pt_s.get("actual_billed_usd"), None) if isinstance(pt_s, dict) else None
-            bl_cost = safe_float(bl_s.get("actual_billed_usd"), None) if isinstance(bl_s, dict) else None
-            if (
-                pt_turns is not None
-                and pt_turns > 0
-                and bl_turns is not None
-                and pt_cost is not None
-                and bl_cost is not None
-            ):
-                lines.extend([
-                    f"> Average requests per task changed from {pt_turns:.2f} to {bl_turns:.2f}. "
-                    f"Final attempts cost `${pt_cost:.4f}` in passthrough and `${bl_cost:.4f}` in balanced. "
-                    "The proxy applies its local price table to input, cache reads, cache writes and output. "
-                    "Provider invoices may differ. TTFT measures the first upstream body chunk, which can precede generated text.",
-                    "",
-                ])
+            for m in b3_modes:
+                s = b3_summary[m]
+                cost, wall = _attempt_cost(s), _attempt_wall(s)
+                final = safe_float(s.get("actual_billed_usd"), None)
+                is_base = m == "passthrough"
+                lines.append(
+                    f"| {md_cell(MODE_LABELS.get(m, m))} | {'n/a' if cost is None else f'${cost:.4f}'} | "
+                    f"{'baseline' if is_base else _change(cost, _attempt_cost(pt_s))} | "
+                    f"{'n/a' if cost is None or final is None else f'${cost - final:.4f}'} | {fmt_int(s.get('retries'))} | "
+                    f"{'n/a' if wall is None else f'{wall:.1f} s'} | "
+                    f"{'baseline' if is_base else _change(wall, _attempt_wall(pt_s))} |"
+                )
+            lines.extend([
+                "",
+                "Retries are discarded transport attempts. Extra agent turns are ordinary requests and are already in the cost. "
+                "Summed task wall covers setup, agent, verification, cleanup and backoff for each task. "
+                "Tasks can overlap, so it is not elapsed suite time.",
+                "",
+                "### Cost by Token Type",
+                "",
+                *_bill_table(eval_csv_path, bill_breakdown.summarize_eval),
+                "",
+            ])
 
         runs_list = bench3.get("runs", [])
         if isinstance(runs_list, list) and runs_list:
@@ -748,7 +901,7 @@ def build_report(
                 f"{fmt_bytes(r.get('tools_bytes'))} | {fmt_bytes(safe_int(r.get('system_bytes', 0)))} | {fmt_bytes(r.get('new_stripped_bytes'))} |"
             )
     if bench2 and isinstance(bench2.get("part_b"), dict) and not bench2["part_b"].get("skipped", False):
-        for m in ("safe", "balanced"):
+        for m in ("safe", "balanced", "aggressive"):
             entry = bench2["part_b"].get(m)
             tot = entry.get("totals", {}) if isinstance(entry, dict) else {}
             if isinstance(tot, dict) and tot:
@@ -759,7 +912,7 @@ def build_report(
                     f"{fmt_bytes(tot.get('saved_tools_bytes', 0))} | {fmt_bytes(safe_int(tot.get('saved_system_bytes', 0)))} | {fmt_bytes(tot.get('new_stripped_bytes', 0))} |"
                 )
     if anth_live:
-        for m in ("safe", "balanced"):
+        for m in ("safe", "balanced", "aggressive"):
             entry = anth_pb.get(m)
             tot = entry.get("totals", {}) if isinstance(entry, dict) else {}
             if isinstance(tot, dict) and tot:
@@ -770,7 +923,7 @@ def build_report(
                     f"{fmt_bytes(tot.get('saved_tools_bytes', 0))} | {fmt_bytes(safe_int(tot.get('saved_system_bytes', 0)))} | {fmt_bytes(tot.get('new_stripped_bytes', 0))} |"
                 )
     if b3_summary:
-        for m in ("safe", "balanced"):
+        for m in ("safe", "balanced", "aggressive"):
             s = b3_summary.get(m)
             if isinstance(s, dict):
                 lines.append(
@@ -814,13 +967,40 @@ def build_report(
     else:
         part_a_clause = "deterministic Anthropic `cache_control` breakpoint invariance is not yet verified (`bench2_cache_audit.json` Part A missing)."
 
+    limitations.append(
+        "**Usage-priced, not invoiced:** Live costs apply the local price table in `src/metrics/pricing.blood` to provider-reported input, cache-read, cache-write and output tokens. Provider invoices may differ. In the token-type tables, cache-write cost is the recorded total minus the other three categories, checked against the 5-minute and 1-hour write rates."
+    )
+    limitations.append(
+        "**Small samples:** Each live result is one run per mode, or one per task and mode. Agents choose different paths between runs, and turn count and output length move cost and time independently of compression. Small differences are not evidence of savings, speedup or an accuracy change."
+    )
+    if anth_live:
+        first = {m: fmt_int(anth_pb[m].get("first_turn_cache_read")) for m in anth_totals}
+        limitations.append(
+            f"**Provider cache state is uncontrolled:** Audit modes run one after another. First-turn cache reads were {_per_mode(first)} tokens. A mode that starts colder pays more for cache writes, and one that starts warmer pays less."
+        )
+    limitations.append(
+        "**TTFT definition:** TTFT is the time to the first upstream response body chunk. That chunk can arrive before any generated text, so it is not time to first visible token."
+    )
+    limitations.append(
+        "**Stripped bytes are not billed tokens:** Pass attribution counts bytes removed from requests. This report does not convert them, including tool-schema bytes, into token or dollar savings."
+    )
+    limitations.append(
+        "**Tested build:** The artifacts do not record a source commit. `bench/README.md` names the build used for the live runs."
+    )
+
     if anth_live:
         anth_clause = "Live Anthropic `cache_read_input_tokens` and `cache_creation_input_tokens` are captured separately in Benchmark 2C (`bench2_cache_audit_anthropic.json`)."
     else:
         anth_clause = "Live Anthropic audit not present in this results directory (run `--driver claude` or `--driver anthropic-http` to capture live Anthropic `cache_read_input_tokens`)."
 
+    nvidia_live = bool(bench2) and isinstance(bench2.get("part_b"), dict) and not bench2["part_b"].get("skipped", False)
+    nvidia_clause = (
+        "Live `opencode-nvidia` KV-cache hits reflect OpenAI-compatible prefix caching and provider-side routing variance"
+        if nvidia_live
+        else "No live OpenAI-compatible provider was measured in this artifact set"
+    )
     limitations.append(
-        f"**Provider caching semantics differ:** Live `opencode-nvidia` KV-cache hits reflect OpenAI-compatible prefix caching and provider-side routing variance; {part_a_clause} {anth_clause}"
+        f"**Provider caching semantics differ:** {nvidia_clause}; {part_a_clause} {anth_clause}"
     )
     limitations.append(
         "**Benchmark 3 task catalog disclosure:** Benchmark 3 tasks use prompted bugfix descriptions with generated contextual helper functions (measuring prompted multi-file repair under realistic dedup/slicing context, not open-ended bug discovery)."
@@ -855,14 +1035,18 @@ def build_report(
         "",
         "# 3. Benchmark 2 — Deterministic prefix audit (offline) or live audit",
         "python3 bench/run_cache_audit.py --skip-live",
-        "python3 bench/run_cache_audit.py --driver opencode-nvidia",
+        "# Optional live NVIDIA audit (overwrites the offline-only files above):",
+        "python3 bench/run_cache_audit.py --driver opencode-nvidia --include-aggressive",
         "# Live Anthropic audit (isolated dir so bench2_cache_audit.json is not overwritten):",
-        "python3 bench/run_cache_audit.py --driver claude --results-dir /tmp/tf_anthropic_audit",
+        "python3 bench/run_cache_audit.py --driver claude --include-aggressive --results-dir /tmp/tf_anthropic_audit",
         "cp /tmp/tf_anthropic_audit/bench2_cache_audit.json bench/results/bench2_cache_audit_anthropic.json",
-        "",
         "cp /tmp/tf_anthropic_audit/bench2_cache_turns.csv bench/results/bench2_cache_turns_anthropic.csv",
+        "",
         "# 4. Benchmark 3 — A/B coding agent eval",
-        "python3 bench/run_agent_eval.py --driver claude --concurrency 3",
+        "python3 bench/run_agent_eval.py --driver claude --modes passthrough,safe,balanced,aggressive --concurrency 3",
+        "",
+        "# Cost by token type for both live Anthropic benchmarks",
+        "python3 bench/bill_breakdown.py --turns bench/results/bench2_cache_turns_anthropic.csv --eval bench/results/bench3_agent_eval.csv",
         "",
         "# 5. Regenerate SVG charts & this Markdown report",
         "python3 bench/render_charts.py --results-dir bench/results --out-dir bench/charts",
