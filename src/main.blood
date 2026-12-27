@@ -8,7 +8,7 @@ priv fn run_bench_spike() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let body_b = std.bytes.Bytes.with_capacity(204_800)
     body_b.push_str("{\"model\":\"claude-sonnet-4-20250514\",\"messages\":[{\"role\":\"user\",\"content\":\"")
     while body_b.len() < 204_700 {
-        body_b.push_str("fn parse_headers(buf: [u8]) -> u64 { return buf.len }\n")
+        body_b.push_str("fn parse_headers(buf: [u8]) -> u64 { return buf.len }\\n")
     }
     body_b.push_str("\"}],\"stream\":true}")
     let body_len = body_b.len()
@@ -245,7 +245,8 @@ priv fn run_bench_spike() needs { std.sys.Stdio } fails { std.sys.IoError } {
     cold_rs_req.push_str("}]}]}")
     let cold_bal_p95 = bench_cold_req(50u64, cold_rs_req.view_of(), transfusion.compress.CompressionMode.Balanced, "bench-phase3-cold-bal")?
 
-    if log_p95 >= 1000u64
+    let stream_p95 = bench_stream_tap(100u64)?
+    if stream_p95 >= 1000u64 || log_p95 >= 1000u64
         || dedup_p95 >= 1000u64
         || junk_p95 >= 1000u64
         || slice_p95 >= 1000u64
@@ -267,6 +268,35 @@ priv fn report_samples(label: str, mut samples: Vec<u64>, expected: u64) -> u64 
     let p99: u64 = if n > 0 { samples[(n * 99) / 100] / 1000u64 } else { 0 }
     std.sys.Stdio.write_out("$label (n=$n/$expected): p50=${p50}us p95=${p95}us p99=${p99}us\n")?
     if n != expected { 999_999u64 } else { p95 }
+}
+
+// Timed separately from the request path. One event per network read,
+// including usage before and after the generated text.
+priv fn bench_stream_tap(iters: u64) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let samples: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let cfg = TapConfig {
+        route: .AnthropicMessages, status: 200, is_sse: true, is_json: false,
+        encoding: .Identity, record_body: false, record_max_bytes: 0,
+    }
+    let i = 0u64
+    while i < iters {
+        let start = std.perf.now_ns()
+        let tap = ResponseTap.new(cfg)
+        tap.on_chunk(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":128}}}\n\n")
+        let j = 0u64
+        while j < 1000u64 {
+            tap.on_chunk(b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"example\"}}\n\n")
+            j += 1u64
+        }
+        tap.on_chunk(b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1000}}\n\n")
+        let result = tap.finish()
+        let elapsed = std.perf.now_ns() - start
+        if result.tap_ok && result.sse_events == 1002u64 && result.usage.input == 128 && result.usage.output == 1000 {
+            samples.push(elapsed)
+        }
+        i += 1u64
+    }
+    report_samples("bench-stream-tap-1000-deltas", mut samples, iters)?
 }
 
 priv fn bench_pure_pass(iters: u64, log_str: str, label: str) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
