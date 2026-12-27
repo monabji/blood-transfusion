@@ -488,7 +488,7 @@ def run_single(
                 capture_output=True,
             )
 
-            cmd = _build_agent_cmd(transfusion_bin, driver, model, mode, db_path, task.prompt)
+            cmd = _build_agent_cmd(str(Path(transfusion_bin).resolve()), driver, model, mode, db_path, task.prompt)
             t0 = time.monotonic()
             timed_out = False
             stdout_text = ""
