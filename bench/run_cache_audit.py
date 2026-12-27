@@ -36,8 +36,19 @@ FIELDS = [
     "http_errors",
 ]
 LEAK = re.compile(
-    rb"""sk-ant-|nvapi-|bearer[ \t]+|(?:authorization|x-api-key)\\*["']?\s*[:=]\s*\\*["']?(?![<[]?redacted\b)[^\s"'\\,}\]]+""",
-    re.I,
+    rb"sk-ant-[A-Za-z0-9_-]{6,}"
+    rb"|sk-proj-[A-Za-z0-9_-]{6,}"
+    rb"|sk-live-[A-Za-z0-9_-]{6,}"
+    rb"|sk-test-[A-Za-z0-9_-]{6,}"
+    rb"|nvapi-[A-Za-z0-9_-]{6,}"
+    rb"|ghp_[A-Za-z0-9_]{6,}"
+    rb"|gho_[A-Za-z0-9_]{6,}"
+    rb"|github_pat_[A-Za-z0-9_]{6,}"
+    rb"|AKIA[0-9A-Z]{16}"
+    rb"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    rb"|(?i:\bbearer[ \t]+(?!<)[A-Za-z0-9._~+/=-]{12,})"
+    rb"""|(?i:\b(?:x-api-key|authorization)\\*["']?[ \t]*:[ \t]*\\*["']?(?!<redacted>|bearer\b\\*["',}\s]|basic\b\\*["',}\s]|<)[A-Za-z0-9._~+/=-]{10,})"""
+    rb"""|(?i:\bauthorization\\*["']?[ \t]*:[ \t]*\\*["']?(?:bearer|basic)[ \t]+(?!<)[A-Za-z0-9._~+/=-]{12,})"""
 )
 NVIDIA = "nvidia/qwen/qwen4-35b-a3b"
 CLAUDE = "claude-haiku-5-5"
@@ -189,6 +200,7 @@ def proxy_child():
             sid,
             "--tools",
             "Read",
+            "--",
         ]
     os.execvp(cmd[0], cmd + [job["prompt"]])
 
@@ -322,7 +334,11 @@ def main():
         checks = prefix_checks(binary, args.trajectory.resolve(), root)
         report = {
             "part_a": checks,
-            "part_b": {"skipped": args.skip_live, "driver": args.driver},
+            "part_b": {
+                "skipped": args.skip_live,
+                "driver": args.driver,
+                "skipped_live_modes": ["aggressive"],
+            },
         }
         if not args.skip_live:
             if args.driver == "anthropic-http" and not os.environ.get(
