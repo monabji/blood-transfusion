@@ -1709,7 +1709,7 @@ priv fn scan_openai_responses_item(
 /// Pure, single-pass `std.json.Pull` scanner extracting `model`, `stream`, `SessionFingerprint`,
 /// and every compressible `tool_result` string literal byte span from `body`.
 /// Strictly fail-open: enforces `p.at_end()` and rejects duplicate structural keys.
-priv fn scan_llm_request(
+pub fn scan_llm_request(
     route: RouteKind,
     body: [u8],
     client_session_id: str,
@@ -1776,7 +1776,7 @@ priv fn scan_llm_request_with_memo(
                     if tools_count > 1u64 { return ScannedRequest { fail_open: true } }
                     let ts_off = skip_json_ws(body, p.offset())
                     let tk = p.peek_kind()?
-                    acc.feed_tools_pull(mut p, mut fp_scratch, tools_memo)?
+                    feed_tools_pull_memo(mut acc, mut p, mut fp_scratch, tools_memo)?
                     let te_off = p.offset()
                     if tk is .Array && te_off > ts_off && te_off <= body.len {
                         out.tools_span_start = ts_off
@@ -1822,7 +1822,7 @@ priv fn scan_llm_request_with_memo(
                     if tools_count > 1u64 { return ScannedRequest { fail_open: true } }
                     let ts_off = skip_json_ws(body, p.offset())
                     let tk = p.peek_kind()?
-                    acc.feed_tools_pull(mut p, mut fp_scratch, tools_memo)?
+                    feed_tools_pull_memo(mut acc, mut p, mut fp_scratch, tools_memo)?
                     let te_off = p.offset()
                     if tk is .Array && te_off > ts_off && te_off <= body.len {
                         out.tools_span_start = ts_off
@@ -1877,7 +1877,7 @@ priv fn scan_llm_request_with_memo(
                     if tools_count > 1u64 { return ScannedRequest { fail_open: true } }
                     let ts_off = skip_json_ws(body, p.offset())
                     let tk = p.peek_kind()?
-                    acc.feed_tools_pull(mut p, mut fp_scratch, tools_memo)?
+                    feed_tools_pull_memo(mut acc, mut p, mut fp_scratch, tools_memo)?
                     let te_off = p.offset()
                     if tk is .Array && te_off > ts_off && te_off <= body.len {
                         out.tools_span_start = ts_off
@@ -3032,7 +3032,12 @@ pub fn process_request_prefix_mode_with_policy(
 
     // Hashing runs outside the lock, on a copy of the few memoized digests.
     let tools_memo: ToolsDigestMemo = cache_mu.with { mut st => st.tools_digests.clone() }
-    let scan = scan_llm_request_with_memo(route, body, client_session_id, Option.Some(tools_memo))
+    // `count_tokens` never publishes, so an empty memo would only cost it a wasted hash.
+    let scan = if route == RouteKind.AnthropicCountTokens && tools_memo.entries.len() == 0u64 {
+        scan_llm_request(route, body, client_session_id)
+    } else {
+        scan_llm_request_with_memo(route, body, client_session_id, Option.Some(tools_memo))
+    }
     if scan.fail_open {
         res.fail_open = true
         return res

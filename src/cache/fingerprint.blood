@@ -555,53 +555,65 @@ pub fn FingerprintAccumulator.feed_system_content_raw(
 
 /// Feeds a top-level `tools` or `functions` JSON array at `p`'s current position using
 /// recursive key-sorted canonical hashing (stripping `"cache_control"` at every depth).
-/// With a memo, an array whose exact bytes were hashed before is validated and skipped instead.
-/// A second array fails the scan: a memoized digest cannot be extended.
+/// Repeated arrays accumulate, unless an earlier one went through the memo: its digest is final.
 pub fn FingerprintAccumulator.feed_tools_pull(
     mut acc: FingerprintAccumulator,
     mut p: std.json.Pull,
     mut scratch: std.bytes.Bytes,
-    memo_opt: Option<view ToolsDigestMemo>,
 ) fails { std.json.Bad } {
     let kind = p.peek_kind()?
     if !(kind is .Array) {
         p.skip_value()?
         return
     }
-    if acc.has_tools {
-        fail std.json.Bad { at: p.offset(), expected: "a single tools array", found: .Other }
+    if acc.tools_canon is .Some(_) {
+        fail std.json.Bad { at: p.offset(), expected: "a single memoized tools array", found: .Other }
     }
-    let raw_arr = p.read_raw()?
-    let raw_digest: Option<[u8; 32]> = Option.None
-    if memo_opt is .Some(memo) {
-        let digest: [u8; 32] = std.crypto.sha256(raw_arr)
-        if find_tools_digest(memo, digest) is .Some(canon) {
-            acc.tools_canon = Option.Some(canon)
-            acc.has_tools = true
-            return
-        }
-        raw_digest = Option.Some(digest)
-    }
-    let walk = std.json.Pull.with_surrogates(raw_arr, std.json.Surrogates.Reject)
-    walk.enter_array()?
+    p.enter_array()?
     let count: u64 = 0
     while true {
-        let ek_opt = walk.next_elem_kind()?
+        let ek_opt = p.next_elem_kind()?
         let .Some(_) = ek_opt else { break }
-        let elem_raw = walk.read_raw()?
+        let elem_raw = p.read_raw()?
         update_framed(mut acc.tools_h, "tool_start", b"")
         hash_canonical_json(elem_raw, mut acc.tools_h, mut scratch, 0u64)?
         update_framed(mut acc.tools_h, "tool_end", b"")
         count += 1
     }
     if count > 0 {
-        let canon: [u8; 32] = acc.tools_h.finish()
-        acc.tools_canon = Option.Some(canon)
         acc.has_tools = true
-        if raw_digest is .Some(raw) {
-            acc.tools_learned = Option.Some(ToolsDigestEntry { raw, canon })
+    }
+}
+
+/// `feed_tools_pull` that validates and skips an array whose exact bytes are already in the memo,
+/// and records the digest pair in `tools_learned` when they are not.
+priv fn feed_tools_pull_memo(
+    mut acc: FingerprintAccumulator,
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    memo_opt: Option<view ToolsDigestMemo>,
+) fails { std.json.Bad } {
+    let is_array: bool = p.peek_kind()? is .Array
+    if is_array && !acc.has_tools {
+        if memo_opt is .Some(memo) {
+            let raw_arr = p.read_raw()?
+            let raw: [u8; 32] = std.crypto.sha256(raw_arr)
+            if find_tools_digest(memo, raw) is .Some(canon) {
+                acc.tools_canon = Option.Some(canon)
+                acc.has_tools = true
+                return
+            }
+            let walk = std.json.Pull.with_surrogates(raw_arr, std.json.Surrogates.Reject)
+            acc.feed_tools_pull(mut walk, mut scratch)?
+            if acc.has_tools {
+                let canon: [u8; 32] = acc.tools_h.finish()
+                acc.tools_canon = Option.Some(canon)
+                acc.tools_learned = Option.Some(ToolsDigestEntry { raw, canon })
+            }
+            return
         }
     }
+    acc.feed_tools_pull(mut p, mut scratch)?
 }
 
 /// Feeds a raw JSON slice representing the first `user` message `content`.
@@ -649,9 +661,14 @@ pub fn FingerprintAccumulator.finish(
     } else {
         ""
     }
-    let tools_hex: str = match acc.tools_canon {
-        .Some(d) => bytes_to_hex_lower(d),
-        .None => "",
+    let tools_hex: str = if acc.has_tools {
+        let d: [u8; 32] = match acc.tools_canon {
+            .Some(canon) => canon,
+            .None => acc.tools_h.finish(),
+        }
+        bytes_to_hex_lower(d)
+    } else {
+        ""
     }
     let user_hex: str = if acc.has_user {
         let d: [u8; 32] = acc.user_h.finish()
