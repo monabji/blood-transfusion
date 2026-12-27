@@ -6,19 +6,45 @@
 
 | Metric | Value | Source |
 | :--- | :--- | :--- |
-| Corpus size reduction (`safe` / `balanced`) | **64.2%** / **73.5%** | Benchmark 1 (`500` payloads, `1,500` samples) |
-| Blood overall latency (`balanced`, `session_replay`) | p50 **918 µs** · p95 **9,165 µs (9.16 ms)** (6.1× faster than Node.js, 15.8× faster than Python) | Benchmark 1 |
-| Blood `< 1 ms` p95 bucket check (`balanced`) | `10 KiB-25 KiB`: **271 µs** (< 1 ms) · `25 KiB-100 KiB`: **898 µs** (< 1 ms) · `100 KiB-250 KiB`: **2,413 µs (2.41 ms)** (exceeds 1 ms) | Benchmark 1 |
+| Corpus size reduction (`safe` / `balanced`) | **64.2%** / **81.7%** | Benchmark 1 (`500` payloads, `1,500` samples) |
+| Blood overall latency (`balanced`, `session_replay`) | p50 **181 µs** · p95 **1,584 µs (1.58 ms)** (19.2× faster than Node.js, 44.9× faster than Python) | Benchmark 1 |
+| Blood `< 1 ms` p95 bucket check (`balanced`) | `10 KiB-25 KiB`: **66 µs** (< 1 ms) · `25 KiB-100 KiB`: **208 µs** (< 1 ms) · `100 KiB-250 KiB`: **517 µs** (< 1 ms) | Benchmark 1 |
 | Deterministic 15-turn Anthropic prefix breaks (`balanced`) | **0** Transfusion vs **9** Naive Stateless (37 breakpoints checked, restart @ T8) | Benchmark 2A |
-| Live prompt-cache hit rate (`balanced`, `opencode-nvidia`) | **94.4%** | Benchmark 2B |
-| Live Anthropic prompt-cache (`balanced`, `claude`) | **99.0%** hit rate · **-22.3%** cache writes · **-6.2%** billed USD (`$0.0381` → `$0.0358`) | Benchmark 2C |
-| Agent Pass@1 (`passthrough` → `balanced`) | **95.8%** (23/24) → **91.7%** (22/24) | Benchmark 3 |
-| Cost (`balanced`) | **$0.2459** billed · **$5.4733** Sonnet 4 equiv. | Benchmark 3 |
+| Live Anthropic prompt-cache hit rate (`claude`) | `passthrough` **98.8%** · `safe` **99.0%** · `balanced` **99.0%** · `aggressive` **96.6%** | Benchmark 2C |
+| Live Anthropic session cost / command wall (change vs `passthrough`) | `passthrough` **$0.0372** / 87.2 s · `safe` **+2.6%** / +6.1% · `balanced` **+0.3%** / +5.7% · `aggressive` **-11.2%** / +0.7% | Benchmark 2C |
+| Agent Pass@1 (single run per task and mode) | `passthrough` **22/24** · `safe` **23/24** · `balanced` **23/24** · `aggressive` **22/24** | Benchmark 3 |
+| Agent eval cost / summed task wall, all attempts incl. retries (change vs `passthrough`) | `passthrough` **$0.2458** / 388.8 s · `safe` **+0.7%** / +2.0% · `balanced` **+0.8%** / +11.4% · `aggressive` **-3.6%** / +10.4% | Benchmark 3 |
 
 ![Latency Comparison](charts/latency_comparison.svg)
 ![Cache Integrity](charts/cache_integrity.svg)
 ![Agent A/B Eval](charts/agent_ab_eval.svg)
 ![Per-Pass Attribution](charts/pass_attribution.svg)
+
+## Targets
+
+Met or missed describes these recorded runs only. The live comparisons are single runs, so a small difference in either direction may be noise.
+
+| Target | Measured | Result |
+| :--- | ---: | :--- |
+| Compression p95 below 1 ms on `10kb-25kb` (`balanced`) | 66 µs | met |
+| Compression p95 below 1 ms on `25kb-100kb` (`balanced`) | 208 µs | met |
+| Compression p95 below 1 ms on `100kb-250kb` (`balanced`) | 517 µs | met |
+| No prefix breaks or fail-open events in the deterministic audit | 0 breaks, 0 fail-open | met |
+| Live session cost below passthrough (`safe`) | +2.6% | **missed** |
+| Live session cost below passthrough (`balanced`) | +0.3% | **missed** |
+| Live session cost below passthrough (`aggressive`) | -11.2% | met |
+| Live session wall below passthrough (`safe`) | +6.1% | **missed** |
+| Live session wall below passthrough (`balanced`) | +5.7% | **missed** |
+| Live session wall below passthrough (`aggressive`) | +0.7% | **missed** |
+| Agent eval all-attempt cost below passthrough (`safe`) | +0.7% | **missed** |
+| Agent eval all-attempt cost below passthrough (`balanced`) | +0.8% | **missed** |
+| Agent eval all-attempt cost below passthrough (`aggressive`) | -3.6% | met |
+| Agent eval all-attempt wall below passthrough (`safe`) | +2.0% | **missed** |
+| Agent eval all-attempt wall below passthrough (`balanced`) | +11.4% | **missed** |
+| Agent eval all-attempt wall below passthrough (`aggressive`) | +10.4% | **missed** |
+| Agent Pass@1 not below passthrough (`safe`) | 95.8% vs 91.7% | met |
+| Agent Pass@1 not below passthrough (`balanced`) | 95.8% vs 91.7% | met |
+| Agent Pass@1 not below passthrough (`aggressive`) | 91.7% vs 91.7% | met |
 
 ## Environment & Reproducibility
 
@@ -27,10 +53,10 @@
 | OS / Kernel / Arch | `Linux` / `7.2.15-1-omarchy` / `x86_64` |
 | CPU | `AMD Ryzen 9 9955HX 16-Core Processor` (32 logical cores) |
 | Total RAM | 30.60 GiB |
-| Power state / Governor | not recorded in `bench1_microbench.json` metadata |
-| Blood binary | `transfusion 0.1.0 (blood)` (8.16 MiB) |
-| Node.js runtime + ref | `v26.12.0` (62.86 MiB (62.72 MiB runtime + 141.5 KiB ref)) |
-| Python stub + ref | `Python 3.14.8` (71.9 KiB (14.1 KiB stub + 57.8 KiB ref; excludes libpython/stdlib)) |
+| Power state / Governor | power profile: `performance`, governor: `performance`, freq: `5.27 GHz` |
+| Blood binary | `transfusion 0.1.0 (blood)` (8.74 MiB) |
+| Node.js runtime + ref | `v26.12.0` (62.89 MiB (62.72 MiB runtime + 166.8 KiB ref)) |
+| Python stub + ref | `Python 3.14.8` (79.9 KiB (14.1 KiB stub + 65.8 KiB ref; excludes libpython/stdlib)) |
 | Corpus | `bench/data/corpus_500.jsonl` (payloads=500, warmup=1, iters=3, session_replay samples=1,500) |
 
 ## Benchmark 1 — Microbenchmark (Blood vs. Node.js vs. Python)
@@ -39,37 +65,35 @@
 
 | Mode | Engine | Scope | Samples | p50 (µs) | p95 (µs) | p99 (µs) | Mean (µs) | Peak RSS (MiB) | RSS Source | Determinism | Fail-Open |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- | ---: |
-| Safe | blood | `session_replay` | 1,500 | 880 | 6,900 | 14,047 | 1,805 | 279.1 | `VmHWM` | PASS | 0 |
-| Safe | blood | `cold_isolated` | 500 | 959 | 7,998 | 14,018 | 1,956 | 279.1 | `VmHWM` | PASS | 0 |
-| Safe | node | `session_replay` | 1,500 | 1,998 | 43,411 | 104,696 | 8,928 | 1,048.7 | `VmHWM` | PASS | 0 |
-| Safe | node | `cold_isolated` | 500 | 2,122 | 42,503 | 99,967 | 9,021 | 1,048.7 | `VmHWM` | PASS | 0 |
-| Safe | python | `session_replay` | 1,500 | 9,208 | 98,421 | 203,177 | 22,163 | 255.6 | `VmHWM` | PASS | 0 |
-| Safe | python | `cold_isolated` | 500 | 11,759 | 101,400 | 187,153 | 23,817 | 255.6 | `VmHWM` | PASS | 0 |
-| Balanced | blood | `session_replay` | 1,500 | 918 | 9,165 | 17,176 | 2,115 | 277.8 | `VmHWM` | PASS | 0 |
-| Balanced | blood | `cold_isolated` | 500 | 973 | 9,334 | 17,094 | 2,270 | 277.8 | `VmHWM` | PASS | 0 |
-| Balanced | node | `session_replay` | 1,500 | 3,194 | 56,233 | 112,005 | 11,766 | 1,101.4 | `VmHWM` | PASS | 0 |
-| Balanced | node | `cold_isolated` | 500 | 3,313 | 58,070 | 113,805 | 11,827 | 1,101.4 | `VmHWM` | PASS | 0 |
-| Balanced | python | `session_replay` | 1,500 | 12,912 | 144,603 | 318,581 | 37,518 | 271.0 | `VmHWM` | PASS | 0 |
-| Balanced | python | `cold_isolated` | 500 | 14,170 | 147,103 | 323,455 | 39,667 | 271.0 | `VmHWM` | PASS | 0 |
-| Aggressive | blood | `session_replay` | 1,500 | 927 | 9,203 | 17,777 | 2,159 | 274.4 | `VmHWM` | PASS | 0 |
-| Aggressive | blood | `cold_isolated` | 500 | 1,031 | 9,734 | 18,269 | 2,373 | 274.4 | `VmHWM` | PASS | 0 |
-| Aggressive | node | `session_replay` | 1,500 | 3,496 | 58,347 | 119,921 | 12,204 | 1,177.5 | `VmHWM` | PASS | 0 |
-| Aggressive | node | `cold_isolated` | 500 | 3,610 | 59,319 | 112,646 | 12,190 | 1,177.5 | `VmHWM` | PASS | 0 |
-| Aggressive | python | `session_replay` | 1,500 | 12,358 | 145,827 | 320,186 | 36,844 | 269.8 | `VmHWM` | PASS | 0 |
-| Aggressive | python | `cold_isolated` | 500 | 14,159 | 145,186 | 319,677 | 38,482 | 269.8 | `VmHWM` | PASS | 0 |
-
-> **Honest `< 1 ms` disclosure (`balanced`, `session_replay`):** `10kb-25kb`: **271 µs** (< 1 ms) · `25kb-100kb`: **898 µs** (< 1 ms) · `100kb-250kb`: **2,413 µs (2.41 ms)** (exceeds 1 ms). On `100kb-250kb`, Blood is still 8.7× faster than Node.js, 29.3× faster than Python. Check CPU power/governor state before comparing across hardware.
+| Safe | blood | `session_replay` | 1,500 | 147 | 1,196 | 2,520 | 313 | 191.0 | `VmHWM` | PASS | 0 |
+| Safe | blood | `cold_isolated` | 500 | 155 | 1,290 | 2,543 | 330 | 191.0 | `VmHWM` | PASS | 0 |
+| Safe | node | `session_replay` | 1,500 | 1,229 | 23,163 | 55,725 | 4,903 | 512.3 | `VmHWM` | PASS | 0 |
+| Safe | node | `cold_isolated` | 500 | 1,285 | 22,457 | 53,400 | 4,941 | 512.3 | `VmHWM` | PASS | 0 |
+| Safe | python | `session_replay` | 1,500 | 4,548 | 48,841 | 102,333 | 10,921 | 254.9 | `VmHWM` | PASS | 0 |
+| Safe | python | `cold_isolated` | 500 | 5,568 | 49,287 | 95,999 | 11,693 | 254.9 | `VmHWM` | PASS | 0 |
+| Balanced | blood | `session_replay` | 1,500 | 181 | 1,584 | 2,984 | 404 | 172.6 | `VmHWM` | PASS | 0 |
+| Balanced | blood | `cold_isolated` | 500 | 190 | 1,578 | 3,078 | 421 | 172.6 | `VmHWM` | PASS | 0 |
+| Balanced | node | `session_replay` | 1,500 | 2,117 | 30,439 | 60,116 | 6,530 | 518.5 | `VmHWM` | PASS | 0 |
+| Balanced | node | `cold_isolated` | 500 | 2,107 | 32,026 | 60,011 | 6,695 | 518.5 | `VmHWM` | PASS | 0 |
+| Balanced | python | `session_replay` | 1,500 | 6,252 | 71,156 | 155,583 | 18,275 | 258.2 | `VmHWM` | PASS | 0 |
+| Balanced | python | `cold_isolated` | 500 | 8,442 | 74,514 | 162,088 | 20,252 | 258.2 | `VmHWM` | PASS | 0 |
+| Aggressive | blood | `session_replay` | 1,500 | 227 | 1,709 | 3,233 | 450 | 170.0 | `VmHWM` | PASS | 0 |
+| Aggressive | blood | `cold_isolated` | 500 | 230 | 1,656 | 3,127 | 453 | 170.0 | `VmHWM` | PASS | 0 |
+| Aggressive | node | `session_replay` | 1,500 | 2,352 | 32,247 | 63,470 | 6,942 | 525.5 | `VmHWM` | PASS | 0 |
+| Aggressive | node | `cold_isolated` | 500 | 2,357 | 32,125 | 63,300 | 7,040 | 525.5 | `VmHWM` | PASS | 0 |
+| Aggressive | python | `session_replay` | 1,500 | 6,246 | 68,842 | 152,158 | 18,214 | 259.4 | `VmHWM` | PASS | 0 |
+| Aggressive | python | `cold_isolated` | 500 | 7,561 | 73,478 | 166,849 | 19,916 | 259.4 | `VmHWM` | PASS | 0 |
 
 ### Latency by Payload Bucket (`balanced`, `session_replay`)
 
 | Bucket | Count | Blood p50 / p95 / p99 (µs) | Node.js p50 / p95 / p99 (µs) | Python p50 / p95 / p99 (µs) |
 | :--- | ---: | ---: | ---: | ---: |
-| `10kb-25kb` | 300 | 143 / 271 / 296 | 609 / 2,627 / 3,540 | 1,963 / 7,768 / 8,199 |
-| `25kb-100kb` | 375 | 483 / 898 / 936 | 1,999 / 5,321 / 10,072 | 6,396 / 27,269 / 29,488 |
-| `100kb-250kb` | 375 | 1,470 / 2,413 / 3,269 | 5,615 / 21,034 / 36,978 | 21,518 / 70,610 / 74,163 |
-| `250kb-500kb` | 225 | 3,181 / 5,092 / 6,759 | 13,838 / 44,726 / 76,959 | 45,348 / 147,061 / 164,845 |
-| `500kb-1mb` | 150 | 5,614 / 10,511 / 12,498 | 25,517 / 131,144 / 144,839 | 75,712 / 314,157 / 322,744 |
-| `1mb-2mb` | 75 | 10,068 / 19,859 / 20,141 | 56,191 / 109,179 / 109,293 | 129,979 / 593,728 / 623,988 |
+| `10kb-25kb` | 300 | 35 / 66 / 75 | 373 / 1,404 / 1,807 | 1,041 / 3,691 / 3,970 |
+| `25kb-100kb` | 375 | 108 / 208 / 229 | 1,149 / 2,911 / 4,778 | 3,066 / 12,896 / 14,698 |
+| `100kb-250kb` | 375 | 276 / 517 / 551 | 3,201 / 11,151 / 18,165 | 10,693 / 33,715 / 37,276 |
+| `250kb-500kb` | 225 | 523 / 1,115 / 1,143 | 7,584 / 18,036 / 37,860 | 22,242 / 72,055 / 80,031 |
+| `500kb-1mb` | 150 | 1,029 / 2,173 / 2,321 | 13,211 / 66,592 / 71,930 | 39,409 / 148,560 / 165,874 |
+| `1mb-2mb` | 75 | 1,927 / 4,103 / 4,261 | 28,419 / 59,580 / 61,302 | 64,517 / 284,993 / 308,432 |
 
 ## Benchmark 2 — Prompt-Cache Integrity Audit
 
@@ -79,207 +103,203 @@
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Passthrough | 15 | 8 | 37 | **0** | 0 | 0 / 0 | 526.0 KiB | 526.0 KiB | 0.0% | 0 |
 | Safe | 15 | 8 | 37 | **0** | 0 | 84 / 13 | 526.0 KiB | 221.7 KiB | 57.8% | 0 |
-| Balanced | 15 | 8 | 37 | **0** | 9 | 84 / 13 | 526.0 KiB | 172.7 KiB | 67.2% | 0 |
-| Aggressive | 15 | 8 | 37 | **0** | 9 | 84 / 13 | 526.0 KiB | 157.9 KiB | 70.0% | 0 |
+| Balanced | 15 | 8 | 37 | **0** | 9 | 84 / 13 | 526.0 KiB | 136.9 KiB | 74.0% | 0 |
+| Aggressive | 15 | 8 | 37 | **0** | 9 | 84 / 13 | 526.0 KiB | 117.5 KiB | 77.7% | 0 |
 
-### Part B — Live Server-Side KV Cache Audit (`opencode-nvidia`)
+### Part B — Live OpenCode / NVIDIA KV Cache Audit
 
-- **Driver:** `opencode-nvidia`
-- **Skipped:** `False`
-
-| Mode | Reqs | API Input | Cache Read | Cache Write | Output | Cache Hit % | Proxy Total | New Stripped | Replayed Stripped | Provider-reported USD | Fail-Open | HTTP Err |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Passthrough | 37 | 165,471 | 2,147,904 | 0 | 38,051 | 92.8% | 198,263 µs (198.26 ms) | 0 B | 0 B | $0.0000 | 0 | 0 |
-| Safe | 32 | 89,237 | 1,017,984 | 0 | 8,522 | 91.9% | 66,914 µs (66.91 ms) | 14.6 KiB | 304.6 KiB | $0.0000 | 0 | 0 |
-| Balanced | 37 | 78,905 | 1,334,784 | 0 | 12,483 | 94.4% | 88,941 µs (88.94 ms) | 24.5 KiB | 597.5 KiB | $0.0000 | 0 | 0 |
-
-> *Note: `$0.0000` reflects unpriced/free-tier `opencode-nvidia` runs (not verified zero-cost invoices); contrast with `proxy_priced` Anthropic billing in Part C.*
-
-<details>
-<summary>Turn-by-turn live cache telemetry</summary>
-
-| Mode | Turn | Reqs | API Input | Cache Read | Output | Hit % | Proxy µs | TTFT ms | New Stripped |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| passthrough | 1 | 9 | 41,217 | 192,192 | 23,354 | 82.3% | 106,035 | 12,164 | 0 B |
-| passthrough | 2 | 1 | 6,375 | 48,576 | 250 | 88.4% | 2,007 | 5,742 | 0 B |
-| passthrough | 3 | 2 | 4,457 | 109,824 | 1,416 | 96.1% | 8,740 | 17,180 | 0 B |
-| passthrough | 4 | 2 | 4,467 | 118,272 | 338 | 96.4% | 4,426 | 4,055 | 0 B |
-| passthrough | 5 | 2 | 72,179 | 61,248 | 4,281 | 45.9% | 18,033 | 27,342 | 0 B |
-| passthrough | 6 | 2 | 3,895 | 139,392 | 356 | 97.3% | 4,131 | 2,430 | 0 B |
-| passthrough | 7 | 2 | 3,796 | 143,616 | 907 | 97.4% | 6,899 | 1,929 | 0 B |
-| passthrough | 8 | 2 | 2,577 | 147,840 | 1,289 | 98.3% | 6,878 | 2,681 | 0 B |
-| passthrough | 9 | 2 | 3,615 | 149,952 | 443 | 97.6% | 4,194 | 2,642 | 0 B |
-| passthrough | 10 | 2 | 2,773 | 152,064 | 391 | 98.2% | 4,416 | 2,394 | 0 B |
-| passthrough | 11 | 2 | 5,488 | 152,064 | 496 | 96.5% | 4,584 | 3,777 | 0 B |
-| passthrough | 12 | 2 | 4,036 | 156,288 | 430 | 97.5% | 4,258 | 2,567 | 0 B |
-| passthrough | 13 | 3 | 6,040 | 240,768 | 2,563 | 97.6% | 13,052 | 5,614 | 0 B |
-| passthrough | 14 | 2 | 2,205 | 166,848 | 1,031 | 98.7% | 5,743 | 2,256 | 0 B |
-| passthrough | 15 | 2 | 2,351 | 168,960 | 506 | 98.6% | 4,867 | 2,593 | 0 B |
-| safe | 1 | 3 | 23,580 | 14,784 | 1,260 | 38.5% | 6,781 | 2,491 | 0 B |
-| safe | 2 | 1 | 1,140 | 21,120 | 117 | 94.9% | 1,066 | 2,479 | 0 B |
-| safe | 3 | 2 | 27,277 | 21,120 | 1,386 | 43.6% | 6,802 | 2,413 | 0 B |
-| safe | 4 | 3 | 6,807 | 78,144 | 417 | 92.0% | 4,360 | 2,358 | 3.9 KiB |
-| safe | 5 | 3 | 7,534 | 88,704 | 1,846 | 92.2% | 10,514 | 5,299 | 7.9 KiB |
-| safe | 6 | 2 | 1,720 | 71,808 | 306 | 97.7% | 3,022 | 3,889 | 0 B |
-| safe | 7 | 2 | 3,918 | 71,808 | 191 | 94.8% | 3,762 | 1,764 | 2.8 KiB |
-| safe | 8 | 2 | 799 | 76,032 | 855 | 99.0% | 6,038 | 1,738 | 0 B |
-| safe | 9 | 2 | 3,004 | 76,032 | 256 | 96.2% | 2,702 | 2,195 | 0 B |
-| safe | 10 | 2 | 3,914 | 76,032 | 215 | 95.1% | 3,361 | 2,355 | 0 B |
-| safe | 11 | 2 | 1,984 | 80,256 | 192 | 97.6% | 3,053 | 13,380 | 0 B |
-| safe | 12 | 2 | 2,127 | 82,368 | 239 | 97.5% | 3,123 | 5,580 | 0 B |
-| safe | 13 | 2 | 1,939 | 84,480 | 734 | 97.8% | 5,008 | 2,697 | 0 B |
-| safe | 14 | 2 | 2,378 | 86,592 | 300 | 97.3% | 3,663 | 4,716 | 0 B |
-| safe | 15 | 2 | 1,116 | 88,704 | 208 | 98.8% | 3,659 | 3,089 | 0 B |
-| balanced | 1 | 8 | 28,792 | 139,392 | 2,320 | 82.9% | 13,628 | 27,700 | 12.4 KiB |
-| balanced | 2 | 1 | 1,384 | 27,456 | 138 | 95.2% | 1,337 | 960 | 0 B |
-| balanced | 3 | 2 | 6,614 | 54,912 | 1,600 | 89.3% | 8,844 | 2,702 | 0 B |
-| balanced | 4 | 3 | 3,929 | 101,376 | 362 | 96.3% | 5,193 | 7,164 | 3.9 KiB |
-| balanced | 5 | 3 | 6,437 | 109,824 | 3,156 | 94.5% | 15,474 | 3,395 | 0 B |
-| balanced | 6 | 2 | 2,469 | 82,368 | 363 | 97.1% | 4,579 | 1,925 | 2.8 KiB |
-| balanced | 7 | 2 | 1,845 | 84,480 | 800 | 97.9% | 4,035 | 2,705 | 2.8 KiB |
-| balanced | 8 | 2 | 3,481 | 84,480 | 813 | 96.0% | 4,628 | 2,928 | 0 B |
-| balanced | 9 | 2 | 3,583 | 86,592 | 457 | 96.0% | 4,772 | 52,248 | 0 B |
-| balanced | 10 | 2 | 2,857 | 88,704 | 223 | 96.9% | 3,507 | 2,412 | 2.6 KiB |
-| balanced | 11 | 2 | 5,239 | 88,704 | 225 | 94.4% | 3,309 | 14,633 | 0 B |
-| balanced | 12 | 2 | 3,481 | 92,928 | 378 | 96.4% | 3,847 | 2,262 | 0 B |
-| balanced | 13 | 2 | 3,380 | 95,040 | 858 | 96.6% | 6,222 | 8,849 | 0 B |
-| balanced | 14 | 2 | 4,151 | 97,152 | 544 | 95.9% | 6,011 | 13,328 | 0 B |
-| balanced | 15 | 2 | 1,263 | 101,376 | 246 | 98.8% | 3,555 | 3,809 | 0 B |
-
-</details>
+*Not run for this artifact set, so no NVIDIA result is reported. See `bench/README.md` for the reason.*
 
 ### Part C — Live Anthropic Prompt-Cache Audit
 
 - **Driver:** `claude`
 - **Skipped:** `False`
 
-| Mode | Reqs | API Input | Cache Read | Cache Write | Output | Cache Hit % | Proxy Total | New Stripped | Replayed Stripped | Actual Billed USD | Fail-Open | HTTP Err |
+| Mode | Reqs | API Input | Cache Read | Cache Write | Output | Cache Hit % | Proxy Total | New Stripped | Replayed Stripped | Usage-priced USD | Fail-Open | HTTP Err |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Passthrough | 29 | 83 | 2,869,236 | 35,408 | 4,730 | 98.8% | 64,731 µs (64.73 ms) | 0 B | 0 B | $0.0381 | 0 | 0 |
-| Safe | 32 | 92 | 3,138,918 | 34,976 | 5,736 | 98.9% | 73,533 µs (73.53 ms) | 24.4 KiB | 496.2 KiB | $0.0413 | 0 | 0 |
-| Balanced | 30 | 88 | 2,792,534 | 27,511 | 4,705 | 99.0% | 64,708 µs (64.71 ms) | 20.8 KiB | 426.8 KiB | $0.0358 | 0 | 0 |
+| Passthrough | 30 | 1,417 | 2,835,372 | 33,419 | 4,060 | 98.8% | 56,919 µs (56.92 ms) | 0 B | 0 B | $0.0372 | 0 | 0 |
+| Safe | 32 | 1,420 | 2,944,206 | 29,752 | 5,297 | 99.0% | 65,141 µs (65.14 ms) | 24.4 KiB | 476.8 KiB | $0.0382 | 0 | 0 |
+| Balanced | 32 | 1,416 | 2,885,098 | 28,357 | 5,278 | 99.0% | 60,044 µs (60.04 ms) | 28.9 KiB | 653.4 KiB | $0.0373 | 0 | 0 |
+| Aggressive | 35 | 1,418 | 1,799,199 | 62,641 | 4,768 | 96.6% | 80,325 µs (80.33 ms) | 133.7 KiB | 4.00 MiB | $0.0330 | 0 | 0 |
+
+| Mode | Cost vs passthrough | Command wall | Wall vs passthrough | Summed request time | Mean TTFT/request | First-turn cache read |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Passthrough | baseline | 87.2 s | baseline | 40.7 s | 862 ms | 154,678 |
+| Safe | +2.6% | 92.5 s | +6.1% | 46.7 s | 832 ms | 154,673 |
+| Balanced | +0.3% | 92.2 s | +5.7% | 46.7 s | 823 ms | 154,674 |
+| Aggressive | -11.2% | 87.8 s | +0.7% | 41.0 s | 655 ms | 42,517 |
+
+Totals include every recorded proxy request. Command wall includes agent and proxy startup. First-turn cache read shows how warm the provider cache was before a mode started, so unequal values mean the modes did not start from the same cache state.
 
 <details>
 <summary>Turn-by-turn live cache telemetry</summary>
 
-| Mode | Turn | Reqs | API Input | Cache Read | Output | Hit % | Proxy µs | TTFT ms | New Stripped |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| passthrough | 1 | 2 | 4 | 154,688 | 591 | 93.8% | 3,839 | 2,217 | 0 B |
-| passthrough | 2 | 1 | 4 | 84,517 | 343 | 99.5% | 1,946 | 1,020 | 0 B |
-| passthrough | 3 | 2 | 6 | 170,323 | 523 | 97.1% | 3,906 | 2,810 | 0 B |
-| passthrough | 4 | 2 | 6 | 180,559 | 351 | 98.5% | 3,914 | 2,034 | 0 B |
-| passthrough | 5 | 2 | 6 | 185,857 | 524 | 97.3% | 4,272 | 2,410 | 0 B |
-| passthrough | 6 | 2 | 6 | 196,376 | 217 | 99.0% | 5,082 | 3,404 | 0 B |
-| passthrough | 7 | 2 | 3 | 200,272 | 255 | 98.5% | 4,901 | 3,048 | 0 B |
-| passthrough | 8 | 2 | 6 | 205,858 | 523 | 99.7% | 5,701 | 3,240 | 0 B |
-| passthrough | 9 | 2 | 6 | 207,442 | 239 | 99.7% | 4,103 | 2,931 | 0 B |
-| passthrough | 10 | 2 | 6 | 208,536 | 167 | 99.8% | 4,476 | 3,041 | 0 B |
-| passthrough | 11 | 2 | 6 | 209,190 | 179 | 98.9% | 4,231 | 3,216 | 0 B |
-| passthrough | 12 | 2 | 6 | 213,905 | 162 | 99.9% | 4,147 | 2,717 | 0 B |
-| passthrough | 13 | 2 | 6 | 214,482 | 300 | 99.2% | 5,215 | 2,834 | 0 B |
-| passthrough | 14 | 2 | 6 | 218,261 | 217 | 99.8% | 4,916 | 2,958 | 0 B |
-| passthrough | 15 | 2 | 6 | 218,970 | 139 | 99.9% | 4,082 | 3,327 | 0 B |
-| safe | 1 | 2 | 4 | 154,685 | 495 | 93.9% | 4,630 | 2,056 | 0 B |
-| safe | 2 | 1 | 4 | 84,413 | 322 | 99.5% | 1,934 | 1,356 | 0 B |
-| safe | 3 | 2 | 6 | 170,107 | 504 | 97.0% | 3,704 | 1,990 | 0 B |
-| safe | 4 | 3 | 8 | 271,098 | 536 | 98.9% | 5,730 | 3,280 | 3.7 KiB |
-| safe | 5 | 4 | 10 | 374,482 | 879 | 98.4% | 8,459 | 4,802 | 15.7 KiB |
-| safe | 6 | 2 | 6 | 199,074 | 231 | 99.1% | 4,877 | 2,635 | 0 B |
-| safe | 7 | 2 | 6 | 202,546 | 325 | 99.8% | 4,727 | 2,491 | 2.6 KiB |
-| safe | 8 | 2 | 6 | 203,463 | 491 | 99.6% | 5,095 | 2,334 | 0 B |
-| safe | 9 | 2 | 6 | 205,046 | 213 | 99.7% | 5,026 | 2,890 | 0 B |
-| safe | 10 | 2 | 6 | 206,105 | 343 | 99.7% | 4,498 | 3,138 | 2.4 KiB |
-| safe | 11 | 2 | 6 | 207,346 | 261 | 98.8% | 4,510 | 2,905 | 0 B |
-| safe | 12 | 2 | 6 | 212,292 | 341 | 99.8% | 5,590 | 2,827 | 0 B |
-| safe | 13 | 2 | 6 | 213,132 | 341 | 99.1% | 4,704 | 2,774 | 0 B |
-| safe | 14 | 2 | 6 | 217,133 | 328 | 99.8% | 4,789 | 3,241 | 0 B |
-| safe | 15 | 2 | 6 | 217,996 | 126 | 99.8% | 5,260 | 2,625 | 0 B |
-| balanced | 1 | 2 | 4 | 154,688 | 527 | 94.9% | 4,682 | 2,293 | 4.2 KiB |
-| balanced | 2 | 1 | 4 | 82,632 | 186 | 99.4% | 1,793 | 1,027 | 0 B |
-| balanced | 3 | 2 | 6 | 166,476 | 445 | 96.9% | 3,584 | 1,977 | 0 B |
-| balanced | 4 | 3 | 8 | 265,906 | 566 | 98.9% | 5,962 | 3,368 | 3.7 KiB |
-| balanced | 5 | 2 | 6 | 182,780 | 643 | 99.4% | 4,253 | 2,072 | 7.9 KiB |
-| balanced | 6 | 2 | 6 | 185,129 | 259 | 99.0% | 4,728 | 2,462 | 0 B |
-| balanced | 7 | 2 | 6 | 188,622 | 250 | 99.7% | 4,226 | 2,397 | 2.6 KiB |
-| balanced | 8 | 2 | 6 | 189,547 | 259 | 99.7% | 4,032 | 2,039 | 0 B |
-| balanced | 9 | 2 | 6 | 190,741 | 171 | 99.8% | 4,434 | 2,527 | 0 B |
-| balanced | 10 | 2 | 6 | 191,561 | 316 | 99.7% | 4,367 | 4,111 | 2.4 KiB |
-| balanced | 11 | 2 | 6 | 192,820 | 161 | 98.8% | 4,272 | 3,232 | 0 B |
-| balanced | 12 | 2 | 6 | 197,562 | 265 | 99.8% | 4,557 | 2,965 | 0 B |
-| balanced | 13 | 2 | 6 | 198,288 | 317 | 98.9% | 4,570 | 3,670 | 0 B |
-| balanced | 14 | 2 | 6 | 202,592 | 202 | 99.8% | 4,748 | 2,929 | 0 B |
-| balanced | 15 | 2 | 6 | 203,190 | 138 | 99.9% | 4,500 | 3,073 | 0 B |
+| Mode | Turn | Reqs | API Input | Cache Read | Cache Write | Output | Hit % | Proxy µs | Mean TTFT ms | Command wall ms | New Stripped | Usage-priced USD |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| passthrough | 1 | 3 | 1,335 | 154,678 | 10,224 | 567 | 93.0% | 3,399 | 566 | 6,517 | 0 B | $0.004009 |
+| passthrough | 2 | 1 | 4 | 84,499 | 404 | 249 | 99.5% | 2,403 | 997 | 5,387 | 0 B | $0.001051 |
+| passthrough | 3 | 2 | 6 | 170,140 | 4,933 | 433 | 97.2% | 3,831 | 620 | 5,768 | 0 B | $0.002905 |
+| passthrough | 4 | 2 | 6 | 180,114 | 2,654 | 208 | 98.5% | 4,384 | 568 | 5,189 | 0 B | $0.002437 |
+| passthrough | 5 | 2 | 6 | 185,195 | 5,060 | 593 | 97.3% | 4,000 | 705 | 6,902 | 0 B | $0.003161 |
+| passthrough | 6 | 2 | 6 | 195,703 | 1,986 | 229 | 99.0% | 3,762 | 612 | 5,294 | 0 B | $0.002469 |
+| passthrough | 7 | 2 | 6 | 199,307 | 1,644 | 156 | 99.2% | 3,442 | 928 | 5,397 | 0 B | $0.002400 |
+| passthrough | 8 | 2 | 6 | 202,514 | 601 | 332 | 99.7% | 3,713 | 957 | 6,000 | 0 B | $0.002312 |
+| passthrough | 9 | 2 | 6 | 203,796 | 443 | 173 | 99.8% | 3,809 | 876 | 5,389 | 0 B | $0.002214 |
+| passthrough | 10 | 2 | 6 | 204,632 | 314 | 150 | 99.8% | 3,940 | 961 | 5,691 | 0 B | $0.002185 |
+| passthrough | 11 | 2 | 6 | 205,209 | 2,326 | 161 | 98.9% | 5,058 | 1,282 | 6,089 | 0 B | $0.002598 |
+| passthrough | 12 | 2 | 6 | 209,895 | 284 | 163 | 99.9% | 3,602 | 1,220 | 5,999 | 0 B | $0.002238 |
+| passthrough | 13 | 2 | 6 | 210,461 | 1,823 | 306 | 99.1% | 4,187 | 1,032 | 6,301 | 0 B | $0.002623 |
+| passthrough | 14 | 2 | 6 | 214,253 | 407 | 219 | 99.8% | 3,904 | 900 | 5,786 | 0 B | $0.002334 |
+| passthrough | 15 | 2 | 6 | 214,976 | 316 | 121 | 99.9% | 3,485 | 932 | 5,488 | 0 B | $0.002274 |
+| safe | 1 | 3 | 1,334 | 154,673 | 10,186 | 519 | 93.1% | 3,457 | 835 | 6,951 | 0 B | $0.003977 |
+| safe | 2 | 1 | 4 | 84,461 | 388 | 155 | 99.5% | 1,623 | 604 | 4,488 | 0 B | $0.001000 |
+| safe | 3 | 2 | 6 | 169,937 | 4,923 | 582 | 97.2% | 4,641 | 668 | 6,389 | 0 B | $0.002976 |
+| safe | 4 | 3 | 8 | 270,639 | 3,211 | 579 | 98.8% | 7,254 | 658 | 7,329 | 3.7 KiB | $0.003639 |
+| safe | 5 | 3 | 8 | 279,981 | 1,565 | 832 | 99.4% | 7,486 | 645 | 8,293 | 15.7 KiB | $0.003530 |
+| safe | 6 | 2 | 6 | 189,458 | 1,743 | 285 | 99.1% | 3,856 | 720 | 5,395 | 0 B | $0.002386 |
+| safe | 7 | 2 | 6 | 192,874 | 488 | 179 | 99.7% | 4,217 | 772 | 5,485 | 2.6 KiB | $0.002116 |
+| safe | 8 | 2 | 6 | 193,720 | 588 | 486 | 99.7% | 4,465 | 922 | 6,718 | 0 B | $0.002298 |
+| safe | 9 | 2 | 6 | 195,142 | 615 | 291 | 99.7% | 3,760 | 988 | 6,190 | 0 B | $0.002221 |
+| safe | 10 | 2 | 6 | 196,267 | 641 | 203 | 99.7% | 3,945 | 829 | 5,693 | 2.4 KiB | $0.002193 |
+| safe | 11 | 2 | 6 | 197,423 | 2,368 | 264 | 98.8% | 4,313 | 910 | 5,786 | 0 B | $0.002580 |
+| safe | 12 | 2 | 6 | 202,253 | 386 | 182 | 99.8% | 3,643 | 924 | 5,492 | 0 B | $0.002191 |
+| safe | 13 | 2 | 6 | 202,939 | 1,841 | 373 | 99.1% | 3,859 | 1,008 | 6,598 | 0 B | $0.002585 |
+| safe | 14 | 2 | 6 | 206,815 | 473 | 240 | 99.8% | 4,511 | 1,100 | 6,087 | 0 B | $0.002283 |
+| safe | 15 | 2 | 6 | 207,624 | 336 | 127 | 99.8% | 4,111 | 967 | 5,588 | 0 B | $0.002208 |
+| balanced | 1 | 3 | 1,333 | 154,674 | 7,032 | 553 | 94.9% | 4,123 | 726 | 7,110 | 6.9 KiB | $0.003363 |
+| balanced | 2 | 1 | 4 | 81,307 | 442 | 231 | 99.5% | 1,667 | 661 | 4,887 | 0 B | $0.001017 |
+| balanced | 3 | 2 | 6 | 163,812 | 5,513 | 700 | 96.7% | 3,651 | 586 | 6,893 | 0 B | $0.003091 |
+| balanced | 4 | 3 | 8 | 262,961 | 3,094 | 573 | 98.8% | 5,472 | 867 | 7,887 | 3.7 KiB | $0.003536 |
+| balanced | 5 | 3 | 8 | 272,000 | 1,749 | 983 | 99.4% | 6,066 | 616 | 8,906 | 15.7 KiB | $0.003562 |
+| balanced | 6 | 2 | 6 | 184,697 | 1,869 | 220 | 99.0% | 3,898 | 606 | 5,186 | 0 B | $0.002331 |
+| balanced | 7 | 2 | 6 | 188,173 | 409 | 168 | 99.8% | 3,412 | 688 | 4,994 | 2.6 KiB | $0.002048 |
+| balanced | 8 | 2 | 6 | 188,929 | 563 | 470 | 99.7% | 4,288 | 882 | 6,701 | 0 B | $0.002237 |
+| balanced | 9 | 2 | 3 | 190,704 | 1,985 | 279 | 99.0% | 3,529 | 902 | 5,987 | 0 B | $0.002444 |
+| balanced | 10 | 2 | 6 | 194,150 | 439 | 158 | 99.8% | 3,807 | 954 | 5,290 | 0 B | $0.002109 |
+| balanced | 11 | 2 | 6 | 194,858 | 2,310 | 175 | 98.8% | 4,288 | 996 | 5,894 | 0 B | $0.002499 |
+| balanced | 12 | 2 | 6 | 199,540 | 296 | 142 | 99.8% | 4,261 | 881 | 5,087 | 0 B | $0.002126 |
+| balanced | 13 | 2 | 6 | 200,095 | 2,088 | 299 | 99.0% | 4,213 | 1,040 | 6,103 | 0 B | $0.002569 |
+| balanced | 14 | 2 | 6 | 204,315 | 282 | 191 | 99.9% | 3,705 | 1,098 | 5,890 | 0 B | $0.002196 |
+| balanced | 15 | 2 | 6 | 204,883 | 286 | 136 | 99.9% | 3,664 | 894 | 5,384 | 0 B | $0.002175 |
+| aggressive | 1 | 3 | 1,326 | 42,517 | 43,382 | 568 | 48.7% | 4,350 | 566 | 6,752 | 109.1 KiB | $0.009518 |
+| aggressive | 2 | 2 | 6 | 87,257 | 826 | 350 | 99.1% | 4,164 | 610 | 5,889 | 0 B | $0.001213 |
+| aggressive | 3 | 3 | 8 | 137,555 | 5,187 | 529 | 96.4% | 6,122 | 559 | 6,603 | 0 B | $0.002678 |
+| aggressive | 4 | 3 | 8 | 148,890 | 2,792 | 530 | 98.2% | 6,989 | 585 | 6,901 | 3.7 KiB | $0.002313 |
+| aggressive | 5 | 3 | 8 | 157,503 | 1,565 | 814 | 99.0% | 7,192 | 725 | 8,397 | 15.8 KiB | $0.002296 |
+| aggressive | 6 | 2 | 6 | 107,985 | 1,841 | 213 | 98.3% | 4,535 | 660 | 5,289 | 0 B | $0.001555 |
+| aggressive | 7 | 2 | 6 | 111,419 | 345 | 127 | 99.7% | 4,723 | 718 | 5,195 | 2.7 KiB | $0.001247 |
+| aggressive | 8 | 2 | 6 | 112,041 | 528 | 452 | 99.5% | 4,761 | 638 | 6,096 | 0 B | $0.001453 |
+| aggressive | 9 | 2 | 6 | 113,361 | 615 | 137 | 99.5% | 6,033 | 714 | 5,089 | 0 B | $0.001326 |
+| aggressive | 10 | 2 | 6 | 114,324 | 386 | 142 | 99.7% | 4,728 | 718 | 5,211 | 2.5 KiB | $0.001292 |
+| aggressive | 11 | 2 | 6 | 115,095 | 2,331 | 143 | 98.0% | 5,244 | 684 | 4,899 | 0 B | $0.001689 |
+| aggressive | 12 | 2 | 6 | 119,759 | 257 | 120 | 99.8% | 5,059 | 666 | 4,887 | 0 B | $0.001310 |
+| aggressive | 13 | 3 | 8 | 182,072 | 2,071 | 351 | 98.9% | 6,875 | 671 | 6,296 | 0 B | $0.002411 |
+| aggressive | 14 | 2 | 6 | 124,453 | 274 | 153 | 99.8% | 4,671 | 651 | 5,092 | 0 B | $0.001376 |
+| aggressive | 15 | 2 | 6 | 124,968 | 241 | 139 | 99.8% | 4,879 | 746 | 5,189 | 0 B | $0.001368 |
 
 </details>
 
+#### Cost by token type
+
+| Mode | Input | Read | Write | Output | Total USD | Writes at 1h |
+|:--|--:|--:|--:|--:|--:|--:|
+| passthrough | 0.000142 (0.4%) | 0.028354 (76.2%) | 0.006684 (18.0%) | 0.002030 (5.5%) | 0.037209 | 100.0% |
+| safe | 0.000142 (0.4%) | 0.029442 (77.1%) | 0.005950 (15.6%) | 0.002649 (6.9%) | 0.038183 | 100.0% |
+| balanced | 0.000142 (0.4%) | 0.028851 (77.3%) | 0.005671 (15.2%) | 0.002639 (7.1%) | 0.037303 | 100.0% |
+| aggressive | 0.000142 (0.4%) | 0.017992 (54.4%) | 0.012528 (37.9%) | 0.002384 (7.2%) | 0.033046 | 100.0% |
+
 ## Benchmark 3 — End-to-End Agent Quality A/B Eval
 
-> **Pricing note:** actual_billed_usd is summed directly from provider-reported cost_usd in SQLite (cost_provenance='proxy_priced' when any row > 0, else 'unpriced_or_free_tier'). equiv_sonnet4_usd and equiv_gpt41_usd are synthetic reference estimates at published list rates. · **Cost provenance:** `proxy_priced`
+> **Pricing note:** actual_billed_usd is summed from provider usage priced by the proxy in SQLite (cost_provenance='proxy_priced' when any row > 0, else 'unpriced_or_free_tier'). equiv_sonnet4_usd and equiv_gpt41_usd are synthetic reference estimates at published list rates. · **Cost provenance:** `proxy_priced`
 
 ### Per-Mode Summary
 
-| Mode | Pass@1 | Avg Turns | Avg Uncached In | Cache Hit % | Failed Edit Rate | Median TTFT | Avg Wall Time | Proxy p50 / p95 (µs) | Actual Billed USD | Equiv. Sonnet 4 USD | Equiv. GPT-4.1 USD |
+| Mode | Pass@1 | Avg Turns | Avg Uncached In | Cache Hit % | Failed Edit Rate | Median TTFT | Avg Wall Time | Proxy p50 / p95 (µs) | Usage-priced USD | Equiv. Sonnet 4 USD | Equiv. GPT-4.1 USD |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Passthrough | 95.8% (23/24) | 4.96 | 10 | 81.6% | 0.0% (0/37) | 1,046 ms | 19.0 s | 502 / 1,184 | $0.2448 | $5.3991 | $2.4554 |
-| Safe | 95.8% (23/24) | 5.04 | 10 | 82.0% | 0.0% (0/35) | 1,030 ms | 19.3 s | 592 / 1,260 | $0.2453 | $5.4249 | $2.5025 |
-| Balanced | 91.7% (22/24) | 5.29 | 11 | 82.8% | 0.0% (0/31) | 1,028 ms | 20.2 s | 614 / 1,237 | $0.2459 | $5.4733 | $2.6143 |
+| Passthrough | 91.7% (22/24) | 5.58 | 1,380 | 79.3% | 0.0% (0/37) | 572 ms | 16.1 s | 405 / 1,096 | $0.2458 | $5.4054 | $2.3300 |
+| Safe | 95.8% (23/24) | 5.92 | 1,380 | 81.0% | 0.0% (0/37) | 615 ms | 16.4 s | 422 / 1,306 | $0.2475 | $5.4802 | $2.5065 |
+| Balanced | 95.8% (23/24) | 6.29 | 1,381 | 82.3% | 0.0% (0/33) | 612 ms | 17.9 s | 533 / 1,175 | $0.2477 | $5.5542 | $2.6805 |
+| Aggressive | 91.7% (22/24) | 6.29 | 1,381 | 79.3% | 0.0% (0/32) | 686 ms | 17.8 s | 619 / 1,157 | $0.2369 | $5.2495 | $2.2811 |
 
-> **Why short-task total billed USD is nearly flat:** On short ~5-turn tasks, the fixed system prompt dominates total billed tokens, and slightly higher average turns (`4.96` → `5.29` in `balanced`) offset small `tool_result` savings (`$0.2448` → `$0.2459`). Contrast with the longer 15-turn live Anthropic session in Benchmark 2C, where `balanced` achieved **-22.3%** cache writes and **-6.2%** billed USD.
+### Cost and Time Including Retries
 
-> **Task-level accuracy delta:** `js_07_template_engine` (passed in `passthrough`, failed in `balanced`).
+| Mode | All-attempt USD | Cost vs passthrough | Discarded-attempt USD | Retries | Summed task wall | Wall vs passthrough |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Passthrough | $0.2458 | baseline | $0.0000 | 0 | 388.8 s | baseline |
+| Safe | $0.2475 | +0.7% | $0.0000 | 0 | 396.8 s | +2.0% |
+| Balanced | $0.2477 | +0.8% | $0.0000 | 0 | 433.2 s | +11.4% |
+| Aggressive | $0.2369 | -3.6% | $0.0000 | 0 | 429.4 s | +10.4% |
+
+Retries are discarded transport attempts. Extra agent turns are ordinary requests and are already in the cost. Summed task wall covers setup, agent, verification, cleanup and backoff for each task. Tasks can overlap, so it is not elapsed suite time.
+
+### Cost by Token Type
+
+| Mode | Input | Read | Write | Output | Total USD | Writes at 1h |
+|:--|--:|--:|--:|--:|--:|--:|
+| passthrough | 0.003311 (1.3%) | 0.034785 (14.2%) | 0.174886 (71.2%) | 0.032781 (13.3%) | 0.245763 | 100.0% |
+| safe | 0.003312 (1.3%) | 0.038198 (15.4%) | 0.172823 (69.8%) | 0.033147 (13.4%) | 0.247481 | 100.0% |
+| balanced | 0.003314 (1.3%) | 0.040407 (16.3%) | 0.166885 (67.4%) | 0.037117 (15.0%) | 0.247723 | 100.0% |
+| aggressive | 0.003314 (1.4%) | 0.032948 (13.9%) | 0.165214 (69.7%) | 0.035463 (15.0%) | 0.236939 | 100.0% |
+
+> **Task-level accuracy delta:** `js_07_template_engine` (passed in `safe`, failed in `passthrough`), `js_07_template_engine` (passed in `balanced`, failed in `passthrough`).
 
 ### Per-Task Side-by-Side Results
 
-| Task | Lang | Passthrough (Pass / In Tok / Turns / Wall) | Safe (Pass / In Tok / Turns / Wall) | Balanced (Pass / In Tok / Turns / Wall) |
-| :--- | :--- | :--- | :--- | :--- |
-| `js_01_event_emitter` | `node` | FAIL / 10 / 5 / 21.1s | FAIL / 14 / 7 / 25.1s | FAIL / 14 / 7 / 28.8s |
-| `js_02_query_string` | `node` | PASS / 10 / 5 / 19.1s | PASS / 10 / 5 / 20.1s | PASS / 8 / 4 / 20.5s |
-| `js_03_retry_backoff` | `node` | PASS / 7 / 4 / 13.6s | PASS / 8 / 4 / 15.3s | PASS / 10 / 5 / 17.2s |
-| `js_04_glob_matcher` | `node` | PASS / 10 / 5 / 16.7s | PASS / 8 / 4 / 17.6s | PASS / 10 / 5 / 18.8s |
-| `js_05_jwt_claims` | `node` | PASS / 8 / 4 / 14.2s | PASS / 8 / 4 / 13.8s | PASS / 8 / 4 / 12.9s |
-| `js_06_circuit_breaker` | `node` | PASS / 7 / 4 / 16.0s | PASS / 8 / 4 / 16.8s | PASS / 10 / 5 / 17.7s |
-| `js_07_template_engine` | `node` | PASS / 16 / 8 / 34.5s | PASS / 14 / 7 / 31.0s | FAIL / 10 / 5 / 21.0s |
-| `js_08_task_queue` | `node` | PASS / 12 / 6 / 19.7s | PASS / 14 / 7 / 19.1s | PASS / 12 / 6 / 19.8s |
-| `js_09_url_normalizer` | `node` | PASS / 10 / 5 / 21.9s | PASS / 8 / 4 / 23.6s | PASS / 18 / 9 / 33.9s |
-| `js_10_schema_validator` | `node` | PASS / 8 / 4 / 16.2s | PASS / 8 / 4 / 16.0s | PASS / 16 / 8 / 25.9s |
-| `js_11_cookie_jar` | `node` | PASS / 10 / 5 / 16.8s | PASS / 8 / 4 / 16.7s | PASS / 12 / 6 / 20.7s |
-| `js_12_state_machine` | `node` | PASS / 10 / 5 / 14.8s | PASS / 10 / 5 / 15.0s | PASS / 10 / 5 / 15.3s |
-| `py_01_rate_limiter` | `python` | PASS / 10 / 5 / 14.7s | PASS / 8 / 4 / 14.0s | PASS / 8 / 4 / 12.3s |
-| `py_02_cron_parser` | `python` | PASS / 10 / 5 / 26.7s | PASS / 10 / 5 / 25.1s | PASS / 10 / 5 / 23.0s |
-| `py_03_lru_ttl_cache` | `python` | PASS / 8 / 4 / 12.9s | PASS / 8 / 4 / 12.9s | PASS / 10 / 5 / 17.5s |
-| `py_04_csv_dialect` | `python` | PASS / 10 / 5 / 24.8s | PASS / 10 / 5 / 18.1s | PASS / 10 / 5 / 22.2s |
-| `py_05_semver_ranges` | `python` | PASS / 8 / 4 / 23.0s | PASS / 12 / 6 / 28.8s | PASS / 12 / 6 / 26.8s |
-| `py_06_json_patch` | `python` | PASS / 8 / 4 / 16.1s | PASS / 10 / 5 / 17.9s | PASS / 8 / 4 / 17.4s |
-| `py_07_dag_scheduler` | `python` | PASS / 14 / 7 / 19.9s | PASS / 10 / 5 / 19.8s | PASS / 10 / 5 / 22.7s |
-| `py_08_markdown_toc` | `python` | PASS / 10 / 5 / 20.1s | PASS / 10 / 5 / 20.5s | PASS / 12 / 6 / 21.8s |
-| `py_09_http_router` | `python` | PASS / 8 / 4 / 16.2s | PASS / 8 / 4 / 15.4s | PASS / 8 / 4 / 16.4s |
-| `py_10_ini_interpolator` | `python` | PASS / 12 / 6 / 17.8s | PASS / 16 / 8 / 20.7s | PASS / 10 / 5 / 16.5s |
-| `py_11_log_aggregator` | `python` | PASS / 10 / 5 / 16.7s | PASS / 10 / 5 / 15.9s | PASS / 8 / 4 / 15.5s |
-| `py_12_diff_apply` | `python` | PASS / 10 / 5 / 21.8s | PASS / 12 / 6 / 23.3s | PASS / 10 / 5 / 20.8s |
+| Task | Lang | Passthrough (Pass / In Tok / Turns / Wall) | Safe (Pass / In Tok / Turns / Wall) | Balanced (Pass / In Tok / Turns / Wall) | Aggressive (Pass / In Tok / Turns / Wall) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `js_01_event_emitter` | `node` | FAIL / 1,385 / 5 / 16.1s | FAIL / 1,391 / 8 / 17.9s | FAIL / 1,389 / 7 / 18.5s | FAIL / 1,393 / 9 / 26.4s |
+| `js_02_query_string` | `node` | PASS / 1,395 / 6 / 19.0s | PASS / 1,395 / 6 / 17.3s | PASS / 1,393 / 5 / 20.7s | PASS / 1,393 / 5 / 18.0s |
+| `js_03_retry_backoff` | `node` | PASS / 1,364 / 6 / 13.3s | PASS / 1,366 / 7 / 15.5s | PASS / 1,364 / 6 / 17.0s | PASS / 1,364 / 6 / 16.0s |
+| `js_04_glob_matcher` | `node` | PASS / 1,351 / 5 / 16.1s | PASS / 1,355 / 7 / 15.5s | PASS / 1,355 / 7 / 19.1s | PASS / 1,353 / 6 / 16.8s |
+| `js_05_jwt_claims` | `node` | PASS / 1,386 / 6 / 12.8s | PASS / 1,384 / 5 / 11.8s | PASS / 1,388 / 7 / 15.6s | PASS / 1,384 / 5 / 13.0s |
+| `js_06_circuit_breaker` | `node` | PASS / 1,363 / 5 / 13.7s | PASS / 1,363 / 5 / 14.1s | PASS / 1,365 / 6 / 16.7s | PASS / 1,365 / 6 / 15.3s |
+| `js_07_template_engine` | `node` | FAIL / 1,368 / 6 / 17.3s | PASS / 1,368 / 6 / 23.0s | PASS / 1,370 / 7 / 28.6s | FAIL / 1,366 / 5 / 13.4s |
+| `js_08_task_queue` | `node` | PASS / 1,388 / 7 / 17.1s | PASS / 1,388 / 7 / 15.1s | PASS / 1,388 / 7 / 15.2s | PASS / 1,388 / 7 / 16.5s |
+| `js_09_url_normalizer` | `node` | PASS / 1,356 / 6 / 27.4s | PASS / 1,358 / 7 / 21.6s | PASS / 1,356 / 6 / 22.7s | PASS / 1,358 / 7 / 26.9s |
+| `js_10_schema_validator` | `node` | PASS / 1,387 / 5 / 12.9s | PASS / 1,387 / 5 / 13.1s | PASS / 1,389 / 6 / 15.8s | PASS / 1,389 / 6 / 15.3s |
+| `js_11_cookie_jar` | `node` | PASS / 1,395 / 5 / 14.4s | PASS / 1,397 / 6 / 15.3s | PASS / 1,396 / 6 / 15.7s | PASS / 1,395 / 5 / 14.8s |
+| `js_12_state_machine` | `node` | PASS / 1,373 / 5 / 12.2s | PASS / 1,375 / 6 / 13.1s | PASS / 1,375 / 6 / 15.5s | PASS / 1,375 / 6 / 15.4s |
+| `py_01_rate_limiter` | `python` | PASS / 1,377 / 5 / 10.0s | PASS / 1,377 / 5 / 11.1s | PASS / 1,377 / 5 / 12.2s | PASS / 1,377 / 5 / 12.7s |
+| `py_02_cron_parser` | `python` | PASS / 1,375 / 6 / 23.3s | PASS / 1,375 / 6 / 22.7s | PASS / 1,377 / 7 / 19.7s | PASS / 1,375 / 6 / 21.4s |
+| `py_03_lru_ttl_cache` | `python` | PASS / 1,373 / 5 / 10.2s | PASS / 1,371 / 4 / 10.6s | PASS / 1,373 / 5 / 11.2s | PASS / 1,373 / 5 / 11.3s |
+| `py_04_csv_dialect` | `python` | PASS / 1,360 / 6 / 18.1s | PASS / 1,358 / 5 / 18.9s | PASS / 1,360 / 6 / 17.1s | PASS / 1,360 / 6 / 16.7s |
+| `py_05_semver_ranges` | `python` | PASS / 1,461 / 5 / 23.6s | PASS / 1,459 / 4 / 17.2s | PASS / 1,463 / 6 / 19.8s | PASS / 1,463 / 6 / 20.5s |
+| `py_06_json_patch` | `python` | PASS / 1,396 / 5 / 16.1s | PASS / 1,398 / 6 / 16.2s | PASS / 1,396 / 5 / 15.9s | PASS / 1,396 / 5 / 15.7s |
+| `py_07_dag_scheduler` | `python` | PASS / 1,365 / 7 / 16.7s | PASS / 1,365 / 7 / 17.9s | PASS / 1,363 / 6 / 15.5s | PASS / 1,367 / 8 / 19.3s |
+| `py_08_markdown_toc` | `python` | PASS / 1,364 / 5 / 15.4s | PASS / 1,370 / 8 / 21.1s | PASS / 1,368 / 7 / 19.0s | PASS / 1,368 / 7 / 18.9s |
+| `py_09_http_router` | `python` | PASS / 1,344 / 5 / 13.5s | PASS / 1,344 / 5 / 16.1s | PASS / 1,346 / 6 / 17.1s | PASS / 1,348 / 7 / 18.5s |
+| `py_10_ini_interpolator` | `python` | PASS / 1,351 / 5 / 14.0s | PASS / 1,353 / 6 / 13.2s | PASS / 1,357 / 8 / 18.0s | PASS / 1,357 / 8 / 19.0s |
+| `py_11_log_aggregator` | `python` | PASS / 1,447 / 6 / 13.3s | PASS / 1,447 / 6 / 16.0s | PASS / 1,447 / 6 / 14.8s | PASS / 1,453 / 9 / 24.5s |
+| `py_12_diff_apply` | `python` | PASS / 1,385 / 7 / 19.5s | PASS / 1,381 / 5 / 19.7s | PASS / 1,387 / 8 / 28.8s | PASS / 1,383 / 6 / 20.0s |
 
 ## Per-Pass Savings Attribution
 
-| Dataset | Mode | Logs | Dedup/Diff | Junk Guard | Query Slicer | Tool Minifier | Total New Stripped |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Bench 1 (corpus) | Safe | 41.61 MiB | 8.81 MiB | 23.79 MiB | 0 B | 0 B | 74.20 MiB |
-| Bench 1 (corpus) | Balanced | 41.61 MiB | 8.81 MiB | 23.79 MiB | 11.21 MiB | 0 B | 85.41 MiB |
-| Bench 1 (corpus) | Aggressive | 41.61 MiB | 8.81 MiB | 23.79 MiB | 11.21 MiB | 531.2 KiB | 85.93 MiB |
-| Bench 2 (live) | Safe | 0 B | 2.8 KiB | 11.8 KiB | 0 B | 0 B | 14.6 KiB |
-| Bench 2 (live) | Balanced | 0 B | 8.2 KiB | 11.8 KiB | 4.5 KiB | 0 B | 24.5 KiB |
-| Bench 2C (Anthropic live) | Safe | 0 B | 5.0 KiB | 19.4 KiB | 0 B | 0 B | 24.4 KiB |
-| Bench 2C (Anthropic live) | Balanced | 0 B | 5.0 KiB | 11.5 KiB | 4.2 KiB | 0 B | 20.8 KiB |
-| Bench 3 (agent eval) | Safe | 23.3 KiB | 0 B | 0 B | 0 B | 0 B | 23.3 KiB |
-| Bench 3 (agent eval) | Balanced | 24.5 KiB | 0 B | 0 B | 99.5 KiB | 0 B | 123.9 KiB |
+| Dataset | Mode | Logs | Dedup/Diff | Junk Guard | Query Slicer | Tool Minifier | System | Total New Stripped |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bench 1 (corpus) | Safe | 41.61 MiB | 8.81 MiB | 23.79 MiB | 0 B | 0 B | 0 B | 74.20 MiB |
+| Bench 1 (corpus) | Balanced | 41.61 MiB | 8.81 MiB | 23.79 MiB | 21.45 MiB | 0 B | 0 B | 95.66 MiB |
+| Bench 1 (corpus) | Aggressive | 41.61 MiB | 8.81 MiB | 23.79 MiB | 21.45 MiB | 692.9 KiB | 0 B | 96.33 MiB |
+| Bench 2C (Anthropic live) | Safe | 0 B | 5.0 KiB | 19.4 KiB | 0 B | 0 B | 0 B | 24.4 KiB |
+| Bench 2C (Anthropic live) | Balanced | 0 B | 2.6 KiB | 19.4 KiB | 6.9 KiB | 0 B | 0 B | 28.9 KiB |
+| Bench 2C (Anthropic live) | Aggressive | 0 B | 5.2 KiB | 19.5 KiB | 6.9 KiB | 102.2 KiB | 0 B | 133.7 KiB |
+| Bench 3 (agent eval) | Safe | 21.8 KiB | 0 B | 0 B | 0 B | 0 B | 0 B | 21.8 KiB |
+| Bench 3 (agent eval) | Balanced | 26.8 KiB | 0 B | 0 B | 168.9 KiB | 0 B | 0 B | 195.7 KiB |
+| Bench 3 (agent eval) | Aggressive | 16.8 KiB | 0 B | 0 B | 118.5 KiB | 393.7 KiB | 0 B | 529.0 KiB |
 
 ## Honest Limitations & Methodology Notes
 
 1. **Microbenchmark power-state metadata:** `bench1_microbench.json` records OS/kernel/CPU/RAM and binary sizes; if `power_profile` / `cpu_governor` / frequency fields are absent from `metadata`, absolute µs numbers should not be assumed to reflect peak boosted AC clocks.
-2. **`< 1 ms` p95 bucket caveat:** In `balanced` mode (`session_replay`), `100kb-250kb` = **2,413 µs (2.41 ms)** exceeds the 1 ms headline target.
-3. **Actual billed vs. list-rate equivalent USD:** Benchmark 3 uses `cost_provenance = proxy_priced`. Synthetic `equiv_sonnet4_usd` and `equiv_gpt41_usd` values are computed solely from published list rates to allow apples-to-apples comparison across token shapes.
-4. **Provider caching semantics differ:** Live `opencode-nvidia` KV-cache hits reflect OpenAI-compatible prefix caching and provider-side routing variance; deterministic Anthropic `cache_control` breakpoint invariance is audited separately in Benchmark 2A (`0` prefix breaks and `0` fail-open events across 4 modes). Live Anthropic `cache_read_input_tokens` and `cache_creation_input_tokens` are captured separately in Benchmark 2C (`bench2_cache_audit_anthropic.json`).
-5. **Benchmark 3 task catalog disclosure:** Benchmark 3 tasks use prompted bugfix descriptions with generated contextual helper functions (measuring prompted multi-file repair under realistic dedup/slicing context, not open-ended bug discovery).
-6. **Binary/runtime footprint symmetry:** Node.js counts runtime + reference script; Python counts the `python3` binary stub + reference script (excluding `libpython` and stdlib).
-7. **Parity guarantee:** Benchmark 1 compares identical pass outputs across Blood, Node.js, and Python (`deterministic` and `fail_open_count` reported above).
+2. **Proxy pricing and alternative models:** Benchmark 3 uses `cost_provenance = proxy_priced`. Synthetic `equiv_sonnet4_usd` and `equiv_gpt41_usd` values are computed solely from published list rates to allow apples-to-apples comparison across token shapes.
+3. **Usage-priced, not invoiced:** Live costs apply the local price table in `src/metrics/pricing.blood` to provider-reported input, cache-read, cache-write and output tokens. Provider invoices may differ. In the token-type tables, cache-write cost is the recorded total minus the other three categories, checked against the 5-minute and 1-hour write rates.
+4. **Small samples:** Each live result is one run per mode, or one per task and mode. Agents choose different paths between runs, and turn count and output length move cost and time independently of compression. Small differences are not evidence of savings, speedup or an accuracy change.
+5. **Provider cache state is uncontrolled:** Audit modes run one after another. First-turn cache reads were `passthrough` 154,678 · `safe` 154,673 · `balanced` 154,674 · `aggressive` 42,517 tokens. A mode that starts colder pays more for cache writes, and one that starts warmer pays less.
+6. **TTFT definition:** TTFT is the time to the first upstream response body chunk. That chunk can arrive before any generated text, so it is not time to first visible token.
+7. **Stripped bytes are not billed tokens:** Pass attribution counts bytes removed from requests. This report does not convert them, including tool-schema bytes, into token or dollar savings.
+8. **Tested build:** The artifacts do not record a source commit. `bench/README.md` names the build used for the live runs.
+9. **Provider caching semantics differ:** No live OpenAI-compatible provider was measured in this artifact set; deterministic Anthropic `cache_control` breakpoint invariance is audited separately in Benchmark 2A (`0` prefix breaks and `0` fail-open events across 4 modes). Live Anthropic `cache_read_input_tokens` and `cache_creation_input_tokens` are captured separately in Benchmark 2C (`bench2_cache_audit_anthropic.json`).
+10. **Benchmark 3 task catalog disclosure:** Benchmark 3 tasks use prompted bugfix descriptions with generated contextual helper functions (measuring prompted multi-file repair under realistic dedup/slicing context, not open-ended bug discovery).
+11. **Binary/runtime footprint symmetry:** Node.js counts runtime + reference script; Python counts the `python3` binary stub + reference script (excluding `libpython` and stdlib).
+12. **Parity guarantee:** Benchmark 1 compares identical pass outputs across Blood, Node.js, and Python (`deterministic` and `fail_open_count` reported above).
 
 ## Re-run Commands
 
@@ -295,14 +315,18 @@ python3 bench/run_microbench.py \
 
 # 3. Benchmark 2 — Deterministic prefix audit (offline) or live audit
 python3 bench/run_cache_audit.py --skip-live
-python3 bench/run_cache_audit.py --driver opencode-nvidia
+# Optional live NVIDIA audit (overwrites the offline-only files above):
+python3 bench/run_cache_audit.py --driver opencode-nvidia --include-aggressive
 # Live Anthropic audit (isolated dir so bench2_cache_audit.json is not overwritten):
-python3 bench/run_cache_audit.py --driver anthropic-http --results-dir /tmp/tf_anthropic_audit
+python3 bench/run_cache_audit.py --driver claude --include-aggressive --results-dir /tmp/tf_anthropic_audit
 cp /tmp/tf_anthropic_audit/bench2_cache_audit.json bench/results/bench2_cache_audit_anthropic.json
+cp /tmp/tf_anthropic_audit/bench2_cache_turns.csv bench/results/bench2_cache_turns_anthropic.csv
 
 # 4. Benchmark 3 — A/B coding agent eval
-python3 bench/run_agent_eval.py --driver opencode-nvidia --concurrency 2 --resume
-python3 bench/run_agent_eval.py --driver claude --concurrency 2 --resume
+python3 bench/run_agent_eval.py --driver claude --modes passthrough,safe,balanced,aggressive --concurrency 3
+
+# Cost by token type for both live Anthropic benchmarks
+python3 bench/bill_breakdown.py --turns bench/results/bench2_cache_turns_anthropic.csv --eval bench/results/bench3_agent_eval.csv
 
 # 5. Regenerate SVG charts & this Markdown report
 python3 bench/render_charts.py --results-dir bench/results --out-dir bench/charts

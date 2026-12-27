@@ -3,9 +3,9 @@
 <desc>Turn-by-turn live server-side prompt-cache hit rate and deterministic Anthropic prefix-break comparison.</desc>
 <rect x="0" y="0" width="1120" height="500" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
 <text x="32.0" y="38.0" font-size="19" font-weight="700" fill="#0f172a" text-anchor="start">Benchmark 2 — Prompt-Cache Integrity: Zero Prefix Breaks Across 15 Turns</text>
-<text x="32.0" y="60.0" font-size="12" font-weight="400" fill="#475569" text-anchor="start">Left: live server-side KV cache hit % (opencode-nvidia) · Right: deterministic Anthropic cache_control prefix breaks</text>
+<text x="32.0" y="60.0" font-size="12" font-weight="400" fill="#475569" text-anchor="start">Left: live server-side KV cache hit % (None) · Right: deterministic Anthropic cache_control prefix breaks</text>
 <rect x="32" y="82" width="580" height="356" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
-<text x="50.0" y="108.0" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">Live Server-Side Prompt-Cache Hit Rate % (opencode-nvidia)</text>
+<text x="50.0" y="108.0" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">Live Server-Side Prompt-Cache Hit Rate % (None)</text>
 <line x1="84" y1="388.0" x2="590" y2="388.0" stroke="#e2e8f0" stroke-width="1" />
 <text x="76.0" y="392.0" font-size="10" font-weight="400" fill="#64748b" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">0%</text>
 <line x1="84" y1="324.5" x2="590" y2="324.5" stroke="#e2e8f0" stroke-width="1" />
@@ -25,62 +25,9 @@
 <text x="409.3" y="404.0" font-size="10" font-weight="400" fill="#64748b" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">T10</text>
 <text x="481.6" y="404.0" font-size="10" font-weight="400" fill="#64748b" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">T12</text>
 <text x="590.0" y="404.0" font-size="10" font-weight="400" fill="#64748b" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">T15</text>
-<polyline fill="none" stroke="#64748b" stroke-width="2.4" stroke-linejoin="round" points="84.0,178.9 120.1,163.5 156.3,143.9 192.4,143.2 228.6,271.4 264.7,140.9 300.9,140.5 337.0,138.4 373.1,140.0 409.3,138.5 445.4,142.8 481.6,140.4 517.7,140.2 553.9,137.3 590.0,137.5"/>
-<circle cx="84.0" cy="178.9" r="3" fill="#64748b"/>
-<circle cx="120.1" cy="163.5" r="3" fill="#64748b"/>
-<circle cx="156.3" cy="143.9" r="3" fill="#64748b"/>
-<circle cx="192.4" cy="143.2" r="3" fill="#64748b"/>
-<circle cx="228.6" cy="271.4" r="3" fill="#64748b"/>
-<circle cx="264.7" cy="140.9" r="3" fill="#64748b"/>
-<circle cx="300.9" cy="140.5" r="3" fill="#64748b"/>
-<circle cx="337.0" cy="138.4" r="3" fill="#64748b"/>
-<circle cx="373.1" cy="140.0" r="3" fill="#64748b"/>
-<circle cx="409.3" cy="138.5" r="3" fill="#64748b"/>
-<circle cx="445.4" cy="142.8" r="3" fill="#64748b"/>
-<circle cx="481.6" cy="140.4" r="3" fill="#64748b"/>
-<circle cx="517.7" cy="140.2" r="3" fill="#64748b"/>
-<circle cx="553.9" cy="137.3" r="3" fill="#64748b"/>
-<circle cx="590.0" cy="137.5" r="3" fill="#64748b"/>
-<polyline fill="none" stroke="#0d9488" stroke-width="2.4" stroke-linejoin="round" points="84.0,290.1 120.1,147.0 156.3,277.2 192.4,154.4 228.6,153.9 264.7,139.9 300.9,147.1 337.0,136.6 373.1,143.7 409.3,146.4 445.4,140.1 481.6,140.4 517.7,139.7 553.9,140.8 590.0,137.2"/>
-<circle cx="84.0" cy="290.1" r="3" fill="#0d9488"/>
-<circle cx="120.1" cy="147.0" r="3" fill="#0d9488"/>
-<circle cx="156.3" cy="277.2" r="3" fill="#0d9488"/>
-<circle cx="192.4" cy="154.4" r="3" fill="#0d9488"/>
-<circle cx="228.6" cy="153.9" r="3" fill="#0d9488"/>
-<circle cx="264.7" cy="139.9" r="3" fill="#0d9488"/>
-<circle cx="300.9" cy="147.1" r="3" fill="#0d9488"/>
-<circle cx="337.0" cy="136.6" r="3" fill="#0d9488"/>
-<circle cx="373.1" cy="143.7" r="3" fill="#0d9488"/>
-<circle cx="409.3" cy="146.4" r="3" fill="#0d9488"/>
-<circle cx="445.4" cy="140.1" r="3" fill="#0d9488"/>
-<circle cx="481.6" cy="140.4" r="3" fill="#0d9488"/>
-<circle cx="517.7" cy="139.7" r="3" fill="#0d9488"/>
-<circle cx="553.9" cy="140.8" r="3" fill="#0d9488"/>
-<circle cx="590.0" cy="137.2" r="3" fill="#0d9488"/>
-<polyline fill="none" stroke="#2563eb" stroke-width="2.4" stroke-linejoin="round" points="84.0,177.5 120.1,146.2 156.3,161.3 192.4,143.5 228.6,148.1 264.7,141.4 300.9,139.4 337.0,144.1 373.1,144.1 409.3,141.9 445.4,148.2 481.6,143.2 517.7,142.7 553.9,144.4 590.0,137.1"/>
-<circle cx="84.0" cy="177.5" r="3" fill="#2563eb"/>
-<circle cx="120.1" cy="146.2" r="3" fill="#2563eb"/>
-<circle cx="156.3" cy="161.3" r="3" fill="#2563eb"/>
-<circle cx="192.4" cy="143.5" r="3" fill="#2563eb"/>
-<circle cx="228.6" cy="148.1" r="3" fill="#2563eb"/>
-<circle cx="264.7" cy="141.4" r="3" fill="#2563eb"/>
-<circle cx="300.9" cy="139.4" r="3" fill="#2563eb"/>
-<circle cx="337.0" cy="144.1" r="3" fill="#2563eb"/>
-<circle cx="373.1" cy="144.1" r="3" fill="#2563eb"/>
-<circle cx="409.3" cy="141.9" r="3" fill="#2563eb"/>
-<circle cx="445.4" cy="148.2" r="3" fill="#2563eb"/>
-<circle cx="481.6" cy="143.2" r="3" fill="#2563eb"/>
-<circle cx="517.7" cy="142.7" r="3" fill="#2563eb"/>
-<circle cx="553.9" cy="144.4" r="3" fill="#2563eb"/>
-<circle cx="590.0" cy="137.1" r="3" fill="#2563eb"/>
 <rect x="86.0" y="128.2" width="58.0" height="13.0" rx="3" fill="#f8fafc" fill-opacity="0.96"/>
 <text x="90.0" y="138.0" font-size="9" font-weight="600" fill="#0d9488" text-anchor="start">95% target</text>
-<rect x="50" y="416" width="12" height="4" rx="2" fill="#64748b"/>
-<text x="67.0" y="422.0" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">Passthrough</text>
-<rect x="166" y="416" width="12" height="4" rx="2" fill="#0d9488"/>
-<text x="183.0" y="422.0" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">Safe</text>
-<rect x="282" y="416" width="12" height="4" rx="2" fill="#2563eb"/>
-<text x="299.0" y="422.0" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">Balanced</text>
+<text x="337.0" y="261.0" font-size="12" font-weight="400" fill="#64748b" text-anchor="middle">Live audit was skipped</text>
 <rect x="632" y="82" width="456" height="356" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
 <text x="650.0" y="108.0" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">Deterministic 15-Turn Prefix Breaks (Anthropic Fixture)</text>
 <line x1="684" y1="376.0" x2="1064" y2="376.0" stroke="#e2e8f0"/>
@@ -122,5 +69,5 @@
 <text x="667.0" y="422.0" font-size="11" font-weight="400" fill="#0f172a" text-anchor="start">Transfusion (SQLite restart @ T8)</text>
 <rect x="882" y="412" width="12" height="12" rx="2" fill="#ef4444"/>
 <text x="899.0" y="422.0" font-size="11" font-weight="400" fill="#0f172a" text-anchor="start">Naive Stateless Proxy</text>
-<text x="32.0" y="476.0" font-size="11" font-weight="400" fill="#64748b" text-anchor="start">Breakpoints checked: 148 total (4 modes) · Prefix breaks: 0 · Restart: T8 · Fail-open: 0 · Live Anthropic hit rate: Passthrough=98.8%, Safe=98.9%, Balanced=99.0%</text>
+<text x="32.0" y="476.0" font-size="11" font-weight="400" fill="#64748b" text-anchor="start">Breakpoints checked: 148 total (4 modes) · Prefix breaks: 0 · Restart: T8 · Fail-open: 0 · Live Anthropic hit rate: Passthrough=98.8%, Safe=99.0%, Balanced=99.0%, Aggressive=96.6%</text>
 </svg>
