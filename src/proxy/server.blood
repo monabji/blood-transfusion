@@ -806,13 +806,14 @@ pub fn handle_client_connection(
                 let tap_ok_final: bool = summary.tap_ok && upstream_eof
 
                 if !cfg.quiet {
-                    let cost_str = format_usd(cost_usd)
+                    let unpriced: u64 = if is_unpriced_response(route_info.route, up_status, cost_usd, summary.usage) { 1u64 } else { 0u64 }
+                    let cost_str = mark_unpriced(format_usd(cost_usd), cost_usd, unpriced)
                     let reduction = pass_savings.total() + replayed_stripped_bytes
                     let savings = if reduction > 0u64 {
                         let size = format_bytes_short(reduction)
                         let tokens = format_tokens_short(reduction / 4u64)
                         let pct = format_pct_tenths(orig_est_tokens.saturating_sub(sent_est_tokens), orig_est_tokens)
-                        " | stripped=$size (~$tokens tok, $pct) est.saved=${format_usd_compact(saved_usd)}"
+                        " | stripped=$size (~$tokens tok, $pct) est.saved=${mark_unpriced(format_usd_compact(saved_usd), cost_usd, unpriced)}"
                     } else { "" }
                     let m_disp: str = if final_model.len() > 0 { sanitize_terminal_text(final_model) } else { "-" }
                     let log_ct_clean = sanitize_terminal_text(log_ct)

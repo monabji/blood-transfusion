@@ -316,3 +316,13 @@ test "unpriced labels replace a zero cost and mark partial totals" {
     assert mark_unpriced("$0.00", 0.0, 2) == "unpriced"
     assert mark_unpriced("$1.20", 1.2, 2) == "$1.20+"
 }
+
+test "only billable responses with usage and no price are unpriced" {
+    let u = UsageTokens { cache_read: 7 }
+    assert is_unpriced_response(RouteKind.OpenAiResponses, 200, 0.0, u)
+    assert !is_unpriced_response(RouteKind.OpenAiResponses, 200, 0.01, u)
+    assert !is_unpriced_response(RouteKind.OpenAiResponses, 200, 0.0, UsageTokens {})
+    assert !is_unpriced_response(RouteKind.OpenAiResponses, 429, 0.0, u)
+    assert !is_unpriced_response(RouteKind.AnthropicCountTokens, 200, 0.0, u)
+    assert !is_unpriced_response(RouteKind.Passthrough, 200, 0.0, u)
+}

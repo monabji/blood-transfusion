@@ -203,6 +203,13 @@ pub fn is_unpriced_usage(cost_usd: f64, tokens: u64) -> bool {
     tokens > 0 && cost_usd <= 0.0
 }
 
+/// `is_unpriced_usage` for one response, leaving out the requests that are never billed.
+pub fn is_unpriced_response(route: RouteKind, status: u16, cost_usd: f64, u: UsageTokens) -> bool {
+    status >= 200 && status < 300
+        && route != RouteKind.AnthropicCountTokens && route != RouteKind.Passthrough
+        && is_unpriced_usage(cost_usd, u.input.saturating_add(u.cache_write).saturating_add(u.cache_read).saturating_add(u.output))
+}
+
 /// Labels a USD total that may leave out unpriced requests. `amount` is the formatted total.
 /// Shows `unpriced` when nothing in it was priced, and a trailing `+` when only part of it was.
 pub fn mark_unpriced(amount: str, cost_usd: f64, unpriced: u64) -> str {
