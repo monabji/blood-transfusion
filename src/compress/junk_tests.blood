@@ -309,3 +309,22 @@ test "numeric YAML keys survive gutter detection, dedup, junk and logs" {
     assert guard_junk_blob(inp).comp_text == yaml
     assert compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: yaml.clone() }).comp_text == yaml
 }
+
+test "Density shortcut preserves binary, SVG and exact base64 boundaries" {
+    for width in [59u64, 60u64, 61u64] {
+        let b = std.bytes.Bytes.new()
+        let row = 0u64
+        while row < 64u64 {
+            let col = 1u64
+            while col < width { b.push_byte(65u8); col += 1u64 }
+            b.push_byte(10u8)
+            row += 1u64
+        }
+        let out = guard_junk_blob(CompressInput { content: std.text.from_utf8_lossy(b.view_of()) })
+        assert out.changed == (width >= 60u64)
+        b.push_str("<svg>\x00")
+        let (binary, lines, _, _, _, lt) = analyze_junk_bytes(b.view_of())
+        assert binary
+        if width == 59u64 { assert lines == 65u64 && lt }
+    }
+}

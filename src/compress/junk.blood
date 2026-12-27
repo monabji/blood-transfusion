@@ -230,15 +230,20 @@ priv fn is_binary_from(bytes: [u8], from: u64) -> bool {
     false
 }
 
-/// One linear scan gathering everything the junk heuristics need:
+/// Gather the statistics used by the junk heuristics:
 /// `(is_binary, line_count, punct_count, b64_ok_count, space_count, has_lt)`.
-/// The counts are meaningless when `is_binary` is true.
+/// Density counts are unused for binary data and for lines averaging under 60 bytes.
 priv fn analyze_junk_bytes(bytes: [u8]) -> (bool, u64, u64, u64, u64, bool) {
     let n: u64 = bytes.len
     if n == 0u64 {
         return (false, 0u64, 0u64, 0u64, 0u64, false)
     }
-    let newlines: u64 = 0u64
+    // Neither the base64 (>=60) nor minification (>400) threshold can fire
+    // on short lines. Keep the binary and SVG checks independent of density.
+    let lines = std.bytes.count_byte(bytes, 10u8) + if bytes[n - 1u64] == 10u8 { 0u64 } else { 1u64 }
+    if n / lines < 60u64 {
+        return (is_binary_from(bytes, 0u64), lines, 0u64, 0u64, 0u64, std.bytes.find_byte(bytes, 0u64, n, 60u8) < n)
+    }
     let punct: u64 = 0u64
     let b64_ok: u64 = 0u64
     let spaces: u64 = 0u64
@@ -258,7 +263,6 @@ priv fn analyze_junk_bytes(bytes: [u8]) -> (bool, u64, u64, u64, u64, bool) {
         let bm: simd<bool, 32> = eq | sp | ws | (v == 43u8) | (v == 45u8) | (v == 95u8)
             | std.simd.u8x32.in_range(v, 47u8, 57u8) | std.simd.u8x32.in_range(lower, 97u8, 122u8)
         let ctrl_bits: u32 = (std.simd.u8x32.in_range(v, 0u8, 31u8).bitmask() & ~ws.bitmask()) | (v == 239u8).bitmask()
-        newlines += nl.bitmask().popcount().to_u64()
         spaces += sp.bitmask().popcount().to_u64()
         punct += pm.bitmask().popcount().to_u64()
         b64_ok += bm.bitmask().popcount().to_u64()
@@ -276,9 +280,6 @@ priv fn analyze_junk_bytes(bytes: [u8]) -> (bool, u64, u64, u64, u64, bool) {
     let tail: u64 = i
     while i < n {
         let c: u8 = bytes[i]
-        if c == 10u8 {
-            newlines += 1u64
-        }
         if c == 32u8 {
             spaces += 1u64
         }
@@ -296,8 +297,7 @@ priv fn analyze_junk_bytes(bytes: [u8]) -> (bool, u64, u64, u64, u64, bool) {
     if !has_ctrl && is_binary_from(bytes, tail) {
         return (true, 0u64, 0u64, 0u64, 0u64, false)
     }
-    let line_count: u64 = if bytes[n - 1u64] == 10u8 { newlines } else { newlines + 1u64 }
-    (false, line_count, punct, b64_ok, spaces, has_lt)
+    (false, lines, punct, b64_ok, spaces, has_lt)
 }
 
 priv fn is_svg_eligible_ext(ext: str) -> bool {
