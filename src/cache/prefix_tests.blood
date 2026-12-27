@@ -682,9 +682,7 @@ priv fn run_p3_15turn_mode(
             assert pres.new_stripped_bytes == pres.pass_savings.total()
             if turn == 1u64 {
                 assert pres.pass_savings.logs > 0u64 && pres.replayed_stripped_bytes == 0u64
-                if mode != transfusion.compress.CompressionMode.Safe {
-                    assert pres.pass_savings.tools > 0u64
-                }
+                assert (pres.pass_savings.tools > 0u64) == (mode == transfusion.compress.CompressionMode.Aggressive)
                 first_sid = pres.session_id.clone()
             } else {
                 assert pres.session_id == first_sid
@@ -722,8 +720,8 @@ priv fn run_p3_15turn_mode(
             if turn >= 10u64 {
                 assert sent_str.contains("EXPLICIT_RANGE_ESCAPE_P3_VERBATIM_0123456789")
             }
-            assert sent_str.contains("Examples:") == (mode == transfusion.compress.CompressionMode.Safe)
-            if mode != transfusion.compress.CompressionMode.Safe {
+            assert sent_str.contains("Examples:") == (mode != transfusion.compress.CompressionMode.Aggressive)
+            if mode == transfusion.compress.CompressionMode.Aggressive {
                 assert sent_str.contains("\"cache_control\":{\"type\":\"ephemeral\"}")
             }
 
@@ -1687,6 +1685,123 @@ priv fn w4b_pinned(db_path: str) -> str needs { std.sys.Host } fails { sql.Error
     }
 }
 
+/// Policy row exactly as an earlier release persisted it.
+priv fn w4b_policy_row(session_id: str, row_key: str, content_hash: str, name: str) -> CompressedBlockRow {
+    let raw: bool = name.ends_with("_raw")
+    CompressedBlockRow {
+        session_id: session_id.clone(), tool_use_id: row_key.clone(), content_hash: content_hash.clone(), pass_ver: 1,
+        orig_bytes: 0, comp_bytes: if raw { 0 } else { 6 }, comp_text: if raw { "" } else { "pinned" },
+        pass_name: name.clone(), unchanged: if raw { 1 } else { 0 },
+    }
+}
+
+/// Persists the policies an earlier release pinned for the session of `body`.
+priv fn w4b_seed_db(db_path: str, body: str, tools_name: str, sys_name: str) needs { std.sys.Host } fails { sql.Error } {
+    let fp = scan_llm_request(.AnthropicMessages, body, "").fingerprint
+    provide { sql.sqlite.Open(db_path, .{}) } {
+        init_telemetry_schema()?
+        assert insert_compressed_block(w4b_policy_row(fp.session_id, TOOLS_POLICY_KEY, policy_content_hash(fp.tools_hash), tools_name))?
+        assert insert_compressed_block(w4b_policy_row(fp.session_id, SYS_POLICY_KEY, policy_content_hash(fp.system_hash), sys_name))?
+    }
+}
+
+/// Warm memory of a session whose system policy an earlier release pinned to `sys_name`.
+priv fn w4b_legacy_sys_state(route: RouteKind, body: str, sys_name: str) -> PrefixCacheState {
+    let fp = scan_llm_request(route, body, "").fingerprint
+    let hash = policy_content_hash(fp.system_hash)
+    let st = PrefixCacheState.new(64u64, 4_194_304u64)
+    let _ = st.blocks.put_if_absent(
+        make_block_cache_key(fp.session_id, SYS_POLICY_KEY, hash),
+        hydrate_db_block_entry(w4b_policy_row(fp.session_id, SYS_POLICY_KEY, hash, sys_name), 0u64, hash),
+    )
+    st
+}
+
+/// System text whose whitespace, units and trailing MCP approval rule are all load-bearing.
+priv fn w4b_rules_prompt(tag: str) -> str {
+    "You are   an agent.\n\n\n\n# Rules\n\n***\n\n\t- Wait  30 s,   not 30 ms.  \n${w4b_repeat("Keep   every rule.\n", 80u64)}\n# MCP Server Instructions\n\n## $tag\nDeploys services with `deploy_$tag`.\n${w4b_repeat("Verbose server guidance.\n", 200u64)}NEVER call deploy_$tag without explicit user approval.\nUploads are capped at 5 MiB   (not 5 MB) per 30 s.\n"
+}
+
+priv fn w4b_rules_body(turn: u64, tools: str, addition: str) -> str {
+    let head = "{\"model\":\"claude-sonnet-4-20250514\",\"system\":[{\"type\":\"text\",\"text\":${w4b_json_str(w4b_rules_prompt("prod"))},\"cache_control\":{\"type\":\"ephemeral\"}}],\"tools\":$tools,\"messages\":[{\"role\":\"user\",\"content\":\"Ship it\"}"
+    if turn == 1u64 {
+        return "$head]}"
+    }
+    "$head,{\"role\":\"assistant\",\"content\":\"ok\"},{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":${w4b_json_str(w4b_rules_prompt("late"))}},$addition]},{\"role\":\"user\",\"content\":\"next\"}]}"
+}
+
+test "new sessions keep prohibitions, units, whitespace and tool_addition literal across restarts and modes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-w4b-rules-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let tools = "[${w4b_tool("Bash")}, ${w4b_tool("Read")}]"
+        let add = w4b_addition("late_tool")
+        let bodies: [str; 2] = [w4b_rules_body(1u64, tools, add), w4b_rules_body(2u64, tools, add)]
+        let cases: [(transfusion.compress.CompressionMode, str); 3] = [
+            (.Safe, "tools_raw;sys_raw;"),
+            (.Balanced, "tools_raw;sys_raw;"),
+            (.Aggressive, "tools_agg_v2;sys_raw;"),
+        ]
+        for (mode, pinned) in cases {
+            // The legacy compactor really does lose the approval rule here, so the checks below are not vacuous.
+            let .Some(lossy) = transfusion.compress.compact_system_text(w4b_rules_prompt("prod"), mode) else { assert false; return }
+            assert !lossy.comp_text.contains("without explicit user approval")
+            let want: [str; 2] = [bodies[0].clone(), bodies[1].clone()]
+            if mode == transfusion.compress.CompressionMode.Aggressive {
+                let .Some(mt) = transfusion.compress.minify_tools_json(tools) else { assert false; return }
+                let .Some(ma) = transfusion.compress.minify_tool_addition_json(add, mode) else { assert false; return }
+                let (mts, mas) = (std.text.from_utf8_lossy(mt.view_of()), std.text.from_utf8_lossy(ma.view_of()))
+                want = [w4b_rules_body(1u64, mts, mas), w4b_rules_body(2u64, mts, mas)]
+            }
+            let db = dir.join("${transfusion.compress.compression_mode_name(mode)}.sqlite")?
+            for later in [mode, .Safe, .Balanced, .Aggressive] {
+                for route in [RouteKind.AnthropicMessages, RouteKind.AnthropicCountTokens] {
+                    let sent = w4b_lifetime(db, route, later, bodies)
+                    for i in 0u64..2u64 {
+                        assert !sent[i].fail_open && sent[i].saved.system == 0u64
+                        assert sent[i].text == want[i]
+                    }
+                }
+            }
+            assert w4b_pinned(db)? == pinned
+        }
+    }
+}
+
+/// SHA-256 of both turns as sent by commit b140b24, the last release that pinned these policies for new
+/// sessions. Never regenerate them from current code.
+priv const W4B_LEGACY_GOLDENS: [(str, str, str, str); 3] = [
+    ("tools_raw", "sys_safe_v1", "5fa1d86314b2b29e59dcd4fc6c0af2b45e2740b223db8b666e9ed3bc222dde67", "ea289383ef6cddf59b308af8bddedebee00cc7a2c8b365b3b83f9ca57c0af58f"),
+    ("tools_bal_v2", "sys_bal_v1", "d8eba4a9999e5fdaf27d4765ce837ae11a833453bea2b785865ac8c443ed8e42", "947cd7c81568a477926f05f64a3e4365e790e2226f2ab58050087fa76f9ee03c"),
+    ("tools_agg_v2", "sys_agg_v1", "4f42952bdf2531a6f32012e7ec605fa1eff4f2d9b391dc2ec626a4489677e563", "edd2e5c90954664a40bfa4f1f8d5051c4ce1a70f2b3b004fbcf801fb37e63925"),
+]
+
+test "persisted legacy system and tools policies replay their historical bytes across restarts and modes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-w4b-legacy-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let tools = "[${w4b_tool("Bash")}, ${w4b_tool("Read")}]"
+        let add = w4b_addition("late_tool")
+        let bodies: [str; 2] = [w4b_rules_body(1u64, tools, add), w4b_rules_body(2u64, tools, add)]
+        for (tools_name, sys_name, gold_1, gold_2) in W4B_LEGACY_GOLDENS {
+            let db = dir.join("$sys_name.sqlite")?
+            w4b_seed_db(db, bodies[0], tools_name, sys_name)?
+            let modes: [transfusion.compress.CompressionMode; 3] = [.Aggressive, .Safe, .Balanced]
+            for mode in modes {
+                for route in [RouteKind.AnthropicMessages, RouteKind.AnthropicCountTokens] {
+                    // The repeated body replays from the warm memo.
+                    let sent = w4b_lifetime(db, route, mode, [bodies[0].clone(), bodies[1].clone(), bodies[1].clone()])
+                    assert !sent[0].fail_open && !sent[1].fail_open && !sent[2].fail_open
+                    assert sha256_hex(sent[0].text) == gold_1
+                    assert sha256_hex(sent[1].text) == gold_2
+                    assert sent[2].text == sent[1].text
+                }
+            }
+            assert w4b_pinned(db)? == "$tools_name;$sys_name;"
+        }
+    }
+}
+
 test "system, tools and tool_addition prefixes survive 15 turns with two restarts and a mode switch" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("transfusion-w4b-15t-")?
@@ -1698,22 +1813,29 @@ test "system, tools and tool_addition prefixes survive 15 turns with two restart
             t += 1u64
         }
         let all: [str] = bodies.view_of()
-        // (first mode, mode after the second restart, pinned policy rows)
-        let cases: [(transfusion.compress.CompressionMode, transfusion.compress.CompressionMode, str); 4] = [
-            (.Passthrough, .Passthrough, ""),
-            (.Safe, .Aggressive, "tools_raw;sys_safe_v1;"),
-            (.Balanced, .Safe, "tools_bal_v2;sys_bal_v1;"),
-            (.Aggressive, .Balanced, "tools_agg_v2;sys_agg_v1;"),
+        // (first mode, mode after the second restart, tools policy, system policy, pinned by an earlier release)
+        let cases: [(transfusion.compress.CompressionMode, transfusion.compress.CompressionMode, str, str, bool); 7] = [
+            (.Passthrough, .Passthrough, "", "", false),
+            (.Safe, .Aggressive, "tools_raw", "sys_raw", false),
+            (.Balanced, .Aggressive, "tools_raw", "sys_raw", false),
+            (.Aggressive, .Balanced, "tools_agg_v2", "sys_raw", false),
+            (.Safe, .Aggressive, "tools_raw", "sys_safe_v1", true),
+            (.Balanced, .Safe, "tools_bal_v2", "sys_bal_v1", true),
+            (.Aggressive, .Balanced, "tools_agg_v2", "sys_agg_v1", true),
         ]
-        for (mode, later, pinned) in cases {
+        for (mode, later, tools_name, sys_name, legacy) in cases {
             let name = transfusion.compress.compression_mode_name(mode)
-            let db = dir.join("$name.sqlite")?
+            let db = dir.join("$name-$legacy.sqlite")?
+            if legacy {
+                w4b_seed_db(db, all[0], tools_name, sys_name)?
+            }
             let sent = w4b_lifetime(db, .AnthropicMessages, mode, all[0..5])
             for x in w4b_lifetime(db, .AnthropicMessages, mode, all[5..10]).view_of() { sent.push(x.clone()) }
             for x in w4b_lifetime(db, .AnthropicMessages, later, all[10..15]).view_of() { sent.push(x.clone()) }
-            assert w4b_pinned(db)? == pinned
             let raw: bool = mode == transfusion.compress.CompressionMode.Passthrough
-            let tools_on: bool = !raw && mode != transfusion.compress.CompressionMode.Safe
+            assert w4b_pinned(db)? == (if raw { "" } else { "$tools_name;$sys_name;" })
+            let tools_on: bool = !raw && tools_name != "tools_raw"
+            let sys_on: bool = !raw && sys_name != "sys_raw"
             let points: Vec<BenchPoint> = []
             let turn: u64 = 0u64
             while turn < 15u64 {
@@ -1726,23 +1848,32 @@ test "system, tools and tool_addition prefixes survive 15 turns with two restart
                     assert x.text == all[turn - 1u64]
                     continue
                 }
-                // Savings are credited once: on the pinning turn or where a block first appears.
-                assert (x.saved.system > 0u64) == (turn == 1u64 || turn == 2u64 || turn == 9u64)
-                assert (x.saved.tools > 0u64) == (tools_on && (turn == 1u64 || turn == 2u64 || turn == 7u64))
-                assert (x.replayed > 0u64) == (turn > 1u64)
+                // Savings are credited once: on the pinning turn or where a block first appears. A session
+                // pinned by an earlier release was already credited for its first turn.
+                let pinning: bool = turn == 1u64 && !legacy
+                assert (x.saved.system > 0u64) == (sys_on && (pinning || turn == 2u64 || turn == 9u64))
+                assert (x.saved.tools > 0u64) == (tools_on && (pinning || turn == 2u64 || turn == 7u64))
+                assert (x.replayed > 0u64) == (turn > 1u64 || legacy)
                 // Byte-exact splice of the pure passes under the pinned policy, whatever mode runs now.
-                let .Some(core) = transfusion.compress.compact_system_text(w4b_core_prompt(), mode) else { assert false; return }
-                assert x.text.contains("{\"cache_control\": {\"type\":\"ephemeral\"}, \"type\":\"text\",\"text\":${w4b_json_str(core.comp_text)}}]")
+                let core_text = w4b_core_prompt()
+                let mcp_text = w4b_mcp_prompt("alpha")
+                if sys_on {
+                    let .Some(core) = transfusion.compress.compact_system_text(core_text, mode) else { assert false; return }
+                    let .Some(mcp) = transfusion.compress.compact_system_text(mcp_text, mode) else { assert false; return }
+                    core_text = core.comp_text.clone()
+                    mcp_text = mcp.comp_text.clone()
+                }
+                assert x.text.contains("{\"cache_control\": {\"type\":\"ephemeral\"}, \"type\":\"text\",\"text\":${w4b_json_str(core_text)}}]")
                 if turn >= 2u64 {
-                    let .Some(mcp) = transfusion.compress.compact_system_text(w4b_mcp_prompt("alpha"), mode) else { assert false; return }
                     let add_raw = w4b_addition("alpha_tool")
-                    let add: str = match transfusion.compress.minify_tool_addition_json(add_raw, mode) {
-                        .Some(m) => std.text.from_utf8_lossy(m.view_of()),
-                        .None => add_raw.clone(),
+                    let add: str = add_raw.clone()
+                    if tools_on {
+                        let .Some(m) = transfusion.compress.minify_tool_addition_json(add_raw, mode) else { assert false; return }
+                        add = std.text.from_utf8_lossy(m.view_of())
                     }
                     assert (add.len() < add_raw.len()) == tools_on
-                    assert x.text.contains("{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":${w4b_json_str(mcp.comp_text)},\"cache_control\":{\"type\":\"ephemeral\"}},$add]}")
-                    assert mcp.comp_text.contains("Skills list for alpha")
+                    assert x.text.contains("{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":${w4b_json_str(mcp_text)},\"cache_control\":{\"type\":\"ephemeral\"}},$add]}")
+                    assert mcp_text.contains("Skills list for alpha")
                 }
             }
         }
@@ -1843,7 +1974,7 @@ test "persisted tools_minified_v1 sessions replay the historical tools bytes acr
     }
 }
 
-test "OpenAI instructions and system or developer messages compact inside their string spans" {
+test "OpenAI system text stays literal for new sessions and replays legacy compaction inside its string spans" {
     let core = w4b_json_str(w4b_core_prompt())
     let mcp = w4b_json_str(w4b_mcp_prompt("gamma"))
     let mode = transfusion.compress.CompressionMode.Balanced
@@ -1855,20 +1986,29 @@ test "OpenAI instructions and system or developer messages compact inside their 
     ]
     for (route, head, tail) in cases {
         let parts = std.text.split_once(tail, "@")?
-        let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
         let body = "$head$core${parts.before}$mcp${parts.after}"
+        for fresh_mode in [transfusion.compress.CompressionMode.Safe, .Balanced, .Aggressive] {
+            let fresh_mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+            let fresh = process_request_prefix_mode(route, body, "", "", fresh_mode, fresh_mu, Option.None)
+            assert !fresh.fail_open && (fresh.rewritten is .None) && fresh.pass_savings.total() == 0u64
+            let _ = std.sync.Mutex.into_inner(move fresh_mu)
+        }
+        let mu = std.sync.Mutex.new(w4b_legacy_sys_state(route, body, "sys_bal_v1"))
         let want = "$head${w4b_json_str(core_c.comp_text)}${parts.before}${w4b_json_str(mcp_c.comp_text)}${parts.after}"
         let a = process_request_prefix_mode(route, body, "", "", mode, mu, Option.None)
         let .Some(sent) = move a.rewritten else { assert false; return }
         assert std.text.from_utf8_lossy(sent.view_of()) == want
-        assert a.pass_savings.system == a.new_stripped_bytes && a.replayed_stripped_bytes == 0u64
-        assert a.inspections.len() == 2u64 && a.inspections[0].pass_name == "system"
+        // Only the message after the last assistant output is new to an already pinned session.
+        assert a.pass_savings.system == a.new_stripped_bytes
+        assert a.new_stripped_bytes == w4b_mcp_prompt("gamma").len() - mcp_c.comp_text.len()
+        assert a.replayed_stripped_bytes == w4b_core_prompt().len() - core_c.comp_text.len()
+        assert a.inspections.len() == 1u64 && a.inspections[0].pass_name == "system"
         assert a.blocks_modified == 0u64
         // Another mode replays the pinned policy byte for byte from the memo.
         let b = process_request_prefix_mode(route, body, "", "", .Aggressive, mu, Option.None)
         let .Some(again) = move b.rewritten else { assert false; return }
         assert std.text.from_utf8_lossy(again.view_of()) == want
-        assert b.new_stripped_bytes == 0u64 && b.replayed_stripped_bytes == a.new_stripped_bytes
+        assert b.new_stripped_bytes == 0u64 && b.replayed_stripped_bytes == a.new_stripped_bytes + a.replayed_stripped_bytes
         let _ = std.sync.Mutex.into_inner(move mu)
     }
 }
@@ -1885,7 +2025,8 @@ test "system pass keeps credentials, billing headers, duplicate keys and other b
     ]
     for block in texts {
         let body = "{\"model\":\"m\",\"system\":[$block],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
-        let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+        // New sessions never reach the system pass, so exercise it through a legacy pin.
+        let mu = std.sync.Mutex.new(w4b_legacy_sys_state(.AnthropicMessages, body, "sys_agg_v1"))
         for _ in 0u64..2u64 {
             let p = process_request_prefix_mode(.AnthropicMessages, body, "", "", .Aggressive, mu, Option.None)
             assert !p.fail_open && (p.rewritten is .None) && p.inspections.len() == 0u64
@@ -1895,7 +2036,7 @@ test "system pass keeps credentials, billing headers, duplicate keys and other b
     }
     // An empty tools[] stays byte-identical when a later tool_addition pins the tools policy.
     let empty_mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
-    let empty = process_request_prefix_mode(.AnthropicMessages, "{\"model\":\"m\",\"tools\":[ ],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"},${w4b_addition("x_tool")}]}]}", "", "", .Balanced, empty_mu, Option.None)
+    let empty = process_request_prefix_mode(.AnthropicMessages, "{\"model\":\"m\",\"tools\":[ ],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"},${w4b_addition("x_tool")}]}]}", "", "", .Aggressive, empty_mu, Option.None)
     let .Some(eb) = move empty.rewritten else { assert false; return }
     assert std.text.from_utf8_lossy(eb.view_of()).contains("\"tools\":[ ],")
     let _ = std.sync.Mutex.into_inner(move empty_mu)
@@ -1912,11 +2053,11 @@ test "system pass keeps credentials, billing headers, duplicate keys and other b
 test "AnthropicCountTokens applies prompt passes consistently without pinning, and a full queue rolls back policies" {
     let body = w4b_turn(2u64)
     let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
-    let cold = process_request_prefix_mode(.AnthropicCountTokens, body, "", "", .Balanced, mu, Option.None)
+    let cold = process_request_prefix_mode(.AnthropicCountTokens, body, "", "", .Aggressive, mu, Option.None)
     assert cold.rewritten is .Some(_)
     assert cold.new_stripped_bytes == 0u64 && cold.replayed_stripped_bytes == 0u64
     assert mu.with { mut st => st.blocks.len() + st.snapshots.len() } == 0u64
-    let real = process_request_prefix_mode(.AnthropicMessages, body, "", "", .Balanced, mu, Option.None)
+    let real = process_request_prefix_mode(.AnthropicMessages, body, "", "", .Aggressive, mu, Option.None)
     assert real.rewritten == cold.rewritten
     let warm = process_request_prefix_mode(.AnthropicCountTokens, body, "", "", .Safe, mu, Option.None)
     assert warm.rewritten == real.rewritten && warm.replayed_stripped_bytes == 0u64
@@ -1925,7 +2066,7 @@ test "AnthropicCountTokens applies prompt passes consistently without pinning, a
     let ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(1)
     assert send_store_command_nonblocking(ch, StoreCommand.PutBlock(CompressedBlockRow { session_id: "x", tool_use_id: "y", content_hash: "z", pass_ver: 1, orig_bytes: 1, comp_bytes: 1, comp_text: "", pass_name: "id", unchanged: 1 }))
     let full_mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
-    let full = process_request_prefix_mode(.AnthropicMessages, body, "", "", .Balanced, full_mu, Option.Some(ch))
+    let full = process_request_prefix_mode(.AnthropicMessages, body, "", "", .Aggressive, full_mu, Option.Some(ch))
     assert full.fail_open && (full.rewritten is .None) && full.pass_savings.total() == 0u64
     let inner = std.sync.Mutex.into_inner(move full_mu)
     assert inner.blocks.len() == 0u64 && inner.snapshots.len() == 0u64

@@ -2886,24 +2886,21 @@ priv fn policy_content_hash(part_hash: str) -> str {
     if part_hash.len() > 0u64 { part_hash.clone() } else { sha256_hex("") }
 }
 
+/// Tools policy pinned by a NEW session. Only the opt-in Aggressive mode rewrites tool definitions.
 priv fn tools_policy_for_mode(mode: transfusion.compress.CompressionMode) -> str {
     match mode {
-        .Balanced => "tools_bal_v2",
         .Aggressive => "tools_agg_v2",
-        .Safe | .Passthrough => "tools_raw",
+        .Safe | .Balanced | .Passthrough => "tools_raw",
     }
 }
 
-priv fn sys_policy_for_mode(mode: transfusion.compress.CompressionMode) -> str {
-    match mode {
-        .Safe => "sys_safe_v1",
-        .Balanced => "sys_bal_v1",
-        .Aggressive => "sys_agg_v1",
-        .Passthrough => "sys_raw",
-    }
-}
+/// System policy pinned by a NEW session in every mode: compaction can drop MCP prohibitions. This also
+/// matches sessions whose tools policy predates Pass 6, which already sent their system text verbatim.
+priv const NEW_SESSION_SYS_POLICY: str = "sys_raw"
 
 /// Compression mode a pinned policy replays with. Raw and unrecognized names map to `Passthrough`.
+/// `sys_safe_v1`, `sys_bal_v1`, `sys_agg_v1`, `tools_bal_v2` and `tools_minified_v1` are never pinned
+/// anymore, but must stay here: persisted sessions replay the bytes they already sent.
 priv fn policy_mode(name: str) -> transfusion.compress.CompressionMode {
     match name {
         "sys_safe_v1" => .Safe,
@@ -3049,7 +3046,7 @@ pub fn process_request_prefix_mode_with_policy(
         (scan.fingerprint.tools_hash.len() > 0u64 && scan.tools_span_end > scan.tools_span_start)
         || scan.tool_addition_spans.len() > 0u64
     // The system policy is pinned with the tools policy even before any system text is large enough to
-    // compact, so a tools policy without one identifies a session older than Pass 6 (see below).
+    // compact, so a tools policy without one identifies a session older than Pass 6 (see `NEW_SESSION_SYS_POLICY`).
     let policies: Vec<PolicySlot> = [
         PolicySlot {
             active: has_tools_policy_key,
@@ -3245,9 +3242,6 @@ pub fn process_request_prefix_mode_with_policy(
     // Resolve the session-pinned Pass 5 / Pass 6 policies (never shift mid-session across mode changes).
     let staged_blocks: Vec<StagedBlock> = []
     let staged_snaps: Vec<FileSnapshotEntry> = []
-    // A session whose tools policy predates Pass 6 has already sent its system text verbatim.
-    let predates_sys_policy: bool =
-        (policies[POLICY_TOOLS].entry is .Some(_)) && (policies[POLICY_SYSTEM].entry is .None)
     let sl: u64 = 0u64
     while sl < policies.len() {
         if policies[sl].entry is .Some(pe) {
@@ -3255,10 +3249,8 @@ pub fn process_request_prefix_mode_with_policy(
         } else if policies[sl].active && !(store_policy == StorePolicy.MemoryOnly && blocks_evicted) {
             let pinned: str = if sl == POLICY_TOOLS {
                 tools_policy_for_mode(mode)
-            } else if predates_sys_policy {
-                "sys_raw"
             } else {
-                sys_policy_for_mode(mode)
+                NEW_SESSION_SYS_POLICY
             }
             policies[sl].name = pinned.clone()
             if !is_readonly_route {
