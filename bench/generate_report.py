@@ -424,6 +424,87 @@ def _correction(audit: Optional[Dict[str, Any]], repriced: Dict[str, Any], error
     return [*out, ""]
 
 
+def _growth_section(growth: Optional[Dict[str, Any]], rss: Optional[Dict[str, Any]], chart: str) -> List[str]:
+    """Benchmark 4. Cold and warm turns are always separate tables, and neither is an overall figure."""
+    rows = [r for r in (growth or {}).get("rows", []) if isinstance(r, dict)]
+    if not rows:
+        return []
+    by_key = {(r["phase"], r["size"], r["binary"]): r for r in rows}
+    sizes = list(dict.fromkeys(r["size"] for r in rows))
+    hosts = [r["host"] for r in rows if isinstance(r.get("host"), dict)]
+    loads = [h["loadavg"][0] for h in hosts if h.get("loadavg")]
+    out = [
+        "## Benchmark 4 — Growing Sessions: Cold vs. Warm Turns",
+        "",
+        "Agents resend the whole conversation every turn. The proxy keeps the previous request of each session in memory and only scans and compresses what is new. "
+        f"Each session here starts at the listed size and grows by 2–14 KiB on each of {fmt_int(growth.get('turns'))} turns, in `{md_cell(growth.get('mode'))}` mode. "
+        "**Before** and **after** are the proxy without and with this change, and both sent byte-identical requests.",
+        "",
+        "> [!IMPORTANT]",
+        "> **Warm numbers are not overall numbers.** They only describe later turns of a session that is still in memory. The first turn costs the cold time. A session dropped from memory falls back to the before time, and rewritten history can cost up to the cold time. For mixed payloads, use Benchmark 1.",
+        "",
+        f"![Growing sessions]({chart})",
+        "",
+    ]
+    for phase, title in (("cold", "Cold turns (empty caches)"), ("warm", "Warm turns (session already in memory)")):
+        out += [
+            f"### {title}",
+            "",
+            "| Session size | Samples | Before p50 / p95 / p99 (µs) | After p50 / p95 / p99 (µs) | p50 change | p95 change |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for size in sizes:
+            old, new = by_key.get((phase, size, "before")), by_key.get((phase, size, "after"))
+            if not new:
+                continue
+            cell = lambda r: "n/a" if not r else " / ".join(fmt_int(r[k]) for k in ("p50_us", "p95_us", "p99_us"))
+            change = lambda k: _change(safe_float(new[k], None), safe_float(old[k], None) if old else None)
+            out.append(f"| `{md_cell(size)}` | {fmt_int(new.get('n'))} | {cell(old)} | {cell(new)} | {change('p50_us')} | {change('p95_us')} |")
+        out.append("")
+    if loads:
+        out += [f"Recorded with governor `{md_cell(hosts[0].get('governor'))}` and a 1-minute load average of {min(loads):.2f}–{max(loads):.2f} on a machine that was otherwise idle.", ""]
+
+    runs = [r for r in (rss or {}).get("rows", []) if isinstance(r, dict)]
+    if runs:
+        out += [
+            "### Memory and latency with concurrent ~2 MiB sessions",
+            "",
+            f"The real proxy, with every session sending its turns at the same moment. Values are the median of {fmt_int(rss.get('repeats'))} runs, with the range in brackets. "
+            "Latency is the proxy's own time per request, including contention between sessions, so it is higher than in the tables above.",
+            "",
+            "| Sessions | Store | Build | RSS after run (MiB) | Peak RSS (MiB) | Cold p50 (µs) | Warm p50 (µs) | Warm p95 (µs) |",
+            "| ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        groups: Dict[Tuple[int, str, str], List[Dict[str, Any]]] = {}
+        for r in runs:
+            groups.setdefault((r["sessions"], r["store"], r["binary"]), []).append(r)
+
+        def spread(rs: List[Dict[str, Any]], key: str) -> str:
+            vals = sorted(r[key] for r in rs)
+            return f"{fmt_int(vals[len(vals) // 2])} [{fmt_int(vals[0])}–{fmt_int(vals[-1])}]"
+
+        for (n, store, name), rs in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2] == "after")):
+            cells = " | ".join(spread(rs, k) for k in ("rss_mib", "peak_mib", "cold_p50_us", "warm_p50_us", "warm_p95_us"))
+            out.append(f"| {n} | {'SQLite' if store == 'sqlite' else 'memory only'} | {name} | {cells} |")
+        slower: List[str] = []
+        for key, label in (("warm_p95_us", "warm p95"), ("cold_p50_us", "cold p50")):
+            for (n, store, name), rs in sorted(groups.items()):
+                base = groups.get((n, store, "before"))
+                if name != "after" or not base:
+                    continue
+                mid = lambda g: sorted(r[key] for r in g)[len(g) // 2]
+                if mid(rs) > mid(base):
+                    slower.append(f"{label} with {n} sessions, {'SQLite' if store == 'sqlite' else 'memory only'} ({_change(mid(rs), mid(base))})")
+        out += [
+            "",
+            "Session memory is capped at 48 MiB and 16 sessions. When the active sessions do not fit, the oldest is dropped and its next turn takes the full path and stores the session again.",
+            "",
+        ]
+        if slower:
+            out += [f"**Slower than before in these runs:** {' · '.join(slower)}.", ""]
+    return out
+
+
 def build_report(
     res_dir: Path,
     charts_dir: Path,
@@ -454,6 +535,7 @@ def build_report(
     c_cache = _rel_link(charts_dir / "cache_integrity.svg", chart_base)
     c_eval = _rel_link(charts_dir / "agent_ab_eval.svg", chart_base)
     c_pass = _rel_link(charts_dir / "pass_attribution.svg", chart_base)
+    c_growth = _rel_link(charts_dir / "growth_cold_warm.svg", chart_base)
 
     lines: List[str] = [
         "# TRANSFUSION — Phase 5 Benchmark Report",
@@ -1039,6 +1121,12 @@ def build_report(
                 )
     lines.append("")
 
+    lines.extend(_growth_section(
+        load_json_optional(res_dir / "bench4_growth.json"),
+        load_json_optional(res_dir / "bench4_session_rss.json"),
+        c_growth,
+    ))
+
     # ------------------------------------------------------------------
     # Honest Limitations & Methodology Notes (dynamically numbered)
     # ------------------------------------------------------------------
@@ -1154,11 +1242,15 @@ def build_report(
         "# Cost by token type for both live Anthropic benchmarks",
         "python3 bench/bill_breakdown.py --turns bench/results/bench2_cache_turns_anthropic.csv --requests bench/results/bench2_cache_requests_anthropic.json --eval bench/results/bench3_agent_eval.csv",
         "",
-        "# 5. Regenerate SVG charts & this Markdown report",
+        "# 5. Benchmark 4 — growing sessions, cold vs. warm (--baseline-bin is an older release build)",
+        "python3 bench/run_growth_bench.py --baseline-bin /tmp/transfusion-before --out-json bench/results/bench4_growth.json",
+        "python3 bench/run_session_rss.py --baseline-bin /tmp/transfusion-before --out-json bench/results/bench4_session_rss.json",
+        "",
+        "# 6. Regenerate SVG charts & this Markdown report",
         "python3 bench/render_charts.py --results-dir bench/results --out-dir bench/charts",
         "python3 bench/generate_report.py --results-dir bench/results --out bench/RESULTS.md --charts-dir bench/charts",
         "",
-        "# 6. Replay your own recorded session DB locally",
+        "# 7. Replay your own recorded session DB locally",
         "./transfusion bench replay --from-db ~/.transfusion/transfusion.sqlite --mode balanced",
         "```",
         "",

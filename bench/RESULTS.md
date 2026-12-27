@@ -12,8 +12,8 @@
 | Metric | Value | Source |
 | :--- | :--- | :--- |
 | Corpus size reduction (`safe` / `balanced`) | **64.2%** / **81.7%** | Benchmark 1 (`500` payloads, `1,500` samples) |
-| Blood overall latency (`balanced`, `session_replay`) | p50 **181 µs** · p95 **1,584 µs (1.58 ms)** (19.2× faster than Node.js, 44.9× faster than Python) | Benchmark 1 |
-| Blood `< 1 ms` p95 bucket check (`balanced`) | `10 KiB-25 KiB`: **66 µs** (< 1 ms) · `25 KiB-100 KiB`: **208 µs** (< 1 ms) · `100 KiB-250 KiB`: **517 µs** (< 1 ms) | Benchmark 1 |
+| Blood overall latency (`balanced`, `session_replay`) | p50 **173 µs** · p95 **1,607 µs (1.61 ms)** (18.7× faster than Node.js, 42.6× faster than Python) | Benchmark 1 |
+| Blood `< 1 ms` p95 bucket check (`balanced`) | `10 KiB-25 KiB`: **69 µs** (< 1 ms) · `25 KiB-100 KiB`: **214 µs** (< 1 ms) · `100 KiB-250 KiB`: **519 µs** (< 1 ms) | Benchmark 1 |
 | Deterministic 15-turn Anthropic prefix breaks (`balanced`) | **0** Transfusion vs **9** Naive Stateless (37 breakpoints checked, restart @ T8) | Benchmark 2A |
 | Live Anthropic prompt-cache hit rate (`claude`, inflated tool prefix) | `passthrough` **98.8%** · `safe` **99.0%** · `balanced` **99.0%** · `aggressive` **96.6%** | Benchmark 2C |
 | Live Anthropic session cost and time | **No valid result.** See the warning above. | Benchmark 2C |
@@ -31,9 +31,9 @@ Met or missed describes these recorded runs only. The live comparisons are singl
 
 | Target | Measured | Result |
 | :--- | ---: | :--- |
-| Compression p95 below 1 ms on `10kb-25kb` (`balanced`) | 66 µs | met |
-| Compression p95 below 1 ms on `25kb-100kb` (`balanced`) | 208 µs | met |
-| Compression p95 below 1 ms on `100kb-250kb` (`balanced`) | 517 µs | met |
+| Compression p95 below 1 ms on `10kb-25kb` (`balanced`) | 69 µs | met |
+| Compression p95 below 1 ms on `25kb-100kb` (`balanced`) | 214 µs | met |
+| Compression p95 below 1 ms on `100kb-250kb` (`balanced`) | 519 µs | met |
 | No prefix breaks or fail-open events in the deterministic audit | 0 breaks, 0 fail-open | met |
 | Live session cost and wall below baseline | no valid run | n/a |
 | Agent eval all-attempt cost below passthrough (`safe`) | +0.7% | **missed** |
@@ -53,8 +53,8 @@ Met or missed describes these recorded runs only. The live comparisons are singl
 | OS / Kernel / Arch | `Linux` / `7.2.15-1-omarchy` / `x86_64` |
 | CPU | `AMD Ryzen 9 9955HX 16-Core Processor` (32 logical cores) |
 | Total RAM | 30.60 GiB |
-| Power state / Governor | power profile: `performance`, governor: `performance`, freq: `5.27 GHz` |
-| Blood binary | `transfusion 0.1.0 (blood)` (8.74 MiB) |
+| Power state / Governor | power profile: `performance`, governor: `performance`, freq: `5.35 GHz` |
+| Blood binary | `transfusion 0.1.0 (blood)` (8.78 MiB) |
 | Node.js runtime + ref | `v26.12.0` (62.89 MiB (62.72 MiB runtime + 166.8 KiB ref)) |
 | Python stub + ref | `Python 3.14.8` (79.9 KiB (14.1 KiB stub + 65.8 KiB ref; excludes libpython/stdlib)) |
 | Corpus | `bench/data/corpus_500.jsonl` (payloads=500, warmup=1, iters=3, session_replay samples=1,500) |
@@ -65,35 +65,35 @@ Met or missed describes these recorded runs only. The live comparisons are singl
 
 | Mode | Engine | Scope | Samples | p50 (µs) | p95 (µs) | p99 (µs) | Mean (µs) | Peak RSS (MiB) | RSS Source | Determinism | Fail-Open |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- | ---: |
-| Safe | blood | `session_replay` | 1,500 | 147 | 1,196 | 2,520 | 313 | 191.0 | `VmHWM` | PASS | 0 |
-| Safe | blood | `cold_isolated` | 500 | 155 | 1,290 | 2,543 | 330 | 191.0 | `VmHWM` | PASS | 0 |
-| Safe | node | `session_replay` | 1,500 | 1,229 | 23,163 | 55,725 | 4,903 | 512.3 | `VmHWM` | PASS | 0 |
-| Safe | node | `cold_isolated` | 500 | 1,285 | 22,457 | 53,400 | 4,941 | 512.3 | `VmHWM` | PASS | 0 |
-| Safe | python | `session_replay` | 1,500 | 4,548 | 48,841 | 102,333 | 10,921 | 254.9 | `VmHWM` | PASS | 0 |
-| Safe | python | `cold_isolated` | 500 | 5,568 | 49,287 | 95,999 | 11,693 | 254.9 | `VmHWM` | PASS | 0 |
-| Balanced | blood | `session_replay` | 1,500 | 181 | 1,584 | 2,984 | 404 | 172.6 | `VmHWM` | PASS | 0 |
-| Balanced | blood | `cold_isolated` | 500 | 190 | 1,578 | 3,078 | 421 | 172.6 | `VmHWM` | PASS | 0 |
-| Balanced | node | `session_replay` | 1,500 | 2,117 | 30,439 | 60,116 | 6,530 | 518.5 | `VmHWM` | PASS | 0 |
-| Balanced | node | `cold_isolated` | 500 | 2,107 | 32,026 | 60,011 | 6,695 | 518.5 | `VmHWM` | PASS | 0 |
-| Balanced | python | `session_replay` | 1,500 | 6,252 | 71,156 | 155,583 | 18,275 | 258.2 | `VmHWM` | PASS | 0 |
-| Balanced | python | `cold_isolated` | 500 | 8,442 | 74,514 | 162,088 | 20,252 | 258.2 | `VmHWM` | PASS | 0 |
-| Aggressive | blood | `session_replay` | 1,500 | 227 | 1,709 | 3,233 | 450 | 170.0 | `VmHWM` | PASS | 0 |
-| Aggressive | blood | `cold_isolated` | 500 | 230 | 1,656 | 3,127 | 453 | 170.0 | `VmHWM` | PASS | 0 |
-| Aggressive | node | `session_replay` | 1,500 | 2,352 | 32,247 | 63,470 | 6,942 | 525.5 | `VmHWM` | PASS | 0 |
-| Aggressive | node | `cold_isolated` | 500 | 2,357 | 32,125 | 63,300 | 7,040 | 525.5 | `VmHWM` | PASS | 0 |
-| Aggressive | python | `session_replay` | 1,500 | 6,246 | 68,842 | 152,158 | 18,214 | 259.4 | `VmHWM` | PASS | 0 |
-| Aggressive | python | `cold_isolated` | 500 | 7,561 | 73,478 | 166,849 | 19,916 | 259.4 | `VmHWM` | PASS | 0 |
+| Safe | blood | `session_replay` | 1,500 | 142 | 1,289 | 2,625 | 314 | 200.4 | `VmHWM` | PASS | 0 |
+| Safe | blood | `cold_isolated` | 500 | 161 | 1,344 | 2,597 | 341 | 200.4 | `VmHWM` | PASS | 0 |
+| Safe | node | `session_replay` | 1,500 | 1,179 | 22,104 | 55,453 | 4,825 | 504.1 | `VmHWM` | PASS | 0 |
+| Safe | node | `cold_isolated` | 500 | 1,256 | 21,882 | 52,646 | 4,924 | 504.1 | `VmHWM` | PASS | 0 |
+| Safe | python | `session_replay` | 1,500 | 4,665 | 51,540 | 102,375 | 11,324 | 254.7 | `VmHWM` | PASS | 0 |
+| Safe | python | `cold_isolated` | 500 | 5,688 | 51,330 | 99,403 | 12,041 | 254.7 | `VmHWM` | PASS | 0 |
+| Balanced | blood | `session_replay` | 1,500 | 173 | 1,607 | 3,046 | 401 | 183.8 | `VmHWM` | PASS | 0 |
+| Balanced | blood | `cold_isolated` | 500 | 201 | 1,583 | 3,016 | 426 | 183.8 | `VmHWM` | PASS | 0 |
+| Balanced | node | `session_replay` | 1,500 | 2,104 | 30,029 | 62,113 | 6,608 | 521.3 | `VmHWM` | PASS | 0 |
+| Balanced | node | `cold_isolated` | 500 | 2,186 | 32,221 | 62,687 | 6,834 | 521.3 | `VmHWM` | PASS | 0 |
+| Balanced | python | `session_replay` | 1,500 | 6,259 | 68,484 | 152,325 | 17,995 | 258.3 | `VmHWM` | PASS | 0 |
+| Balanced | python | `cold_isolated` | 500 | 7,000 | 71,868 | 163,572 | 19,446 | 258.3 | `VmHWM` | PASS | 0 |
+| Aggressive | blood | `session_replay` | 1,500 | 195 | 1,583 | 3,014 | 402 | 180.1 | `VmHWM` | PASS | 0 |
+| Aggressive | blood | `cold_isolated` | 500 | 217 | 1,601 | 2,972 | 433 | 180.1 | `VmHWM` | PASS | 0 |
+| Aggressive | node | `session_replay` | 1,500 | 2,207 | 30,135 | 59,428 | 6,548 | 521.6 | `VmHWM` | PASS | 0 |
+| Aggressive | node | `cold_isolated` | 500 | 2,213 | 31,171 | 60,519 | 6,583 | 521.6 | `VmHWM` | PASS | 0 |
+| Aggressive | python | `session_replay` | 1,500 | 6,293 | 70,921 | 159,969 | 18,634 | 258.1 | `VmHWM` | PASS | 0 |
+| Aggressive | python | `cold_isolated` | 500 | 7,353 | 69,173 | 152,345 | 19,268 | 258.1 | `VmHWM` | PASS | 0 |
 
 ### Latency by Payload Bucket (`balanced`, `session_replay`)
 
 | Bucket | Count | Blood p50 / p95 / p99 (µs) | Node.js p50 / p95 / p99 (µs) | Python p50 / p95 / p99 (µs) |
 | :--- | ---: | ---: | ---: | ---: |
-| `10kb-25kb` | 300 | 35 / 66 / 75 | 373 / 1,404 / 1,807 | 1,041 / 3,691 / 3,970 |
-| `25kb-100kb` | 375 | 108 / 208 / 229 | 1,149 / 2,911 / 4,778 | 3,066 / 12,896 / 14,698 |
-| `100kb-250kb` | 375 | 276 / 517 / 551 | 3,201 / 11,151 / 18,165 | 10,693 / 33,715 / 37,276 |
-| `250kb-500kb` | 225 | 523 / 1,115 / 1,143 | 7,584 / 18,036 / 37,860 | 22,242 / 72,055 / 80,031 |
-| `500kb-1mb` | 150 | 1,029 / 2,173 / 2,321 | 13,211 / 66,592 / 71,930 | 39,409 / 148,560 / 165,874 |
-| `1mb-2mb` | 75 | 1,927 / 4,103 / 4,261 | 28,419 / 59,580 / 61,302 | 64,517 / 284,993 / 308,432 |
+| `10kb-25kb` | 300 | 37 / 69 / 79 | 362 / 1,403 / 1,817 | 992 / 3,601 / 4,028 |
+| `25kb-100kb` | 375 | 112 / 214 / 226 | 1,162 / 2,964 / 4,901 | 3,116 / 12,737 / 14,299 |
+| `100kb-250kb` | 375 | 280 / 519 / 561 | 3,197 / 10,663 / 18,557 | 10,641 / 33,041 / 35,381 |
+| `250kb-500kb` | 225 | 528 / 1,130 / 1,178 | 7,743 / 20,960 / 37,466 | 22,492 / 69,828 / 77,240 |
+| `500kb-1mb` | 150 | 1,050 / 2,241 / 2,374 | 13,224 / 66,801 / 75,128 | 37,629 / 147,597 / 156,555 |
+| `1mb-2mb` | 75 | 2,033 / 4,127 / 4,150 | 28,642 / 62,113 / 63,146 | 62,226 / 272,335 / 290,674 |
 
 ## Benchmark 2 — Prompt-Cache Integrity Audit
 
@@ -301,6 +301,56 @@ Retries are discarded transport attempts. Extra agent turns are ordinary request
 | Bench 3 (agent eval) | Balanced | 26.8 KiB | 0 B | 0 B | 168.9 KiB | 0 B | 0 B | 195.7 KiB |
 | Bench 3 (agent eval) | Aggressive | 16.8 KiB | 0 B | 0 B | 118.5 KiB | 393.7 KiB | 0 B | 529.0 KiB |
 
+## Benchmark 4 — Growing Sessions: Cold vs. Warm Turns
+
+Agents resend the whole conversation every turn. The proxy keeps the previous request of each session in memory and only scans and compresses what is new. Each session here starts at the listed size and grows by 2–14 KiB on each of 40 turns, in `balanced` mode. **Before** and **after** are the proxy without and with this change, and both sent byte-identical requests.
+
+> [!IMPORTANT]
+> **Warm numbers are not overall numbers.** They only describe later turns of a session that is still in memory. The first turn costs the cold time. A session dropped from memory falls back to the before time, and rewritten history can cost up to the cold time. For mixed payloads, use Benchmark 1.
+
+![Growing sessions](charts/growth_cold_warm.svg)
+
+### Cold turns (empty caches)
+
+| Session size | Samples | Before p50 / p95 / p99 (µs) | After p50 / p95 / p99 (µs) | p50 change | p95 change |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `100KiB` | 41 | 639 / 1,184 / 1,194 | 646 / 1,180 / 1,205 | +1.1% | -0.3% |
+| `250KiB` | 41 | 1,216 / 1,547 / 1,607 | 1,232 / 1,567 / 1,607 | +1.3% | +1.3% |
+| `500KiB` | 41 | 2,283 / 2,872 / 3,234 | 2,311 / 2,875 / 2,914 | +1.2% | +0.1% |
+| `1MiB` | 41 | 4,292 / 5,047 / 5,057 | 4,327 / 5,061 / 5,098 | +0.8% | +0.3% |
+| `2MiB` | 41 | 9,891 / 10,486 / 10,658 | 9,612 / 10,358 / 10,370 | -2.8% | -1.2% |
+
+### Warm turns (session already in memory)
+
+| Session size | Samples | Before p50 / p95 / p99 (µs) | After p50 / p95 / p99 (µs) | p50 change | p95 change |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `100KiB` | 200 | 243 / 384 / 388 | 64 / 95 / 133 | -73.7% | -75.3% |
+| `250KiB` | 200 | 359 / 464 / 477 | 66 / 111 / 124 | -81.6% | -76.1% |
+| `500KiB` | 200 | 608 / 738 / 750 | 83 / 138 / 236 | -86.3% | -81.3% |
+| `1MiB` | 200 | 1,051 / 1,188 / 1,198 | 107 / 208 / 233 | -89.8% | -82.5% |
+| `2MiB` | 200 | 2,070 / 2,206 / 2,286 | 164 / 321 / 342 | -92.1% | -85.4% |
+
+Recorded with governor `performance` and a 1-minute load average of 1.31–1.37 on a machine that was otherwise idle.
+
+### Memory and latency with concurrent ~2 MiB sessions
+
+The real proxy, with every session sending its turns at the same moment. Values are the median of 5 runs, with the range in brackets. Latency is the proxy's own time per request, including contention between sessions, so it is higher than in the tables above.
+
+| Sessions | Store | Build | RSS after run (MiB) | Peak RSS (MiB) | Cold p50 (µs) | Warm p50 (µs) | Warm p95 (µs) |
+| ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 8 | memory only | before | 142 [139–142] | 207 [204–210] | 12,211 [11,172–13,017] | 2,924 [2,705–3,423] | 4,087 [3,382–4,478] |
+| 8 | memory only | after | 171 [165–173] | 230 [229–233] | 12,871 [12,443–14,345] | 1,600 [1,410–1,795] | 2,201 [2,084–2,656] |
+| 8 | SQLite | before | 253 [251–254] | 253 [251–254] | 12,614 [11,866–13,452] | 2,935 [2,845–3,433] | 4,082 [3,950–4,743] |
+| 8 | SQLite | after | 290 [286–293] | 290 [286–293] | 15,285 [14,605–16,642] | 1,696 [1,477–1,825] | 2,465 [2,168–2,940] |
+| 16 | memory only | before | 100 [98–100] | 235 [233–235] | 15,099 [14,427–17,781] | 3,850 [3,615–4,091] | 5,611 [5,279–6,186] |
+| 16 | memory only | after | 159 [147–176] | 292 [287–306] | 19,560 [18,757–22,980] | 3,412 [3,328–3,589] | 7,263 [6,804–9,142] |
+| 16 | SQLite | before | 307 [304–307] | 307 [304–307] | 18,225 [17,986–18,924] | 3,965 [3,841–4,313] | 5,580 [5,412–6,573] |
+| 16 | SQLite | after | 386 [384–396] | 386 [384–396] | 27,298 [26,668–30,541] | 3,678 [3,349–3,829] | 7,903 [7,187–10,270] |
+
+Session memory is capped at 48 MiB and 16 sessions. When the active sessions do not fit, the oldest is dropped and its next turn takes the full path and stores the session again.
+
+**Slower than before in these runs:** warm p95 with 16 sessions, memory only (+29.4%) · warm p95 with 16 sessions, SQLite (+41.6%) · cold p50 with 8 sessions, memory only (+5.4%) · cold p50 with 8 sessions, SQLite (+21.2%) · cold p50 with 16 sessions, memory only (+29.5%) · cold p50 with 16 sessions, SQLite (+49.8%).
+
 ## Honest Limitations & Methodology Notes
 
 1. **Microbenchmark power-state metadata:** `bench1_microbench.json` records OS/kernel/CPU/RAM and binary sizes; if `power_profile` / `cpu_governor` / frequency fields are absent from `metadata`, absolute µs numbers should not be assumed to reflect peak boosted AC clocks.
@@ -344,10 +394,14 @@ python3 bench/run_agent_eval.py --driver claude --modes passthrough,safe,balance
 # Cost by token type for both live Anthropic benchmarks
 python3 bench/bill_breakdown.py --turns bench/results/bench2_cache_turns_anthropic.csv --requests bench/results/bench2_cache_requests_anthropic.json --eval bench/results/bench3_agent_eval.csv
 
-# 5. Regenerate SVG charts & this Markdown report
+# 5. Benchmark 4 — growing sessions, cold vs. warm (--baseline-bin is an older release build)
+python3 bench/run_growth_bench.py --baseline-bin /tmp/transfusion-before --out-json bench/results/bench4_growth.json
+python3 bench/run_session_rss.py --baseline-bin /tmp/transfusion-before --out-json bench/results/bench4_session_rss.json
+
+# 6. Regenerate SVG charts & this Markdown report
 python3 bench/render_charts.py --results-dir bench/results --out-dir bench/charts
 python3 bench/generate_report.py --results-dir bench/results --out bench/RESULTS.md --charts-dir bench/charts
 
-# 6. Replay your own recorded session DB locally
+# 7. Replay your own recorded session DB locally
 ./transfusion bench replay --from-db ~/.transfusion/transfusion.sqlite --mode balanced
 ```

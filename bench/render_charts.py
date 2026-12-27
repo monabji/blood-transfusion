@@ -2,11 +2,12 @@
 """Pure-Python SVG chart renderer for TRANSFUSION Phase 5 benchmarks.
 
 Zero external dependencies (Python 3 stdlib only). Reads benchmark JSON/CSV
-artifacts and renders four publication-grade, GitHub-friendly SVG charts:
+artifacts and renders five publication-grade, GitHub-friendly SVG charts:
   - latency_comparison.svg
   - cache_integrity.svg
   - agent_ab_eval.svg
   - pass_attribution.svg
+  - growth_cold_warm.svg
 """
 
 from __future__ import annotations
@@ -527,6 +528,71 @@ def render_latency_comparison(
 # ---------------------------------------------------------------------------
 # Chart 2: Cache Integrity (Live Turn-by-Turn Hit Rate + Deterministic Breaks)
 # ---------------------------------------------------------------------------
+def render_growth(growth: Optional[Dict[str, Any]], out_path: Path) -> None:
+    """Cold and warm turns in separate panels, because warm latency only describes a session already running."""
+    title = "Benchmark 4: Growing Sessions, Cold vs Warm Turns"
+    rows = [r for r in (growth or {}).get("rows", []) if isinstance(r, dict)]
+    if not rows:
+        _render_placeholder(title, "Missing bench4_growth.json", out_path)
+        return
+    sizes = list(dict.fromkeys(r["size"] for r in rows))
+    binaries = [b for b in ("before", "after") if any(r["binary"] == b for r in rows)]
+    by_key = {(r["phase"], r["size"], r["binary"]): r for r in rows}
+    colors = {"before": C_AXIS, "after": ENGINE_COLORS["blood"]}
+    labels = {"before": "Before checkpoints", "after": "With checkpoints"}
+
+    w, h = 1120, 500
+    lines = svg_header(w, h, title, "p95 and p50 compression latency by session size, with cold and warm turns in separate panels.")
+    lines.append(svg_text(32, 38, "Benchmark 4 — Growing Sessions: Cold vs. Warm Turns", size=18, weight="700"))
+    lines.append(svg_text(32, 60, f"{MODE_LABELS.get(str(growth.get('mode')), 'n/a')} mode · bar = p95 · white tick = p50 · lower is better (log₁₀ scale, same in both panels)", size=12, fill=C_MUTED))
+    for idx, b in enumerate(binaries):
+        x0 = w - 330 + idx * 160
+        lines.append(f'<rect x="{x0}" y="26" width="12" height="12" rx="3" fill="{colors[b]}"/>')
+        lines.append(svg_text(x0 + 17, 36, labels[b], size=12, weight="600"))
+
+    values = [safe_float(r[k]) or 0.0 for r in rows for k in ("p50_us", "p95_us")]
+    lo = math.floor(math.log10(max(1.0, min(values))))
+    hi = math.ceil(math.log10(max(values) * 1.3))
+    panel_w, plot_h, plot_y = 520, 270, 134
+    base_y = plot_y + plot_h
+
+    def y_for(us: float) -> float:
+        return base_y - (math.log10(max(us, 10 ** lo)) - lo) / (hi - lo) * plot_h
+
+    panels = (("cold", "Cold: first request of a session, empty caches"),
+              ("warm", "Warm: later turns that resend history and append 2–14 KiB"))
+    for pi, (phase, heading) in enumerate(panels):
+        px = 32 + pi * (panel_w + 16)
+        plot_x, plot_w = px + 68, panel_w - 84
+        lines.append(f'<rect x="{px}" y="78" width="{panel_w}" height="372" rx="8" fill="{C_PANEL}" stroke="{C_BORDER}"/>')
+        lines.append(svg_text(px + 18, 104, heading, size=13, weight="700"))
+        for exp in range(lo, hi + 1):
+            yy, target = y_for(10 ** exp), exp == 3
+            dash = ' stroke-dasharray="5,4"' if target else ""
+            lines.append(f'<line x1="{plot_x}" y1="{yy:.1f}" x2="{plot_x + plot_w}" y2="{yy:.1f}" stroke="{"#ef4444" if target else C_GRID}" stroke-width="1"{dash}/>')
+            lines.append(svg_text(plot_x - 8, yy + 4, fmt_us(10 ** exp), size=10, fill="#b91c1c" if target else C_SUBTLE, anchor="end", mono=True))
+        bar_w, gap = 32.0, 4.0
+        for si, size in enumerate(sizes):
+            cx = plot_x + (si + 0.5) * plot_w / len(sizes)
+            left = cx - (len(binaries) * bar_w + (len(binaries) - 1) * gap) / 2
+            for bi, b in enumerate(binaries):
+                row = by_key.get((phase, size, b))
+                if not row:
+                    continue
+                bx = left + bi * (bar_w + gap)
+                y95, y50 = y_for(row["p95_us"]), y_for(row["p50_us"])
+                lines.append(f'<rect x="{bx:.1f}" y="{y95:.1f}" width="{bar_w}" height="{base_y - y95:.1f}" rx="3" fill="{colors[b]}"/>')
+                lines.append(f'<line x1="{bx + 2:.1f}" y1="{y50:.1f}" x2="{bx + bar_w - 2:.1f}" y2="{y50:.1f}" stroke="#ffffff" stroke-width="2.2"/>')
+                # Labels alternate in height so neighbouring bars of similar size stay readable.
+                near = b == "after" and abs(y95 - y_for(by_key.get((phase, size, "before"), row)["p95_us"])) < 12 and len(binaries) > 1
+                lines.append(svg_text(bx + bar_w / 2, y95 - (17 if near else 5), fmt_us(row["p95_us"]), size=9, fill=ENGINE_COLORS["blood"] if b == "after" else C_MUTED, weight="600", anchor="middle", mono=True))
+            lines.append(svg_text(cx, base_y + 18, size.replace("KiB", " KiB").replace("MiB", " MiB"), size=11, weight="500", anchor="middle"))
+        lines.append(f'<line x1="{plot_x}" y1="{base_y}" x2="{plot_x + plot_w}" y2="{base_y}" stroke="{C_AXIS}" stroke-width="1"/>')
+    lines.append(svg_text(32, 476, "Warm turns are not an average over all requests. First turns cost the cold time. A session dropped from memory falls back to the grey warm time.", size=11, fill=C_MUTED))
+    lines.append("</svg>")
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def _live_cache_rows(
     bench2: Optional[Dict[str, Any]],
     turns_csv: List[Dict[str, str]],
@@ -1135,7 +1201,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     render_agent_ab_eval(bench3, out_dir / "agent_ab_eval.svg")
     render_pass_attribution(pass_csv, bench3, out_dir / "pass_attribution.svg", bench1=bench1)
 
-    print(f"Wrote 4 SVG charts to {out_dir}")
+    render_growth(load_json_optional(res_dir / "bench4_growth.json"), out_dir / "growth_cold_warm.svg")
+
+    print(f"Wrote 5 SVG charts to {out_dir}")
     return 0
 
 

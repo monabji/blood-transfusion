@@ -18,14 +18,16 @@ All visualization and reporting scripts use **Python 3 stdlib only** (no `matplo
 | `run_cache_audit.py` | **Benchmark 2:** Part A deterministic 15-turn prefix audit (with turn-8 SQLite restart & naive baseline contrast) + Part B live server-side KV cache audit. With `--driver claude` it loads tools normally, adds a no-proxy `direct` arm and primes every arm first. |
 | `run_prefix_audit.py` | Compares any Claude Code arms with chosen `--tools`, binary and mode, and lists what fills the first request. |
 | `run_agent_eval.py` | **Benchmark 3:** 24-task / 96-run coding-agent eval (`passthrough`, `safe`, `balanced`, `aggressive`) measuring Pass@1, tokens, failed `Edit` rate, TTFT, wall time, retries, and usage-priced cost. |
+| `run_growth_bench.py` | **Benchmark 4:** Sessions of 100 KiB to 2 MiB that grow a little each turn. Reports cold and warm turns apart, and checks an older binary sends the same bytes. |
+| `run_session_rss.py` | **Benchmark 4:** Memory and latency of the real proxy with 8 and 16 concurrent ~2 MiB sessions, against a local stand-in upstream. |
 | `bill_breakdown.py` | Splits recorded Claude Haiku 5.5 cost into input, cache read, cache write and output, from the Benchmark 2C and 3 CSVs. Offline. |
-| `render_charts.py` | Pure-Python SVG renderer producing `latency_comparison.svg`, `cache_integrity.svg`, `agent_ab_eval.svg`, and `pass_attribution.svg`. |
+| `render_charts.py` | Pure-Python SVG renderer producing `latency_comparison.svg`, `cache_integrity.svg`, `agent_ab_eval.svg`, `pass_attribution.svg`, and `growth_cold_warm.svg`. |
 | `generate_report.py` | Deterministic report generator producing `bench/RESULTS.md` directly from raw JSON/CSV artifacts (zero hardcoded numbers). |
 | `ref_node/` | Node.js reference implementation of all 5 compression passes + tests. |
 | `ref_python/` | Python reference implementation of all 5 compression passes + tests. |
 | `tasks/` | 24 reproducible coding tasks (visible + hidden verification tests). |
 | `fixtures/` | Committed sample corpus and 15-turn Anthropic trajectory fixtures. |
-| `results/` | Raw JSON/CSV benchmark outputs (`bench1_*`, `bench2_*`, `bench3_*`). |
+| `results/` | Raw JSON/CSV benchmark outputs (`bench1_*`, `bench2_*`, `bench3_*`, `bench4_*`). |
 
 ## Prerequisites
 
@@ -83,6 +85,16 @@ python3 bench/run_agent_eval.py --driver claude \
 ```
 Add `--resume` to continue an interrupted run. For a fresh run, point `--jsonl`, `--out-json` and `--out-csv` at a new directory so old rows are not reused.
 
+### Benchmark 4 — Growing Sessions, Cold vs. Warm
+```bash
+# --baseline-bin is optional: a release build of an older commit to compare against
+python3 bench/run_growth_bench.py --baseline-bin /tmp/transfusion-before \
+  --out-json bench/results/bench4_growth.json
+python3 bench/run_session_rss.py --baseline-bin /tmp/transfusion-before \
+  --out-json bench/results/bench4_session_rss.json
+```
+Both scripts hold `/tmp/transfusion-bench.lock` while timing. Warm numbers describe later turns of a session that is still in memory. Never quote them as overall latency.
+
 ### Cost by Token Type
 ```bash
 python3 bench/bill_breakdown.py \
@@ -109,6 +121,8 @@ Both scripts auto-detect `bench/results/bench2_cache_audit_anthropic.json` if pr
 - **Per-request usage:** `bench2_cache_requests_anthropic.json` was extracted on 2026-12-28 from Claude Code's session transcripts for that same run. It holds token counts and Claude Code's reported cost only. It adds up to every recorded turn exactly.
 - **Offline audit:** `bench2_cache_audit.json` holds only the deterministic check, rerun on the later `main` build. `bench2_cache_turns.csv` has a header and no rows because no live turns ran with it.
 - **NVIDIA:** there is no current result. Repeated attempts got HTTP 429 on turn 1, and the older NVIDIA numbers were removed because they came from an earlier build.
+
+- **Benchmarks 1 and 4:** recorded on 2026-12-28 from a release build of the source at commit `9ad8733`, governor `performance`, 1-minute load average 1.3 at the start of Benchmark 1. The "before" build in Benchmark 4 is commit `b612e14`.
 
 The artifacts do not record a commit or binary hash, so update this section whenever you replace them.
 

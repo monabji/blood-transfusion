@@ -84,7 +84,7 @@ class ChartTest(unittest.TestCase):
     def test_committed_charts_match_the_artifacts(self):
         rc.main(["--results-dir", str(RESULTS), "--out-dir", str(self.out)])
         names = sorted(p.name for p in self.out.glob("*.svg"))
-        self.assertEqual(len(names), 4)
+        self.assertEqual(len(names), 5)
         for name in names:
             svg = (self.out / name).read_text()
             self.assertEqual(svg, (BENCH / "charts" / name).read_text(), name)
