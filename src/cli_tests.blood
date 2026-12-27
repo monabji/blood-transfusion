@@ -1,0 +1,210 @@
+namespace transfusion
+
+test "CLI defaults and proxy options accept both value forms" {
+    let .Ok(.Serve(base)) = parse_cli_args([]) else { assert false; return }
+    assert base.cfg.port == DEFAULT_PORT && base.cfg.hud_mode == .Auto
+    assert base.cfg.mode == transfusion.compress.CompressionMode.Safe && !base.copy_export
+    let .Ok(.Serve(a)) = parse_cli_args([
+        "--port", "0", "--mode=balanced", "--db", "file=db", "--copy", "--compact", "--project=foo",
+        "--record", "--record-max-bytes=4096", "--upstream=http://localhost:1", "--allow-http", "--color", "always",
+    ]) else { assert false; return }
+    assert a.cfg.port == 0 && a.cfg.mode == transfusion.compress.CompressionMode.Balanced
+    assert a.cfg.db_path == "file=db" && a.copy_export && a.cfg.hud_mode == .Compact
+    assert a.cfg.record && a.cfg.record_max_bytes == 4096 && a.cfg.project == "foo"
+    assert a.cfg.allow_http && a.cfg.allow_private_ips && a.cfg.color_choice == .Always
+    assert a.cfg.force_upstream == Option.Some("http://localhost:1")
+    let .Ok(.Serve(b)) = parse_cli_args([
+        "--port=65535", "--mode", "aggressive", "--no-db", "--quiet", "--no-color", "--no-hud",
+        "--anthropic-upstream", "https://a", "--openai-upstream=https://b",
+    ]) else { assert false; return }
+    assert b.cfg.port == 65535 && b.cfg.mode == transfusion.compress.CompressionMode.Aggressive
+    assert b.cfg.no_db && b.cfg.quiet && b.cfg.color_choice == .Never && b.cfg.hud_mode == .Off
+    assert b.cfg.anthropic_upstream == "https://a" && b.cfg.openai_upstream == "https://b"
+    let .Ok(.Serve(c)) = parse_cli_args(["--passthrough"]) else { assert false; return }
+    assert c.cfg.mode == transfusion.compress.CompressionMode.Passthrough
+}
+
+test "CLI run stops parsing at the command or separator" {
+    let .Ok(.Run(a)) = parse_cli_args(["run", "--", "claude", "--flag", "", "--help", "--", "-p"]) else { assert false; return }
+    assert a.cfg.port == 0 && a.cmd.len() == 6 && a.cmd[0] == "claude" && a.cmd[1] == "--flag"
+    assert a.cmd[2] == "" && a.cmd[3] == "--help" && a.cmd[4] == "--" && a.cmd[5] == "-p"
+    let .Ok(.Run(b)) = parse_cli_args(["run", "--mode=balanced", "claude", "--model", "x", "--mode", "safe"]) else { assert false; return }
+    assert b.cfg.mode == transfusion.compress.CompressionMode.Balanced && b.cmd.len() == 5
+    assert b.cmd[1] == "--model" && b.cmd[2] == "x" && b.cmd[3] == "--mode" && b.cmd[4] == "safe"
+    let .Ok(.Run(c)) = parse_cli_args(["run", "--port", "7777", "--", "--help"]) else { assert false; return }
+    assert c.cfg.port == 7777 && c.cmd[0] == "--help"
+    assert parse_cli_args(["run"]) is .Err(_)
+    assert parse_cli_args(["run", "--"]) is .Err(_)
+    assert parse_cli_args(["run", "--port=0", ""]) is .Err(_)
+}
+
+test "CLI environment defaults precede explicit flags and never affect pure parsing" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("TRANSFUSION_PORT", "7878")
+        std.sys.Env.Test.set("TRANSFUSION_DB", "/tmp/test.sqlite")
+        std.sys.Env.Test.set("TRANSFUSION_MODE", "aggressive")
+        std.sys.Env.Test.set("TRANSFUSION_RECORD", "true")
+        std.sys.Env.Test.set("TRANSFUSION_UPSTREAM", "https://forced")
+        std.sys.Env.Test.set("TRANSFUSION_ANTHROPIC_UPSTREAM", "https://a")
+        std.sys.Env.Test.set("TRANSFUSION_OPENAI_UPSTREAM", "https://b")
+        let .Ok(.Run(a)) = parse_cli_args_with_env(["run", "tool"]) else { assert false; return }
+        assert a.cfg.port == 7878 && a.cfg.db_path == "/tmp/test.sqlite" && a.cfg.record
+        assert a.cfg.mode == transfusion.compress.CompressionMode.Aggressive
+        assert a.cfg.force_upstream == Option.Some("https://forced")
+        assert a.cfg.anthropic_upstream == "https://a" && a.cfg.openai_upstream == "https://b"
+        let .Ok(.Run(b)) = parse_cli_args_with_env(["run", "--port=0", "--mode=safe", "--db=db", "tool"]) else { assert false; return }
+        assert b.cfg.port == 0 && b.cfg.db_path == "db" && b.cfg.mode == transfusion.compress.CompressionMode.Safe
+        let .Ok(.Serve(c)) = parse_cli_args([]) else { assert false; return }
+        assert c.cfg.port == DEFAULT_PORT && !c.cfg.record
+    }
+}
+
+test "CLI parses report options and standalone commands" {
+    assert parse_cli_args(["inspect", "last"]) is .Ok(.Inspect(_))
+    let .Ok(.Inspect(a)) = parse_cli_args(["inspect", "req_abc", "--block", "1", "--width", "72", "--full", "--unified", "--no-color", "--db=x"]) else { assert false; return }
+    assert a.target == "req_abc" && a.opts.block_filter == Option.Some(1u64) && a.opts.width == 72
+    assert a.opts.full && a.opts.unified && a.color_choice == .Never && a.db_path == "x"
+    let .Ok(.Stats(b)) = parse_cli_args(["stats", "--days", "14", "--project", "foo", "--json", "--color=never"]) else { assert false; return }
+    assert b.opts.days == 14 && b.project == "foo" && b.opts.json && b.color_choice == .Never
+    let .Ok(.Receipt(c)) = parse_cli_args(["receipt", "--md", "--since", "7d", "--session", "last", "--copy"]) else { assert false; return }
+    assert c.opts.markdown && c.opts.since_days == 7 && c.opts.last_session_only && c.copy
+    assert parse_cli_args(["probe"]) is .Ok(.Probe)
+    assert parse_cli_args(["bench-spike"]) is .Ok(.BenchSpike)
+    assert parse_cli_args(["--version"]) is .Ok(.Version)
+    assert parse_cli_args(["--help"]) is .Ok(.Help)
+    assert parse_cli_args(["run", "-h"]) is .Ok(.Help)
+}
+
+test "CLI rejects invalid values, trailing arguments and options for other commands" {
+    assert parse_cli_args(["--port=65536"]) is .Err(_)
+    assert parse_cli_args(["--port=-1"]) is .Err(_)
+    assert parse_cli_args(["--mode=invalid"]) is .Err(_)
+    assert parse_cli_args(["--color=blue"]) is .Err(_)
+    assert parse_cli_args(["--db", "--quiet"]) is .Err(_)
+    assert parse_cli_args(["--record-max-bytes", "0"]) is .Err(_)
+    assert parse_cli_args(["--record-max-bytes=18446744073709551616"]) is .Err(_)
+    assert parse_cli_args(["--no-db=1"]) is .Err(_)
+    assert parse_cli_args(["--upstream="]) is .Err(_)
+    assert parse_cli_args(["run", "--unknown", "tool"]) is .Err(_)
+    assert parse_cli_args(["inspect", "last", "other"]) is .Err(_)
+    assert parse_cli_args(["inspect", "--width", "65536"]) is .Err(_)
+    assert parse_cli_args(["inspect", "--block=-2"]) is .Err(_)
+    assert parse_cli_args(["stats", "--days=0"]) is .Err(_)
+    assert parse_cli_args(["stats", "--width=0"]) is .Err(_)
+    assert parse_cli_args(["stats", "--full"]) is .Err(_)
+    assert parse_cli_args(["receipt", "--since=2d"]) is .Err(_)
+    assert parse_cli_args(["receipt", "--session=abc"]) is .Err(_)
+    assert parse_cli_args(["probe", "--invalid"]) is .Err(_)
+}
+
+test "CLI child environment replaces proxy URLs and rejects malformed entries" {
+    let env = build_child_env([
+        ("PATH", "/bin"), ("EMPTY", ""), ("WITH_EQUALS", "a=b"),
+        ("ANTHROPIC_BASE_URL", "old"), ("OPENAI_BASE_URL", "old"), ("TRANSFUSION_PROXY_URL", "old"),
+        ("", "empty"), ("A=B", "bad"), ("A\x00B", "bad"), ("BAD", "x\x00"),
+    ], 4321)
+    assert env.len() == 6
+    assert env[0] == "PATH=/bin" && env[1] == "EMPTY=" && env[2] == "WITH_EQUALS=a=b"
+    assert env[3] == "ANTHROPIC_BASE_URL=http://127.0.0.1:4321"
+    assert env[4] == "OPENAI_BASE_URL=http://127.0.0.1:4321"
+    assert env[5] == "TRANSFUSION_PROXY_URL=http://127.0.0.1:4321"
+}
+
+test "CLI run propagates exit status, signals and spawn errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let cfg = ProxyConfig { port: 0, no_db: true, quiet: true }
+        assert run_wrapped_agent(RunArgs { cfg: cfg.clone(), cmd: ["sh", "-c", "exit 42"] }) == 42
+        assert run_wrapped_agent(RunArgs { cfg: cfg.clone(), cmd: ["sh", "-c", r#"kill -TERM $$"#] }) == 143
+        assert run_wrapped_agent(RunArgs { cfg: cfg.clone(), cmd: ["/nonexistent/transfusion-test-agent"] }) == 127
+    }
+}
+
+test "CLI run reports bind failure without waiting for timeout or starting child" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let listener = http.listen(0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let cfg = ProxyConfig { port, no_db: true, quiet: true }
+        let start = std.perf.now_ns()
+        assert run_wrapped_agent(RunArgs { cfg, cmd: ["sh", "-c", "exit 0"] }) == 1
+        assert std.perf.now_ns() - start < 2_000_000_000u64
+    }
+}
+
+priv fn cli_pytest_body() -> str {
+    let log = std.bytes.Bytes.new()
+    for i in 0u64..20u64 { log.push_str("tests/a.py::test_$i PASSED\n") }
+    log.push_str("tests/a.py::test_bad FAILED\n=== 1 failed, 20 passed ===\n")
+    let body = std.bytes.Bytes.new()
+    body.push_str(r#"{"model":"claude-sonnet-4-20250514","stream":true,"messages":[{"role":"user","content":"run tests"},{"role":"assistant","content":[{"type":"tool_use","id":"cli-test","name":"Bash","input":{"command":"pytest"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"cli-test","content":"#)
+    std.json.push_str(mut body, std.text.from_utf8_lossy(log.view_of()))
+    body.push_str("}]}]}")
+    std.text.from_utf8_lossy(body.view_of())
+}
+
+test "CLI run E2E flushes compressed requests, preserves privacy and renders real reports" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-cli-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("run.sqlite")?
+        let secret = "sk-ant-e2e-secret-1234"
+        let project = "private-cli-project"
+        let script = r#"set -eu
+case "$ANTHROPIC_BASE_URL" in http://127.0.0.1:[1-9]*) ;; *) exit 91 ;; esac
+test "$ANTHROPIC_BASE_URL" = "$OPENAI_BASE_URL"
+test "$ANTHROPIC_BASE_URL" = "$TRANSFUSION_PROXY_URL"
+curl -q --noproxy '*' -fsS --max-time 8 -o /dev/null -H 'Content-Type: application/json' -H 'x-api-key: sk-ant-e2e-secret-1234' --data-binary "$1" "$ANTHROPIC_BASE_URL/v1/messages"
+"#
+        let stop = std.sync.Atomic.new<bool>(false)
+        let bound = std.sync.Atomic.new<u64>(0)
+        let code = 1u8
+        provide { std.sys.Stdio.Capture } {
+            scope {
+                let mock = fork {
+                    let _ = try { run_mock_upstream(stop, bound)?; true } catch { std.sys.IoError { .. } => false }
+                }
+                let port = wait_for_port(bound)
+                if port > 0 {
+                    let cfg = ProxyConfig {
+                        port: 0, db_path: db_path.clone(), project: project.clone(), color_choice: .Never,
+                        allow_http: true, allow_private_ips: true, force_upstream: .Some("http://127.0.0.1:$port"),
+                    }
+                    code = run_wrapped_agent(RunArgs { cfg, cmd: ["sh", "-c", script, "agent", cli_pytest_body()] })
+                }
+                stop.store(true, .Release)
+                let _ = std.tasks.Task.join_ok(move mock)
+            }
+            assert code == 0
+            let stderr = std.sys.Stdio.Capture.stderr_text()?
+            assert stderr.contains("[transfusion] proxy http://127.0.0.1:") && stderr.contains("1 req")
+            assert !stderr.contains(secret) && !stderr.contains("\x1b")
+            let session = provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+                let rows = query_requests_since(0)?
+                assert rows.len() == 1
+                let row = rows[0]
+                assert row.project == project && row.saved_logs_bytes > 0 && row.saved_usd > 0.0
+                assert row.api_input == 1000 && row.api_cache_write == 2000 && row.api_cache_read == 5000 && row.api_output == 100
+                let inspections = query_inspections_for_request(row.id)?
+                assert inspections.len() == 1 && inspections[0].pass_name == "logs"
+                assert inspections[0].tool_use_id == "cli-test" && inspections[0].orig_text.contains("PASSED")
+                let blocks = load_recent_compressed_blocks_page(10, 0)?
+                let snapshots = load_recent_file_snapshots_page(10, 0)?
+                assert blocks.len() == 1 && snapshots.len() == 0
+                assert !"$row".contains(secret) && !"${inspections[0]}".contains(secret)
+                assert !"${blocks[0]}".contains(secret)
+                row.session_id.clone()
+            }
+            assert session.len() > 0
+            assert run_inspect_command(db_path, "last", InspectOptions { color: false }) == 0
+            let inspection = std.sys.Stdio.Capture.stdout_text()?
+            assert inspection.contains("[logs]") && inspection.contains("cli-test") && !inspection.contains(secret)
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_stats_command(db_path, "", StatsOptions { json: true }) == 0
+            let stats = std.sys.Stdio.Capture.stdout_text()?
+            assert stats.contains(project) && stats.contains("\"api_input\":1000") && !stats.contains(secret)
+            let .Ok(receipt) = render_receipt_from_db(db_path, ReceiptOptions { markdown: true }) else { assert false; return }
+            assert receipt.contains("Savings Receipt") && !receipt.contains(secret)
+            assert !receipt.contains(project) && !receipt.contains(session)
+        }
+    }
+}
