@@ -5,6 +5,7 @@ priv enum LogKind {
     GenericCli,
     Pytest,
     PyUnittest,
+    NodeTest,
     JestVitest,
     CargoOrBlood,
     GoTest,
@@ -249,6 +250,27 @@ priv fn is_jest_signal(tr: [u8]) -> bool {
     }
 }
 
+/// Lines only Node's `spec` reporter prints: the `ℹ` totals and the failure-details heading.
+/// Its `✔ ` lines are not enough on their own, since other runners print them too.
+priv fn is_node_spec_marker(tr: [u8]) -> bool {
+    if tr[0] != 226u8 {
+        return false
+    }
+    bytes_starts_with(tr, b"\xE2\x84\xB9 tests ") // "ℹ tests "
+        || bytes_starts_with(tr, b"\xE2\x84\xB9 pass ") // "ℹ pass "
+        || bytes_starts_with(tr, b"\xE2\x84\xB9 fail ") // "ℹ fail "
+        || is_node_fail_heading(tr)
+}
+
+priv fn is_node_fail_heading(tr: [u8]) -> bool {
+    bytes_starts_with(tr, b"\xE2\x9C\x96 failing tests:") // "✖ failing tests:"
+}
+
+/// Node spec lines that must survive untouched: failing tests (`✖ `) and run totals (`ℹ `).
+priv fn is_node_verbatim_line(tr: [u8]) -> bool {
+    bytes_starts_with(tr, b"\xE2\x9C\x96 ") || bytes_starts_with(tr, b"\xE2\x84\xB9 ")
+}
+
 priv fn is_cargo_progress_line(tr: [u8]) -> bool {
     match tr[0] {
         67u8 => bytes_starts_with(tr, b"Compiling ") || bytes_starts_with(tr, b"Checking "),
@@ -300,6 +322,8 @@ priv fn is_js_signal(tr: [u8]) -> bool {
 priv fn detect_log_kind(bytes: [u8], spans: [LineSpan]) -> (LogKind, bool, bool, bool) {
     let pytest_hits: u64 = 0u64
     let py_unittest_hits: u64 = 0u64
+    let node_markers: u64 = 0u64
+    let node_checks: u64 = 0u64
     let jest_hits: u64 = 0u64
     let cargo_hits: u64 = 0u64
     let go_hits: u64 = 0u64
@@ -391,6 +415,12 @@ priv fn detect_log_kind(bytes: [u8], spans: [LineSpan]) -> (LogKind, bool, bool,
         if (tr[0] == 82u8 || cursor_hits(bytes, mut cur_unittest, b") ... ", ts, te)) && is_py_unittest_line(tr) {
             py_unittest_hits += 1u64
         }
+        // Node's totals come last, so keep looking for them after another runner reached 2 hits.
+        if is_node_spec_marker(tr) {
+            node_markers += 1u64
+        } else if bytes_starts_with(tr, b"\xE2\x9C\x94 ") { // "✔ "
+            node_checks += 1u64
+        }
         if jest_hits >= 2u64 {
             continue
         }
@@ -428,6 +458,8 @@ priv fn detect_log_kind(bytes: [u8], spans: [LineSpan]) -> (LogKind, bool, bool,
         LogKind.Pytest
     } else if py_unittest_hits >= 2u64 {
         LogKind.PyUnittest
+    } else if node_markers >= 1u64 && node_markers + node_checks >= 2u64 {
+        LogKind.NodeTest
     } else if jest_hits >= 2u64 {
         LogKind.JestVitest
     } else if cargo_hits >= 2u64 {
@@ -496,6 +528,8 @@ priv fn should_collapse_passing_or_progress(
             }
             is_py_unittest_pass_line(trimmed)
         },
+        // `✖ ` / `ℹ ` lines and the failure-details section are handled before this runs.
+        .NodeTest => bytes_starts_with(trimmed, b"\xE2\x9C\x94 "), // "✔ "
         .JestVitest => {
             if bytes_starts_with(trimmed, b"FAIL ")
                 || bytes_starts_with(trimmed, b"Test Suites:")
@@ -726,6 +760,7 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
     let lossy_keys = std.bytes.Bytes.with_capacity(0u64)
 
     let in_pytest_fail: bool = false
+    let in_node_fail: bool = false
     let in_diff_hunk: bool = false
     let diff_blank_keep_until: u64 = 0u64
 
@@ -754,6 +789,9 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
             } else if bytes_starts_with(tr, b"Ran ") && bytes_contains(tr, b" test") && bytes_contains(tr, b" in ") {
                 in_pytest_fail = false
             }
+        } else if kind == LogKind.NodeTest && is_node_fail_heading(tr) {
+            // Failure details run to the end of the output; nothing after the heading is collapsed.
+            in_node_fail = true
         }
         // Independent unified-patch / git-diff protection regardless of LogKind.
         let starts_diff: bool = raw.len > 0u64 && match raw[0] {
@@ -793,6 +831,19 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
             flush_tp_frames(work, mut out, mut tp_buf)
             flush_consec_dup(work, mut out, last_span, mut last_count, mut has_last)
             out.push_bytes(work[sp.start..sp.end])
+            i += 1u64
+            continue
+        }
+
+        // Node spec failures and totals, and failure details other than stdlib frames, are verbatim.
+        if kind == LogKind.NodeTest
+            && (is_node_verbatim_line(tr) || (in_node_fail && !is_third_party_stack_frame(raw, tr)))
+        {
+            flush_omitted_pass(mut out, mut omitted_pass)
+            flush_tp_frames(work, mut out, mut tp_buf)
+            flush_consec_dup(work, mut out, last_span, mut last_count, mut has_last)
+            out.push_bytes(raw)
+            out.push_byte(10u8)
             i += 1u64
             continue
         }

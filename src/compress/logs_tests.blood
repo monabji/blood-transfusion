@@ -340,3 +340,66 @@ test "logs compacts python unittest -v and node --test spec passing lines while 
     assert n_out.comp_text.contains("✖ once is safe on re-entrant emit")
     assert n_out.comp_text.contains("ℹ tests 13")
 }
+
+priv const NODE_FAIL_DETAILS: str = r##"✖ failing tests:
+
+test at test/a.test.mjs:3:47
+✖ inner bad (1.291422ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+      b: [
+  +     2
+  -     3
+      ]
+    }
+
+      at TestContext.<anonymous> (file:///repo/test/a.test.mjs:3:75)
+      at Test.runInAsyncScope (node:async_hooks:226:14)
+"##
+
+test "logs keeps node spec failures, totals, and failure details while collapsing passes and node:internal frames" {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        b.push_str("✔ passes $i (0.07ms)\n")
+        i += 1u64
+    }
+    b.push_str("▶ suite\n  ✔ inner ok (0.33ms)\n  ✖ inner bad (1.291422ms)\n✖ suite (2.32ms)\n")
+    // Identical failures and titles that look like warnings are never deduplicated.
+    b.push_str("✖ warning: flaky (0.1ms)\n✖ warning: flaky (0.1ms)\n✖ warning: flaky (0.1ms)\n")
+    let totals = "ℹ tests 13\nℹ suites 1\nℹ pass 9\nℹ fail 4\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 45.02\n"
+    b.push_str(totals)
+    b.push_byte(10u8)
+    b.push_str(NODE_FAIL_DETAILS)
+    b.push_str("      at Test.run (node:internal/test_runner/test:1402:25)\n")
+    b.push_str("      at Suite.processPendingSubtests (node:internal/test_runner/test:974:18)\n")
+    b.push_str("      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {\n")
+    let props = "    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: 'warning: x',\n    expected: 'warning: x',\n    operator: 'deepStrictEqual',\n    lines: [\n      0,\n      0,\n      0,\n      0\n    ]\n  }\n✔ quoted by a failure\n✔ quoted by a failure\n"
+    b.push_str(props)
+    let raw = std.text.from_utf8_lossy(b.view_of())
+    let inp = CompressInput { tool_name: "Bash", meta_known: true, content: raw }
+    let out = compact_logs(inp)
+    assert out.changed
+    let want = "[transfusion: 8 passing/progress lines omitted]\n▶ suite\n[transfusion: 1 passing/progress lines omitted]\n  ✖ inner bad (1.291422ms)\n✖ suite (2.32ms)\n✖ warning: flaky (0.1ms)\n✖ warning: flaky (0.1ms)\n✖ warning: flaky (0.1ms)\n$totals\n$NODE_FAIL_DETAILS[transfusion: 3 third-party/stdlib stack frames omitted]\n$props"
+    assert out.comp_text == want
+    assert out == compact_logs(inp)
+}
+
+test "logs compacts all-passing node spec output and leaves check-mark output of other runners to Jest rules" {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 10u64 {
+        b.push_str("✔ case $i (0.05ms)\n")
+        i += 1u64
+    }
+    b.push_str("ℹ tests 10\nℹ pass 10\nℹ fail 0\n")
+    let out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: std.text.from_utf8_lossy(b.view_of()) })
+    assert out.comp_text == "[transfusion: 10 passing/progress lines omitted]\nℹ tests 10\nℹ pass 10\nℹ fail 0\n"
+
+    // No node-only line: `PASS ` and `○ ` still collapse as Jest output.
+    let jest = "PASS src/a.test.ts\n✔ adds numbers in the ledger\n✔ subtracts numbers in the ledger\n○ skipped rounding case\nFAIL src/b.test.ts\n✖ rejects bad sig\nTests: 1 failed, 2 passed, 4 total\n"
+    let j_out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: jest })
+    assert j_out.comp_text == "[transfusion: 4 passing/progress lines omitted]\nFAIL src/b.test.ts\n✖ rejects bad sig\nTests: 1 failed, 2 passed, 4 total\n"
+}
