@@ -277,3 +277,23 @@ test "OpenAI null, missing or oversized cache write fields keep usage readable" 
     let big = nullable_usage_sse(.OpenAiResponses, "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":10,\"input_tokens_details\":{\"cache_write_tokens\":12,\"cache_write_tokens_details\":{\"ttl_12h_tokens\":99}}}}}\n\n")
     assert big.tap_ok && big.usage == UsageTokens { cache_write: 12, cache_write_1h: 12 }
 }
+
+test "First output excludes SSE preambles and waits for a complete text or tool event" {
+    for (route, preamble, output) in [
+        (RouteKind.AnthropicMessages, r#"{"type":"message_start","message":{"usage":{"output_tokens":1}}}"#, r#"{"type":"content_block_delta","delta":{"text":"hi"}}"#),
+        (RouteKind.AnthropicMessages, r#"{"type":"content_block_start","content_block":{"text":""}}"#, r#"{"type":"content_block_start","content_block":{"type":"tool_use","name":"Read"}}"#),
+        (RouteKind.OpenAiResponses, r#"{"type":"response.created"}"#, r#"{"type":"response.output_text.delta","delta":"hi"}"#),
+        (RouteKind.OpenAiChatCompletions, r#"{"choices":[{"delta":{"role":"assistant","content":null}}]}"#, r#"{"choices":[{"delta":{"content":"hi"}}]}"#),
+        (RouteKind.OpenAiChatCompletions, r#"{"choices":[]}"#, r#"{"choices":[{"delta":{"tool_calls":[{"function":{"name":"Read"}}]}}]}"#),
+    ] {
+        let tap = ResponseTap.new(TapConfig {
+            route, status: 200, is_sse: true, is_json: false, encoding: .Identity,
+            record_body: false, record_max_bytes: 0,
+        })
+        feed_in_slices(mut tap, ": ping\n\ndata: $preamble\n\ndata: $output\n", 3)
+        assert !tap.saw_output
+        tap.on_chunk("\n")
+        assert tap.saw_output
+        assert tap.finish().tap_ok
+    }
+}

@@ -75,6 +75,7 @@ pub struct ResponseTap {
     priv model: str = "",
     priv usage: UsageTokens = UsageTokens {},
     priv sse_events: u64 = 0,
+    priv saw_output: bool = false,
 }
 
 pub fn ResponseTap.new(cfg: TapConfig) -> ResponseTap {
@@ -359,6 +360,62 @@ priv fn ResponseTap.feed_decoded(mut tap: ResponseTap, decoded: [u8]) {
     }
 }
 
+// Count generated text, reasoning and tool calls. A role, heartbeat, usage frame or
+// empty block opener is not output. Probe only until the first nonempty fragment.
+priv fn has_fragment(cur: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    let .Some(field) = cur.opt_field(key)? else { return false }
+    field.kind()? is .Str && field.as_str_raw()?.len > 0u64
+}
+
+priv fn has_chat_fragment(delta: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if has_fragment(delta, "content")? || has_fragment(delta, "reasoning_content")? || has_fragment(delta, "refusal")? { return true }
+    if tap_object(delta, "function_call")? is .Some(fn_call) {
+        if has_fragment(fn_call, "name")? || has_fragment(fn_call, "arguments")? { return true }
+    }
+    if delta.opt_field("tool_calls")? is .Some(array) {
+        let calls = array
+        while true {
+            let .Some(call) = calls.next_elem()? else { break }
+            if tap_object(call, "function")? is .Some(f) {
+                if has_fragment(f, "name")? || has_fragment(f, "arguments")? { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn sse_has_output(route: RouteKind, event: str, cur: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if !(cur.kind()? is .Object) { return false }
+    if route == RouteKind.OpenAiChatCompletions {
+        let .Some(choices) = cur.opt_field("choices")? else { return false }
+        while true {
+            let .Some(choice) = choices.next_elem()? else { break }
+            if tap_object(choice, "delta")? is .Some(delta) {
+                if has_chat_fragment(delta)? { return true }
+            }
+        }
+        return false
+    }
+    let kind = cur.opt_str("type")? ?? event
+    if route == RouteKind.AnthropicMessages {
+        if kind != "content_block_start" && kind != "content_block_delta" { return false }
+        let key = if kind == "content_block_start" { "content_block" } else { "delta" }
+        let .Some(part) = tap_object(cur, key)? else { return false }
+        return has_fragment(part, "text")? || has_fragment(part, "thinking")?
+            || has_fragment(part, "partial_json")? || has_fragment(part, "name")?
+    }
+    if route == RouteKind.OpenAiResponses {
+        if kind == "response.output_item.added" {
+            let .Some(item) = tap_object(cur, "item")? else { return false }
+            return has_fragment(item, "name")?
+        }
+        return (kind == "response.output_text.delta" || kind == "response.function_call_arguments.delta"
+            || kind == "response.refusal.delta" || kind == "response.reasoning_summary_text.delta"
+            || kind == "response.custom_tool_call_input.delta") && has_fragment(cur, "delta")?
+    }
+    false
+}
+
 priv fn ResponseTap.parse_sse_event(mut tap: ResponseTap, ev: http.SseEvent) {
     let data = std.text.trim_view(ev.data)
     if data.len() == 0 || data == "[DONE]" {
@@ -366,6 +423,9 @@ priv fn ResponseTap.parse_sse_event(mut tap: ResponseTap, ev: http.SseEvent) {
     }
     let ok: bool = try {
         let cur = std.json.Cursor.new(data)
+        if !tap.saw_output {
+            tap.saw_output = sse_has_output(tap.cfg.route, ev.event, cur) ?? false
+        }
         match tap.cfg.route {
             .AnthropicMessages => parse_anthropic_sse(ev.event, cur, mut tap.model, mut tap.usage)?,
             .AnthropicCountTokens => parse_anthropic_count_tokens(cur, mut tap.usage)?,

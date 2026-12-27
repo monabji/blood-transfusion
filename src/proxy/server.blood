@@ -725,9 +725,6 @@ pub fn handle_client_connection(
                                 let clen: u64 = chunk.data.len()
                                 if clen > 0 {
                                     let t_c0: u64 = std.perf.now_ns()
-                                    if ttft_ns == 0 {
-                                        ttft_ns = t_c0 - t_start
-                                    }
                                     resp_bytes += clen
 
                                     // 1. Flush raw bytes downstream IMMEDIATELY (zero-buffer SSE pass-through).
@@ -754,6 +751,11 @@ pub fn handle_client_connection(
                                     // 2. Feed passive usage tap AFTER client write succeeds.
                                     let t_p0: u64 = std.perf.now_ns()
                                     tap.on_chunk(chunk.data.view_of())
+                                    // Timestamp arrival of the chunk completing the first output event.
+                                    // Non-streaming bodies expose only time to first byte.
+                                    if wrote && ttft_ns == 0 && (!is_sse || tap.saw_output) {
+                                        ttft_ns = t_c0 - t_start
+                                    }
                                     stream_local_ns += (std.perf.now_ns() - t_p0)
 
                                     if !wrote { stream_ok = false }
