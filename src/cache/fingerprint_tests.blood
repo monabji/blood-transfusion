@@ -233,3 +233,22 @@ test "tools digest memo is written only by valid non-count_tokens requests" {
     }
     let _ = std.sync.Mutex.into_inner(move mu)
 }
+
+test "public tools feed accumulates successive arrays like a single ordered tools array" {
+    let route = RouteKind.AnthropicMessages
+    let combined = scan_llm_request(route, r#"{"tools":[{"name":"Read"},{"name":"Write"}]}"#, "")
+    assert !combined.fail_open && combined.fingerprint.valid
+    let acc = FingerprintAccumulator.new()
+    let scratch = std.bytes.Bytes.new()
+    let first = std.json.Pull.with_surrogates(r#"[{"name":"Read"}]"#, std.json.Surrogates.Reject)
+    let second = std.json.Pull.with_surrogates(r#"[{"name":"Write"}]"#, std.json.Surrogates.Reject)
+    let ok: bool = try {
+        acc.feed_tools_pull(mut first, mut scratch)?
+        acc.feed_tools_pull(mut second, mut scratch)?
+        first.at_end() && second.at_end()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    assert ok
+    assert acc.finish(route, "") == combined.fingerprint
+}
