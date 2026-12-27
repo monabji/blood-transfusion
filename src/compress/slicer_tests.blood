@@ -1177,3 +1177,17 @@ test "slicer retains a named constant use and line hints without matching every 
     assert single.changed
     assert single.comp_text.contains("    consume(DEFAULT_HELPER_COUNT)\n")
 }
+
+test "exact compound names narrow sibling matches only for known definitions" {
+    let code = make_rust_file(true, false)
+    let inp = CompressInput { tool_name: "Read", file_path: "parser.rs", content: code }
+    let focused = slice_code_query_aware(inp, CompressContext {
+        latest_user_prompt: "Compare helper_fn_6 and helper_fn_10, also inspect parser.rs:80",
+    })
+    assert focused.changed
+    assert focused.comp_text.contains("pub fn helper_fn_6")
+    assert focused.comp_text.contains("pub fn helper_fn_10")
+    assert focused.comp_text.contains("pub fn parse_headers")
+    assert !focused.comp_text.contains("pub fn helper_fn_7")
+    assert !slice_code_query_aware(inp, CompressContext { latest_user_prompt: "fix helper_missing" }).changed
+}

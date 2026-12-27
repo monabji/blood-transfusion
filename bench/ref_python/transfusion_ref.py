@@ -1273,32 +1273,43 @@ def slice_code(s, path, context):
     symbols = python_symbols(code) if py else brace_symbols(code, lang)
     if len(symbols) < 3:
         return
-    terms = set()
-    constants = set()
-    refs = []
-    base = os.path.basename(path).lower()
-    for index, src in enumerate(context):
-        text = src if index != 2 else "\n".join(
-            line for line in src.split("\n") if " " in line or not language(line, "")
-        )
-        if os.path.splitext(base)[1]:
-            text = re.sub(r"(?<![a-zA-Z_])" + re.escape(base) + r"(?![a-zA-Z_0-9])", " ", text)
-        for token in IDENT.findall(text):
-            if "_" in token and token[0].isupper() and token.isupper() and len(token) >= 3:
-                constants.add(token.lower())
-                parts = [token]
-            else:
-                parts = [token, *SPLIT.split(token)]
-            for t in parts:
-                if len(terms) < 128 and len(t) >= 3 and t.lower() not in STOP:
-                    terms.add(t.lower())
-            if len(terms) >= 128:
-                break
-        for prefix in ([os.path.basename(path) + ":"] if path else []) + ["line "]:
-            refs.extend(
-                int(x) for x in re.findall(re.escape(prefix) + r"(\d{1,7})", src, re.I)
+    def query(focused):
+        terms = set()
+        constants = set()
+        refs = []
+        base = os.path.basename(path).lower()
+        for index, src in enumerate(context):
+            text = src if index != 2 else "\n".join(
+                line for line in src.split("\n") if " " in line or not language(line, "")
             )
-            refs = refs[:32]
+            if os.path.splitext(base)[1]:
+                text = re.sub(r"(?<![a-zA-Z_])" + re.escape(base) + r"(?![a-zA-Z_0-9])", " ", text)
+            for token in IDENT.findall(text):
+                if "_" in token and token[0].isupper() and token.isupper() and len(token) >= 3:
+                    constants.add(token.lower())
+                    parts = [token]
+                else:
+                    parts = [token] if focused and "_" in token else [token, *SPLIT.split(token)]
+                for t in parts:
+                    if len(terms) < 128 and len(t) >= 3 and t.lower() not in STOP:
+                        terms.add(t.lower())
+                if len(terms) >= 128:
+                    break
+            for prefix in ([os.path.basename(path) + ":"] if path else []) + ["line "]:
+                refs.extend(
+                    int(x) for x in re.findall(re.escape(prefix) + r"(\d{1,7})", src, re.I)
+                )
+                refs = refs[:32]
+        return terms, constants, refs
+
+    terms, constants, refs = query(False)
+    focused = any("_" in t for t in terms - constants) and any(
+        not container and "_" in name and name.lower() in terms
+        for _, _, _, _, name, _, container in symbols
+    )
+    if focused:
+        terms, constants, refs = query(True)
+
     def doc(line):
         t = line.strip()
         if py:
@@ -1329,13 +1340,13 @@ def slice_code(s, path, context):
             kept.add(i)
         if kind in ("fn", "function", "func", "def", "method"):
             functions.append(i)
-        score = name_score(name, 100, 35) + name_score(parent, 50, 20)
+        score = name_score(name, 100, 10 if focused else 35) + name_score(parent, 50, 20)
         if any(numbers[a] <= v <= numbers[k] for v in refs):
             score += 120
         tokens = IDENT.findall("".join(rows[first + j : first + k + 1]))
         if score < 35 and k > j:
             hits = {t.lower() for t in tokens} & terms
-            score += 35 if hits & constants else 15 * len(hits)
+            score += 35 if hits & constants else (5 if focused else 15) * len(hits)
         if score >= 35:
             relevant.add(i)
             calls.update(map(callee, tokens))

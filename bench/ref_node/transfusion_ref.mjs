@@ -2571,7 +2571,7 @@ function splitIdentSubtokens(name) {
   return out;
 }
 
-function buildQueryInfo(ctx, filePath) {
+function buildQueryInfo(ctx, filePath, focused = false) {
   const constants = new Set();
   const termSet = new Set();
   const terms = [];
@@ -2601,7 +2601,9 @@ function buildQueryInfo(ctx, filePath) {
         if (id.length >= 3) {
           addTerm(id);
           if (id.includes("_") && /^[A-Z][A-Z_0-9]*$/.test(id)) constants.add(asciiLowerStr(id));
-          else for (const sub of splitIdentSubtokens(id)) addTerm(sub);
+          else if (!focused || !id.includes("_")) {
+            for (const sub of splitIdentSubtokens(id)) addTerm(sub);
+          }
         }
       }
     }
@@ -2634,7 +2636,7 @@ function buildQueryInfo(ctx, filePath) {
       lpos = idx + 5;
     }
   }
-  return { terms, termSet, constants, refLines };
+  return { terms, termSet, constants, refLines, focused };
 }
 
 function isTsRegexPrev(b) {
@@ -3469,7 +3471,7 @@ function scoreNameTerms(name, q, exactPts, subPts) {
 function scoreSymbol(sym, buf, spans, lineNums, q) {
   if (sym.isContainer) return 0;
   // A query naming a class/impl is about its methods too, at a lower weight than their own names.
-  let score = scoreNameTerms(sym.name, q, 100, 35) + scoreNameTerms(sym.containerName, q, 50, 20);
+  let score = scoreNameTerms(sym.name, q, 100, q.focused ? 10 : 35) + scoreNameTerms(sym.containerName, q, 50, 20);
   const sLn = lineNums[sym.sigStart];
   const eLn = lineNums[sym.bodyEnd];
   for (const rl of q.refLines) {
@@ -3491,7 +3493,7 @@ function scoreSymbol(sym, buf, spans, lineNums, q) {
         const tok = asciiLowerStr(buf.subarray(st, i).toString("ascii"));
         if (q.termSet.has(tok) && !seen.has(tok)) {
           seen.add(tok);
-          bodyScore += q.constants.has(tok) ? RELEVANT_SCORE : 15;
+          bodyScore += q.constants.has(tok) ? RELEVANT_SCORE : (q.focused ? 5 : 15);
         }
       } else {
         i++;
@@ -3608,7 +3610,11 @@ export function sliceCodeQueryAwareOpt(inp, ctx) {
       : scanBraceSymbols(lang, buf, spans, firstCodeIdx, codeEndIdx, gutter.hasGutter);
   if (!ok || symbols.length < 3) return null;
 
-  const q = buildQueryInfo(ctx, inp.filePath || "");
+  let q = buildQueryInfo(ctx, inp.filePath || "");
+  if (q.terms.some(t => t.includes("_") && !q.constants.has(t)) && symbols.some(sym =>
+    !sym.isContainer && sym.name.includes("_") && q.termSet.has(asciiLowerStr(sym.name)))) {
+    q = buildQueryInfo(ctx, inp.filePath || "", true);
+  }
   let anyRelevant = false;
   for (const sym of symbols) {
     sym.score = scoreSymbol(sym, buf, spans, lineNums, q);

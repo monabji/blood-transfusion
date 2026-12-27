@@ -27,6 +27,8 @@ priv struct QueryInfo {
     terms: Vec<str>,
     term_set: std.Map<str, bool>,
     constants: std.Map<str, bool>,
+    focused: bool = false,
+    has_compound: bool = false,
     term_hashes: std.Map<u64, u64>,
     min_term_len: u64,
     max_term_len: u64,
@@ -289,6 +291,10 @@ priv fn push_split_ident_terms(mut q: QueryInfo, ident: [u8]) {
             return
         }
     }
+    if std.bytes.find_byte(ident, 0u64, ident.len, 95u8) < ident.len {
+        q.has_compound = true
+        if q.focused { return }
+    }
     // Split on '_' and camelCase transitions.
     let seg_start: u64 = 0u64
     let i: u64 = 0u64
@@ -359,7 +365,12 @@ priv fn extract_line_refs_from_text(text: str, basename: str, mut out_lines: Vec
 }
 
 priv fn build_query_info(ctx: CompressContext, file_path: str) -> QueryInfo {
+    collect_query(ctx, file_path, false)
+}
+
+priv fn collect_query(ctx: CompressContext, file_path: str, focused: bool) -> QueryInfo {
     let q = QueryInfo {
+        focused,
         terms: [],
         term_set: std.Map.new<str, bool>(),
         constants: std.Map.new<str, bool>(),
@@ -1873,7 +1884,8 @@ priv fn score_symbol(
         return 0u64
     }
     // A query naming a class/impl is about its methods too, at a lower weight than their own names.
-    let score: u64 = score_name_terms(sym.name, q, 100u64, 35u64) + score_name_terms(sym.container_name, q, 50u64, 20u64)
+    let part = if q.focused { 10u64 } else { 35u64 }
+    let score: u64 = score_name_terms(sym.name, q, 100u64, part) + score_name_terms(sym.container_name, q, 50u64, 20u64)
 
     // Referenced line numbers
     let s_ln: u64 = line_nums[sym.sig_start]
@@ -1888,7 +1900,8 @@ priv fn score_symbol(
         ri += 1u64
     }
 
-    // Ordinary body hits contribute 15 each. One explicit constant suffices.
+    // Explicit constants always count. Other body words are weaker hints
+    // when the query has already identified an exact definition.
     if score < RELEVANT_SCORE && (q.constants.len() > 0u64 || score + q.terms.len() * 15u64 >= RELEVANT_SCORE) && sym.body_end > sym.body_start {
         let start = spans[sym.body_start].start
         let end = spans[sym.body_end].content_end
@@ -1927,7 +1940,7 @@ priv fn score_body(body: [u8], q: QueryInfo, mut hits: Vec<u64>, stamp: u64, nee
                 if hits[idx] != stamp && term_slice_matches_idx(tok, q.terms[idx]) {
                     if q.constants.contains_str(q.terms[idx]) { return RELEVANT_SCORE }
                     hits[idx] = stamp
-                    score += 15u64
+                    score += if q.focused { 5u64 } else { 15u64 }
                     if score >= needed { return score }
                 }
             }
@@ -2184,6 +2197,19 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
     }
 
     let q = build_query_info(ctx, inp.file_path)
+    // An exact snake_case definition anchors the query. Avoid treating each
+    // component as a separate request for all its siblings. Keep fuzzy scoring
+    // for natural language, unknown names, and references to other files.
+    if q.has_compound {
+        for sym in symbols.view_of() {
+            let name: [u8] = sym.name
+            if !sym.is_container && std.bytes.find_byte(name, 0u64, name.len, 95u8) < name.len
+                && q.term_set.contains_str(ascii_lower_str(sym.name)) {
+                q = collect_query(ctx, inp.file_path, true)
+                break
+            }
+        }
+    }
     let hit_stamp: Vec<u64> = Vec.with_capacity<u64>(q.terms.len())
     let hsi: u64 = 0u64
     while hsi < q.terms.len() {
