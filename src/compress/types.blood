@@ -120,10 +120,10 @@ priv struct GutterInfo {
 
 /// Single linear O(n) pass splitting `bytes` into `LineSpan` entries without copying bytes.
 priv fn split_line_spans(bytes: [u8]) -> Vec<LineSpan> {
-    let spans: Vec<LineSpan> = []
     if bytes.len == 0u64 {
-        return spans
+        return []
     }
+    let spans: Vec<LineSpan> = Vec.with_capacity<LineSpan>(bytes.len / 48u64 + 8u64)
     let pos: u64 = 0u64
     while pos < bytes.len {
         let nl: u64 = std.bytes.find_byte(bytes, pos, bytes.len, 10u8) // '\n'
@@ -383,17 +383,18 @@ priv fn bytes_contains_ci(hay: [u8], lower_needle: [u8]) -> bool {
     }
     let limit: u64 = hay.len - lower_needle.len
     let first: u8 = lower_needle[0]
-    let non_alpha_first: bool = first < 97u8 || first > 122u8
+    let alpha_first: bool = first >= 97u8 && first <= 122u8
     let i: u64 = 0u64
     while i <= limit {
-        if non_alpha_first {
-            let pos: u64 = std.bytes.find_byte(hay, i, limit + 1u64, first)
-            if pos > limit {
-                return false
-            }
-            i = pos
+        i = if alpha_first {
+            std.bytes.find_byte2(hay, i, limit + 1u64, first, first - 32u8)
+        } else {
+            std.bytes.find_byte(hay, i, limit + 1u64, first)
         }
-        let j: u64 = 0u64
+        if i > limit {
+            return false
+        }
+        let j: u64 = 1u64
         let matched: bool = true
         while j < lower_needle.len {
             let c: u8 = hay[i + j]
@@ -718,45 +719,110 @@ priv fn cred_kv_prefilter(bytes: [u8], i: u64, c: u8) -> bool {
         || (lo1 == 99u8 && lo2 == 108u8)
 }
 
+/// Loads the 4 bytes at `at` with ASCII letters folded to lowercase (`| 0x20` on every byte).
+priv fn load4_folded(bytes: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(bytes, at) | 0x2020_2020u32
+}
+
+/// Cheap tag reject (callers guarantee 6 readable bytes) before the full header/KV matcher. Every needle in
+/// `match_secret_header_or_kv_at` starts with one of these folded tags, so it never hides a match.
+priv fn cred_kv_tag4(bytes: [u8], i: u64) -> bool {
+    let t: u32 = load4_folded(bytes, i)
+    t == load4_folded(b"bear", 0u64)
+        || t == load4_folded(b"basi", 0u64)
+        || t == load4_folded(b"x-ap", 0u64)
+        || t == load4_folded(b"auth", 0u64)
+        || t == load4_folded(b"api_", 0u64)
+        || t == load4_folded(b"api-", 0u64)
+        || t == load4_folded(b"apik", 0u64)
+        || t == load4_folded(b"secr", 0u64)
+        || (t == load4_folded(b"pass", 0u64) && (bytes[i + 4u64] | 32u8) == 119u8) // password= passwd=
+        || t == load4_folded(b"acce", 0u64)
+        || t == load4_folded(b"refr", 0u64)
+        || t == load4_folded(b"clie", 0u64)
+        || t == load4_folded(b"aws_", 0u64)
+}
+
+/// Full credential check at one offset that is either a word start or a `-`.
+priv fn credential_starts_at(bytes: [u8], i: u64) -> bool {
+    let n: u64 = bytes.len
+    let c: u8 = bytes[i]
+    if c == 45u8 {
+        // PEM private key block check (bounded to header `-----`, safe inside single-line JSON strings)
+        if !match_exact_at(bytes, i, b"-----BEGIN ") {
+            return false
+        }
+        let hdr_lim: u64 = if i + 96u64 < n { i + 96u64 } else { n }
+        if find_subbytes(bytes[0..hdr_lim], i + 11u64, b"-----") is .Some(hdr_end) {
+            return bytes_contains(bytes[i..hdr_end], b"PRIVATE KEY")
+        }
+        return false
+    }
+    if i + 6u64 > n {
+        return false
+    }
+    if cred_prefix_prefilter(bytes, i, c) {
+        if match_secret_prefix_at(bytes, i) is .Some(_) {
+            return true
+        }
+    }
+    if cred_kv_tag4(bytes, i) {
+        if match_secret_header_or_kv_at(bytes, i) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
 /// Pure single-pass O(n) credential detector used before every persistence boundary.
+/// Scans 32 offsets at a time for the first two bytes of any known credential shape at a word
+/// start, then confirms each candidate with the exact scalar matchers.
+@overflow(wrap)
 pub fn contains_credential_pattern(bytes: [u8]) -> bool {
     let n: u64 = bytes.len
     if n < 10u64 {
         return false
     }
-    let prev_word: bool = false
+    let prev_word: u32 = 0u32
     let i: u64 = 0u64
+    while n - i >= 33u64 {
+        let raw0: simd<u8, 32> = std.simd.u8x32.load(bytes, i)
+        let fold: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+        let a: simd<u8, 32> = raw0 | fold
+        let b: simd<u8, 32> = std.simd.u8x32.load(bytes, i + 1u64) | fold
+        let word: u32 = (std.simd.u8x32.in_range(a, 97u8, 122u8)
+            | std.simd.u8x32.in_range(raw0, 48u8, 57u8)
+            | (raw0 == 95u8)).bitmask()
+        let word_start: u32 = word & ~((word << 1u32) | prev_word)
+        prev_word = word >> 31u32
+        // First two folded bytes of every secret prefix, header name and key-value name.
+        let sb: simd<bool, 32> = b == 101u8 // se, be, re
+        let pair: u32 = (((a == 115u8) & ((b == 107u8) | sb)) // sk- secret=
+            | ((a == 103u8) & ((b == 104u8) | (b == 105u8) | (b == 108u8))) // gh?_ github_ glpat-
+            | ((a == 120u8) & ((b == 111u8) | (b == 45u8))) // xox?- x-api-key
+            | ((a == 97u8) & ((b == 107u8) | (b == 115u8) | (b == 117u8) | (b == 112u8) | (b == 99u8) | (b == 119u8))) // AKIA ASIA auth api access aws
+            | ((a == 98u8) & (sb | (b == 97u8))) // bearer basic
+            | ((a == 112u8) & (b == 97u8)) // password passwd
+            | ((a == 114u8) & sb) // refresh
+            | ((a == 99u8) & (b == 108u8))).bitmask() // client
+        let dash: u32 = ((raw0 == 45u8) & (b == 45u8)).bitmask()
+        let cand: u32 = (pair & word_start) | dash
+        while cand != 0u32 {
+            if credential_starts_at(bytes, i + cand.trailing_zeros().to_u64()) {
+                return true
+            }
+            cand = cand & (cand - 1u32)
+        }
+        i += 32u64
+    }
+    let after_word: bool = prev_word != 0u32
     while i < n {
         let c: u8 = bytes[i]
         let is_w: bool = is_cred_word_byte(c)
-        if prev_word {
-            if is_w {
-                i += 1u64
-                continue
-            }
-            prev_word = false
+        if (c == 45u8 || (is_w && !after_word)) && credential_starts_at(bytes, i) {
+            return true
         }
-        // PEM private key block check (bounded to header `-----`, safe inside single-line JSON strings)
-        if c == 45u8 && i + 11u64 <= n && bytes[i + 1u64] == 45u8 && bytes[i + 2u64] == 45u8 && match_exact_at(bytes, i, b"-----BEGIN ") {
-            let hdr_lim: u64 = if i + 96u64 < n { i + 96u64 } else { n }
-            if find_subbytes(bytes[0..hdr_lim], i + 11u64, b"-----") is .Some(hdr_end) {
-                if bytes_contains(bytes[i..hdr_end], b"PRIVATE KEY") {
-                    return true
-                }
-            }
-        } else if is_w && i + 6u64 <= n {
-            if cred_prefix_prefilter(bytes, i, c) {
-                if match_secret_prefix_at(bytes, i) is .Some(_) {
-                    return true
-                }
-            }
-            if cred_kv_prefilter(bytes, i, c) {
-                if match_secret_header_or_kv_at(bytes, i) is .Some(_) {
-                    return true
-                }
-            }
-        }
-        prev_word = is_w
+        after_word = is_w
         i += 1u64
     }
     false
@@ -1022,29 +1088,8 @@ priv fn find_subbytes(hay: [u8], from: u64, needle: [u8]) -> Option<u64> {
     if from >= hay.len || needle.len > hay.len - from {
         return .None
     }
-    let limit: u64 = hay.len - needle.len
-    let first: u8 = needle[0]
-    let i: u64 = from
-    while i <= limit {
-        let pos: u64 = std.bytes.find_byte(hay, i, limit + 1u64, first)
-        if pos > limit {
-            return .None
-        }
-        let j: u64 = 1u64
-        let matched: bool = true
-        while j < needle.len {
-            if hay[pos + j] != needle[j] {
-                matched = false
-                break
-            }
-            j += 1u64
-        }
-        if matched {
-            return .Some(pos)
-        }
-        i = pos + 1u64
-    }
-    .None
+    let pos: u64 = std.bytes.find(hay, from, hay.len, needle)
+    if pos < hay.len { Option.Some(pos) } else { Option.None }
 }
 
 /// Returns a trimmed slice view (stripping leading/trailing ASCII spaces, tabs, `\r`, `\n`).
@@ -1058,4 +1103,34 @@ priv fn trim_ascii_slice(bytes: [u8]) -> [u8] {
         e -= 1u64
     }
     bytes[s..e]
+}
+
+/// Offsets of `bytes[s0..e0]` after stripping ASCII spaces, tabs, `\r`, `\n` from both ends.
+priv fn trim_ascii_bounds(bytes: [u8], s0: u64, e0: u64) -> (u64, u64) {
+    let s: u64 = s0
+    let e: u64 = e0
+    while s < e && (bytes[s] == 32u8 || bytes[s] == 9u8 || bytes[s] == 13u8 || bytes[s] == 10u8) {
+        s += 1u64
+    }
+    while e > s && (bytes[e - 1u64] == 32u8 || bytes[e - 1u64] == 9u8 || bytes[e - 1u64] == 13u8 || bytes[e - 1u64] == 10u8) {
+        e -= 1u64
+    }
+    (s, e)
+}
+
+/// Whether `needle` occurs inside `bytes[s..e]`, for callers visiting ranges in ascending order.
+/// `next` caches the first occurrence at or after the last searched start (begin with `0` and
+/// `primed = false`), so each needle scans the buffer once in total instead of once per line.
+@derive(Copy)
+priv struct NeedleCursor {
+    next: u64 = 0u64,
+    primed: bool = false,
+}
+
+priv fn cursor_hits(bytes: [u8], mut cur: NeedleCursor, needle: [u8], s: u64, e: u64) -> bool {
+    if !cur.primed || cur.next < s {
+        cur.next = std.bytes.find(bytes, s, bytes.len, needle)
+        cur.primed = true
+    }
+    cur.next < e && e - cur.next >= needle.len
 }

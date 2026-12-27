@@ -31,6 +31,12 @@ priv fn summarize_lockfile(inp: CompressInput, bytes: [u8], spans: [LineSpan]) -
     let version_str: str = ""
     let samples: Vec<str> = []
     let base = path_basename_lower(inp.file_path)
+    // Classify the filename once instead of comparing strings on every line.
+    let is_toml_lock: bool = base == "cargo.lock" || base == "poetry.lock" || base == "uv.lock"
+    let is_go_sum: bool = base == "go.sum"
+    let is_npm_lock: bool = base == "package-lock.json" || base == "npm-shrinkwrap.json"
+    let is_yarn_lock: bool = base == "yarn.lock"
+    let is_pnpm_lock: bool = base == "pnpm-lock.yaml"
 
     let i: u64 = 0u64
     while i < spans.len() {
@@ -42,13 +48,13 @@ priv fn summarize_lockfile(inp: CompressInput, bytes: [u8], spans: [LineSpan]) -
             }
         }
         let is_entry: bool = false
-        if base == "cargo.lock" || base == "poetry.lock" || base == "uv.lock" {
+        if is_toml_lock {
             if tr == b"[[package]]" {
                 pkg_count += 1u64
             } else if bytes_starts_with(tr, b"name = \"") && samples.len() < 12u64 {
                 samples.push(std.text.from_utf8_lossy(tr))
             }
-        } else if base == "go.sum" {
+        } else if is_go_sum {
             if tr.len > 0u64 {
                 pkg_count += 1u64
                 if samples.len() < 12u64 {
@@ -56,17 +62,17 @@ priv fn summarize_lockfile(inp: CompressInput, bytes: [u8], spans: [LineSpan]) -
                     samples.push(std.text.from_utf8_lossy(tr[0..sp_idx]))
                 }
             }
-        } else if base == "package-lock.json" || base == "npm-shrinkwrap.json" {
+        } else if is_npm_lock {
             if bytes_starts_with(tr, b"\"node_modules/") {
                 is_entry = true
                 pkg_count += 1u64
             }
-        } else if base == "yarn.lock" {
+        } else if is_yarn_lock {
             if tr.len > 2u64 && bytes[sp.start] != 32u8 && bytes[sp.start] != 9u8 && bytes[sp.start] != 35u8 && tr[tr.len - 1u64] == 58u8 {
                 is_entry = true
                 pkg_count += 1u64
             }
-        } else if base == "pnpm-lock.yaml" {
+        } else if is_pnpm_lock {
             if bytes_starts_with(tr, b"'/") || bytes_starts_with(tr, b"/") {
                 if tr[tr.len - 1u64] == 58u8 {
                     is_entry = true
@@ -152,33 +158,27 @@ priv fn summarize_lockfile(inp: CompressInput, bytes: [u8], spans: [LineSpan]) -
     }
 }
 
-priv fn count_lines_fast(bytes: [u8]) -> u64 {
-    if bytes.len == 0u64 {
-        return 0u64
-    }
-    let count: u64 = 0u64
-    let pos: u64 = 0u64
-    while pos < bytes.len {
-        let nl: u64 = std.bytes.find_byte(bytes, pos, bytes.len, 10u8)
-        count += 1u64
-        if nl >= bytes.len {
-            break
-        }
-        pos = nl + 1u64
-    }
-    count
-}
+/// Low/high nibble tables for `std.bytes.find_stop_nibble`, stopping on control bytes other than
+/// `\t`, `\n`, `\r` (including NUL and ESC) and on `0xEF`, the lead byte of U+FFFD.
+const JUNK_CTRL_LO: [u8; 16] = [3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 3, 3, 2, 3, 7]
+const JUNK_CTRL_HI: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0]
 
-priv fn is_binary_blob(bytes: [u8]) -> bool {
+/// Low/high nibble tables accepting exactly the `is_base64_byte` set.
+const BASE64_LO: [u8; 16] = [42, 62, 62, 62, 62, 62, 62, 62, 62, 62, 60, 21, 20, 23, 20, 29]
+const BASE64_HI: [u8; 16] = [0, 0, 1, 2, 4, 8, 16, 32, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// Decides whether `bytes` is a binary blob. `from` must not be past the first byte that
+/// `JUNK_CTRL_*` stops on; plain text in between is skipped in bulk.
+priv fn is_binary_from(bytes: [u8], from: u64) -> bool {
     let ctrl: u64 = 0u64
     let fffd: u64 = 0u64
-    let i: u64 = 0u64
+    let i: u64 = from
     while i < bytes.len {
-        let c: u8 = bytes[i]
-        if c >= 32u8 && c < 239u8 {
-            i += 1u64
-            continue
+        i = std.bytes.find_stop_nibble(bytes, i, bytes.len, JUNK_CTRL_LO, JUNK_CTRL_HI)
+        if i >= bytes.len {
+            break
         }
+        let c: u8 = bytes[i]
         if c == 0u8 {
             return true
         }
@@ -212,10 +212,9 @@ priv fn is_binary_blob(bytes: [u8]) -> bool {
                 continue
             }
         }
-        if c < 32u8 && c != 9u8 && c != 10u8 && c != 13u8 {
+        if c < 32u8 {
             ctrl += 1u64
-        }
-        if c == 239u8 && i + 2u64 < bytes.len && bytes[i + 1u64] == 191u8 && bytes[i + 2u64] == 189u8 {
+        } else if i + 2u64 < bytes.len && bytes[i + 1u64] == 191u8 && bytes[i + 2u64] == 189u8 {
             fffd += 1u64
             i += 3u64
             continue
@@ -229,6 +228,76 @@ priv fn is_binary_blob(bytes: [u8]) -> bool {
         return true
     }
     false
+}
+
+/// One linear scan gathering everything the junk heuristics need:
+/// `(is_binary, line_count, punct_count, b64_ok_count, space_count, has_lt)`.
+/// The counts are meaningless when `is_binary` is true.
+priv fn analyze_junk_bytes(bytes: [u8]) -> (bool, u64, u64, u64, u64, bool) {
+    let n: u64 = bytes.len
+    if n == 0u64 {
+        return (false, 0u64, 0u64, 0u64, 0u64, false)
+    }
+    let newlines: u64 = 0u64
+    let punct: u64 = 0u64
+    let b64_ok: u64 = 0u64
+    let spaces: u64 = 0u64
+    let has_lt: bool = false
+    let has_ctrl: bool = false
+    let i: u64 = 0u64
+    while n - i >= 32u64 {
+        let v: simd<u8, 32> = std.simd.u8x32.load(bytes, i)
+        let lower: simd<u8, 32> = v | std.simd.u8x32.splat(32u8)
+        let nl: simd<bool, 32> = v == 10u8
+        let sp: simd<bool, 32> = v == 32u8
+        let eq: simd<bool, 32> = v == 61u8
+        let ws: simd<bool, 32> = nl | (v == 13u8) | (v == 9u8)
+        // `(`/`)` and `:`/`;` are adjacent pairs; `{`/`}` stay separate from `|`.
+        let pm: simd<bool, 32> = eq | (v == 44u8) | (v == 123u8) | (v == 125u8)
+            | std.simd.u8x32.in_range(v, 40u8, 41u8) | std.simd.u8x32.in_range(v, 58u8, 59u8)
+        let bm: simd<bool, 32> = eq | sp | ws | (v == 43u8) | (v == 45u8) | (v == 95u8)
+            | std.simd.u8x32.in_range(v, 47u8, 57u8) | std.simd.u8x32.in_range(lower, 97u8, 122u8)
+        let ctrl_bits: u32 = (std.simd.u8x32.in_range(v, 0u8, 31u8).bitmask() & ~ws.bitmask()) | (v == 239u8).bitmask()
+        newlines += nl.bitmask().popcount().to_u64()
+        spaces += sp.bitmask().popcount().to_u64()
+        punct += pm.bitmask().popcount().to_u64()
+        b64_ok += bm.bitmask().popcount().to_u64()
+        if (v == 60u8).bitmask() != 0u32 {
+            has_lt = true
+        }
+        if !has_ctrl && ctrl_bits != 0u32 {
+            has_ctrl = true
+            if is_binary_from(bytes, i) {
+                return (true, 0u64, 0u64, 0u64, 0u64, false)
+            }
+        }
+        i += 32u64
+    }
+    let tail: u64 = i
+    while i < n {
+        let c: u8 = bytes[i]
+        if c == 10u8 {
+            newlines += 1u64
+        }
+        if c == 32u8 {
+            spaces += 1u64
+        }
+        if c == 60u8 {
+            has_lt = true
+        }
+        if c == 123u8 || c == 125u8 || c == 40u8 || c == 41u8 || c == 59u8 || c == 61u8 || c == 58u8 || c == 44u8 {
+            punct += 1u64
+        }
+        if is_base64_byte(c) || c == 10u8 || c == 13u8 || c == 32u8 || c == 9u8 {
+            b64_ok += 1u64
+        }
+        i += 1u64
+    }
+    if !has_ctrl && is_binary_from(bytes, tail) {
+        return (true, 0u64, 0u64, 0u64, 0u64, false)
+    }
+    let line_count: u64 = if bytes[n - 1u64] == 10u8 { newlines } else { newlines + 1u64 }
+    (false, line_count, punct, b64_ok, spaces, has_lt)
 }
 
 priv fn is_svg_eligible_ext(ext: str) -> bool {
@@ -271,9 +340,7 @@ priv fn compact_inline_base64_uris(bytes: [u8]) -> Option<str> {
         }
         let payload_start: u64 = bp + 8u64
         let pe: u64 = payload_start
-        while pe < bytes.len && is_base64_byte(bytes[pe]) {
-            pe += 1u64
-        }
+        pe = std.bytes.find_stop_nibble_not(bytes, pe, bytes.len, BASE64_LO, BASE64_HI)
         let plen: u64 = pe - payload_start
         if plen >= 512u64 {
             out.push_bytes(bytes[pos..payload_start])
@@ -296,33 +363,12 @@ priv fn compact_inline_base64_uris(bytes: [u8]) -> Option<str> {
     .Some(std.text.from_utf8_lossy(out.view_of()))
 }
 
-priv fn is_pure_base64_blob(bytes: [u8], line_count: u64) -> bool {
-    if bytes.len < 2048u64 || line_count == 0u64 {
+priv fn is_pure_base64_blob(len: u64, line_count: u64, b64_ok_count: u64, space_count: u64) -> bool {
+    if len < 2048u64 || line_count == 0u64 || len / line_count < 60u64 {
         return false
-    }
-    let avg_len: u64 = bytes.len / line_count
-    if avg_len < 60u64 {
-        return false
-    }
-    let ok_count: u64 = 0u64
-    let i: u64 = 0u64
-    while i < bytes.len {
-        let c: u8 = bytes[i]
-        if is_base64_byte(c) || c == 10u8 || c == 13u8 || c == 32u8 || c == 9u8 {
-            ok_count += 1u64
-        }
-        i += 1u64
     }
     // Reject prose containing lots of spaces
-    let spaces: u64 = 0u64
-    let j: u64 = 0u64
-    while j < bytes.len {
-        if bytes[j] == 32u8 {
-            spaces += 1u64
-        }
-        j += 1u64
-    }
-    ok_count * 100u64 >= bytes.len * 98u64 && spaces * 20u64 < bytes.len
+    b64_ok_count * 100u64 >= len * 98u64 && space_count * 20u64 < len
 }
 
 priv fn compact_svg_paths(bytes: [u8]) -> Option<str> {
@@ -332,39 +378,44 @@ priv fn compact_svg_paths(bytes: [u8]) -> Option<str> {
     // Step 1: collapse large `d="..."` and `points="..."` attributes inline.
     let out = std.bytes.Bytes.with_capacity(bytes.len / 2u64 + 256u64)
     let pos: u64 = 0u64
+    let scan: u64 = 0u64
     let changed: bool = false
-    while pos < bytes.len {
-        let c: u8 = bytes[pos]
-        let is_d_attr: bool =
-            pos + 3u64 < bytes.len
-            && c == 100u8 // 'd'
-            && bytes[pos + 1u64] == 61u8 // '='
-            && (bytes[pos + 2u64] == 34u8 || bytes[pos + 2u64] == 39u8)
-            && (pos == 0u64 || bytes[pos - 1u64] == 32u8 || bytes[pos - 1u64] == 9u8 || bytes[pos - 1u64] == 10u8)
-        let is_pts_attr: bool =
-            pos + 8u64 < bytes.len
-            && bytes_starts_with(bytes[pos..bytes.len], b"points=")
-            && (bytes[pos + 7u64] == 34u8 || bytes[pos + 7u64] == 39u8)
-            && (pos == 0u64 || bytes[pos - 1u64] == 32u8 || bytes[pos - 1u64] == 9u8 || bytes[pos - 1u64] == 10u8)
-        if is_d_attr || is_pts_attr {
-            let prefix_len: u64 = if is_d_attr { 3u64 } else { 8u64 }
-            let quote: u8 = bytes[pos + prefix_len - 1u64]
-            let val_start: u64 = pos + prefix_len
-            let val_end: u64 = std.bytes.find_byte(bytes, val_start, bytes.len, quote)
-            if val_end < bytes.len && val_end - val_start >= 512u64 {
-                out.push_bytes(bytes[pos..val_start])
-                out.push_str("[transfusion: ")
-                out.push_u64(val_end - val_start)
-                out.push_str("B path data omitted]")
-                out.push_byte(quote)
-                pos = val_end + 1u64
-                changed = true
-                continue
-            }
+    while scan < bytes.len {
+        // Every candidate attribute contains `=`: `d=` puts it at offset 1, `points=` at offset 6.
+        let eq: u64 = std.bytes.find_byte(bytes, scan, bytes.len, 61u8)
+        if eq + 2u64 >= bytes.len {
+            break
         }
-        out.push_byte(c)
-        pos += 1u64
+        scan = eq + 1u64
+        let quote: u8 = bytes[eq + 1u64]
+        if (quote != 34u8 && quote != 39u8) || eq == 0u64 {
+            continue
+        }
+        let name_len: u64 = if bytes[eq - 1u64] == 100u8 { // 'd'
+            1u64
+        } else if eq >= 6u64 && match_exact_at(bytes, eq - 6u64, b"points") {
+            6u64
+        } else {
+            continue
+        }
+        let at: u64 = eq - name_len
+        if at < pos || (at > 0u64 && bytes[at - 1u64] != 32u8 && bytes[at - 1u64] != 9u8 && bytes[at - 1u64] != 10u8) {
+            continue
+        }
+        let val_start: u64 = eq + 2u64
+        let val_end: u64 = std.bytes.find_byte(bytes, val_start, bytes.len, quote)
+        if val_end < bytes.len && val_end - val_start >= 512u64 {
+            out.push_bytes(bytes[pos..val_start])
+            out.push_str("[transfusion: ")
+            out.push_u64(val_end - val_start)
+            out.push_str("B path data omitted]")
+            out.push_byte(quote)
+            pos = val_end + 1u64
+            scan = pos
+            changed = true
+        }
     }
+    out.push_bytes(bytes[pos..bytes.len])
 
     // Step 2: if still >20 path/polygon/polyline elements, retain header, metadata, first 3 & last 1.
     let mid: [u8] = out.view_of()
@@ -434,25 +485,12 @@ priv fn is_minified_ext(base: str) -> bool {
         || base.ends_with(".map")
 }
 
-priv fn is_minified_content(bytes: [u8], line_count: u64) -> bool {
-    if bytes.len < 2048u64 || line_count == 0u64 {
-        return false
-    }
-    let avg_len: u64 = bytes.len / line_count
-    if avg_len <= 400u64 {
+priv fn is_minified_content(len: u64, line_count: u64, punct_count: u64) -> bool {
+    if len < 2048u64 || line_count == 0u64 || len / line_count <= 400u64 {
         return false
     }
     // Check code/bundle punctuation density >= 4% so single-paragraph Markdown prose isn't flagged.
-    let punct: u64 = 0u64
-    let i: u64 = 0u64
-    while i < bytes.len {
-        let c: u8 = bytes[i]
-        if c == 123u8 || c == 125u8 || c == 40u8 || c == 41u8 || c == 59u8 || c == 61u8 || c == 58u8 || c == 44u8 {
-            punct += 1u64
-        }
-        i += 1u64
-    }
-    punct * 100u64 >= bytes.len * 4u64
+    punct_count * 100u64 >= len * 4u64
 }
 
 priv fn push_safe_slice_preview(mut out: std.bytes.Bytes, bytes: [u8], start: u64, end: u64) {
@@ -507,7 +545,33 @@ priv fn json_kind_summary(raw: [u8]) -> str {
     }
 }
 
+/// False only when the first 3 non-empty lines all lack a gutter, in which case `detect_gutter`
+/// always rejects. Lets large plain text skip building a line table.
+priv fn may_have_gutter(bytes: [u8]) -> bool {
+    let plain: u64 = 0u64
+    let at: u64 = 0u64
+    while at < bytes.len {
+        let start: u64 = at
+        let end: u64 = std.bytes.next_line(bytes, mut at)
+        if end == start {
+            continue
+        }
+        let (ln_opt, _) = strip_line_gutter(bytes[start..end])
+        if ln_opt is .Some(_) {
+            return true
+        }
+        plain += 1u64
+        if plain == 3u64 {
+            return false
+        }
+    }
+    true
+}
+
 priv fn extract_unguttered_bytes(bytes: [u8]) -> Option<Vec<u8>> {
+    if !may_have_gutter(bytes) {
+        return .None
+    }
     let spans = split_line_spans(bytes)
     let g = detect_gutter(bytes, spans.view_of())
     if !g.has_gutter {
@@ -556,7 +620,8 @@ priv fn compact_large_json(bytes: [u8]) -> Option<str> {
             let total: u64 = 0u64
             let first_samples: Vec<str> = []
             let first_keys: Vec<str> = []
-            let last_sample: str = ""
+            let last_s: u64 = 0u64
+            let last_e: u64 = 0u64
             while true {
                 let ek_opt = p.next_elem_kind()?
                 let .Some(ek) = ek_opt else { break }
@@ -578,11 +643,9 @@ priv fn compact_large_json(bytes: [u8]) -> Option<str> {
                     if elem_raw.len > 400u64 { sb.push_str("...") }
                     first_samples.push(std.text.from_utf8_lossy(sb.view_of()))
                 }
-                let lcap: u64 = if elem_raw.len < 400u64 { elem_raw.len } else { 400u64 }
-                let lb = std.bytes.Bytes.with_capacity(lcap + 4u64)
-                push_safe_slice_preview(mut lb, elem_raw, 0u64, lcap)
-                if elem_raw.len > 400u64 { lb.push_str("...") }
-                last_sample = std.text.from_utf8_lossy(lb.view_of())
+                let elem_len: u64 = elem_raw.len
+                last_e = p.offset()
+                last_s = last_e - elem_len
                 total += 1u64
             }
             if !p.at_end() {
@@ -616,7 +679,9 @@ priv fn compact_large_json(bytes: [u8]) -> Option<str> {
                 out.push_str("last[")
                 out.push_u64(total - 1u64)
                 out.push_str("]: ")
-                out.push_str(last_sample)
+                let last_elem: [u8] = trimmed[last_s..last_e]
+                push_safe_slice_preview(mut out, last_elem, 0u64, if last_elem.len < 400u64 { last_elem.len } else { 400u64 })
+                if last_elem.len > 400u64 { out.push_str("...") }
                 out.push_str("\n")
             }
             out.push_str("[use offset/limit to inspect specific lines]")
@@ -824,8 +889,10 @@ priv fn guard_junk_blob_opt(inp: CompressInput) -> Option<CompressOutcome> {
         return maybe_commit_junk_opt(orig_len, locked.comp_text)
     }
 
+    let (is_binary, line_count, punct_count, b64_ok_count, space_count, has_lt) = analyze_junk_bytes(bytes)
+
     // 2. Binary / control-byte blobs
-    if is_binary_blob(bytes) {
+    if is_binary {
         let h8 = if inp.content_hash.len() > 0u64 { short_hash8(inp.content_hash) } else { sha256_short8(bytes) }
         let out = std.bytes.Bytes.with_capacity(256u64)
         out.push_str("[transfusion: binary/non-text blob compacted (")
@@ -847,8 +914,7 @@ priv fn guard_junk_blob_opt(inp: CompressInput) -> Option<CompressOutcome> {
     if compact_inline_base64_uris(bytes) is .Some(b64_uri_out) {
         return maybe_commit_junk_opt(orig_len, b64_uri_out)
     }
-    let line_count: u64 = count_lines_fast(bytes)
-    if is_pure_base64_blob(bytes, line_count) {
+    if is_pure_base64_blob(bytes.len, line_count, b64_ok_count, space_count) {
         let h8 = if inp.content_hash.len() > 0u64 { short_hash8(inp.content_hash) } else { sha256_short8(bytes) }
         let approx_dec: u64 = (bytes.len * 3u64) / 4u64
         let out = std.bytes.Bytes.with_capacity(256u64)
@@ -866,7 +932,7 @@ priv fn guard_junk_blob_opt(inp: CompressInput) -> Option<CompressOutcome> {
     }
 
     // 4. SVG path dumps (only on .svg/.html/.xml or extensionless inputs — never rewrite .tsx/.rs/etc.)
-    if is_svg_eligible_ext(ext) {
+    if has_lt && is_svg_eligible_ext(ext) {
         if compact_svg_paths(bytes) is .Some(svg_out) {
             return maybe_commit_junk_opt(orig_len, svg_out)
         }
@@ -884,7 +950,7 @@ priv fn guard_junk_blob_opt(inp: CompressInput) -> Option<CompressOutcome> {
     }
 
     // 5b. Content-sniffed minified JS / CSS / bundles (skip Markdown/prose extensions)
-    if bytes.len >= 2048u64 && !is_prose_ext(ext) && is_minified_content(bytes, line_count) {
+    if bytes.len >= 2048u64 && !is_prose_ext(ext) && is_minified_content(bytes.len, line_count, punct_count) {
         return maybe_commit_junk_opt(orig_len, format_minified_summary(inp.file_path, bytes, line_count))
     }
 

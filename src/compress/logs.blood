@@ -34,10 +34,16 @@ priv fn strip_ansi_and_cr(input: [u8], preserve_crlf: bool) -> AnsiCleanResult {
 
     let out = std.bytes.Bytes.with_capacity(input.len)
     let had_ansi_or_cr: bool = false
-    let line_start: u64 = 0u64
     let i: u64 = 0u64
 
     while i < input.len {
+        // Copy the run up to the next ESC or CR in one step.
+        let stop: u64 = std.bytes.find_byte2(input, i, input.len, 27u8, 13u8)
+        if stop > i {
+            out.push_bytes(input[i..stop])
+            i = stop
+            continue
+        }
         let c: u8 = input[i]
         if c == 27u8 { // ESC
             had_ansi_or_cr = true
@@ -77,35 +83,31 @@ priv fn strip_ansi_and_cr(input: [u8], preserve_crlf: bool) -> AnsiCleanResult {
             }
             continue
         }
-        if c == 13u8 { // '\r'
-            let j: u64 = i
-            while j < input.len && input[j] == 13u8 {
-                j += 1u64
+        // '\r'
+        let j: u64 = i
+        while j < input.len && input[j] == 13u8 {
+            j += 1u64
+        }
+        if j < input.len && input[j] == 10u8 {
+            if preserve_crlf {
+                out.push_bytes(input[i..j + 1u64])
+            } else {
+                // '\r\n' or '\r\r\n': normalize to a single '\n' without erasing current line.
+                out.push_byte(10u8)
             }
-            if j < input.len && input[j] == 10u8 {
-                if preserve_crlf {
-                    out.push_bytes(input[i..j + 1u64])
-                } else {
-                    // '\r\n' or '\r\r\n': normalize to a single '\n' without erasing current line.
-                    out.push_byte(10u8)
-                }
-                line_start = out.len()
-                i = j + 1u64
-                continue
-            }
-            // Standalone '\r' progress-bar overwrite: rewind current line.
-            if out.len() > line_start {
-                out.truncate(line_start)
-            }
-            had_ansi_or_cr = true
-            i = j
+            i = j + 1u64
             continue
         }
-        out.push_byte(c)
-        if c == 10u8 {
-            line_start = out.len()
+        // Standalone '\r' progress-bar overwrite: rewind current line.
+        let line_start: u64 = match std.bytes.rfind_byte(out.view_of(), 10u8) {
+            .Some(nl) => nl + 1u64,
+            .None => 0u64,
         }
-        i += 1u64
+        if out.len() > line_start {
+            out.truncate(line_start)
+        }
+        had_ansi_or_cr = true
+        i = j
     }
 
     AnsiCleanResult {
@@ -116,7 +118,7 @@ priv fn strip_ansi_and_cr(input: [u8], preserve_crlf: bool) -> AnsiCleanResult {
 }
 
 priv fn is_pytest_dot_progress_line(trimmed: [u8]) -> bool {
-    if trimmed.len < 6u64 {
+    if trimmed.len < 6u64 || trimmed[trimmed.len - 1u64] != 93u8 || trimmed[trimmed.len - 2u64] != 37u8 {
         return false
     }
     let pct_pos = find_subbytes(trimmed, 0u64, b"%]")
@@ -145,12 +147,16 @@ priv fn is_pytest_dot_progress_line(trimmed: [u8]) -> bool {
 }
 
 priv fn is_third_party_stack_frame(raw_line: [u8], trimmed: [u8]) -> bool {
-    let looks_like_frame: bool =
-        bytes_starts_with(trimmed, b"at ")
-        || bytes_starts_with(trimmed, b"File \"")
-        || bytes_starts_with(trimmed, b"0x")
-        || (raw_line.len > 0u64 && raw_line[0] == 9u8)
-        || (trimmed.len >= 2u64 && trimmed[0] == 35u8 && trimmed[1] >= 48u8 && trimmed[1] <= 57u8)
+    if trimmed.len == 0u64 {
+        return false
+    }
+    let looks_like_frame: bool = raw_line[0] == 9u8 || match trimmed[0] {
+        97u8 => bytes_starts_with(trimmed, b"at "),
+        70u8 => bytes_starts_with(trimmed, b"File \""),
+        48u8 => bytes_starts_with(trimmed, b"0x"),
+        35u8 => trimmed.len >= 2u64 && trimmed[1] >= 48u8 && trimmed[1] <= 57u8,
+        _ => false,
+    }
     if !looks_like_frame {
         return false
     }
@@ -167,15 +173,43 @@ priv fn is_third_party_stack_frame(raw_line: [u8], trimmed: [u8]) -> bool {
         || bytes_contains(trimmed, b"testing/testing.go")
 }
 
+/// True for lines containing `warning:` or `npm warn` (any case), `WARN`, `DeprecationWarning`
+/// or `error TS`. All but the last contain `warn` in some case, so one scan over `w`/`W`/`T` covers
+/// every form.
 priv fn is_warning_or_diag_line(trimmed: [u8]) -> bool {
-    bytes_contains_ci(trimmed, b"warning:")
-        || bytes_contains_ci(trimmed, b"npm warn")
-        || bytes_contains(trimmed, b"WARN")
-        || bytes_contains(trimmed, b"DeprecationWarning")
-        || bytes_contains(trimmed, b"error TS")
+    let n: u64 = trimmed.len
+    let i: u64 = 0u64
+    while i < n {
+        let p: u64 = std.bytes.find_byte3(trimmed, i, n, 119u8, 87u8, 84u8)
+        if p >= n {
+            return false
+        }
+        if trimmed[p] == 84u8 {
+            if p >= 6u64 && match_exact_at(trimmed, p - 6u64, b"error TS") {
+                return true
+            }
+        } else if match_ci_at(trimmed, p, b"warn") {
+            if match_ci_at(trimmed, p + 4u64, b"ing:")
+                || match_exact_at(trimmed, p, b"WARN")
+                || (p >= 4u64 && match_ci_at(trimmed, p - 4u64, b"npm "))
+                || (p >= 11u64 && match_exact_at(trimmed, p - 11u64, b"DeprecationWarning"))
+            {
+                return true
+            }
+        }
+        i = p + 1u64
+    }
+    false
 }
 
 priv fn is_git_progress_line(trimmed: [u8]) -> bool {
+    if trimmed.len < 14u64 {
+        return false
+    }
+    let b0: u8 = trimmed[0]
+    if b0 != 114u8 && b0 != 82u8 && b0 != 85u8 && b0 != 67u8 && b0 != 87u8 { // r, R, U, C, W
+        return false
+    }
     bytes_starts_with(trimmed, b"remote: Counting objects")
         || bytes_starts_with(trimmed, b"remote: Compressing objects")
         || bytes_starts_with(trimmed, b"remote: Total ")
@@ -203,6 +237,66 @@ priv fn is_py_unittest_line(trimmed: [u8]) -> bool {
         || (bytes_starts_with(trimmed, b"Ran ") && bytes_contains(trimmed, b" test") && bytes_contains(trimmed, b" in "))
 }
 
+priv fn is_jest_signal(tr: [u8]) -> bool {
+    match tr[0] {
+        80u8 => bytes_starts_with(tr, b"PASS "),
+        70u8 => bytes_starts_with(tr, b"FAIL "),
+        84u8 => bytes_starts_with(tr, b"Test Suites:") || bytes_starts_with(tr, b"Test Files "),
+        226u8 => bytes_starts_with(tr, b"\xE2\x9C\x93 ") // "✓ "
+            || bytes_starts_with(tr, b"\xE2\x9C\x94 ") // "✔ "
+            || bytes_starts_with(tr, b"\xE2\x88\x9A "), // "√ "
+        _ => false,
+    }
+}
+
+priv fn is_cargo_progress_line(tr: [u8]) -> bool {
+    match tr[0] {
+        67u8 => bytes_starts_with(tr, b"Compiling ") || bytes_starts_with(tr, b"Checking "),
+        68u8 => bytes_starts_with(tr, b"Downloading ") || bytes_starts_with(tr, b"Downloaded "),
+        70u8 => bytes_starts_with(tr, b"Fresh "),
+        76u8 => bytes_starts_with(tr, b"Locking "),
+        85u8 => bytes_starts_with(tr, b"Updating "),
+        _ => false,
+    }
+}
+
+priv fn is_cargo_signal(tr: [u8]) -> bool {
+    match tr[0] {
+        116u8 => bytes_starts_with(tr, b"test result:")
+            || (bytes_starts_with(tr, b"test ") && (bytes_contains(tr, b" ... ok") || bytes_contains(tr, b" ... FAILED") || bytes_contains(tr, b" ... ignored"))),
+        111u8 => bytes_starts_with(tr, b"ok listed="),
+        _ => is_cargo_progress_line(tr),
+    }
+}
+
+priv fn is_go_signal(tr: [u8]) -> bool {
+    match tr[0] {
+        61u8 => bytes_starts_with(tr, b"=== RUN")
+            || bytes_starts_with(tr, b"=== PAUSE")
+            || bytes_starts_with(tr, b"=== CONT"),
+        45u8 => bytes_starts_with(tr, b"--- PASS:") || bytes_starts_with(tr, b"--- FAIL:"),
+        111u8 => bytes_starts_with(tr, b"ok  \t"),
+        70u8 => bytes_starts_with(tr, b"FAIL\t"),
+        _ => false,
+    }
+}
+
+/// Prefix-anchored JS build/lint signals (`modules transformed` is matched separately anywhere).
+priv fn is_js_signal(tr: [u8]) -> bool {
+    match tr[0] {
+        110u8 => bytes_starts_with(tr, b"npm notice")
+            || bytes_starts_with(tr, b"npm warn")
+            || bytes_starts_with(tr, b"npm http fetch"),
+        101u8 => bytes_starts_with(tr, b"error TS"),
+        69u8 => bytes_starts_with(tr, b"ERROR in"),
+        97u8 => (bytes_starts_with(tr, b"added ") && bytes_contains(tr, b"packages"))
+            || (bytes_starts_with(tr, b"asset ") && bytes_contains(tr, b"[emitted]")),
+        100u8 => bytes_starts_with(tr, b"dist/") && bytes_contains(tr, b"kB"),
+        226u8 => bytes_starts_with(tr, b"\xE2\x9C\x96 "), // "✖ "
+        _ => false,
+    }
+}
+
 priv fn detect_log_kind(bytes: [u8], spans: [LineSpan]) -> (LogKind, bool, bool, bool) {
     let pytest_hits: u64 = 0u64
     let py_unittest_hits: u64 = 0u64
@@ -215,128 +309,119 @@ priv fn detect_log_kind(bytes: [u8], spans: [LineSpan]) -> (LogKind, bool, bool,
     let has_dup_warn: bool = false
     let has_consec_dup: bool = false
     let warn_map: std.Map<u64, bool> = std.Map.new<u64, bool>()
-    let prev_hash: u64 = 0u64
-    let prev_len: u64 = 0u64
+    let prev = LineSpan { start: 0u64, end: 0u64, content_end: 0u64 }
     let run_len: u64 = 0u64
     let tp_run: u64 = 0u64
+
+    let cur_banner = NeedleCursor {}
+    let cur_session = NeedleCursor {}
+    let cur_passed = NeedleCursor {}
+    let cur_skipped = NeedleCursor {}
+    let cur_unittest = NeedleCursor {}
+    let cur_modules = NeedleCursor {}
 
     let i: u64 = 0u64
     while i < spans.len() {
         let sp = spans[i]
-        let raw: [u8] = bytes[sp.start..sp.content_end]
-        let tr: [u8] = trim_ascii_slice(raw)
+        i += 1u64
+        let (ts, te) = trim_ascii_bounds(bytes, sp.start, sp.content_end)
+        if ts == te {
+            continue
+        }
+        let tr: [u8] = bytes[ts..te]
 
-        if tr.len > 0u64 {
-            let any_runner: bool =
-                py_unittest_hits >= 2u64
-                || jest_hits >= 2u64
-                || cargo_hits >= 2u64
-                || go_hits >= 2u64
-                || js_hits >= 2u64
-                || git_hits >= 2u64
-            if !any_runner {
-                let lh: u64 = fnv1a_64(raw)
-                if lh == prev_hash && raw.len == prev_len {
-                    run_len += 1u64
-                    if run_len >= 3u64 {
-                        has_consec_dup = true
-                    }
+        // The three flags only matter for `GenericCli`, where any single one enables compaction.
+        let any_runner: bool =
+            py_unittest_hits >= 2u64
+            || jest_hits >= 2u64
+            || cargo_hits >= 2u64
+            || go_hits >= 2u64
+            || js_hits >= 2u64
+            || git_hits >= 2u64
+        if !any_runner && !has_consec_dup && !has_tp_frames && !has_dup_warn {
+            let raw: [u8] = bytes[sp.start..sp.content_end]
+            if run_len > 0u64 && raw == bytes[prev.start..prev.content_end] {
+                run_len += 1u64
+                if run_len >= 3u64 {
+                    has_consec_dup = true
+                }
+            } else {
+                run_len = 1u64
+            }
+            prev = sp
+
+            if is_third_party_stack_frame(raw, tr) {
+                tp_run += 1u64
+                if tp_run >= 2u64 {
+                    has_tp_frames = true
+                }
+            } else {
+                tp_run = 0u64
+            }
+
+            if is_warning_or_diag_line(tr) {
+                let wh: u64 = std.hash.xxh64(tr, 0u64)
+                if warn_map.contains(wh) {
+                    has_dup_warn = true
                 } else {
-                    prev_hash = lh
-                    prev_len = raw.len
-                    run_len = 1u64
+                    warn_map.insert(wh, true)
                 }
-
-                if is_third_party_stack_frame(raw, tr) {
-                    tp_run += 1u64
-                    if tp_run >= 2u64 {
-                        has_tp_frames = true
-                    }
-                } else {
-                    tp_run = 0u64
-                }
-
-                if is_warning_or_diag_line(tr) {
-                    let wh: u64 = fnv1a_64(tr)
-                    if warn_map.contains(wh) {
-                        has_dup_warn = true
-                    } else {
-                        warn_map.insert(wh, true)
-                    }
-                }
-            }
-
-            // Runner signals
-            if bytes_contains(tr, b"=== FAILURES ===")
-                || bytes_contains(tr, b"=== ERRORS ===")
-                || bytes_contains(tr, b"=== short test summary info ===")
-                || bytes_contains(tr, b"test session starts")
-                || bytes_contains(tr, b" PASSED")
-                || bytes_contains(tr, b" SKIPPED")
-                || is_pytest_dot_progress_line(tr)
-            {
-                pytest_hits += 1u64
-                if pytest_hits >= 2u64 {
-                    return (LogKind.Pytest, false, false, false)
-                }
-            }
-            if is_py_unittest_line(tr) {
-                py_unittest_hits += 1u64
-            }
-            if bytes_starts_with(tr, b"PASS ")
-                || bytes_starts_with(tr, b"FAIL ")
-                || bytes_starts_with(tr, b"Test Suites:")
-                || bytes_starts_with(tr, b"Test Files ")
-                || bytes_starts_with(tr, b"\xE2\x9C\x93 ") // "✓ "
-                || bytes_starts_with(tr, b"\xE2\x9C\x94 ") // "✔ "
-                || bytes_starts_with(tr, b"\xE2\x88\x9A ") // "√ "
-            {
-                jest_hits += 1u64
-            }
-            if bytes_starts_with(tr, b"Compiling ")
-                || bytes_starts_with(tr, b"Downloading ")
-                || bytes_starts_with(tr, b"Downloaded ")
-                || bytes_starts_with(tr, b"Checking ")
-                || bytes_starts_with(tr, b"Fresh ")
-                || bytes_starts_with(tr, b"Locking ")
-                || bytes_starts_with(tr, b"Updating ")
-                || bytes_starts_with(tr, b"test result:")
-                || bytes_starts_with(tr, b"ok listed=")
-                || (bytes_starts_with(tr, b"test ") && (bytes_contains(tr, b" ... ok") || bytes_contains(tr, b" ... FAILED") || bytes_contains(tr, b" ... ignored")))
-            {
-                cargo_hits += 1u64
-            }
-            if bytes_starts_with(tr, b"=== RUN")
-                || bytes_starts_with(tr, b"=== PAUSE")
-                || bytes_starts_with(tr, b"=== CONT")
-                || bytes_starts_with(tr, b"--- PASS:")
-                || bytes_starts_with(tr, b"--- FAIL:")
-                || bytes_starts_with(tr, b"ok  \t")
-                || bytes_starts_with(tr, b"FAIL\t")
-            {
-                go_hits += 1u64
-            }
-            if bytes_starts_with(tr, b"npm notice")
-                || bytes_starts_with(tr, b"npm warn")
-                || bytes_starts_with(tr, b"npm http fetch")
-                || bytes_starts_with(tr, b"error TS")
-                || bytes_starts_with(tr, b"ERROR in")
-                || (bytes_starts_with(tr, b"added ") && bytes_contains(tr, b"packages"))
-                || (bytes_starts_with(tr, b"asset ") && bytes_contains(tr, b"[emitted]"))
-                || bytes_contains(tr, b"modules transformed")
-                || (bytes_starts_with(tr, b"dist/") && bytes_contains(tr, b"kB"))
-                || bytes_starts_with(tr, b"\xE2\x9C\x96 ") // "✖ "
-            {
-                js_hits += 1u64
-            }
-            if is_git_progress_line(tr)
-                || bytes_starts_with(tr, b"diff --git ")
-                || bytes_starts_with(tr, b"CONFLICT ")
-            {
-                git_hits += 1u64
             }
         }
-        i += 1u64
+
+        // Runner signals in priority order. Once a runner reaches 2 hits it outranks everything
+        // below it, so lower-priority runners no longer need checking.
+        if cursor_hits(bytes, mut cur_passed, b" PASSED", ts, te)
+            || cursor_hits(bytes, mut cur_skipped, b" SKIPPED", ts, te)
+            || cursor_hits(bytes, mut cur_session, b"test session starts", ts, te)
+            || (cursor_hits(bytes, mut cur_banner, b" ===", ts, te)
+                && (bytes_contains(tr, b"=== FAILURES ===")
+                    || bytes_contains(tr, b"=== ERRORS ===")
+                    || bytes_contains(tr, b"=== short test summary info ===")))
+            || is_pytest_dot_progress_line(tr)
+        {
+            pytest_hits += 1u64
+            if pytest_hits >= 2u64 {
+                return (LogKind.Pytest, false, false, false)
+            }
+        }
+        if py_unittest_hits >= 2u64 {
+            continue
+        }
+        if (tr[0] == 82u8 || cursor_hits(bytes, mut cur_unittest, b") ... ", ts, te)) && is_py_unittest_line(tr) {
+            py_unittest_hits += 1u64
+        }
+        if jest_hits >= 2u64 {
+            continue
+        }
+        if is_jest_signal(tr) {
+            jest_hits += 1u64
+        }
+        if cargo_hits >= 2u64 {
+            continue
+        }
+        if is_cargo_signal(tr) {
+            cargo_hits += 1u64
+        }
+        if go_hits >= 2u64 {
+            continue
+        }
+        if is_go_signal(tr) {
+            go_hits += 1u64
+        }
+        if js_hits >= 2u64 {
+            continue
+        }
+        if is_js_signal(tr) || cursor_hits(bytes, mut cur_modules, b"modules transformed", ts, te) {
+            js_hits += 1u64
+        }
+        if git_hits < 2u64
+            && (is_git_progress_line(tr)
+                || bytes_starts_with(tr, b"diff --git ")
+                || bytes_starts_with(tr, b"CONFLICT "))
+        {
+            git_hits += 1u64
+        }
     }
 
     let kind = if pytest_hits >= 2u64 {
@@ -357,6 +442,30 @@ priv fn detect_log_kind(bytes: [u8], spans: [LineSpan]) -> (LogKind, bool, bool,
         LogKind.GenericCli
     }
     (kind, has_tp_frames, has_dup_warn, has_consec_dup)
+}
+
+/// Finds the entry in `texts` equal to `key`, or registers `at` under `key`'s hash and returns
+/// `.None`. Hash collisions step to the next slot, so equality is always checked on real bytes.
+@overflow(wrap)
+priv fn warn_lookup_or_add(
+    work: [u8],
+    mut seen: std.Map<u64, u64>,
+    texts: [LineSpan],
+    key: LineSpan,
+) -> Option<u64> {
+    let kb: [u8] = work[key.start..key.end]
+    let h: u64 = std.hash.xxh64(kb, 0u64)
+    while true {
+        let .Some(idx) = seen.get_cloned(h) else {
+            seen.insert(h, texts.len)
+            return .None
+        }
+        if work[texts[idx].start..texts[idx].end] == kb {
+            return .Some(idx)
+        }
+        h = h + 1u64
+    }
+    .None
 }
 
 priv fn should_collapse_passing_or_progress(
@@ -409,13 +518,7 @@ priv fn should_collapse_passing_or_progress(
             {
                 return false
             }
-            bytes_starts_with(trimmed, b"Compiling ")
-                || bytes_starts_with(trimmed, b"Downloading ")
-                || bytes_starts_with(trimmed, b"Downloaded ")
-                || bytes_starts_with(trimmed, b"Checking ")
-                || bytes_starts_with(trimmed, b"Fresh ")
-                || bytes_starts_with(trimmed, b"Locking ")
-                || bytes_starts_with(trimmed, b"Updating ")
+            is_cargo_progress_line(trimmed)
                 || (bytes_starts_with(trimmed, b"test ") && (bytes_contains(trimmed, b" ... ok") || bytes_contains(trimmed, b" ... ignored")))
         },
         .GoTest => {
@@ -539,8 +642,7 @@ priv fn flush_consec_dup(
     has_last = false
 }
 
-priv fn push_capped_quote_text(mut out: std.bytes.Bytes, text: str, max_bytes: u64) {
-    let b: [u8] = text
+priv fn push_capped_quote_text(mut out: std.bytes.Bytes, b: [u8], max_bytes: u64) {
     let limit: u64 = utf8_floor_boundary(b, max_bytes)
     let i: u64 = 0u64
     while i < limit {
@@ -580,12 +682,14 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
     }
 
     let orig_bytes: [u8] = inp.content
-    let has_diff_markers: bool =
-        bytes_contains(orig_bytes, b"diff --git ")
-        || bytes_contains(orig_bytes, b"diff --cc ")
-        || bytes_contains(orig_bytes, b"@@ -")
-        || bytes_contains(orig_bytes, b"@@@ ")
-    let cleaned = strip_ansi_and_cr(orig_bytes, has_diff_markers)
+    // CRLF preservation only matters when the input has a `\r`; skip the marker scans otherwise.
+    let preserve_crlf: bool =
+        std.bytes.find_byte(orig_bytes, 0u64, orig_bytes.len, 13u8) < orig_bytes.len
+        && (bytes_contains(orig_bytes, b"diff --git ")
+            || bytes_contains(orig_bytes, b"diff --cc ")
+            || bytes_contains(orig_bytes, b"@@ -")
+            || bytes_contains(orig_bytes, b"@@@ "))
+    let cleaned = strip_ansi_and_cr(orig_bytes, preserve_crlf)
     let work: [u8] = if cleaned.modified { cleaned.bytes.view_of() } else { orig_bytes }
     let spans = split_line_spans(work)
     if spans.len() == 0u64 {
@@ -613,9 +717,13 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
     let last_count: u64 = 0u64
     let has_last: bool = false
 
-    let warn_seen_idx: std.Map<str, u64> = std.Map.new<str, u64>()
-    let warn_texts: Vec<str> = []
+    // Repeated warnings are keyed by hash + byte comparison so repeats never allocate.
+    let warn_seen_idx: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let warn_texts: Vec<LineSpan> = []
     let warn_counts: Vec<u64> = []
+    // Stripping an ESC can split a multibyte character; such input is keyed on its lossy text.
+    let work_is_utf8: bool = !cleaned.modified || std.bytes.is_valid_utf8_range(work, 0u64, work.len)
+    let lossy_keys = std.bytes.Bytes.with_capacity(0u64)
 
     let in_pytest_fail: bool = false
     let in_diff_hunk: bool = false
@@ -625,7 +733,8 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
     while i < spans.len() {
         let sp = spans[i]
         let raw: [u8] = work[sp.start..sp.content_end]
-        let tr: [u8] = trim_ascii_slice(raw)
+        let (ts, te) = trim_ascii_bounds(work, sp.start, sp.content_end)
+        let tr: [u8] = work[ts..te]
 
         // Track pytest / unittest failure & error blocks so passing-like assertions inside diffs/tracebacks are preserved.
         if kind == LogKind.Pytest {
@@ -647,14 +756,14 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
             }
         }
         // Independent unified-patch / git-diff protection regardless of LogKind.
-        let starts_diff: bool =
-            bytes_starts_with(raw, b"diff --git ")
-            || bytes_starts_with(raw, b"diff --cc ")
-            || bytes_starts_with(raw, b"@@ -")
-            || bytes_starts_with(raw, b"@@@ ")
-            || (bytes_starts_with(raw, b"--- ")
+        let starts_diff: bool = raw.len > 0u64 && match raw[0] {
+            100u8 => bytes_starts_with(raw, b"diff --git ") || bytes_starts_with(raw, b"diff --cc "),
+            64u8 => bytes_starts_with(raw, b"@@ -") || bytes_starts_with(raw, b"@@@ "),
+            45u8 => bytes_starts_with(raw, b"--- ")
                 && i + 1u64 < spans.len()
-                && bytes_starts_with(work[spans[i + 1u64].start..spans[i + 1u64].content_end], b"+++ "))
+                && bytes_starts_with(work[spans[i + 1u64].start..spans[i + 1u64].content_end], b"+++ "),
+            _ => false,
+        }
         if starts_diff {
             in_diff_hunk = true
         } else if in_diff_hunk && !is_diff_body_or_header_line(raw) {
@@ -711,15 +820,21 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
 
         // 3. Deterministic non-consecutive warning/error deduplication (preserves first occurrence verbatim)
         if is_warning_or_diag_line(tr) {
-            let wkey = std.text.from_utf8_lossy(tr)
-            if warn_seen_idx.get_cloned_str(wkey) is .Some(widx) {
+            let key = LineSpan { start: ts, end: te, content_end: te }
+            let dup_idx: Option<u64> = if work_is_utf8 {
+                warn_lookup_or_add(work, mut warn_seen_idx, warn_texts.view_of(), key)
+            } else {
+                let ks: u64 = lossy_keys.len()
+                lossy_keys.push_str(std.text.from_utf8_lossy(tr))
+                key = LineSpan { start: ks, end: lossy_keys.len(), content_end: lossy_keys.len() }
+                warn_lookup_or_add(lossy_keys.view_of(), mut warn_seen_idx, warn_texts.view_of(), key)
+            }
+            if dup_idx is .Some(widx) {
                 warn_counts[widx] += 1u64
                 i += 1u64
                 continue
             }
-            let new_idx = warn_texts.len()
-            warn_seen_idx.insert(wkey.clone(), new_idx)
-            warn_texts.push(wkey)
+            warn_texts.push(key)
             warn_counts.push(1u64)
             flush_consec_dup(work, mut out, last_span, mut last_count, mut has_last)
             out.push_bytes(raw)
@@ -764,7 +879,9 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
                     out.push_str(", ")
                 }
                 out.push_str("\"")
-                push_capped_quote_text(mut out, warn_texts[wj], 140u64)
+                let ws = warn_texts[wj]
+                let wt: [u8] = if work_is_utf8 { work[ws.start..ws.end] } else { lossy_keys.view_of()[ws.start..ws.end] }
+                push_capped_quote_text(mut out, wt, 140u64)
                 out.push_str("\" ×")
                 out.push_u64(warn_counts[wj])
                 shown += 1u64
