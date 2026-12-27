@@ -1,0 +1,100 @@
+import contextlib
+import io
+import tempfile
+import unittest
+from pathlib import Path
+
+import bill_breakdown as bb
+
+RESULTS = Path(__file__).resolve().parent / "results"
+TURNS = RESULTS / "bench2_cache_turns_anthropic.csv"
+EVAL = RESULTS / "bench3_agent_eval.csv"
+
+
+def turn(cost, **changes):
+    # Known part: 1M input + 1M read + 1M output = 0.10 + 0.01 + 0.50 = 0.61 USD.
+    return {"driver": "claude", "mode": "safe", "turn": "1", "requests": "2",
+            "api_input": "1000000", "api_cache_read": "1000000",
+            "api_cache_write": "1000000", "api_output": "1000000",
+            "ttft_ms": "300", "total_ms": "900", "cost_usd": str(cost),
+            "tap_ok": "1", "http_errors": "0", **changes}
+
+
+class BreakdownTest(unittest.TestCase):
+    def setUp(self):
+        self.rates = bb.load_rates()
+
+    def eval_row(self, **changes):
+        return {**bb.read_rows(EVAL)[0], **changes}
+
+    def run_cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = bb.main(["--turns", str(TURNS), "--eval", str(EVAL), *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_rates_come_from_haiku_5_block(self):
+        self.assertEqual(self.rates, {"input": 0.10, "read": 0.01, "write_5m": 0.125,
+                                      "write_1h": 0.20, "output": 0.50})
+
+    def test_wrong_model_rejected(self):
+        for model in ("claude-haiku-4-5", "claude-haiku-5-50", "claude-sonnet-4", ""):
+            with self.subTest(model), self.assertRaises(bb.BreakdownError):
+                bb.load_rates(model)
+        code, out, err = self.run_cli("--model", "gpt-5")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("unsupported model", err)
+
+    def test_missing_pricing_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pricing.blood"
+            path.write_text("namespace transfusion\n")
+            with self.assertRaises(bb.BreakdownError):
+                bb.load_rates(path=path)
+
+    def test_write_ttl_mixes_accepted(self):
+        for write in (0.125, 0.16, 0.20):  # all 5m, mixed, all 1h
+            with self.subTest(write):
+                mode = bb.summarize_turns([turn(0.61 + write)], self.rates)["safe"]
+                self.assertAlmostEqual(mode["usd"]["write"], write)
+                self.assertAlmostEqual(sum(mode["usd"].values()), mode["total"])
+
+    def test_unreconciled_turns_rejected(self):
+        bad = {"below 5m": turn(0.61 + 0.124), "above 1h": turn(0.61 + 0.201),
+               "unpriced": turn(0), "nan": turn("nan"), "blank": turn(""),
+               "driver": turn(0.81, driver="opencode-nvidia"),
+               "tap": turn(0.81, tap_ok="0")}
+        for name, row in bad.items():
+            with self.subTest(name), self.assertRaises(bb.BreakdownError):
+                bb.summarize_turns([row], self.rates)
+        with self.assertRaises(bb.BreakdownError):
+            bb.summarize_turns([turn(0.81), turn(0.81)], self.rates)
+
+    def test_eval_guards(self):
+        for changes in ({"cost_provenance": "unpriced_or_free_tier"},
+                        {"actual_billed_usd": "0.5"}, {"tap_ok_rate_pct": "99"},
+                        {"total_attempt_actual_billed_usd": "0.2"},
+                        {"total_attempt_api_output": "1"}):
+            with self.subTest(changes), self.assertRaises(bb.BreakdownError):
+                bb.summarize_eval([self.eval_row(**changes)], self.rates)
+
+    def test_all_attempt_cost_stays_separate(self):
+        row = self.eval_row(total_attempt_actual_billed_usd="0.30")
+        mode = bb.summarize_eval([row], self.rates)["passthrough"]
+        self.assertAlmostEqual(sum(mode["usd"].values()), 0.24477413)
+        self.assertEqual(mode["attempt_total"], 0.30)
+
+    def test_recorded_results_reconcile_deterministically(self):
+        for modes in (bb.summarize_turns(bb.read_rows(TURNS), self.rates),
+                      bb.summarize_eval(bb.read_rows(EVAL), self.rates)):
+            self.assertEqual(list(modes), ["passthrough", "safe", "balanced"])
+            for mode in modes.values():
+                self.assertAlmostEqual(
+                    mode["usd"]["write"], mode["tokens"]["write"] * 0.20 / 1e6, places=7)
+        first = self.run_cli()
+        self.assertEqual(first[0], 0)
+        self.assertEqual(first, self.run_cli())
+
+
+if __name__ == "__main__":
+    unittest.main()
