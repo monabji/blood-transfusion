@@ -4225,7 +4225,7 @@ export class PrefixLru {
     this.toolAdditionMemo = new Map();
   }
   setToolAdditionMemo(key, val) {
-    if (this.toolAdditionMemo.size >= this.capacity) this.toolAdditionMemo.delete(this.toolAdditionMemo.keys().next().value);
+    if (this.capacity <= 0) return;
     this.toolAdditionMemo.set(key, val);
   }
   get(key) {
@@ -4263,6 +4263,9 @@ class StagedWrites {
     try {
       for (const [key, val] of this.entries) this.lru.set(key, val);
       for (const [key, val] of this.memos) this.lru.setToolAdditionMemo(key, val);
+      // Evict only after all fallible writes succeed, preserving older memos on rollback.
+      const memo = this.lru.toolAdditionMemo;
+      while (memo.size > Math.max(0, this.lru.capacity)) memo.delete(memo.keys().next().value);
     } catch (err) {
       // Only misses are staged, so every staged key was absent before this request.
       for (const key of this.entries.keys()) this.lru.map.delete(key);

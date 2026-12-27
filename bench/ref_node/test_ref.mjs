@@ -693,6 +693,7 @@ test("Capacity pressure never changes bytes a session already sent", () => {
     for (const mode of ["safe", "aggressive"]) {
       const later = run(pinnedTurn("s0", NEXT_TURN), lru, mode);
       assert.equal(later.failOpen, false);
+      assert.ok(lru.toolAdditionMemo.size <= capacity);
       assert.ok(later.outStr.startsWith(first.outStr.slice(0, -2)), `capacity ${capacity}, ${mode}`);
     }
   }
@@ -734,4 +735,18 @@ test("Store failures forward the original request and publish nothing", () => {
   assert.equal(run(lru, turn2).outStr, turn2);
   assert.deepEqual(lru.map, before);
   assert.ok(run(lru, turn2).outStr.startsWith(clean.outStr.slice(0, -2)));
+});
+
+test("A failed memo write cannot evict an earlier session's memo", () => {
+  const lru = new PrefixLru(1);
+  const run = (sid) => processRequest("anthropic.messages", pinnedTurn(sid), "aggressive", lru);
+  assert.equal(run("old").failOpen, false);
+  const before = new Map(lru.toolAdditionMemo);
+  assert.equal(before.size, 1);
+  lru.setToolAdditionMemo = function (key, value) {
+    PrefixLru.prototype.setToolAdditionMemo.call(this, key, value);
+    throw new Error("injected after insertion");
+  };
+  assert.equal(run("new").failOpen, true);
+  assert.deepEqual(lru.toolAdditionMemo, before);
 });
