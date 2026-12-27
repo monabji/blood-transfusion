@@ -173,6 +173,8 @@ def _render_live_audit_section(
     title: str,
     part_b: Dict[str, Any],
     turns_csv: Optional[List[Dict[str, str]]] = None,
+    cost_col_header: str = "Actual Billed USD",
+    cost_note: Optional[str] = None,
 ) -> List[str]:
     out: List[str] = [f"### {title}", ""]
     driver = md_cell(part_b.get("driver", "unknown"))
@@ -195,7 +197,7 @@ def _render_live_audit_section(
         out.append("")
         return out
 
-    out.append("| Mode | Reqs | API Input | Cache Read | Cache Write | Output | Cache Hit % | Proxy Total | New Stripped | Replayed Stripped | Actual Billed USD | Fail-Open | HTTP Err |")
+    out.append(f"| Mode | Reqs | API Input | Cache Read | Cache Write | Output | Cache Hit % | Proxy Total | New Stripped | Replayed Stripped | {cost_col_header} | Fail-Open | HTTP Err |")
     out.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for m, entry in mode_entries:
         t = entry.get("totals", {}) if isinstance(entry.get("totals"), dict) else {}
@@ -214,6 +216,9 @@ def _render_live_audit_section(
             f"{fmt_int(t.get('fail_open', 0))} | {fmt_int(t.get('http_errors', 0))} |"
         )
     out.append("")
+    if cost_note:
+        out.append(cost_note)
+        out.append("")
 
     # Optional turn-by-turn table
     rows = turns_csv if turns_csv else []
@@ -381,6 +386,32 @@ def build_report(
             lines.append(
                 f"| Live prompt-cache hit rate (`balanced`, `{md_cell(pb.get('driver', 'unknown'))}`) | "
                 f"**{fmt_pct(safe_float(pb_bal.get('api_cache_read'), 0.0) or 0.0, den)}** | Benchmark 2B |"
+            )
+
+    anth_pb = anthropic_audit.get("part_b", {}) if isinstance(anthropic_audit, dict) and isinstance(anthropic_audit.get("part_b"), dict) else {}
+    anth_live = bool(anth_pb) and not bool(anth_pb.get("skipped", False))
+    anth_cw_delta_pct: Optional[float] = None
+    anth_cost_delta_pct: Optional[float] = None
+    if anth_live:
+        ap_pt = anth_pb.get("passthrough", {}).get("totals", {}) if isinstance(anth_pb.get("passthrough"), dict) else {}
+        ap_bl = anth_pb.get("balanced", {}).get("totals", {}) if isinstance(anth_pb.get("balanced"), dict) else {}
+        if isinstance(ap_bl, dict) and ap_bl:
+            den_a = (safe_float(ap_bl.get("api_input"), 0.0) or 0.0) + (safe_float(ap_bl.get("api_cache_read"), 0.0) or 0.0) + (safe_float(ap_bl.get("api_cache_write"), 0.0) or 0.0)
+            extra_a = ""
+            if isinstance(ap_pt, dict) and ap_pt:
+                cw_pt = safe_float(ap_pt.get("api_cache_write"), 0.0) or 0.0
+                cw_bl = safe_float(ap_bl.get("api_cache_write"), 0.0) or 0.0
+                c_pt = safe_float(ap_pt.get("cost_usd"), 0.0) or 0.0
+                c_bl = safe_float(ap_bl.get("cost_usd"), 0.0) or 0.0
+                if cw_pt > 0:
+                    anth_cw_delta_pct = ((cw_bl - cw_pt) / cw_pt) * 100.0
+                    extra_a += f" · **{anth_cw_delta_pct:+.1f}%** cache writes"
+                if c_pt > 0:
+                    anth_cost_delta_pct = ((c_bl - c_pt) / c_pt) * 100.0
+                    extra_a += f" · **{anth_cost_delta_pct:+.1f}%** billed USD (`${c_pt:.4f}` → `${c_bl:.4f}`)"
+            lines.append(
+                f"| Live Anthropic prompt-cache (`balanced`, `{md_cell(anth_pb.get('driver', 'claude'))}`) | "
+                f"**{fmt_pct(safe_float(ap_bl.get('api_cache_read'), 0.0) or 0.0, den_a)}** hit rate{extra_a} | Benchmark 2C |"
             )
 
     b3_summary = bench3.get("summary", {}) if isinstance(bench3, dict) and isinstance(bench3.get("summary"), dict) else {}
@@ -562,7 +593,13 @@ def build_report(
 
         part_b = bench2.get("part_b", {})
         if isinstance(part_b, dict) and not part_b.get("skipped", False):
-            lines.extend(_render_live_audit_section(f"Part B — Live Server-Side KV Cache Audit (`{md_cell(part_b.get('driver', 'unknown'))}`)", part_b, turns_csv))
+            lines.extend(_render_live_audit_section(
+                f"Part B — Live Server-Side KV Cache Audit (`{md_cell(part_b.get('driver', 'unknown'))}`)",
+                part_b,
+                turns_csv,
+                cost_col_header="Provider-reported USD",
+                cost_note="> *Note: `$0.0000` reflects unpriced/free-tier `opencode-nvidia` runs (not verified zero-cost invoices); contrast with `proxy_priced` Anthropic billing in Part C.*",
+            ))
         else:
             lines.extend(["### Part B — Live Server-Side KV Cache Audit", "", "*Live audit was skipped.*", ""])
     else:
@@ -613,6 +650,43 @@ def build_report(
             )
         lines.append("")
 
+        if b3_is_proxy_priced:
+            pt_s = b3_summary.get("passthrough", {})
+            bl_s = b3_summary.get("balanced", {})
+            pt_turns = safe_float(pt_s.get("avg_turns"), None) if isinstance(pt_s, dict) else None
+            bl_turns = safe_float(bl_s.get("avg_turns"), None) if isinstance(bl_s, dict) else None
+            pt_cost = safe_float(pt_s.get("actual_billed_usd"), None) if isinstance(pt_s, dict) else None
+            bl_cost = safe_float(bl_s.get("actual_billed_usd"), None) if isinstance(bl_s, dict) else None
+            if (
+                pt_turns is not None
+                and pt_turns > 0
+                and bl_turns is not None
+                and pt_cost is not None
+                and bl_cost is not None
+            ):
+                anth_turns_val: Optional[int] = None
+                if isinstance(anth_pb.get("balanced"), dict) and isinstance(anth_pb["balanced"].get("turns"), list):
+                    anth_turns_val = len(anth_pb["balanced"]["turns"]) or None
+                elif isinstance(anthropic_audit, dict) and isinstance(anthropic_audit.get("part_a"), dict):
+                    apa_bal = anthropic_audit["part_a"].get("balanced")
+                    if isinstance(apa_bal, dict):
+                        anth_turns_val = safe_int(apa_bal.get("turns"), 0) or None
+                anth_turns_phrase = f"{anth_turns_val}-turn " if anth_turns_val else ""
+                contrast = ""
+                if anth_cw_delta_pct is not None and anth_cost_delta_pct is not None:
+                    contrast = (
+                        f" Contrast with the longer {anth_turns_phrase}live Anthropic session in Benchmark 2C, where `balanced` achieved "
+                        f"**{anth_cw_delta_pct:+.1f}%** cache writes and **{anth_cost_delta_pct:+.1f}%** billed USD."
+                    )
+                lines.extend([
+                    f"> **Why short-task total billed USD is nearly flat:** On short ~{pt_turns:.0f}-turn tasks, "
+                    f"the fixed system prompt dominates total billed tokens, and slightly higher average turns "
+                    f"(`{pt_turns:.2f}` → `{bl_turns:.2f}` in `balanced`) "
+                    f"offset small `tool_result` savings (`${pt_cost:.4f}` → "
+                    f"`${bl_cost:.4f}`).{contrast}",
+                    "",
+                ])
+
         runs_list = bench3.get("runs", [])
         if isinstance(runs_list, list) and runs_list:
             by_task: Dict[str, Dict[str, Dict[str, Any]]] = {}
@@ -621,6 +695,22 @@ def build_report(
                     continue
                 by_task.setdefault(str(rec.get("task_id", "")), {})[str(rec.get("mode", ""))] = rec
             if by_task:
+                diffs = []
+                for tid in sorted(by_task.keys()):
+                    pt_r = by_task[tid].get("passthrough")
+                    if not pt_r or pt_r.get("transport_error") or not pt_r.get("passed"):
+                        continue
+                    for m in b3_modes:
+                        if m == "passthrough":
+                            continue
+                        mr = by_task[tid].get(m)
+                        if mr and not mr.get("transport_error") and not mr.get("passed"):
+                            diffs.append(f"`{md_cell(tid)}` (passed in `passthrough`, failed in `{md_cell(m)}`)")
+                if diffs:
+                    lines.extend([
+                        f"> **Task-level accuracy delta:** {', '.join(diffs)}.",
+                        "",
+                    ])
                 lines.extend([
                     "### Per-Task Side-by-Side Results",
                     "",
@@ -677,6 +767,17 @@ def build_report(
                     f"{fmt_bytes(tot.get('saved_junk_bytes', 0))} | {fmt_bytes(tot.get('saved_slicer_bytes', 0))} | "
                     f"{fmt_bytes(tot.get('saved_tools_bytes', 0))} | {fmt_bytes(tot.get('new_stripped_bytes', 0))} |"
                 )
+    if anth_live:
+        for m in ("safe", "balanced"):
+            entry = anth_pb.get(m)
+            tot = entry.get("totals", {}) if isinstance(entry, dict) else {}
+            if isinstance(tot, dict) and tot:
+                lines.append(
+                    f"| Bench 2C (Anthropic live) | {md_cell(MODE_LABELS.get(m, m))} | "
+                    f"{fmt_bytes(tot.get('saved_logs_bytes', 0))} | {fmt_bytes(tot.get('saved_dedup_bytes', 0))} | "
+                    f"{fmt_bytes(tot.get('saved_junk_bytes', 0))} | {fmt_bytes(tot.get('saved_slicer_bytes', 0))} | "
+                    f"{fmt_bytes(tot.get('saved_tools_bytes', 0))} | {fmt_bytes(tot.get('new_stripped_bytes', 0))} |"
+                )
     if b3_summary:
         for m in ("safe", "balanced"):
             s = b3_summary.get(m)
@@ -722,8 +823,13 @@ def build_report(
     else:
         part_a_clause = "deterministic Anthropic `cache_control` breakpoint invariance is not yet verified (`bench2_cache_audit.json` Part A missing)."
 
+    if anth_live:
+        anth_clause = "Live Anthropic `cache_read_input_tokens` and `cache_creation_input_tokens` are captured separately in Benchmark 2C (`bench2_cache_audit_anthropic.json`)."
+    else:
+        anth_clause = "Live Anthropic audit not present in this results directory (run `--driver claude` or `--driver anthropic-http` to capture live Anthropic `cache_read_input_tokens`)."
+
     limitations.append(
-        f"**Provider caching semantics differ:** Live `opencode-nvidia` KV-cache hits reflect OpenAI-compatible prefix caching and provider-side routing variance; {part_a_clause} Run `--driver claude` or `--driver anthropic-http` once Anthropic quota is available to capture live Anthropic `cache_read_input_tokens`."
+        f"**Provider caching semantics differ:** Live `opencode-nvidia` KV-cache hits reflect OpenAI-compatible prefix caching and provider-side routing variance; {part_a_clause} {anth_clause}"
     )
     limitations.append(
         "**Benchmark 3 task catalog disclosure:** Benchmark 3 tasks use prompted bugfix descriptions with generated contextual helper functions (measuring prompted multi-file repair under realistic dedup/slicing context, not open-ended bug discovery)."

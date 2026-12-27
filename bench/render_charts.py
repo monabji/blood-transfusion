@@ -602,7 +602,6 @@ def render_cache_integrity(
         )
         if pct != 95:
             lines.append(svg_text(px - 8, yy + 4, f"{pct}%", size=10, fill=C_SUBTLE, anchor="end", mono=True))
-    lines.append(svg_text(px + pw - 2, py + ph - 0.95 * ph - 4, "95% target", size=9, fill="#0d9488", weight="600", anchor="end"))
 
     max_turn = max((t for pts in by_mode.values() for t, _ in pts), default=15)
     min_turn = 1
@@ -627,6 +626,15 @@ def render_cache_integrity(
                 yy = py + ph - (pct / 100.0) * ph
                 lines.append(f'<circle cx="{xx:.1f}" cy="{yy:.1f}" r="3" fill="{col}"/>')
 
+    # Draw 95% target label after polylines/circles on the left side with a clean panel-colored pill
+    target_y = py + ph - 0.95 * ph
+    pill_x = px + 2
+    pill_w = 58
+    pill_h = 13
+    pill_y = target_y - pill_h - 5.5
+    lines.append(f'<rect x="{pill_x:.1f}" y="{pill_y:.1f}" width="{pill_w:.1f}" height="{pill_h:.1f}" rx="3" fill="{C_PANEL}" fill-opacity="0.96"/>')
+    lines.append(svg_text(pill_x + 4, pill_y + 9.8, "95% target", size=9, fill="#0d9488", weight="600", anchor="start"))
+
     # Legend inside panel bottom
     lg_x = lx + 18
     for idx, m in enumerate(mode_order):
@@ -641,7 +649,7 @@ def render_cache_integrity(
     # Right panel: Deterministic Anthropic prefix breaks
     rx, ry, rw, rh = 632, 82, 456, 356
     lines.append(f'<rect x="{rx}" y="{ry}" width="{rw}" height="{rh}" rx="8" fill="{C_PANEL}" stroke="{C_BORDER}"/>')
-    det_title = f"Deterministic {turns_phrase} Prefix Breaks (Anthropic Fixture)" if max_turns_a > 0 else "Deterministic Prefix Breaks (Anthropic Fixture)"
+    det_title = f"Deterministic {max_turns_a}-Turn Prefix Breaks (Anthropic Fixture)" if max_turns_a > 0 else "Deterministic Prefix Breaks (Anthropic Fixture)"
     lines.append(svg_text(rx + 18, ry + 26, det_title, size=13, weight="700"))
     bpx, bpy, bpw, bph = rx + 52, ry + 56, rw - 76, rh - 118
 
@@ -693,7 +701,7 @@ def render_cache_integrity(
             f"Prefix breaks: {total_breaks} · Restart: {restart_lbl} · Fail-open: {total_fail_open}"
         )
     if anthropic_audit is None:
-        foot_parts.append("Live Anthropic audit: not yet captured (pass --anthropic-audit when available).")
+        foot_parts.append("Live Anthropic audit not present in this results directory.")
     elif isinstance(anthropic_audit.get("part_b"), dict):
         apb = anthropic_audit["part_b"]
         if apb.get("skipped", False):
@@ -782,19 +790,24 @@ def render_agent_ab_eval(
     )
     lines.append(svg_text(32, 38, f"Benchmark 3 — {task_hdr} End-to-End Agent A/B Eval (Accuracy, Speed & Cost)", size=20, weight="700"))
     sub_cost = (
-        "Honest separation: Equiv. USD uses published list rates (Sonnet 4); actual billed USD shown in footer."
+        "Exact provider-billed USD shown prominently; Sonnet 4 & GPT-4.1 list-rate equiv. in footer."
         if is_proxy_priced
         else "Equiv. USD uses published list rates (Sonnet 4) for comparison; billing is unpriced / free-tier (not billed)."
     )
     lines.append(svg_text(32, 60, sub_cost, size=12, fill=C_MUTED))
 
     # 5 mini bar-chart cards: 3 on top row, 2 on bottom row
+    cost_card = (
+        ("Actual Billed USD (provider)", "actual_billed_usd", lambda d: f"${safe_float(d.get('actual_billed_usd'), 0.0):.4f}", None, "Exact provider-billed USD · lower is better")
+        if is_proxy_priced
+        else ("Equivalent USD (list-rate equiv.)", "equiv_sonnet4_usd", lambda d: f"${safe_float(d.get('equiv_sonnet4_usd'), 0.0):.3f}", None, "Claude Sonnet 4 list rates · not billed")
+    )
     metrics = [
         ("Pass@1 (%)", "pass_at_1_pct", lambda d: f"{safe_float(d.get('pass_at_1_pct'), 0.0):.1f}% ({safe_int(d.get('tasks_passed'))}/{safe_int(d.get('tasks_total'))})", 100.0, "Higher is better"),
         ("Avg Uncached Input Tokens", "avg_api_input", lambda d: fmt_num(d.get("avg_api_input", 0)), None, "Lower is better"),
         ("Failed Edit Rate (%)", "failed_edit_rate_pct", lambda d: f"{safe_float(d.get('failed_edit_rate_pct'), 0.0):.1f}% ({safe_int(d.get('failed_edit_calls'))}/{safe_int(d.get('edit_calls'))})", None, "Lower is better"),
         ("Median TTFT (ms)", "median_ttft_ms", lambda d: f"{safe_float(d.get('median_ttft_ms'), 0.0):,.0f} ms", None, "Lower is better"),
-        ("Equivalent USD (list-rate equiv.)", "equiv_sonnet4_usd", lambda d: f"${safe_float(d.get('equiv_sonnet4_usd'), 0.0):.3f}", None, "Claude Sonnet 4 list rates · not billed"),
+        cost_card,
     ]
 
     card_specs = [
@@ -831,12 +844,14 @@ def render_agent_ab_eval(
 
     foot_bits: List[str] = []
     if is_proxy_priced:
-        actual_parts = [f"{MODE_LABELS.get(m, m)}=${safe_float(summary[m].get('actual_billed_usd'), 0.0):.4f}" for m in modes]
-        foot_bits.append(f"Actual provider-billed USD: {', '.join(actual_parts)}")
+        s4_parts = [f"{MODE_LABELS.get(m, m)}=${safe_float(summary[m].get('equiv_sonnet4_usd'), 0.0):.2f}" for m in modes]
+        gpt_parts = [f"{MODE_LABELS.get(m, m)}=${safe_float(summary[m].get('equiv_gpt41_usd'), 0.0):.2f}" for m in modes]
+        foot_bits.append(f"List-rate equiv. — Sonnet 4: {', '.join(s4_parts)}")
+        foot_bits.append(f"GPT-4.1: {', '.join(gpt_parts)}")
     else:
         foot_bits.append("Actual billing: unpriced / free-tier (not billed)")
-    gpt_parts = [f"{MODE_LABELS.get(m, m)}=${safe_float(summary[m].get('equiv_gpt41_usd'), 0.0):.3f}" for m in modes]
-    foot_bits.append(f"GPT-4.1 list-rate equiv.: {', '.join(gpt_parts)}")
+        gpt_parts = [f"{MODE_LABELS.get(m, m)}=${safe_float(summary[m].get('equiv_gpt41_usd'), 0.0):.3f}" for m in modes]
+        foot_bits.append(f"GPT-4.1 list-rate equiv.: {', '.join(gpt_parts)}")
     if bench3.get("transport_excluded") is not None:
         foot_bits.append(f"transport_excluded={safe_int(bench3.get('transport_excluded'))}")
     if bench3.get("pass_at_1_planned_pct") is not None:
