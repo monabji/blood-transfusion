@@ -5,7 +5,7 @@ priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
     diff <= eps
 }
 
-test "model pricing lookup handles specific prefixes before general prefixes" {
+test "model pricing lookup accepts provider prefixes and dated snapshots" {
     let .Some(opus45) = lookup_model_pricing("claude-opus-4-5-20251101") else { assert false; return }
     assert approx_eq(opus45.input_per_mtok, 5.0, 0.0001)
     assert approx_eq(opus45.output_per_mtok, 25.0, 0.0001)
@@ -200,7 +200,112 @@ test "point releases never inherit an older model's price" {
     assert approx_eq(g56.cache_write_5m_per_mtok, 6.25, 0.0001) && approx_eq(g56.cache_write_1h_per_mtok, 12.5, 0.0001)
     let .Some(g51) = lookup_model_pricing("gpt-5.1") else { assert false; return }
     assert approx_eq(g51.input_per_mtok, 1.25, 0.0001)
-    for model in ["gpt-5-pro", "gpt-5.5-pro", "gpt-5.9", "o3-pro"] {
+    for model in ["gpt-5-pro", "gpt-5.9", "o3-pro"] {
         assert lookup_model_pricing(model) is .None && lookup_long_prompt_tier(model) is .None
     }
+}
+
+/// `input / 5m or 30m write / 1h or 12h write / read / output`, in USD per million tokens.
+priv fn rate_line(p: ModelPricing) -> str {
+    "${p.input_per_mtok} ${p.cache_write_5m_per_mtok} ${p.cache_write_1h_per_mtok} ${p.cache_read_per_mtok} ${p.output_per_mtok}"
+}
+
+priv fn assert_rates(model: str, short: str, long: str = "") {
+    for id in [model.clone(), "$model-20260102", "$model-2026-01-02"] {
+        let .Some(p) = lookup_model_pricing(id) else { assert false; return }
+        assert rate_line(p) == short
+        if lookup_long_prompt_tier(id) is .Some(t) {
+            assert rate_line(t.pricing) == long
+            assert t.above_prompt_tokens == (if model.starts_with("claude-") { 100_000u64 } else { 272_000u64 })
+        } else {
+            assert long == ""
+        }
+    }
+}
+
+test "Claude list prices by exact and dated ID" {
+    assert_rates("claude-fable-5-2", "8.0 10.0 16.0 0.2 40.0")
+    assert_rates("claude-mythos-5-2", "8.0 10.0 16.0 0.2 40.0")
+    assert_rates("claude-fable-5-1", "10.0 12.5 20.0 0.25 50.0")
+    assert_rates("claude-mythos-5-1", "10.0 12.5 20.0 0.25 50.0")
+    assert_rates("claude-fable-5", "10.0 12.5 20.0 1.0 50.0")
+    assert_rates("claude-mythos-5", "10.0 12.5 20.0 1.0 50.0")
+    assert_rates("claude-opus-5-6", "4.0 5.0 8.0 0.2 20.0")
+    assert_rates("claude-opus-5-5", "4.0 5.0 8.0 0.2 20.0")
+    assert_rates("claude-opus-5", "5.0 6.25 10.0 0.5 25.0")
+    assert_rates("claude-opus-4-8", "5.0 6.25 10.0 0.5 25.0")
+    assert_rates("claude-opus-4-7", "5.0 6.25 10.0 0.5 25.0")
+    assert_rates("claude-opus-4-6", "5.0 6.25 10.0 0.5 25.0")
+    assert_rates("claude-opus-4-5", "5.0 6.25 10.0 0.5 25.0")
+    assert_rates("claude-opus-4-1", "15.0 18.75 30.0 1.5 75.0")
+    assert_rates("claude-opus-4-0", "15.0 18.75 30.0 1.5 75.0")
+    assert_rates("claude-opus-4", "15.0 18.75 30.0 1.5 75.0")
+    assert_rates("claude-sonnet-5-6", "2.0 2.5 4.0 0.1 10.0")
+    assert_rates("claude-sonnet-5-5", "2.0 2.5 4.0 0.1 10.0")
+    assert_rates("claude-sonnet-5", "2.0 2.5 4.0 0.2 10.0")
+    assert_rates("claude-sonnet-4-6", "3.0 3.75 6.0 0.3 15.0")
+    assert_rates("claude-sonnet-4-5", "3.0 3.75 6.0 0.3 15.0")
+    assert_rates("claude-sonnet-4-0", "3.0 3.75 6.0 0.3 15.0")
+    assert_rates("claude-sonnet-4", "3.0 3.75 6.0 0.3 15.0")
+    assert_rates("claude-haiku-5-5", "0.1 0.125 0.2 0.01 0.5", "0.5 0.625 1.0 0.05 2.5")
+    assert_rates("claude-haiku-4-5", "1.0 1.25 2.0 0.1 5.0")
+}
+
+test "OpenAI list prices by exact and dated ID" {
+    assert_rates("gpt-6.3-astra", "8.0 10.0 20.0 0.4 40.0", "16.0 20.0 40.0 0.8 60.0")
+    assert_rates("gpt-6.2-astra", "8.0 10.0 20.0 0.4 40.0", "16.0 20.0 40.0 0.8 60.0")
+    assert_rates("gpt-6-astra", "10.0 12.5 25.0 1.0 50.0", "20.0 25.0 50.0 2.0 75.0")
+    assert_rates("gpt-6.2-sol", "2.0 2.5 5.0 0.1 10.0", "4.0 5.0 10.0 0.2 15.0")
+    assert_rates("gpt-6.1-sol", "2.0 2.5 5.0 0.1 10.0", "4.0 5.0 10.0 0.2 15.0")
+    assert_rates("gpt-6-sol", "2.0 2.5 5.0 0.2 10.0", "4.0 5.0 10.0 0.4 15.0")
+    assert_rates("gpt-6.1-terra", "1.0 1.25 2.5 0.05 5.0", "2.0 2.5 5.0 0.1 7.5")
+    assert_rates("gpt-6-luna", "0.1 0.125 0.25 0.01 0.5", "0.2 0.25 0.5 0.02 0.75")
+    assert_rates("gpt-5.6-sol", "5.0 6.25 12.5 0.5 30.0", "10.0 12.5 25.0 1.0 45.0")
+    assert_rates("gpt-5.6", "5.0 6.25 12.5 0.5 30.0", "10.0 12.5 25.0 1.0 45.0")
+    assert_rates("gpt-5.6-terra", "2.0 2.5 5.0 0.2 12.0", "4.0 5.0 10.0 0.4 18.0")
+    assert_rates("gpt-5.6-luna", "0.2 0.25 0.5 0.02 1.2", "0.4 0.5 1.0 0.04 1.8")
+    assert_rates("gpt-5.5", "5.0 5.0 5.0 0.5 30.0", "10.0 10.0 10.0 1.0 45.0")
+    assert_rates("chat-latest", "5.0 5.0 5.0 0.5 30.0")
+    assert_rates("gpt-5.4", "2.5 2.5 2.5 0.25 15.0", "5.0 5.0 5.0 0.5 22.5")
+    assert_rates("gpt-5.4-mini", "0.75 0.75 0.75 0.075 4.5")
+    assert_rates("gpt-5.4-nano", "0.2 0.2 0.2 0.02 1.25")
+    assert_rates("gpt-5.3-codex", "1.75 1.75 1.75 0.175 14.0")
+    assert_rates("gpt-5.2", "1.75 1.75 1.75 0.175 14.0")
+    assert_rates("gpt-5.1", "1.25 1.25 1.25 0.125 10.0")
+    assert_rates("gpt-5", "1.25 1.25 1.25 0.125 10.0")
+    assert_rates("gpt-5-search-api", "1.25 1.25 1.25 0.125 10.0")
+    assert_rates("gpt-5-mini", "0.25 0.25 0.25 0.025 2.0")
+    assert_rates("gpt-5-nano", "0.05 0.05 0.05 0.005 0.4")
+    assert_rates("gpt-4.1", "2.0 2.0 2.0 0.5 8.0")
+    assert_rates("o3", "2.0 2.0 2.0 0.5 8.0")
+    assert_rates("gpt-4.1-mini", "0.4 0.4 0.4 0.1 1.6")
+    assert_rates("gpt-4.1-nano", "0.1 0.1 0.1 0.025 0.4")
+    assert_rates("gpt-4o", "2.5 2.5 2.5 1.25 10.0")
+    assert_rates("gpt-4o-mini", "0.15 0.15 0.15 0.075 0.6")
+    assert_rates("o4-mini", "1.1 1.1 1.1 0.275 4.4")
+    assert_rates("o3-mini", "1.1 1.1 1.1 0.55 4.4")
+    assert_rates("gpt-5.5-pro", "30.0 30.0 30.0 30.0 180.0", "60.0 60.0 60.0 60.0 270.0")
+    assert_rates("gpt-5.4-pro", "30.0 30.0 30.0 30.0 180.0", "60.0 60.0 60.0 60.0 270.0")
+    assert_rates("gpt-5.2-pro", "21.0 21.0 21.0 21.0 168.0")
+}
+
+test "unlisted variants and malformed dates stay unpriced" {
+    for model in [
+        "claude-opus-5-7", "claude-opus-6", "claude-fable-5-3", "claude-haiku-5", "claude-haiku-5-6", "claude-sonnet-5-6-fast",
+        "claude-opus-5-latest", "claude-opus-5-2026010", "claude-opus-5-2026-1-02", "claude-opus-5-2026-01-0x",
+        "gpt-6", "gpt-6.3-sol", "gpt-6.4-astra", "gpt-6-luna-mini", "gpt-5.5-cyber", "gpt-5-codex", "my-gpt-6-sol",
+        "-20260102", "-2026-01-02", "20260102",
+    ] {
+        assert lookup_model_pricing(model) is .None && lookup_long_prompt_tier(model) is .None
+    }
+    assert lookup_model_pricing("claude-3-5-haiku-latest") is .Some(_)
+}
+
+test "GPT-6 cache writes count toward the 272,000 boundary at both write prices" {
+    let route = RouteKind.OpenAiResponses
+    let at = UsageTokens { input: 2_000, cache_write: 70_000, cache_write_1h: 40_000, cache_read: 200_000, output: 1000 }
+    let above = UsageTokens { input: 2_001, cache_write: 70_000, cache_write_1h: 40_000, cache_read: 200_000, output: 1000 }
+    // 2000*2 + 30000*2.5 + 40000*5 + 200000*0.1 + 1000*10 = 309,000 per million.
+    assert approx_eq(compute_cost_usd(route, 200, "gpt-6.2-sol", at), 0.309, 1e-12)
+    assert approx_eq(compute_cost_usd(route, 200, "openai/gpt-6.2-sol", above), 0.613004, 1e-12)
 }

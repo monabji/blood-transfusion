@@ -20,31 +20,22 @@ from pathlib import Path
 
 PRICING = Path(__file__).resolve().parents[1] / "src/metrics/pricing.blood"
 MODEL = "claude-haiku-5-5"
-PRICING_KEY = "claude-haiku-5"
 KINDS = ("input", "read", "write", "output")
-RATES = {
-    "input": "input_per_mtok",
-    "read": "cache_read_per_mtok",
-    "write_5m": "cache_write_5m_per_mtok",
-    "write_1h": "cache_write_1h_per_mtok",
-    "output": "output_per_mtok",
-}
-
-
-TOKENS = tuple(RATES)
-FIELDS = r"ModelPricing \{(.*?)\}"
+TOKENS = ("input", "read", "write_5m", "write_1h", "output")
+# Argument order of `rates(...)` in pricing.blood.
+ARGS = ("input", "write_5m", "write_1h", "read", "output")
+CALL = r"rates\(([\d., ]+)\)"
 
 
 class BreakdownError(ValueError):
     """Input that cannot be priced or reconciled."""
 
 
-def parse_rates(block, path):
-    fields = dict(re.findall(r"(\w+):\s*([\d.]+)", block))
-    try:
-        rates = {kind: float(fields[field]) for kind, field in RATES.items()}
-    except KeyError as exc:
-        raise BreakdownError(f"no complete {PRICING_KEY} pricing in {path}") from exc
+def parse_rates(args, path):
+    values = [float(v) for v in args.split(",")] if args else []
+    if len(values) != len(ARGS):
+        raise BreakdownError(f"no complete {MODEL} pricing in {path}")
+    rates = {kind: values[ARGS.index(kind)] for kind in TOKENS}
     if not 0 < rates["write_5m"] <= rates["write_1h"]:
         raise BreakdownError(f"unusable cache-write rates in {path}")
     return rates
@@ -54,10 +45,9 @@ def pricing_blocks(model, path):
     if not re.fullmatch(rf"(anthropic/)?{MODEL}(-\d{{8}})?", model.lower()):
         raise BreakdownError(f"unsupported model {model!r}: only {MODEL} is priced here")
     text = Path(path).read_text(encoding="utf-8")
-    guard = rf'if m\.starts_with\("{PRICING_KEY}"\) \{{\s*return \.Some\('
-    return (re.search(guard + FIELDS, text, re.S),
-            re.search(guard + r"LongPromptTier \{\s*above_prompt_tokens: ([\d_]+),\s*pricing: "
-                      + FIELDS, text, re.S))
+    return (re.search(rf'"{MODEL}" => \.Some\({CALL}\)', text),
+            re.search(rf'if id == "{MODEL}" \{{\s*return \.Some\(LongPromptTier \{{ '
+                      rf"above_prompt_tokens: ([\d_]+), pricing: {CALL}", text))
 
 
 def load_rates(model=MODEL, path=PRICING):
@@ -70,7 +60,7 @@ def load_tier(model=MODEL, path=PRICING):
     """(threshold, rates for prompts longer than it)."""
     _, tier = pricing_blocks(model, path)
     if not tier:
-        raise BreakdownError(f"no {PRICING_KEY} long-prompt tier in {path}")
+        raise BreakdownError(f"no {MODEL} long-prompt tier in {path}")
     return int(tier.group(1).replace("_", "")), parse_rates(tier.group(2), path)
 
 
