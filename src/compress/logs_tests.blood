@@ -229,3 +229,56 @@ test "logs preserves CRLF and blank lines inside git diff hunks, diff --cc, and 
     assert !compact_logs(CompressInput { tool_name: "grep_search", meta_known: true, content: fake.clone() }).changed
     assert !compact_logs(CompressInput { tool_name: "glob", meta_known: true, content: fake }).changed
 }
+
+test "logs preserves diffs with 2 and 3 consecutive bare blank lines while compacting normal logs" {
+    // 1. Unified/git diff with 2 and 3 consecutive bare blank lines inside hunk + repeated '+' lines
+    let db = std.bytes.Bytes.new()
+    db.push_str("\x1b[32mdiff header\x1b[0m\n")
+    db.push_str("diff --git a/src/gap.txt b/src/gap.txt\n")
+    db.push_str("--- a/src/gap.txt\n+++ b/src/gap.txt\n")
+    db.push_str("@@ -1,6 +1,12 @@\n")
+    db.push_str("+before_two_blanks\n\n\n")
+    db.push_str("+after_two_blanks\n")
+    db.push_str("+after_two_blanks\n")
+    db.push_str("+after_two_blanks\n\n\n\n")
+    db.push_str("+after_three_blanks\n")
+    db.push_str("+after_three_blanks\n")
+    db.push_str("+after_three_blanks\n")
+    let raw = std.text.from_utf8_lossy(db.view_of())
+    let out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: raw })
+    assert out.changed
+    assert out.comp_text.contains("+before_two_blanks\n\n\n+after_two_blanks\n")
+    assert out.comp_text.contains("+after_two_blanks\n\n\n\n+after_three_blanks\n")
+    assert !out.comp_text.contains("×3")
+    assert !out.comp_text.contains("×")
+
+    // 2. Normal non-diff logs with 2 and 3 consecutive blank lines still compact cleanly
+    let lb = std.bytes.Bytes.new()
+    lb.push_str("=== test session starts ===\n\n\n")
+    let li: u64 = 0u64
+    while li < 12u64 {
+        lb.push_str("tests/test_blank.py::test_ok_$li PASSED\n")
+        li += 1u64
+    }
+    lb.push_str("\n\n\n=== 12 passed in 0.2s ===\n")
+    let l_out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: std.text.from_utf8_lossy(lb.view_of()) })
+    assert l_out.changed
+    assert l_out.comp_text.contains("passing/progress lines omitted")
+    assert !l_out.comp_text.contains("test_ok_0 PASSED")
+    assert l_out.comp_text.contains("12 passed in 0.2s")
+
+    // 3. Logs after trailing bare blank lines following a diff still compact
+    let mb = std.bytes.Bytes.new()
+    mb.push_str("diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ b/x.txt\n@@ -1,1 +1,1 @@\n-a\n+b\n\n\n")
+    mb.push_str("=== test session starts ===\n")
+    let mi: u64 = 0u64
+    while mi < 10u64 {
+        mb.push_str("tests/test_after.py::test_x_$mi PASSED\n")
+        mi += 1u64
+    }
+    mb.push_str("=== 10 passed in 0.1s ===\n")
+    let m_out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: std.text.from_utf8_lossy(mb.view_of()) })
+    assert m_out.changed
+    assert m_out.comp_text.contains("-a\n+b\n")
+    assert !m_out.comp_text.contains("test_x_0 PASSED")
+}

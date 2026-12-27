@@ -588,6 +588,7 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
 
     let in_pytest_fail: bool = false
     let in_diff_hunk: bool = false
+    let diff_blank_keep_until: u64 = 0u64
 
     let i: u64 = 0u64
     while i < spans.len() {
@@ -617,10 +618,21 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
         if starts_diff {
             in_diff_hunk = true
         } else if in_diff_hunk && !is_diff_body_or_header_line(raw) {
-            let keep_blank: bool =
-                raw.len == 0u64
-                && i + 1u64 < spans.len()
-                && is_diff_body_or_header_line(work[spans[i + 1u64].start..spans[i + 1u64].content_end])
+            let keep_blank: bool = false
+            if raw.len == 0u64 {
+                if i < diff_blank_keep_until {
+                    keep_blank = true
+                } else {
+                    let j: u64 = i
+                    while j < spans.len() && spans[j].content_end == spans[j].start {
+                        j += 1u64
+                    }
+                    if j < spans.len() && is_diff_body_or_header_line(work[spans[j].start..spans[j].content_end]) {
+                        diff_blank_keep_until = j
+                        keep_blank = true
+                    }
+                }
+            }
             if !keep_blank {
                 in_diff_hunk = false
             }

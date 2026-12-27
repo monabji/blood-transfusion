@@ -469,3 +469,184 @@ test "slicer handles quoted Python triple quotes, EOF unclosed triple quote, Rus
     assert go_out.comp_text.contains("func TargetStubOk(x int) int {")
     assert !go_out.comp_text.contains("omitted by transfusion: func ExternalStub")
 }
+
+test "slicer handles TS regex keywords, >8-deep nested templates, >64-deep fail-open, Python prefixed triple quotes, and C++ u8R/uR/UR/LR" {
+    // 1. TS/JS regex literal after keywords (`return /}/;`, `throw`, `case`, `yield`, `await`, `typeof`, `in`, `of`, `void`, `delete`, `new`, `else`, `do`)
+    //    plus identifiers ending in those letters (`myreturn`) and property access (`obj.return / 2`).
+    let ts_re = std.bytes.Bytes.new()
+    ts_re.push_str(r#"export function regexAfterReturn(a: any, b: any): any {
+  const obj = { return: 10, in: 4 };
+  const myreturn = 8;
+  const d1 = myreturn / 2;
+  const d2 = obj.return / 2;
+  const d3 = obj.in / 2;
+  if (a) return /}/;
+  return /\{/g;
+}
+export function* regexAfterOtherKeywords(x: any): any {
+  const r1 = typeof /}/;
+  const r2 = void /}/;
+  const r3 = "x" in /}/;
+  const r4 = new /}/;
+  let r5: any;
+  switch (x) { case /}/: r5 = 1; break; default: r5 = 2; }
+  if (x) { r5 = 3; } else /}/;
+  yield /}/;
+  return r5;
+}
+"#)
+    let ti: u64 = 0u64
+    while ti < 12u64 {
+        ts_re.push_str("export function padRe_$ti(n: number): number {\n")
+        let tj: u64 = 0u64
+        while tj < 22u64 {
+            ts_re.push_str("  const v$tj = n + $tj;\n")
+            tj += 1u64
+        }
+        ts_re.push_str("  return v0;\n}\n")
+        ti += 1u64
+    }
+    ts_re.push_str("export function targetAfterRegex(s: string): number {\n  return s.length + 11;\n}\n")
+    let ts_re_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "re_kw.ts", meta_known: true, content: std.text.from_utf8_lossy(ts_re.view_of()) },
+        CompressContext { latest_user_prompt: "fix targetAfterRegex" },
+    )
+    assert ts_re_out.changed
+    assert ts_re_out.comp_text.contains("export function targetAfterRegex(s: string): number {")
+    assert ts_re_out.comp_text.contains("return s.length + 11;")
+
+    // 2. >8-deep nested JS/TS template literal (12 deep) slices cleanly
+    let ts_nest = std.bytes.Bytes.new()
+    ts_nest.push_str("export function deepTpl(x: string): string {\n  return ")
+    let dn: u64 = 0u64
+    while dn < 12u64 {
+        ts_nest.push_str(r#"`{${"#)
+        dn += 1u64
+    }
+    ts_nest.push_str("x")
+    let dn2: u64 = 0u64
+    while dn2 < 12u64 {
+        ts_nest.push_str("}}`")
+        dn2 += 1u64
+    }
+    ts_nest.push_str(";\n}\n")
+    let ni: u64 = 0u64
+    while ni < 12u64 {
+        ts_nest.push_str("export function padNest_$ni(n: number): number {\n")
+        let nj: u64 = 0u64
+        while nj < 22u64 {
+            ts_nest.push_str("  const v$nj = n + $nj;\n")
+            nj += 1u64
+        }
+        ts_nest.push_str("  return v0;\n}\n")
+        ni += 1u64
+    }
+    ts_nest.push_str("export function targetAfterDeepTpl(s: string): number {\n  return s.length + 19;\n}\n")
+    let ts_nest_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "deep12.ts", meta_known: true, content: std.text.from_utf8_lossy(ts_nest.view_of()) },
+        CompressContext { latest_user_prompt: "fix targetAfterDeepTpl" },
+    )
+    assert ts_nest_out.changed
+    assert ts_nest_out.comp_text.contains("export function targetAfterDeepTpl(s: string): number {")
+
+    // 3. >64-deep nested JS/TS template literal (66 deep) fails open cleanly
+    let ts_ov = std.bytes.Bytes.new()
+    ts_ov.push_str("export function tooDeep(x: string): string {\n  return ")
+    let od: u64 = 0u64
+    while od < 66u64 {
+        ts_ov.push_str(r#"`${"#)
+        od += 1u64
+    }
+    ts_ov.push_str("x")
+    let od2: u64 = 0u64
+    while od2 < 66u64 {
+        ts_ov.push_str("}`")
+        od2 += 1u64
+    }
+    ts_ov.push_str(";\n}\n")
+    let oi: u64 = 0u64
+    while oi < 12u64 {
+        ts_ov.push_str("export function padOv_$oi(n: number): number {\n")
+        let oj: u64 = 0u64
+        while oj < 22u64 {
+            ts_ov.push_str("  const v$oj = n + $oj;\n")
+            oj += 1u64
+        }
+        ts_ov.push_str("  return v0;\n}\n")
+        oi += 1u64
+    }
+    let ts_ov_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "deep66.ts", meta_known: true, content: std.text.from_utf8_lossy(ts_ov.view_of()) },
+        CompressContext { latest_user_prompt: "padOv_1" },
+    )
+    assert !ts_ov_out.changed
+
+    // 4. Python prefixed triple-quoted strings (r""", fr''', RB""", etc.) with escaped quotes
+    let py = std.bytes.Bytes.new()
+    py.push_str("RAW_DOC = r\"\"\"def fake_in_raw():\n    return \\\"not_closed\\\"\n\"\"\"\n")
+    py.push_str("FMT_DOC = fr'''def fake_in_fr():\n    pass\n'''\n")
+    py.push_str("ESC_END = r\"\"\"ends with backslash\\\\\"\"\"\n")
+    py.push_str("BIN_DOC = RB\"\"\"def fake_in_rb():\n    pass\n\"\"\"\n")
+    let pi: u64 = 0u64
+    while pi < 12u64 {
+        py.push_str("def pad_row_$pi(x):\n")
+        let pk: u64 = 0u64
+        while pk < 22u64 {
+            py.push_str("    v$pk = x + $pk\n")
+            pk += 1u64
+        }
+        py.push_str("    return v0\n")
+        pi += 1u64
+    }
+    py.push_str("def verify_py_entry(data):\n    return len(data) + 33\n")
+    let py_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "prefixed.py", meta_known: true, content: std.text.from_utf8_lossy(py.view_of()) },
+        CompressContext { latest_user_prompt: "fix verify_py_entry" },
+    )
+    assert py_out.changed
+    assert py_out.comp_text.contains("def verify_py_entry(data):")
+    assert py_out.comp_text.contains("return len(data) + 33")
+    assert !py_out.comp_text.contains("omitted by transfusion: def fake_in_raw")
+    assert !py_out.comp_text.contains("omitted by transfusion: def fake_in_fr")
+    assert !py_out.comp_text.contains("omitted by transfusion: def fake_in_rb")
+
+    // 4b. Python raw triple-quoted string with dangling escaped quote `r"""\"""` fails open at EOF
+    let py_bad = std.bytes.Bytes.new()
+    py_bad.push_str("x = r\"\"\"\\")
+    py_bad.push_str("\"\"\"\n")
+    let pbi: u64 = 0u64
+    while pbi < 260u64 {
+        py_bad.push_str("def line_$pbi():\n    return $pbi\n")
+        pbi += 1u64
+    }
+    assert !slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "raw_unclosed.py", meta_known: true, content: std.text.from_utf8_lossy(py_bad.view_of()) },
+        CompressContext { latest_user_prompt: "line_5" },
+    ).changed
+
+    // 5. C++ prefixed raw strings: u8R"(})", uR"({)", UR"d(})d", LR"d({)d"
+    let cpp = std.bytes.Bytes.new()
+    cpp.push_str("const char* s1() { return u8R\"(})\"; }\n")
+    cpp.push_str("const char16_t* s2() { return uR\"({)\"; }\n")
+    cpp.push_str("const char32_t* s3() { return UR\"tag(})tag\"; }\n")
+    cpp.push_str("const wchar_t* s4() { return LR\"tag({)tag\"; }\n")
+    let ci: u64 = 0u64
+    while ci < 12u64 {
+        cpp.push_str("int pad_row_$ci(int x) {\n")
+        let cj: u64 = 0u64
+        while cj < 22u64 {
+            cpp.push_str("  int v$cj = x + $cj;\n")
+            cj += 1u64
+        }
+        cpp.push_str("  return v0;\n}\n")
+        ci += 1u64
+    }
+    cpp.push_str("int verify_cpp_entry(int x) {\n  return x + 88;\n}\n")
+    let cpp_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "prefixed.cpp", meta_known: true, content: std.text.from_utf8_lossy(cpp.view_of()) },
+        CompressContext { latest_user_prompt: "fix verify_cpp_entry" },
+    )
+    assert cpp_out.changed
+    assert cpp_out.comp_text.contains("int verify_cpp_entry(int x) {")
+    assert cpp_out.comp_text.contains("return x + 88;")
+}

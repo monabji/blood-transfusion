@@ -66,3 +66,55 @@ test "pipeline respects mode gating, pass priority, edit-safety, and explicit ra
     assert parse_compression_mode("BALANCED") == Option.Some(CompressionMode.Balanced)
     assert parse_compression_mode("invalid") is .None
 }
+
+test "redact_credentials_in_text bounds PEM redaction and respects JSON quote boundaries" {
+    // (a) Unclosed PRIVATE KEY followed by END CERTIFICATE does NOT redact text in between or certificate
+    let pem_unclosed = "before\n-----BEGIN PRIVATE KEY-----\nMIIEowIBAAKCAQEA\nunrelated middle text\n-----BEGIN CERTIFICATE-----\nMIIBcert\n-----END CERTIFICATE-----\nafter"
+    let r_unclosed = redact_credentials_in_text(pem_unclosed)
+    assert r_unclosed.contains("<redacted-private-key>")
+    assert !r_unclosed.contains("-----BEGIN PRIVATE KEY-----")
+    assert r_unclosed.contains("unrelated middle text")
+    assert r_unclosed.contains("-----BEGIN CERTIFICATE-----")
+    assert r_unclosed.contains("MIIBcert")
+    assert r_unclosed.contains("-----END CERTIFICATE-----")
+    assert r_unclosed.contains("after")
+
+    // (a2) Unclosed PRIVATE KEY followed directly by END CERTIFICATE (no BEGIN CERTIFICATE)
+    let pem_mismatch = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\nkeep this cert\n-----END CERTIFICATE-----\nend"
+    let r_mismatch = redact_credentials_in_text(pem_mismatch)
+    assert r_mismatch.contains("<redacted-private-key>")
+    assert r_mismatch.contains("keep this cert")
+    assert r_mismatch.contains("-----END CERTIFICATE-----")
+
+    // (b) Unclosed PRIVATE KEY inside JSON followed by another field and real END PRIVATE KEY across unescaped quote
+    let json_cross = "{\"k\":\"-----BEGIN PRIVATE KEY-----\\nMIIEabc\",\"other\":\"safe_value\",\"tail\":\"-----END PRIVATE KEY-----\"}"
+    let r_json_cross = redact_credentials_in_text(json_cross)
+    assert r_json_cross == "{\"k\":\"<redacted-private-key>\",\"other\":\"safe_value\",\"tail\":\"-----END PRIVATE KEY-----\"}"
+
+    // (b2) Escaped backslash before closing quote (\\" has even parity -> stops at quote)
+    let json_even_bs = "{\"k\":\"-----BEGIN PRIVATE KEY-----\\\\\",\"other\":\"keep_me\"}"
+    let r_even_bs = redact_credentials_in_text(json_even_bs)
+    assert r_even_bs == "{\"k\":\"<redacted-private-key>\",\"other\":\"keep_me\"}"
+
+    // (b3) Closing END PRIVATE KEY beyond 16 KiB fails safe without redacting body/END
+    let far_b = std.bytes.Bytes.new()
+    far_b.push_str("-----BEGIN PRIVATE KEY-----\n")
+    let fi: u64 = 0u64
+    while fi < 16_500u64 {
+        far_b.push_byte(65u8) // 'A'
+        fi += 1u64
+    }
+    far_b.push_str("\n-----END PRIVATE KEY-----\n")
+    let r_far = redact_credentials_in_text(std.text.from_utf8_lossy(far_b.view_of()))
+    assert r_far.contains("<redacted-private-key>")
+    assert r_far.contains("-----END PRIVATE KEY-----")
+
+    // (c) Normal multi-line and single-line JSON-escaped PEM blocks ARE still fully redacted
+    let pem_multi = "start\n-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIA==\n-----END EC PRIVATE KEY-----\nfinish"
+    let r_multi = redact_credentials_in_text(pem_multi)
+    assert r_multi == "start\n<redacted-private-key>\nfinish"
+
+    let pem_json_esc = "{\"key\":\"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADAN\\nBgkqhkiG9w0B\\n-----END PRIVATE KEY-----\",\"ok\":true}"
+    let r_json_esc = redact_credentials_in_text(pem_json_esc)
+    assert r_json_esc == "{\"key\":\"<redacted-private-key>\",\"ok\":true}"
+}

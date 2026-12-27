@@ -372,6 +372,8 @@ priv fn split_ident_subtokens(name: str) -> Vec<str> {
     out
 }
 
+priv const MAX_TEMPLATE_DEPTH: u64 = 64u64
+
 priv struct BraceLexState {
     in_block_comment: bool = false,
     block_comment_depth: u64 = 0,
@@ -381,8 +383,8 @@ priv struct BraceLexState {
     cpp_delim: [u8; 16] = [0u8; 16],
     cpp_delim_len: u64 = 0,
     in_template_str: bool = false,
-    template_depth: u64 = 0,
-    template_brace_depth: [u64; 8] = [0u64; 8],
+    template_brace_depth: Vec<u64> = [],
+    template_overflow: bool = false,
     in_go_raw_str: bool = false,
 }
 
@@ -416,6 +418,65 @@ priv fn is_ts_regex_prev(b: u8) -> bool {
         || b == 126u8 // '~'
         || b == 60u8 // '<'
         || b == 62u8 // '>'
+}
+
+priv fn is_ts_regex_keyword_before(code: [u8], slash_pos: u64) -> bool {
+    let e: u64 = slash_pos
+    while e > 0u64 && (code[e - 1u64] == 32u8 || code[e - 1u64] == 9u8) {
+        e -= 1u64
+    }
+    if e < 2u64 {
+        return false
+    }
+    let last: u8 = code[e - 1u64]
+    if last != 110u8 && last != 119u8 && last != 101u8 && last != 100u8 && last != 116u8 && last != 102u8 && last != 111u8 {
+        return false
+    }
+    let s: u64 = e
+    while s > 0u64 && (is_ident_byte(code[s - 1u64]) || code[s - 1u64] == 36u8) {
+        s -= 1u64
+    }
+    let p: u64 = s
+    while p > 0u64 && (code[p - 1u64] == 32u8 || code[p - 1u64] == 9u8) {
+        p -= 1u64
+    }
+    if p > 0u64 && code[p - 1u64] == 46u8 {
+        return false
+    }
+    let word: [u8] = code[s..e]
+    let wlen: u64 = word.len
+    if wlen == 2u64 {
+        return word == b"in" || word == b"of" || word == b"do"
+    }
+    if wlen == 3u64 {
+        return word == b"new"
+    }
+    if wlen == 4u64 {
+        return word == b"case" || word == b"void" || word == b"else"
+    }
+    if wlen == 5u64 {
+        return word == b"throw" || word == b"yield" || word == b"await"
+    }
+    if wlen == 6u64 {
+        return word == b"return" || word == b"typeof" || word == b"delete"
+    }
+    false
+}
+
+priv fn is_cpp_raw_prefix_ok(code: [u8], r_pos: u64) -> bool {
+    if r_pos == 0u64 || !is_ident_byte(code[r_pos - 1u64]) {
+        return true
+    }
+    let prev: u8 = code[r_pos - 1u64]
+    // uR"...", UR"...", LR"..."
+    if prev == 117u8 || prev == 85u8 || prev == 76u8 {
+        return r_pos == 1u64 || !is_ident_byte(code[r_pos - 2u64])
+    }
+    // u8R"..."
+    if prev == 56u8 && r_pos >= 2u64 && code[r_pos - 2u64] == 117u8 {
+        return r_pos == 2u64 || !is_ident_byte(code[r_pos - 3u64])
+    }
+    false
 }
 
 priv fn scan_line_braces(
@@ -523,8 +584,8 @@ priv fn scan_line_braces(
                 if code[i] == 96u8 { // '`'
                     st.in_template_str = false
                     in_special = false
-                    if st.template_depth > 0u64 {
-                        st.template_depth -= 1u64
+                    if st.template_brace_depth.len() > 0u64 {
+                        let _ = try { st.template_brace_depth.pop()? } catch { std.NotFound {} => 0u64 }
                     }
                     prev_byte = 96u8
                 }
@@ -569,8 +630,8 @@ priv fn scan_line_braces(
             i += 2u64
             continue
         }
-        // TS/JS regex literal /.../ when preceded by expression-prefix punctuation
-        if has_template && c == 47u8 && is_ts_regex_prev(prev_byte) {
+        // TS/JS regex literal /.../ when preceded by expression-prefix punctuation or keyword
+        if has_template && c == 47u8 && (is_ts_regex_prev(prev_byte) || is_ts_regex_keyword_before(code, i)) {
             let rj: u64 = i + 1u64
             let in_cls: bool = false
             let closed_re: bool = false
@@ -624,12 +685,12 @@ priv fn scan_line_braces(
                 continue
             }
         }
-        // C++ raw string R"delim(...)delim"
+        // C++ raw string R"delim(...)delim" (plus u8R, uR, UR, LR prefixes)
         if has_cpp_raw
             && c == 82u8
             && i + 2u64 < code.len
             && code[i + 1u64] == 34u8
-            && (i == 0u64 || !is_ident_byte(code[i - 1u64]))
+            && is_cpp_raw_prefix_ok(code, i)
         {
             let dp: u64 = i + 2u64
             let dlen: u64 = 0u64
@@ -659,10 +720,17 @@ priv fn scan_line_braces(
         }
         // Template literal (TS/JS) or raw string (Go)
         if has_template && c == 96u8 {
-            if st.template_depth < 8u64 {
-                st.template_brace_depth[st.template_depth] = depth
-                st.template_depth += 1u64
+            if st.template_brace_depth.len() >= MAX_TEMPLATE_DEPTH {
+                st.template_overflow = true
+                return LineBraceInfo {
+                    depth_before,
+                    depth_after: depth,
+                    first_open_depth,
+                    has_open_brace,
+                    has_semi_before_brace,
+                }
             }
+            st.template_brace_depth.push(depth)
             st.in_template_str = true
             in_special = true
             i += 1u64
@@ -748,7 +816,8 @@ priv fn scan_line_braces(
         } else if c == 125u8 { // '}'
             if depth > 0u64 {
                 depth -= 1u64
-                if has_template && st.template_depth > 0u64 && depth == st.template_brace_depth[st.template_depth - 1u64] {
+                let tlen: u64 = st.template_brace_depth.len()
+                if has_template && tlen > 0u64 && depth == st.template_brace_depth[tlen - 1u64] {
                     st.in_template_str = true
                     in_special = true
                     prev_byte = 125u8
@@ -1183,6 +1252,9 @@ priv fn scan_brace_symbols(
         code_slices_off.push(sp.start + off)
         let code: [u8] = bytes[sp.start + off..sp.content_end]
         let info = scan_line_braces(lang, code, mut lex, mut depth)
+        if lex.template_overflow {
+            return ([], false)
+        }
         infos.push(info)
         i += 1u64
     }
@@ -1194,7 +1266,8 @@ priv fn scan_brace_symbols(
         && !lex.in_raw_str
         && !lex.in_cpp_raw_str
         && !lex.in_template_str
-        && lex.template_depth == 0u64
+        && lex.template_brace_depth.len() == 0u64
+        && !lex.template_overflow
         && !lex.in_go_raw_str
     if !balanced_ok {
         return ([], false)
@@ -1389,6 +1462,33 @@ priv fn python_header_colon_info(line: [u8], mut pdepth: i64) -> (bool, bool) {
     (false, false)
 }
 
+/// Returns length (1 or 2) of a valid case-insensitive Python string prefix at `pos`
+/// (`r`, `f`, `b`, `u`, `rb`, `br`, `fr`, `rf`) immediately preceding `"` or `'`, else 0.
+priv fn match_py_str_prefix(code: [u8], pos: u64) -> u64 {
+    if pos > 0u64 && is_ident_byte(code[pos - 1u64]) {
+        return 0u64
+    }
+    if pos + 1u64 >= code.len {
+        return 0u64
+    }
+    let c1: u8 = code[pos] | 32u8
+    let c2: u8 = code[pos + 1u64]
+    if (c1 == 114u8 || c1 == 102u8 || c1 == 98u8 || c1 == 117u8) && (c2 == 34u8 || c2 == 39u8) {
+        return 1u64
+    }
+    if pos + 2u64 < code.len && (code[pos + 2u64] == 34u8 || code[pos + 2u64] == 39u8) {
+        let l2: u8 = c2 | 32u8
+        let valid2: bool =
+            (c1 == 114u8 && (l2 == 98u8 || l2 == 102u8))
+            || (c1 == 98u8 && l2 == 114u8)
+            || (c1 == 102u8 && l2 == 114u8)
+        if valid2 {
+            return 2u64
+        }
+    }
+    0u64
+}
+
 priv fn scan_python_symbols(
     bytes: [u8],
     spans: [LineSpan],
@@ -1425,6 +1525,12 @@ priv fn scan_python_symbols(
         while j < code.len {
             if !in_triple && code[j] == 35u8 {
                 break
+            }
+            if !in_triple {
+                let pfx_len: u64 = match_py_str_prefix(code, j)
+                if pfx_len > 0u64 {
+                    j += pfx_len
+                }
             }
             if code[j] == 92u8 {
                 j += 2u64

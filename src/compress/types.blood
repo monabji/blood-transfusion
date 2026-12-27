@@ -725,6 +725,29 @@ pub fn contains_credential_pattern(bytes: [u8]) -> bool {
     false
 }
 
+priv fn is_unescaped_quote(bytes: [u8], pos: u64) -> bool {
+    let bs: u64 = 0u64
+    let k: u64 = pos
+    while k > 0u64 && bytes[k - 1u64] == 92u8 {
+        bs += 1u64
+        k -= 1u64
+    }
+    (bs & 1u64) == 0u64
+}
+
+priv fn is_valid_pem_body_byte(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8)
+        || (c >= 97u8 && c <= 122u8)
+        || (c >= 48u8 && c <= 57u8)
+        || c == 43u8 // '+'
+        || c == 47u8 // '/'
+        || c == 61u8 // '='
+        || c == 32u8 // ' '
+        || c == 9u8  // '\t'
+        || c == 10u8 // '\n'
+        || c == 13u8 // '\r'
+}
+
 /// Pure single-pass O(n) credential redactor for `--record` trace bodies.
 /// Fast-paths zero-allocation clone when `contains_credential_pattern` returns false.
 pub fn redact_credentials_in_text(text: str) -> str {
@@ -753,21 +776,52 @@ pub fn redact_credentials_in_text(text: str) -> str {
                 if bytes_contains(bytes[i..hdr_end], b"PRIVATE KEY") {
                     out.push_str("<redacted-private-key>")
                     let after_hdr: u64 = hdr_end + 5u64
-                    if find_subbytes(bytes, after_hdr, b"-----END ") is .Some(end_pos) {
-                        let end_lim: u64 = if end_pos + 96u64 < n { end_pos + 96u64 } else { n }
-                        if find_subbytes(bytes[0..end_lim], end_pos + 9u64, b"-----") is .Some(close_pos) {
-                            i = close_pos + 5u64
-                        } else {
-                            let end_nl = std.bytes.find_byte(bytes, end_pos, n, 10u8)
-                            i = end_nl
+                    let scan_lim: u64 = if after_hdr + 16_384u64 < n { after_hdr + 16_384u64 } else { n }
+                    let p: u64 = after_hdr
+                    let matched_end: Option<u64> = Option.None
+                    while p < scan_lim {
+                        let pb: u8 = bytes[p]
+                        if pb == 45u8 && match_exact_at(bytes, p, b"-----END ") {
+                            let end_lim: u64 = if p + 96u64 < n { p + 96u64 } else { n }
+                            if find_subbytes(bytes[0..end_lim], p + 9u64, b"-----") is .Some(close_pos) {
+                                let lbl: [u8] = bytes[p + 9u64..close_pos]
+                                if !bytes_contains(lbl, b"\n")
+                                    && !bytes_contains(lbl, b"\"")
+                                    && bytes_contains(lbl, b"PRIVATE KEY")
+                                {
+                                    matched_end = Option.Some(close_pos + 5u64)
+                                }
+                            }
+                            break
                         }
-                    } else {
-                        // No closing END marker: stop at next newline or quote to preserve surrounding JSON.
-                        let stop_i: u64 = after_hdr
-                        while stop_i < n && bytes[stop_i] != 10u8 && !(bytes[stop_i] == 34u8 && bytes[stop_i - 1u64] != 92u8) {
-                            stop_i += 1u64
+                        if pb == 92u8 {
+                            if p + 1u64 < scan_lim {
+                                let nx: u8 = bytes[p + 1u64]
+                                if nx == 110u8 || nx == 114u8 || nx == 92u8 {
+                                    p += 2u64
+                                    continue
+                                }
+                            }
+                            break
                         }
-                        i = stop_i
+                        if !is_valid_pem_body_byte(pb) {
+                            break
+                        }
+                        p += 1u64
+                    }
+                    match matched_end {
+                        .Some(end_after) => {
+                            i = end_after
+                        },
+                        .None => {
+                            // No valid closing PRIVATE KEY END marker inside bound:
+                            // stop at next newline or unescaped quote to preserve surrounding JSON/text.
+                            let stop_i: u64 = after_hdr
+                            while stop_i < n && bytes[stop_i] != 10u8 && !(bytes[stop_i] == 34u8 && is_unescaped_quote(bytes, stop_i)) {
+                                stop_i += 1u64
+                            }
+                            i = stop_i
+                        },
                     }
                     prev_word = false
                     continue
