@@ -1269,7 +1269,7 @@ test "Phase 3 StorePolicy.Unavailable fails open, MemoryOnly blocks post-evictio
     assert p_un.rewritten is .None
     let _ = std.sync.Mutex.into_inner(move mu_un)
 
-    // MemoryOnly eviction guard: max_entries = 1 -> second insert triggers eviction -> evicted sliceable file never recompressed.
+    // MemoryOnly capacity guard: max_entries = 1 -> the second block is declined (raw) and the first pin keeps replaying.
     let rs = make_p3_rust_file(0u64)
     let rs_req1 = std.bytes.Bytes.new()
     rs_req1.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Fix validate_sig"},{"role":"assistant","content":[{"type":"tool_use","id":"ev1","name":"Read","input":{"file_path":"src/big_parser.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"ev1","content":"#)
@@ -1293,10 +1293,14 @@ test "Phase 3 StorePolicy.Unavailable fails open, MemoryOnly blocks post-evictio
     assert pm1.rewritten is .Some(_)
     let pm2 = process_request_prefix_mode_with_policy(RouteKind.AnthropicMessages, rs_req_evict.view_of(), "", "", transfusion.compress.CompressionMode.Balanced, StorePolicy.MemoryOnly, mem_mu, Option.None)
     assert !pm2.fail_open
-    assert pm2.rewritten is .Some(_)
+    assert pm2.rewritten is .None
     let pm3 = process_request_prefix_mode_with_policy(RouteKind.AnthropicMessages, rs_req_recheck.view_of(), "", "", transfusion.compress.CompressionMode.Balanced, StorePolicy.MemoryOnly, mem_mu, Option.None)
     assert !pm3.fail_open
-    assert pm3.rewritten is .None
+    assert pm3.cache_hits == 1u64
+    let .Some(pm1_sent) = move pm1.rewritten else { assert false; return }
+    let .Some(pm3_sent) = move pm3.rewritten else { assert false; return }
+    let pm1_len: u64 = pm1_sent.len() - 2u64 // all but the closing `]}`
+    assert pm3_sent.view_of()[0..pm1_len] == pm1_sent.view_of()[0..pm1_len]
     let _ = std.sync.Mutex.into_inner(move mem_mu)
 
     // Atomic PutBatch rollback: pre-filled cap-1 store_ch + 2-block compressible request.
@@ -2129,4 +2133,142 @@ test "raw JSON splice accepts matching objects and arrays only" {
     assert splice_json_raw_edits(body, [move swapped]) is .None
     let misaligned = RawSpanEdit { start: 15, end: 24, is_raw_json: true, text: "", raw_bytes: std.bytes.of_str("{}") }
     assert splice_json_raw_edits(body, [move misaligned]) is .None
+}
+
+/// Transcript of `turns` turns: alternating contextually sliced file reads and logs, with a new query each turn.
+priv fn memcap_turn(tag: str, turns: u64) -> str {
+    let queries: [str; 3] = ["Fix validate_sig", "Now inspect parse_headers", "Summarize everything"]
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":\"m\",\"tools\":[${w4b_tool("Bash")}],\"messages\":[{\"role\":\"user\",\"content\":\"start $tag\"}")
+    let i: u64 = 1u64
+    while i <= turns {
+        let is_file: bool = i % 2u64 == 1u64
+        let call: str = if is_file {
+            "\"name\":\"Read\",\"input\":{\"file_path\":\"src/f$i.rs\"}"
+        } else {
+            "\"name\":\"Bash\",\"input\":{\"command\":\"pytest\"}"
+        }
+        let out: str = if is_file { make_p3_rust_file(0u64) } else { make_p3_pytest_log() }
+        b.push_str(",{\"role\":\"user\",\"content\":\"${queries[i % 3u64]}\"}")
+        b.push_str(",{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"mc$i\",$call}]}")
+        b.push_str(",{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"mc$i\",\"content\":${w4b_json_str(out)}}]}")
+        i += 1u64
+    }
+    b.push_str("]}")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn memcap_send(
+    route: RouteKind,
+    body: str,
+    mode: transfusion.compress.CompressionMode,
+    mu: view std.sync.Mutex<PrefixCacheState>,
+) -> (str, u64, u64) {
+    let p = process_request_prefix_mode_with_policy(route, body, "", "", mode, StorePolicy.MemoryOnly, mu, Option.None)
+    if p.fail_open {
+        return ("", 0u64, 0u64)
+    }
+    let sent: str = match move p.rewritten {
+        .Some(nb) => std.text.from_utf8_lossy(nb.view_of()),
+        .None => body.clone(),
+    }
+    (sent, p.cache_hits, p.cache_misses)
+}
+
+priv fn memcap_usage(mu: view std.sync.Mutex<PrefixCacheState>) -> (u64, u64, u64) {
+    mu.with { mut st => (st.blocks.len(), st.blocks.cur_bytes(), st.blocks.evictions()) }
+}
+
+/// Interleaves two growing sessions over one cache, asserting that every request extends the bytes its
+/// session already sent and that the cache stays bounded. Returns whether hits and misses ever mixed.
+priv fn memcap_replay(max_entries: u64, max_bytes: u64) -> bool {
+    let mu = std.sync.Mutex.new(PrefixCacheState.new(max_entries, max_bytes))
+    let prev: [str; 2] = ["", ""]
+    let mixed: bool = false
+    let turn: u64 = 1u64
+    while turn <= 6u64 {
+        let s: u64 = 0u64
+        while s < 2u64 {
+            let body = memcap_turn("s$s", turn)
+            let before = memcap_usage(mu)
+            let (counted, _, _) = memcap_send(.AnthropicCountTokens, body, .Aggressive, mu)
+            assert counted.len() > 0u64
+            assert memcap_usage(mu) == before // count_tokens never publishes nor seals
+
+            let (sent, hits, misses) = memcap_send(.AnthropicMessages, body, .Aggressive, mu)
+            assert sent.len() > 0u64
+            if hits > 0u64 && misses > 1u64 { mixed = true }
+            if turn > 1u64 {
+                let pb: [u8] = prev[s]
+                let sb: [u8] = sent
+                assert sb.len >= pb.len
+                assert sb[0..pb.len - 2u64] == pb[0..pb.len - 2u64]
+            }
+            let (len, bytes, evictions) = memcap_usage(mu)
+            assert len <= max_entries && bytes <= max_bytes && evictions == 0u64
+            prev[s] = sent
+            s += 1u64
+        }
+        turn += 1u64
+    }
+    let _ = std.sync.Mutex.into_inner(move mu)
+    mixed
+}
+
+test "MemoryOnly at any entry capacity never changes bytes a session already sent" {
+    let mixed: bool = false
+    let cap: u64 = 0u64
+    while cap <= 17u64 {
+        if memcap_replay(cap, 1_000_000u64) { mixed = true }
+        cap += 1u64
+    }
+    assert mixed
+}
+
+test "MemoryOnly at any byte budget never changes bytes a session already sent" {
+    // Budgets where a large block is declined while later or recompressed smaller ones would still fit.
+    let mixed: bool = false
+    let budget: u64 = 0u64
+    while budget <= 12_000u64 {
+        if memcap_replay(1024u64, budget) { mixed = true }
+        budget += 400u64
+    }
+    assert mixed
+}
+
+test "MemoryOnly concurrent requests at capacity all send identical bytes" {
+    provide { std.tasks.PoolTasks } {
+        let round: u64 = 0u64
+        while round < 8u64 {
+            let mu = std.sync.Mutex.new(PrefixCacheState.new(4u64, 1_000_000u64))
+            let body = memcap_turn("c", 4u64)
+            scope {
+                let a = fork { memcap_send(.AnthropicMessages, body, .Aggressive, mu).0 }
+                let b = fork { memcap_send(.AnthropicMessages, body, .Balanced, mu).0 }
+                let ra = std.tasks.Task.join_ok(move a)
+                let rb = std.tasks.Task.join_ok(move b)
+                assert ra.len() > 0u64
+                assert ra == rb
+            }
+            let (after, hits, misses) = memcap_send(.AnthropicMessages, body, .Aggressive, mu)
+            assert after.len() > 0u64 && hits == 2u64 && misses == 2u64
+            let _ = std.sync.Mutex.into_inner(move mu)
+            round += 1u64
+        }
+    }
+}
+
+test "pinned LRU admission declines instead of evicting and latches after the first decline" {
+    // Key(2) + text(4) + 64 overhead = 70 bytes per entry.
+    let lru = BlockLru.new(8u64, 150u64)
+    assert lru.pin_if_fits("k1", BlockCacheEntry { comp_text: "aaaa", unchanged: false }) is .Some(_)
+    assert !lru.sealed()
+    let big = w4b_repeat("b", 40u64)
+    assert lru.pin_if_fits("k2", BlockCacheEntry { comp_text: big, unchanged: false }) is .None
+    assert lru.sealed()
+    // k2 was sent raw, so a smaller recompression that would fit must still be declined.
+    assert lru.pin_if_fits("k2", BlockCacheEntry { comp_text: "b", unchanged: false }) is .None
+    let .Some((kept, inserted)) = lru.pin_if_fits("k1", BlockCacheEntry { comp_text: "zz", unchanged: false }) else { assert false; return }
+    assert !inserted && kept.comp_text == "aaaa"
+    assert lru.len() == 1u64 && lru.cur_bytes() == 70u64 && lru.evictions() == 0u64
 }

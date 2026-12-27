@@ -77,6 +77,7 @@ pub struct BlockLru {
     priv hits: u64 = 0,
     priv misses: u64 = 0,
     priv evictions: u64 = 0,
+    priv sealed: bool = false,
     priv nodes: Vec<BlockLruNode> = [],
     priv free_slots: Vec<u64> = [],
     priv index: std.Map<str, u64>,
@@ -96,6 +97,8 @@ pub fn BlockLru.cur_bytes(lru: BlockLru) -> u64 { lru.cur_bytes }
 pub fn BlockLru.evictions(lru: BlockLru) -> u64 { lru.evictions }
 pub fn BlockLru.hits(lru: BlockLru) -> u64 { lru.hits }
 pub fn BlockLru.misses(lru: BlockLru) -> u64 { lru.misses }
+/// True once `pin_if_fits` has declined an entry: every later miss must stay raw.
+pub fn BlockLru.sealed(lru: BlockLru) -> bool { lru.sealed }
 
 priv fn BlockLru.unlink(mut lru: BlockLru, idx: u64) {
     let p: u64 = lru.nodes[idx].prev
@@ -245,6 +248,24 @@ pub fn BlockLru.put_if_absent(
     lru.len += 1u64
     lru.cur_bytes += mem_bytes
     (ret, true)
+}
+
+/// Never-evicting counterpart of `put_if_absent` for caches without a backing store. Returns `.None` when
+/// `key` is new and does not fit, and from then on declines every new key: a declined block was sent raw,
+/// so admitting it later (e.g. recompressed to a smaller size) would rewrite history.
+pub fn BlockLru.pin_if_fits(
+    mut lru: BlockLru,
+    key: str,
+    move entry: BlockCacheEntry,
+) -> Option<(BlockCacheEntry, bool)> {
+    if lru.index.get_cloned_str(key) is .None {
+        let mem_bytes: u64 = key.len() + entry.comp_text.len() + entry.pass_name.len() + LRU_ENTRY_OVERHEAD_BYTES
+        if lru.sealed || lru.len >= lru.max_entries || lru.cur_bytes + mem_bytes > lru.max_bytes {
+            lru.sealed = true
+            return .None
+        }
+    }
+    .Some(lru.put_if_absent(key, move entry))
 }
 
 /// Cached snapshot of the most recently seen read of a file in a session.
