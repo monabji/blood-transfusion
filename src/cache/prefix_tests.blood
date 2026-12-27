@@ -2175,12 +2175,29 @@ priv fn memcap_send(
     (sent, p.cache_hits, p.cache_misses)
 }
 
-priv fn memcap_usage(mu: view std.sync.Mutex<PrefixCacheState>) -> (u64, u64, u64) {
-    mu.with { mut st => (st.blocks.len(), st.blocks.cur_bytes(), st.blocks.evictions()) }
+@derive(std.Eq, std.Show, Copy)
+priv struct MemcapUsage {
+    len: u64,
+    bytes: u64,
+    evictions: u64,
+    snapshots: u64,
+    sealed: bool,
+}
+
+priv fn memcap_usage(mu: view std.sync.Mutex<PrefixCacheState>) -> MemcapUsage {
+    mu.with { mut st =>
+        MemcapUsage {
+            len: st.blocks.len(),
+            bytes: st.blocks.cur_bytes(),
+            evictions: st.blocks.evictions(),
+            snapshots: st.snapshots.len(),
+            sealed: st.blocks.sealed(),
+        }
+    }
 }
 
 /// Interleaves two growing sessions over one cache, asserting that every request extends the bytes its
-/// session already sent and that the cache stays bounded. Returns whether hits and misses ever mixed.
+/// session already sent, that `count_tokens` predicts them exactly, and that the cache stays bounded. Returns whether hits and misses ever mixed.
 priv fn memcap_replay(max_entries: u64, max_bytes: u64) -> bool {
     let mu = std.sync.Mutex.new(PrefixCacheState.new(max_entries, max_bytes))
     let prev: [str; 2] = ["", ""]
@@ -2197,6 +2214,7 @@ priv fn memcap_replay(max_entries: u64, max_bytes: u64) -> bool {
 
             let (sent, hits, misses) = memcap_send(.AnthropicMessages, body, .Aggressive, mu)
             assert sent.len() > 0u64
+            assert counted == sent
             if hits > 0u64 && misses > 1u64 { mixed = true }
             if turn > 1u64 {
                 let pb: [u8] = prev[s]
@@ -2204,8 +2222,8 @@ priv fn memcap_replay(max_entries: u64, max_bytes: u64) -> bool {
                 assert sb.len >= pb.len
                 assert sb[0..pb.len - 2u64] == pb[0..pb.len - 2u64]
             }
-            let (len, bytes, evictions) = memcap_usage(mu)
-            assert len <= max_entries && bytes <= max_bytes && evictions == 0u64
+            let used = memcap_usage(mu)
+            assert used.len <= max_entries && used.bytes <= max_bytes && used.evictions == 0u64
             prev[s] = sent
             s += 1u64
         }
@@ -2271,4 +2289,39 @@ test "pinned LRU admission declines instead of evicting and latches after the fi
     let .Some((kept, inserted)) = lru.pin_if_fits("k1", BlockCacheEntry { comp_text: "zz", unchanged: false }) else { assert false; return }
     assert !inserted && kept.comp_text == "aaaa"
     assert lru.len() == 1u64 && lru.cur_bytes() == 70u64 && lru.evictions() == 0u64
+}
+
+test "MemoryOnly count_tokens equals the next inference at every admission boundary" {
+    // The repeated block shares one cache key, so it must consume capacity once.
+    let first = memcap_turn("d", 2u64)
+    let log_j = w4b_json_str(make_p3_pytest_log())
+    let dup_msgs = ",{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"dup\",\"name\":\"Bash\",\"input\":{\"command\":\"pytest\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"dup\",\"content\":$log_j}]}"
+    let head = std.text.from_utf8_lossy(std.bytes.of_str(first).view_of()[0..first.len() - 2u64])
+    let second = "$head$dup_msgs$dup_msgs]}"
+
+    let raw_seen: bool = false
+    let partial_seen: bool = false
+    let hits_at_decline: bool = false
+    let budget: u64 = 0u64
+    while budget <= 6_000u64 {
+        let mu = std.sync.Mutex.new(PrefixCacheState.new(1024u64, budget))
+        for body in [first.clone(), second.clone()] {
+            let before = memcap_usage(mu)
+            let ct = process_request_prefix_mode(.AnthropicCountTokens, body, "", "", .Aggressive, mu, Option.None)
+            assert !ct.fail_open && memcap_usage(mu) == before
+            assert ct.new_stripped_bytes == 0u64 && ct.replayed_stripped_bytes == 0u64
+            assert ct.pass_savings.total() == 0u64 && ct.inspections.len() == 0u64
+
+            let real = process_request_prefix_mode(.AnthropicMessages, body, "", "", .Aggressive, mu, Option.None)
+            assert !real.fail_open
+            assert ct.sent_bytes == real.sent_bytes && ct.rewritten == real.rewritten
+            assert ct.cache_hits == real.cache_hits && ct.cache_misses == real.cache_misses
+            let sealed: bool = memcap_usage(mu).sealed
+            if real.rewritten is .None { raw_seen = true } else if sealed { partial_seen = true }
+            if sealed && !before.sealed && real.cache_hits > 0u64 { hits_at_decline = true }
+        }
+        let _ = std.sync.Mutex.into_inner(move mu)
+        budget += 25u64
+    }
+    assert raw_seen && partial_seen && hits_at_decline
 }

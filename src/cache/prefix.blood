@@ -3008,7 +3008,8 @@ priv fn hydrate_db_block_entry(row: CompressedBlockRow, fallback_orig_bytes: u64
 ///   later miss stays raw while retained entries keep replaying.
 /// - `StorePolicy.Persistent`: atomic request-wide `PutBatch` publication with full LRU rollback on queue full.
 /// Pass 2 bases are strictly transcript-local and bound into cache keys (`:b<hash8>`) so cross-conversation
-/// disclosure is structurally impossible. `AnthropicCountTokens` is strictly read-only.
+/// disclosure is structurally impossible. `AnthropicCountTokens` is strictly read-only; under `MemoryOnly` it
+/// plans admission against the remaining capacity so it counts exactly what inference would send.
 pub fn process_request_prefix_mode_with_policy(
     route: RouteKind,
     body: [u8],
@@ -3149,6 +3150,7 @@ pub fn process_request_prefix_mode_with_policy(
     let policy_cached: Vec<Option<BlockCacheEntry>> = Vec.with_capacity<Option<BlockCacheEntry>>(2u64)
     let blocks_evicted: bool = false
     let memory_only: bool = store_policy == StorePolicy.MemoryOnly
+    let stage_blocks: bool = !is_readonly_route || memory_only
     let misses_stay_raw: bool = false
     let should_read_blocks_db: bool = cache_mu.with { mut st =>
         let li: u64 = 0u64
@@ -3282,7 +3284,7 @@ pub fn process_request_prefix_mode_with_policy(
                 NEW_SESSION_SYS_POLICY
             }
             policies[sl].name = pinned.clone()
-            if !is_readonly_route {
+            if stage_blocks {
                 let pol_unch: bool = policy_mode(pinned) == transfusion.compress.CompressionMode.Passthrough
                 let pol_comp: str = if pol_unch { "" } else { "pinned" }
                 staged_blocks.push(StagedBlock {
@@ -3539,7 +3541,7 @@ pub fn process_request_prefix_mode_with_policy(
                     Option.None
                 }
 
-                if !is_readonly_route {
+                if stage_blocks {
                     let new_entry = BlockCacheEntry {
                         pass_ver: out.pass_ver,
                         orig_bytes: t.orig_bytes,
@@ -3571,16 +3573,22 @@ pub fn process_request_prefix_mode_with_policy(
         i += 1u64
     }
 
-    // Step 4: ATOMIC request-wide publish (skipped for read-only count_tokens).
-    if !is_readonly_route && (staged_blocks.len() > 0u64 || staged_snaps.len() > 0u64) {
+    // Step 4: ATOMIC request-wide publish (read-only count_tokens only plans it, and only in MemoryOnly mode).
+    if stage_blocks && (staged_blocks.len() > 0u64 || staged_snaps.len() > 0u64) {
         let (publish_failed, winners): (bool, Vec<(u64, BlockCacheEntry)>) = cache_mu.with { mut st =>
             let inserted_keys: Vec<str> = []
             let batch_blocks: Vec<CompressedBlockRow> = []
             let conflicts: Vec<(u64, BlockCacheEntry)> = []
+            let plan = st.blocks.admission_plan()
             let bi: u64 = 0u64
             while bi < staged_blocks.len() {
                 let sb = staged_blocks[bi]
-                let (win, inserted) = if memory_only {
+                let (win, inserted) = if is_readonly_route {
+                    match st.blocks.peek(sb.key) {
+                        .Some(existing) => (existing, false),
+                        .None => plan.pin_if_fits(sb.key, sb.entry.clone()) ?? (BlockCacheEntry {}, false),
+                    }
+                } else if memory_only {
                     // Declined for capacity: an unchanged, unnamed winner reverts this block or policy to raw.
                     st.blocks.pin_if_fits(sb.key, sb.entry.clone()) ?? (BlockCacheEntry {}, false)
                 } else {
@@ -3674,7 +3682,7 @@ pub fn process_request_prefix_mode_with_policy(
             let win = if lost { winners[wi].1.clone() } else { sb.entry.clone() }
             if lost { wi += 1u64 }
             if sb.policy_slot is .Some(slot) {
-                policies[slot].inserted = !lost
+                policies[slot].inserted = !lost && !is_readonly_route
                 policies[slot].name = win.pass_name.clone()
             } else {
                 if lost {
@@ -3687,7 +3695,7 @@ pub fn process_request_prefix_mode_with_policy(
                         })
                     }
                 }
-                if !win.unchanged && win.comp_text.len() > 0u64 {
+                if !is_readonly_route && !win.unchanged && win.comp_text.len() > 0u64 {
                     let t = scan.targets[sb.target_idx]
                     if !t.has_sensitive_path {
                         credit_block(mut res, InspectionSource {

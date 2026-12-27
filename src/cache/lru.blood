@@ -268,6 +268,25 @@ pub fn BlockLru.pin_if_fits(
     .Some(lru.put_if_absent(key, move entry))
 }
 
+/// Empty scratch cache holding only the capacity `lru` has left. Pinning into it answers what
+/// `pin_if_fits` would admit without publishing to, or sealing, `lru` itself.
+pub fn BlockLru.admission_plan(lru: BlockLru) -> BlockLru {
+    let plan = BlockLru.new(
+        lru.max_entries.saturating_sub(lru.len),
+        lru.max_bytes.saturating_sub(lru.cur_bytes),
+    )
+    plan.sealed = lru.sealed
+    plan
+}
+
+/// Reads `key` without promoting it or touching the hit counters.
+pub fn BlockLru.peek(lru: BlockLru, key: str) -> Option<BlockCacheEntry> {
+    let .Some(idx) = lru.index.get_cloned_str(key) else {
+        return .None
+    }
+    .Some(lru.nodes[idx].entry.clone())
+}
+
 /// Cached snapshot of the most recently seen read of a file in a session.
 @derive(std.Eq, std.Show)
 pub struct FileSnapshotEntry {
