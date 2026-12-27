@@ -32,9 +32,49 @@ PATHS = set(
     "file_path path filePath filepath target_file absolute_path filename file".split()
 )
 SHELL_RANGE = re.compile(
-    r"sed -(?:n|en|rn|-quiet|-silent)|(?:head|tail)\s+-(?:n|\d)|awk [^\n]*\bf?nr[ \t]*(?:[<>]|==)",
+    r"sed -(?:n|en|rn|-quiet|-silent)",
     re.I,
 )
+ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+FILE_DUMPS = set("cat nl bat head tail less more type get-content".split())
+HEAD_TAIL = re.compile(r"(?:head|tail) -n|(?<![a-z0-9_])(?:head|tail) -[0-9]")
+
+
+def is_shell_range_command(cmd):
+    lower = cmd.translate(ASCII_LOWER)
+    if SHELL_RANGE.search(lower) or (
+        "awk " in lower and re.search(r"(?<![a-z0-9_])f?nr[ \t]*(?:[<>]|==)", lower)
+    ):
+        return True
+    chain = start = i = 0
+    quote = ""
+    while i <= len(lower):
+        c = lower[i:i + 1]
+        if quote:
+            if c == quote:
+                quote = ""
+            elif quote == '"' and c == "\\":
+                i += 1
+        elif c in ("'", '"'):
+            quote = c
+        pair = lower[i:i + 2] in ("&&", "||")
+        if not c or (not quote and (pair or c in ";\n|")):
+            if HEAD_TAIL.search(lower[start:i]):
+                if start == chain:
+                    return True
+                first = lower[chain:lower.index("|", chain, i)].lstrip()
+                tokens = re.split(r"[ \t]+", first)
+                if next((t for t in tokens if "=" not in t), "") in FILE_DUMPS:
+                    return True
+            start = i + 1 + pair
+            if pair or c != "|":
+                chain = start
+            i = start
+        else:
+            i += 1
+    return False
+
+
 SECRET = re.compile(
     r"-----BEGIN [^\n]{0,80}PRIVATE KEY-----|(?<![a-zA-Z0-9_])(?:"
     r"(?:sk-(?:ant|proj|live|test|oai|secret)-|gh[posu]_|github_pat_|glpat-|nvapi-)[\w./+=-]{6,}|"
@@ -44,7 +84,7 @@ SECRET = re.compile(
     r"[\"']?(?!<?redacted>?\b)[^ \t\r\n\"'\\,;}\]]{6,}))",
     re.ASCII,
 )
-GUTTER = re.compile(r"^ *(\d{1,10})(?:→|\t|\|(?: |(?=\r?\n?$)))")
+GUTTER = re.compile(r"^ *([0-9]{1,10})(?:→|\t|[|:](?: |(?=\r?\n?$)))")
 ANSI = re.compile(
     r"\x1b(?:\[[^@-~]*(?:[@-~]|$)|\].*?(?:\a|\x1b\\|\Z)|[(-+].?|.?)", re.S
 )
@@ -282,7 +322,7 @@ def minify(obj, ctx="root", depth=0):
 PYTEST = re.compile(
     r"=== (?:FAILURES|ERRORS|short test summary info) ===|test session starts| PASSED| SKIPPED|^[.sx \t]+\[.*%\]$"
 )
-JEST = ("PASS ", "✓ ", "√ ")
+JEST = ("PASS ", "✓ ", "✔ ", "√ ")
 CARGO = (
     "Compiling ",
     "Downloading ",
@@ -336,13 +376,29 @@ JS = re.compile(
 )
 
 
+def unittest_pass(t):
+    return " (" in t and (
+        t.endswith((") ... ok", ") ... expected failure")) or ") ... skipped" in t
+    )
+
+
+def unittest_summary(t):
+    return t.startswith("Ran ") and " test" in t and " in " in t
+
+
 def runner(rows):
+    unittest_hits = 0
     hits = [0] * 6
     for raw in rows:
         t = raw.strip()
         hits[0] += bool(PYTEST.search(t))
         if hits[0] >= 2:
             return 0
+        unittest_hits += (
+            unittest_pass(t)
+            or " (" in t and t.endswith((") ... FAIL", ") ... ERROR", ") ... unexpected success"))
+            or unittest_summary(t)
+        )
         hits[1] += t.startswith(JEST + ("FAIL ", "Test Suites:", "Test Files "))
         hits[2] += (
             t.startswith(CARGO + ("test result:", "ok listed="))
@@ -370,6 +426,8 @@ def runner(rows):
             and "[emitted]" in t
         )
         hits[5] += t.startswith(GIT + ("diff --git ", "CONFLICT "))
+    if unittest_hits >= 2:
+        return "unittest"
     return next((i for i, n in enumerate(hits) if n >= 2), -1)
 
 
@@ -386,6 +444,8 @@ def passing(kind, t, failed):
                 or re.match(r"^[.sx \t]+\[.*%\]$", t)
             )
         )
+    if kind == "unittest":
+        return not failed and unittest_pass(t)
     if kind == 1:
         return t.startswith(JEST + ("○ ",))
     if kind == 2:
@@ -422,7 +482,12 @@ def logs(s, tool=""):
         for i, row in enumerate(rows):
             raw = row.removesuffix("\r")
             t = raw.strip()
-            if t.startswith(("=== FAILURES ===", "=== ERRORS ===")):
+            if kind == "unittest":
+                if t.startswith(("FAIL: ", "ERROR: ", "====================")):
+                    failed = True
+                elif unittest_summary(t):
+                    failed = False
+            elif t.startswith(("=== FAILURES ===", "=== ERRORS ===")):
                 failed = True
             elif t.startswith("=== short test summary info ===") or re.match(
                 "===.* (passed|failed|error)", t
@@ -644,9 +709,22 @@ def lockfile(s, path, base):
     return "\n".join(out + [HINT])
 
 
+def extract_unguttered_bytes(s):
+    rows = lines(s)
+    bounds = gutter(rows)
+    if not bounds:
+        return s
+    first, end, _ = bounds
+    return "\n".join(GUTTER.sub("", row) for row in rows[first:end])
+
+
 def json_summary(s):
     # Retain raw array element spelling, including whitespace and escaped characters.
-    t = s.strip()
+    t = s.strip(" \t\r\n")
+    if t and not t.startswith(("[", "{")):
+        t = extract_unguttered_bytes(s).strip(" \t\r\n")
+    if not t.startswith(("[", "{")) or size(t) < 8192:
+        return
     decoder = json.JSONDecoder()
     obj = decoder.decode(t)
     if isinstance(obj, list):
@@ -778,9 +856,10 @@ def junk_candidate(s, path, tool):
             return svg
     prose = ext in (".md", ".rst", ".markdown", ".txt")
     bundle = base.endswith((".min.js", ".min.css", ".bundle.js", ".chunk.js", ".map"))
-    if not bundle and size(s.strip()) >= 8192 and s.lstrip().startswith(("[", "{")):
+    if not bundle and n >= 8192:
         try:
-            return json_summary(s)
+            if summary := json_summary(s):
+                return summary
         except json.JSONDecodeError:
             pass
     if n >= 2048 and (
@@ -1260,7 +1339,7 @@ def scan(body, route):
             len(paths) > 1
             or sensitive(path)
             or any(data.get(k) is not None for k in RANGES)
-            or any(SHELL_RANGE.search(str(data.get(k, ""))) for k in ("cmd", "command"))
+            or any(is_shell_range_command(str(data.get(k, ""))) for k in ("cmd", "command"))
         )
         calls[cid] = (name.lower(), path, bypass)
 

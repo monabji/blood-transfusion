@@ -29,6 +29,36 @@ def run_actions(actions, mode="balanced", cache=None, route=ROUTE, tools=None):
 
 
 class PassTests(unittest.TestCase):
+    def test_opencode_json(self):
+        def wrapped(n):
+            return '<file>\r\n1: {\r\n2:\r\n3:   "items": [' + "0," * n + '1]\r\n4: }\r\n</file>'
+
+        data = wrapped(4200)
+        out = ref.junk(data, "items.json", "read_file")
+        self.assertIn(f"1 top-level keys, {len(data)} bytes", out)
+        self.assertIn('"items": array[4201]', out)
+        self.assertIsNone(ref.json_summary(wrapped(4079)))
+        self.assertIsNone(ref.gutter(["1:no space", "2:no space"]))
+
+    def test_opencode_runners(self):
+        passes = ["ok", "skipped 'slow'", "expected failure"] * 10
+        tail = ["test_f (X) ... FAIL", "test_e (X) ... ERROR", "FAIL: test_f",
+                "Traceback (most recent call last):", "test_inside (X) ... ok",
+                "Ran 32 tests in 0.1s", "FAILED (failures=1, errors=1)"]
+        out = ref.logs("\n".join([f"test_{i} (X) ... {v}" for i, v in enumerate(passes)] + tail))
+        self.assertEqual(out, "[transfusion: 30 passing/progress lines omitted]\n" + "\n".join(tail))
+        node = "\n".join(f"✔ case {i}" for i in range(30)) + "\n✖ boom"
+        self.assertEqual(ref.logs(node), "[transfusion: 30 passing/progress lines omitted]\n✖ boom")
+
+    def test_shell_range_chains(self):
+        for cmd in ("head -n 3 file", "run | tail -20 && X=y cat file | head -5",
+                    "run || nl file | sort | tail -n 5", "run; bat file | tail -2",
+                    "run | tail -2\nget-content a | head -3"):
+            self.assertTrue(ref.is_shell_range_command(cmd), cmd)
+        for cmd in ("python3 -m unittest -v 2>&1 | tail -20", "node --test | tail -40",
+                    "cat file && run 'x; cat' | head -n 5", 'run "a || cat" | tail -3'):
+            self.assertFalse(ref.is_shell_range_command(cmd), cmd)
+
     def test_runners(self):
         for i in range(len(corpus.RUNNERS)):
             with self.subTest(i=i):

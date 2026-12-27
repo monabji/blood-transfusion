@@ -325,3 +325,64 @@ test("Benchmark runner emits expected schema and is deterministic", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("OpenCode colon gutters and blank lines are removed before checking the JSON threshold", () => {
+  const wrapped = n => '<file>\r\n1: {\r\n2:\r\n3:   "items": [' + "0,".repeat(n) + '1]\r\n4: }\r\n</file>';
+  const compact = content => guardJunkBlobOpt({
+    metaKnown: true, hasExplicitRange: false, toolName: "read_file",
+    filePath: "items.json", content, contentHash: sha256(content),
+  });
+  const data = wrapped(4200);
+  const out = compact(data).compText;
+  assert.ok(out.includes(`1 top-level keys, ${data.length} bytes`));
+  assert.ok(out.includes('"items": array[4201]'));
+  const item = '{ "a": [1, 2], "b": "x,y" }';
+  const array = ["[", ...Array(400).fill(item + ","), item, "]"]
+    .map((row, i) => `${i + 1}: ${row}`).join("\n");
+  assert.ok(compact(array).compText.includes(`first[0]: ${item}\nfirst[1]: ${item}\nlast[400]: ${item}`));
+  for (const input of [wrapped(4079), data.replaceAll(": ", ":")]) {
+    assert.ok(!compact(input)?.compText.includes("large JSON"));
+  }
+});
+
+test("OpenCode test runners preserve failures, traceback text and summaries", () => {
+  const compact = lines => compactLogsOpt({
+    metaKnown: true, hasExplicitRange: false, toolName: "Bash", content: lines.join("\n"),
+  }).compText;
+  const passes = ["ok", "skipped 'slow'", "expected failure"];
+  const rows = Array.from({ length: 30 }, (_, i) => `test_${i} (X) ... ${passes[i % 3]}`);
+  const tail = ["test_f (X) ... FAIL", "test_e (X) ... ERROR", "FAIL: test_f",
+    "Traceback (most recent call last):", "test_inside (X) ... ok",
+    "Ran 32 tests in 0.1s", "FAILED (failures=1, errors=1)"];
+  const marker = "[transfusion: 30 passing/progress lines omitted]";
+  assert.equal(compact([...rows, ...tail]), [marker, ...tail].join("\n"));
+  assert.equal(compact([...rows.map((_, i) => `✔ case ${i}`), "✖ boom"]), marker + "\n✖ boom");
+});
+
+test("head and tail bypass direct reads and file pipelines within each shell chain", () => {
+  for (const cmd of ["head -n 3 file", "run | tail -20 && X=y cat file | head -5",
+    "run || nl file | sort | tail -n 5", "run; bat file | tail -2",
+    "run | tail -2\nget-content a | head -3"]) {
+    assert.equal(isShellRangeCommand(cmd), true, cmd);
+  }
+  for (const cmd of ["python3 -m unittest -v 2>&1 | tail -20", "node --test | tail -40",
+    "cat file && run 'x; cat' | head -n 5", 'run "a || cat" | tail -3']) {
+    assert.equal(isShellRangeCommand(cmd), false, cmd);
+  }
+});
+
+test("OpenAI dedup markers count consecutive tool outputs as one one-based turn", () => {
+  const content = "ledger data\n".repeat(200);
+  const call = id => ({ id, type: "function", function: { name: "read_file", arguments: '{"path":"ledger.txt"}' } });
+  const result = id => ({ role: "tool", tool_call_id: id, content });
+  const messages = [
+    { role: "user", content: "check ledger" },
+    { role: "assistant", tool_calls: [call("a"), call("b")] },
+    result("a"), result("b"),
+    { role: "assistant", tool_calls: [call("c")] }, result("c"),
+  ];
+  const out = processRequest("openai.chat_completions", { messages }, "safe", new PrefixLru(), "s1");
+  const sent = JSON.parse(out.outStr).messages;
+  assert.equal(sent[3].content, content);
+  assert.match(sent[5].content, /unchanged since turn 3 of ledger.txt/);
+});

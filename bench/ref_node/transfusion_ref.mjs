@@ -231,7 +231,7 @@ function stripLineGutter(line) {
   if (i < line.length && line[i] === 9) {
     return [num, i + 1];
   }
-  if (i < line.length && line[i] === 124) {
+  if (i < line.length && (line[i] === 124 || line[i] === 58)) {
     if (i + 1 < line.length && line[i + 1] === 32) return [num, i + 2];
     if (i + 1 === line.length) return [num, i + 1];
   }
@@ -711,21 +711,40 @@ function hasAwkNrFilter(lower) {
   return /(?:^|[^a-z0-9_])f?nr[ \t]*(?:>|<|==)/.test(lower);
 }
 
+const FILE_DUMPS = new Set(["cat", "nl", "bat", "head", "tail", "less", "more", "type", "get-content"]);
+
 export function isShellRangeCommand(cmd) {
   const lower = asciiLowerStr(cmd || "");
-  return (
-    lower.includes("sed -n") ||
-    lower.includes("sed -en") ||
-    lower.includes("sed -rn") ||
-    lower.includes("sed -ne") ||
-    lower.includes("sed -nr") ||
-    lower.includes("sed --quiet") ||
-    lower.includes("sed --silent") ||
-    lower.includes("head -n") ||
-    lower.includes("tail -n") ||
-    hasHeadOrTailNumFlag(lower) ||
-    hasAwkNrFilter(lower)
-  );
+  if (/sed -(?:n|en|rn|-quiet|-silent)/.test(lower) || hasAwkNrFilter(lower)) return true;
+  let chain = 0;
+  let start = 0;
+  let quote = "";
+  for (let i = 0; i <= lower.length; i++) {
+    const c = lower[i];
+    if (c !== undefined) {
+      if (quote) {
+        if (c === quote) quote = "";
+        else if (quote === '"' && c === "\\" && i + 1 < lower.length) i++;
+        continue;
+      }
+      if (c === "'" || c === '"') {
+        quote = c;
+        continue;
+      }
+    }
+    const pair = (c === "&" || c === "|") && lower[i + 1] === c;
+    if (c !== undefined && !pair && c !== ";" && c !== "\n" && c !== "|") continue;
+    const seg = lower.slice(start, i);
+    if (seg.includes("head -n") || seg.includes("tail -n") || hasHeadOrTailNumFlag(seg)) {
+      if (start === chain) return true;
+      const first = lower.slice(chain, lower.indexOf("|", chain)).trimStart();
+      if (FILE_DUMPS.has(first.split(/[ \t]+/).find(t => !t.includes("=")))) return true;
+    }
+    if (pair) i++;
+    start = i + 1;
+    if (pair || c !== "|") chain = start;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -740,6 +759,7 @@ const LogKind = {
   GoTest: 4,
   JsBuildLint: 5,
   Git: 6,
+  PyUnittest: 7,
 };
 
 function stripAnsiAndCr(input, preserveCrlf) {
@@ -889,7 +909,17 @@ function isGitProgressLine(tr) {
   );
 }
 
+function isUnittestPass(t) {
+  return t.includes(" (") &&
+    (t.endsWith(") ... ok") || t.includes(") ... skipped") || t.endsWith(") ... expected failure"));
+}
+
+function isUnittestSummary(t) {
+  return t.startsWith("Ran ") && t.includes(" test") && t.includes(" in ");
+}
+
 function detectLogKind(buf, spans) {
+  let unittestHits = 0;
   let pytestHits = 0;
   let jestHits = 0;
   let cargoHits = 0;
@@ -910,7 +940,7 @@ function detectLogKind(buf, spans) {
     const raw = buf.subarray(sp.start, sp.contentEnd);
     const tr = trimAsciiSlice(raw);
     if (tr.length === 0) continue;
-    const anyRunner = jestHits >= 2 || cargoHits >= 2 || goHits >= 2 || jsHits >= 2 || gitHits >= 2;
+    const anyRunner = unittestHits >= 2 || jestHits >= 2 || cargoHits >= 2 || goHits >= 2 || jsHits >= 2 || gitHits >= 2;
     if (!anyRunner) {
       const lh = fnv1a64(raw);
       if (lh === prevHash && raw.length === prevLen) {
@@ -946,12 +976,17 @@ function detectLogKind(buf, spans) {
       pytestHits++;
       if (pytestHits >= 2) return [LogKind.Pytest, false, false, false];
     }
+    if (isUnittestPass(ts) || isUnittestSummary(ts) ||
+        (ts.includes(" (") && (ts.endsWith(") ... FAIL") || ts.endsWith(") ... ERROR") ||
+          ts.endsWith(") ... unexpected success")))) {
+      unittestHits++;
+    }
     if (
       ts.startsWith("PASS ") ||
       ts.startsWith("FAIL ") ||
       ts.startsWith("Test Suites:") ||
       ts.startsWith("Test Files ") ||
-      bytesStartsWith(tr, B_CHECK_MARK) ||
+      ts.startsWith("✔ ") || bytesStartsWith(tr, B_CHECK_MARK) ||
       bytesStartsWith(tr, B_SQRT_MARK)
     ) {
       jestHits++;
@@ -1002,6 +1037,7 @@ function detectLogKind(buf, spans) {
 
   let kind = LogKind.GenericCli;
   if (pytestHits >= 2) kind = LogKind.Pytest;
+  else if (unittestHits >= 2) kind = LogKind.PyUnittest;
   else if (jestHits >= 2) kind = LogKind.JestVitest;
   else if (cargoHits >= 2) kind = LogKind.CargoOrBlood;
   else if (goHits >= 2) kind = LogKind.GoTest;
@@ -1017,6 +1053,8 @@ function shouldCollapsePassingOrProgress(kind, tr, inPytestFail, inGitDiff) {
     case LogKind.Pytest:
       if (inPytestFail || ts.includes("FAILED") || ts.includes("ERROR")) return false;
       return ts.includes(" PASSED") || ts.includes(" SKIPPED") || ts.includes(" XFAIL") || isPytestDotProgressLine(tr);
+    case LogKind.PyUnittest:
+      return !inPytestFail && isUnittestPass(ts);
     case LogKind.JestVitest:
       if (
         ts.startsWith("FAIL ") ||
@@ -1028,7 +1066,7 @@ function shouldCollapsePassingOrProgress(kind, tr, inPytestFail, inGitDiff) {
       }
       return (
         ts.startsWith("PASS ") ||
-        bytesStartsWith(tr, B_CHECK_MARK) ||
+        ts.startsWith("✔ ") || bytesStartsWith(tr, B_CHECK_MARK) ||
         bytesStartsWith(tr, B_SQRT_MARK) ||
         bytesStartsWith(tr, B_CIRCLE_MARK)
       );
@@ -1217,6 +1255,12 @@ export function compactLogsOpt(inp) {
         ts.startsWith("=== short test summary info ===") ||
         (ts.startsWith("===") && (ts.includes(" passed") || ts.includes(" failed") || ts.includes(" error")))
       ) {
+        inPytestFail = false;
+      }
+    } else if (kind === LogKind.PyUnittest) {
+      if (ts.startsWith("FAIL: ") || ts.startsWith("ERROR: ") || ts.startsWith("====================")) {
+        inPytestFail = true;
+      } else if (isUnittestSummary(ts)) {
         inPytestFail = false;
       }
     }
@@ -1997,8 +2041,24 @@ function jsonKindSummary(val) {
   return "null";
 }
 
+function extractUngutteredBytes(buf) {
+  const spans = splitLineSpans(buf);
+  const g = detectGutter(buf, spans);
+  if (!g.hasGutter) return buf;
+  const parts = [];
+  for (let i = g.firstCodeIdx; i < g.codeEndIdx; i++) {
+    const sp = spans[i];
+    const [, off] = stripLineGutter(buf.subarray(sp.start, sp.contentEnd));
+    parts.push(buf.subarray(sp.start + off, sp.end));
+  }
+  return Buffer.concat(parts);
+}
+
 function compactLargeJson(buf) {
-  const trimmed = trimAsciiSlice(buf);
+  if (buf.length < 8192) return null;
+  let trimmed = trimAsciiSlice(buf);
+  if (!trimmed.length) return null;
+  if (trimmed[0] !== 123 && trimmed[0] !== 91) trimmed = trimAsciiSlice(extractUngutteredBytes(buf));
   if (trimmed.length < 8192 || (trimmed[0] !== 123 && trimmed[0] !== 91)) return null;
   let parsed;
   try {
@@ -2012,15 +2072,27 @@ function compactLargeJson(buf) {
       const keys = Object.keys(parsed[0]).slice(0, 20);
       if (keys.length > 0) out += `element[0] keys: ${keys.join(", ")}\n`;
     }
-    const fmtElem = (v) => {
-      const raw = JSON.stringify(v);
-      return raw.length > 400 ? `${raw.slice(0, 400)}...` : raw;
-    };
-    for (let i = 0; i < Math.min(parsed.length, 2); i++) {
-      out += `first[${i}]: ${fmtElem(parsed[i])}\n`;
-    }
-    if (parsed.length > 2) {
-      out += `last[${parsed.length - 1}]: ${fmtElem(parsed[parsed.length - 1])}\n`;
+    // Sample the original JSON spelling, including indentation and escape sequences.
+    let start = 1;
+    let index = 0;
+    let depth = 0;
+    let quoted = false;
+    for (let i = 1; i < trimmed.length && index < parsed.length; i++) {
+      const c = trimmed[i];
+      if (quoted) {
+        if (c === 92) i++;
+        else if (c === 34) quoted = false;
+      } else if (c === 34) quoted = true;
+      else if (c === 123 || c === 91) depth++;
+      else if (depth === 0 && (c === 44 || c === 93)) {
+        if (index < 2 || index === parsed.length - 1) {
+          const raw = trimAsciiSlice(trimmed.subarray(start, i));
+          const sample = safeSlicePreview(raw, 0, 400) + (raw.length > 400 ? "..." : "");
+          out += `${index < 2 ? "first" : "last"}[${index}]: ${sample}\n`;
+        }
+        index++;
+        start = i + 1;
+      } else if (c === 125 || c === 93) depth--;
     }
     out += "[use offset/limit to inspect specific lines]";
     return out;
@@ -3867,9 +3939,14 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
       }
     }
   } else if (route === "openai.chat_completions" && Array.isArray(body.messages)) {
-    for (let ti = 0; ti < body.messages.length; ti++) {
-      const m = body.messages[ti];
+    // OpenAI groups consecutive tool outputs into a single one-based turn.
+    let ti = 0;
+    let previousTool = false;
+    for (const m of body.messages) {
       if (!m || typeof m !== "object") continue;
+      const tool = m.role === "tool" || m.role === "function";
+      if (!tool || !previousTool) ti++;
+      previousTool = tool;
       if (m.role === "assistant" && Array.isArray(m.tool_calls)) {
         for (const tc of m.tool_calls) {
           if (tc && tc.id && tc.function) {
@@ -3919,9 +3996,14 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
       }
     }
   } else if (route === "openai.responses" && Array.isArray(body.input)) {
-    for (let ti = 0; ti < body.input.length; ti++) {
-      const item = body.input[ti];
+    // OpenAI groups consecutive tool outputs into a single one-based turn.
+    let ti = 0;
+    let previousTool = false;
+    for (const item of body.input) {
       if (!item || typeof item !== "object") continue;
+      const tool = item.type === "function_call_output";
+      if (!tool || !previousTool) ti++;
+      previousTool = tool;
       if (item.type === "function_call" && item.call_id) {
         let parsedArgs = {};
         if (typeof item.arguments === "string") {
