@@ -61,7 +61,11 @@ export ENABLE_TOOL_SEARCH=true   # keeps MCP tools deferred on Claude Code befor
 | `--mode=aggressive` | Balanced + deterministic session-pinned `tools[]` schema minifier |
 | `--passthrough` | Telemetry only (zero payload modification) |
 
-## Benchmark Highlights (Phase 5)
+## Phase 5 follow-up
+
+In a [24-task Claude Code comparison](bench/PHASE5-FOLLOWUP.md), aggressive mode with `--short-cache` cost **27.6% less** at API rates and passed **23/24** tasks versus **22/24** in passthrough. Median streaming TTFT rose from 1,233 to 1,474 ms and total task time rose 17.1%. A separate five-minute passthrough control cost almost as little. The shorter cache lifetime accounts for much of the observed difference. The pilot lost one task, so accuracy parity remains unproven.
+
+## Earlier Phase 5 benchmarks
 
 Full methodology, raw JSON/CSV data, and charts live in [`bench/RESULTS.md`](./bench/RESULTS.md) and [`bench/README.md`](./bench/README.md): [latency_comparison.svg](./bench/charts/latency_comparison.svg) · [cache_integrity.svg](./bench/charts/cache_integrity.svg) · [agent_ab_eval.svg](./bench/charts/agent_ab_eval.svg) · [pass_attribution.svg](./bench/charts/pass_attribution.svg) · [growth_cold_warm.svg](./bench/charts/growth_cold_warm.svg).
 
@@ -74,15 +78,15 @@ Full methodology, raw JSON/CSV data, and charts live in [`bench/RESULTS.md`](./b
 | **Bench 4 — Growing sessions** (`balanced`, one session) | **First turn:** p95 **1.18 ms** at 100 KiB to **10.4 ms** at 2 MiB, unchanged. **Later turns of a session still in memory:** p95 **95 µs** at 100 KiB to **321 µs** at 2 MiB, down from 384 µs and 2.21 ms. With 16 concurrent 2 MiB sessions, warm p95 got worse. |
 
 > [!WARNING]
-> **Correction (2026-12-28): do not quote the earlier Bench 2C costs, including "`aggressive` -11.2%", as savings.** The audit ran Claude Code with `--tools Read`, which sends about 73K tokens of MCP schemas that a normal session defers, so the baseline was inflated and most of the saving was on schemas normal users never load. The costs also ignored Claude Haiku 5.5's 5× price for prompts over 100,000 tokens. [`bench/RESULTS.md`](./bench/RESULTS.md) has the recomputed costs. They are not savings either. A rerun with normal tool loading and a no-proxy baseline is pending.
+> **Correction (2026-12-28): do not quote the earlier Bench 2C costs, including "`aggressive` -11.2%", as savings.** The audit ran Claude Code with `--tools Read`, which sends about 73K tokens of MCP schemas that a normal session defers, so the baseline was inflated and most of the saving was on schemas normal users never load. The costs also ignored Claude Haiku 5.5's 5× price for prompts over 100,000 tokens. [`bench/RESULTS.md`](./bench/RESULTS.md) has the recomputed costs. They are not savings either. The follow-up used normal tool loading and a direct baseline. The arms began with unequal cache warmth, so their costs are not comparable.
 
-**Targets missed:**
+**Targets missed in the earlier runs**
 - **Cost:** the 25–45% reduction target was missed in every mode. `safe` and `balanced` cost slightly more than `passthrough` in Bench 3, the only live benchmark with a usable cost comparison.
 - **Speed:** no mode finished Bench 3 faster than `passthrough`, and agent-eval median TTFT was slower in all three compression modes (`612`–`686 ms` vs. `572 ms`).
 - **Latency:** compression p95 is above `1 ms` for payloads over 250 KiB, reaching **4.13 ms** at `1–2 MiB`.
 
 **Honest caveats:**
-- The live results are one run per mode (or per task and mode) on build `2e2204d`, so small differences may be noise.
+- The earlier live results are one run per mode (or per task and mode) on build `2e2204d`, so small differences may be noise.
 - Bench 1 used the `performance` governor on a shared machine (1-minute load average 4.3 to 5.9 on 32 logical cores). The Python footprint (`79.9 KiB`) counts only the `python3` stub and reference script, not `libpython` or the stdlib.
 - Bench 3 uses prompted multi-file bugfix tasks with generated contextual helper functions. There is no current NVIDIA result (Bench 2B).
 

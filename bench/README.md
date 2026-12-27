@@ -5,7 +5,7 @@ Reproducible benchmark suite for **Phase 5**: latency/memory/footprint vs. Node.
 All visualization and reporting scripts use **Python 3 stdlib only** (no `matplotlib`, `numpy`, or third-party packages).
 
 > [!WARNING]
-> **Do not quote the checked-in Benchmark 2C (live Anthropic cache audit) costs as savings.** That run used `--tools Read`, which made Claude Code send every MCP tool schema upfront, so its baseline was inflated. The costs stored in `bench2_cache_audit_anthropic.json` and `bench2_cache_turns_anthropic.csv` also ignore Haiku 5.5's higher price for prompts over 100,000 tokens. The raw files are kept as recorded. `RESULTS.md` shows the recomputed costs, and `run_cache_audit.py` is fixed but has not been rerun live.
+> **Do not quote the checked-in Benchmark 2C (live Anthropic cache audit) costs as savings.** That run used `--tools Read`, which made Claude Code send every MCP tool schema upfront, so its baseline was inflated. The costs stored in `bench2_cache_audit_anthropic.json` and `bench2_cache_turns_anthropic.csv` also ignore Haiku 5.5's higher price for prompts over 100,000 tokens. The raw files are kept as recorded. `RESULTS.md` shows the recomputed costs, and `run_cache_audit.py` was rerun with normal tools. The [follow-up](PHASE5-FOLLOWUP.md) reports unequal starting cache warmth and a separate paired coding evaluation.
 
 ## Directory Layout
 

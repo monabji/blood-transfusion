@@ -1,0 +1,366 @@
+{
+  "before": {
+    "engine": "blood",
+    "mode": "balanced",
+    "corpus_count": 500,
+    "warmup": 1,
+    "iters": 5,
+    "deterministic": true,
+    "determinism_mismatches": 0,
+    "fail_open_count": 0,
+    "session_replay": {
+      "samples": 2500,
+      "p50_us": 181,
+      "p95_us": 1647,
+      "p99_us": 3154,
+      "mean_us": 415.2269584,
+      "max_us": 4461,
+      "by_bucket": {
+        "10kb-25kb": {
+          "count": 500,
+          "p50_us": 39,
+          "p95_us": 74,
+          "p99_us": 84,
+          "mean_us": 41.180758000000004
+        },
+        "25kb-100kb": {
+          "count": 625,
+          "p50_us": 116,
+          "p95_us": 223,
+          "p99_us": 237,
+          "mean_us": 116.0007152
+        },
+        "100kb-250kb": {
+          "count": 625,
+          "p50_us": 294,
+          "p95_us": 543,
+          "p99_us": 586,
+          "mean_us": 294.5793344
+        },
+        "250kb-500kb": {
+          "count": 375,
+          "p50_us": 546,
+          "p95_us": 1179,
+          "p99_us": 1238,
+          "mean_us": 586.4151360000001
+        },
+        "500kb-1mb": {
+          "count": 250,
+          "p50_us": 1095,
+          "p95_us": 2332,
+          "p99_us": 2444,
+          "mean_us": 1135.4895
+        },
+        "1mb-2mb": {
+          "count": 125,
+          "p50_us": 2085,
+          "p95_us": 4224,
+          "p99_us": 4389,
+          "mean_us": 2056.69148
+        }
+      },
+      "by_category": {
+        "dedup": {
+          "count": 500,
+          "p50_us": 108,
+          "p95_us": 517,
+          "p99_us": 544,
+          "mean_us": 161.462394
+        },
+        "logs": {
+          "count": 625,
+          "p50_us": 297,
+          "p95_us": 1975,
+          "p99_us": 3116,
+          "mean_us": 527.4277152
+        },
+        "junk": {
+          "count": 500,
+          "p50_us": 144,
+          "p95_us": 1632,
+          "p99_us": 2481,
+          "mean_us": 381.419806
+        },
+        "slicer": {
+          "count": 500,
+          "p50_us": 254,
+          "p95_us": 2415,
+          "p99_us": 4279,
+          "mean_us": 691.752796
+        },
+        "tools": {
+          "count": 125,
+          "p50_us": 52,
+          "p95_us": 168,
+          "p99_us": 173,
+          "mean_us": 85.540312
+        },
+        "mixed": {
+          "count": 125,
+          "p50_us": 351,
+          "p95_us": 805,
+          "p99_us": 1597,
+          "mean_us": 423.338184
+        },
+        "passthrough": {
+          "count": 125,
+          "p50_us": 118,
+          "p95_us": 757,
+          "p99_us": 849,
+          "mean_us": 219.982112
+        }
+      }
+    },
+    "cold_isolated": {
+      "samples": 500,
+      "p50_us": 213,
+      "p95_us": 1638,
+      "p99_us": 3165,
+      "mean_us": 449.00496000000004,
+      "max_us": 4476,
+      "by_bucket": {
+        "10kb-25kb": {
+          "count": 100,
+          "p50_us": 39,
+          "p95_us": 73,
+          "p99_us": 82,
+          "mean_us": 42.359919999999995
+        },
+        "25kb-100kb": {
+          "count": 125,
+          "p50_us": 119,
+          "p95_us": 218,
+          "p99_us": 241,
+          "mean_us": 123.044688
+        },
+        "100kb-250kb": {
+          "count": 125,
+          "p50_us": 296,
+          "p95_us": 537,
+          "p99_us": 581,
+          "mean_us": 307.252728
+        },
+        "250kb-500kb": {
+          "count": 75,
+          "p50_us": 543,
+          "p95_us": 1204,
+          "p99_us": 1238,
+          "mean_us": 626.1567066666667
+        },
+        "500kb-1mb": {
+          "count": 50,
+          "p50_us": 1065,
+          "p95_us": 2341,
+          "p99_us": 2416,
+          "mean_us": 1244.9076
+        },
+        "1mb-2mb": {
+          "count": 25,
+          "p50_us": 2056,
+          "p95_us": 4249,
+          "p99_us": 4476,
+          "mean_us": 2290.8871200000003
+        }
+      }
+    },
+    "savings": {
+      "orig_bytes": 134236832,
+      "sent_bytes": 24534542,
+      "new_stripped_bytes": 100302174,
+      "replayed_stripped_bytes": 4484236,
+      "pass_bytes": {
+        "logs": 43627724,
+        "dedup": 9236978,
+        "junk": 24941165,
+        "slicer": 22496307,
+        "tools": 0,
+        "system": 0
+      }
+    },
+    "binary_size_bytes": 9202136,
+    "peak_rss_kib": 185820
+  },
+  "after": {
+    "engine": "blood",
+    "mode": "balanced",
+    "corpus_count": 500,
+    "warmup": 1,
+    "iters": 5,
+    "deterministic": true,
+    "determinism_mismatches": 0,
+    "fail_open_count": 0,
+    "session_replay": {
+      "samples": 2500,
+      "p50_us": 168,
+      "p95_us": 1615,
+      "p99_us": 3040,
+      "mean_us": 389.3341472,
+      "max_us": 4104,
+      "by_bucket": {
+        "10kb-25kb": {
+          "count": 500,
+          "p50_us": 39,
+          "p95_us": 65,
+          "p99_us": 72,
+          "mean_us": 39.215706
+        },
+        "25kb-100kb": {
+          "count": 625,
+          "p50_us": 115,
+          "p95_us": 190,
+          "p99_us": 207,
+          "mean_us": 108.5234144
+        },
+        "100kb-250kb": {
+          "count": 625,
+          "p50_us": 278,
+          "p95_us": 472,
+          "p99_us": 495,
+          "mean_us": 274.1413344
+        },
+        "250kb-500kb": {
+          "count": 375,
+          "p50_us": 519,
+          "p95_us": 978,
+          "p99_us": 1018,
+          "mean_us": 540.0127146666667
+        },
+        "500kb-1mb": {
+          "count": 250,
+          "p50_us": 1080,
+          "p95_us": 1954,
+          "p99_us": 2110,
+          "mean_us": 1064.711632
+        },
+        "1mb-2mb": {
+          "count": 125,
+          "p50_us": 2071,
+          "p95_us": 3643,
+          "p99_us": 4019,
+          "mean_us": 1967.0349680000002
+        }
+      },
+      "by_category": {
+        "dedup": {
+          "count": 500,
+          "p50_us": 108,
+          "p95_us": 514,
+          "p99_us": 531,
+          "mean_us": 159.646924
+        },
+        "logs": {
+          "count": 625,
+          "p50_us": 291,
+          "p95_us": 1951,
+          "p99_us": 3040,
+          "mean_us": 520.2257824000001
+        },
+        "junk": {
+          "count": 500,
+          "p50_us": 143,
+          "p95_us": 1610,
+          "p99_us": 2588,
+          "mean_us": 377.291838
+        },
+        "slicer": {
+          "count": 500,
+          "p50_us": 219,
+          "p95_us": 2029,
+          "p99_us": 3663,
+          "mean_us": 589.39359
+        },
+        "tools": {
+          "count": 125,
+          "p50_us": 54,
+          "p95_us": 167,
+          "p99_us": 176,
+          "mean_us": 85.933
+        },
+        "mixed": {
+          "count": 125,
+          "p50_us": 313,
+          "p95_us": 701,
+          "p99_us": 1501,
+          "mean_us": 374.55611200000004
+        },
+        "passthrough": {
+          "count": 125,
+          "p50_us": 115,
+          "p95_us": 765,
+          "p99_us": 832,
+          "mean_us": 219.735512
+        }
+      }
+    },
+    "cold_isolated": {
+      "samples": 500,
+      "p50_us": 187,
+      "p95_us": 1587,
+      "p99_us": 2973,
+      "mean_us": 408.765824,
+      "max_us": 4021,
+      "by_bucket": {
+        "10kb-25kb": {
+          "count": 100,
+          "p50_us": 38,
+          "p95_us": 61,
+          "p99_us": 68,
+          "mean_us": 38.35285
+        },
+        "25kb-100kb": {
+          "count": 125,
+          "p50_us": 113,
+          "p95_us": 190,
+          "p99_us": 201,
+          "mean_us": 111.438384
+        },
+        "100kb-250kb": {
+          "count": 125,
+          "p50_us": 271,
+          "p95_us": 469,
+          "p99_us": 496,
+          "mean_us": 278.838504
+        },
+        "250kb-500kb": {
+          "count": 75,
+          "p50_us": 521,
+          "p95_us": 991,
+          "p99_us": 1021,
+          "mean_us": 566.1845066666667
+        },
+        "500kb-1mb": {
+          "count": 50,
+          "p50_us": 1062,
+          "p95_us": 1957,
+          "p99_us": 2080,
+          "mean_us": 1134.9358
+        },
+        "1mb-2mb": {
+          "count": 25,
+          "p50_us": 2004,
+          "p95_us": 3649,
+          "p99_us": 4021,
+          "mean_us": 2102.09552
+        }
+      }
+    },
+    "savings": {
+      "orig_bytes": 134236832,
+      "sent_bytes": 24534542,
+      "new_stripped_bytes": 100302174,
+      "replayed_stripped_bytes": 4484236,
+      "pass_bytes": {
+        "logs": 43627724,
+        "dedup": 9236978,
+        "junk": 24941165,
+        "slicer": 22496307,
+        "tools": 0,
+        "system": 0
+      }
+    },
+    "binary_size_bytes": 9222616,
+    "peak_rss_kib": 186084
+  },
+  "identical_payloads": 500,
+  "sha256": "428035fac1ab635c1f53979c08c47cc6e58a8fcbe40810adeea8778c27c935bd"
+}

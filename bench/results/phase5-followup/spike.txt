@@ -1,0 +1,22 @@
+bench-spike (200KB payload, n=500): p50=2us p95=5us p99=6us
+bench-phase2 (200KB 10-block warm LRU, n=500/500): p50=6us p95=6us p99=8us
+bench-phase3-logs (n=200/200): p50=78us p95=96us p99=229us
+bench-phase3-dedup (n=200/200): p50=80us p95=105us p99=138us
+bench-phase3-junk (n=200/200): p50=104us p95=107us p99=114us
+bench-phase3-slicer (n=200/200): p50=304us p95=317us p99=359us
+bench-phase3-tools (n=200/200): p50=467us p95=496us p99=801us
+bench-phase3-e2e (n=200/200): p50=3us p95=3us p99=5us
+bench-phase3-slicer-4500fn (n=50/50): p50=684us p95=953us p99=1067us
+bench-phase3-cold-safe (n=50/50): p50=239us p95=263us p99=318us
+bench-phase3-cold-bal (n=50/50): p50=479us p95=489us p99=513us
+bench-spike (200KB payload, n=500): p50=2us p95=2us p99=2us
+bench-phase2 (200KB 10-block warm LRU, n=500/500): p50=5us p95=6us p99=6us
+bench-phase3-logs (n=200/200): p50=80us p95=163us p99=245us
+bench-phase3-dedup (n=200/200): p50=81us p95=87us p99=95us
+bench-phase3-junk (n=200/200): p50=107us p95=112us p99=122us
+bench-phase3-slicer (n=200/200): p50=172us p95=176us p99=182us
+bench-phase3-tools (n=200/200): p50=464us p95=478us p99=557us
+bench-phase3-e2e (n=200/200): p50=3us p95=3us p99=6us
+bench-phase3-slicer-4500fn (n=50/50): p50=660us p95=689us p99=865us
+bench-phase3-cold-safe (n=50/50): p50=224us p95=230us p99=302us
+bench-phase3-cold-bal (n=50/50): p50=328us p95=338us p99=354us
