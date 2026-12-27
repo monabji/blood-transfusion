@@ -19,10 +19,8 @@ Only totals are printed. Agent text, prompts and MCP server names are not.
 
 import argparse
 import json
-import os
 import shutil
 import sqlite3
-import subprocess
 import sys
 import tempfile
 import uuid
@@ -31,89 +29,21 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
-from run_cache_audit import CLAUDE, TRAJECTORY, audit_db, prepare, prompt_for
+import bill_breakdown as bill
+from run_cache_audit import (
+    CLAUDE, DIRECT, TRAJECTORY, audit_db, claude_turn, prepare, prompt_for)
 
-# USD per million tokens for Claude Haiku 5.5, platform.claude.com pricing, 2026-12-28.
-# A request whose prompt exceeds 100,000 tokens pays the higher tier for all its tokens.
-LOW = dict(input=0.10, write_5m=0.125, write_1h=0.20, read=0.01, output=0.50)
-HIGH = dict(input=0.50, write_5m=0.625, write_1h=1.00, read=0.05, output=2.50)
-TIER = 100_000
-KINDS = tuple(LOW)
-
-
-def prompt_tokens(req):
-    return sum(req[k] for k in KINDS if k != "output")
+RATES, TIER = bill.load_rates(CLAUDE), bill.load_tier(CLAUDE)
+KINDS = bill.TOKENS
 
 
 def cost(req, tiered=True):
-    rates = HIGH if tiered and prompt_tokens(req) > TIER else LOW
-    return sum(req[k] * rates[k] for k in KINDS) / 1e6
-
-
-def clean_env():
-    """The user's normal shell: drop variables a parent agent session injected."""
-    drop = ("CLAUDE", "ANTHROPIC", "TRANSFUSION", "AI_AGENT")
-    return {
-        k: v for k, v in os.environ.items()
-        if not k.startswith(drop) and k != "ENABLE_TOOL_SEARCH"
-    }
-
-
-def parse_stream(raw):
-    """Per-request usage plus Claude Code's own totals, which are cumulative across --resume."""
-    requests, result, tools = [], None, Counter()
-    for line in raw.splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if event.get("type") == "result":
-            result = event
-        inner = event.get("event") or {}
-        if inner.get("type") == "message_start":
-            u = inner["message"]["usage"]
-            made = u.get("cache_creation") or {}
-            hour = made.get("ephemeral_1h_input_tokens", 0)
-            requests.append(dict(
-                input=u["input_tokens"],
-                write_1h=hour,
-                write_5m=u.get("cache_creation_input_tokens", 0) - hour,
-                read=u.get("cache_read_input_tokens", 0),
-                output=0,
-            ))
-        elif inner.get("type") == "message_delta" and requests:
-            requests[-1]["output"] = inner["usage"]["output_tokens"]
-        elif inner.get("type") == "content_block_start":
-            block = inner["content_block"]
-            if block["type"] in ("tool_use", "server_tool_use"):
-                name = block["name"]
-                tools["mcp" if name.startswith("mcp__") else name] += 1
-    if result is None or result.get("is_error") or not requests:
-        raise RuntimeError("Claude Code turn failed. Output suppressed for privacy.")
-    usage = result.get("modelUsage", {})
-    reported = dict(
-        cost_usd=result["total_cost_usd"],
-        read=sum(u["cacheReadInputTokens"] for u in usage.values()),
-        write=sum(u["cacheCreationInputTokens"] for u in usage.values()),
-        output=sum(u["outputTokens"] for u in usage.values()),
-    )
-    return requests, reported, tools
+    return bill.request_cost(req, RATES, TIER if tiered else None)
 
 
 def turn(arm, workspace, db, sid, first, prompt):
-    cmd = ["claude", "-p", "--model", CLAUDE, "--output-format", "stream-json",
-           "--verbose", "--include-partial-messages",
-           "--session-id" if first else "--resume", sid]
-    if arm["tools"] != "default":
-        cmd += ["--tools", arm["tools"]]
-    cmd += ["--", prompt]
-    if arm["binary"]:
-        cmd = [arm["binary"], "run", "--mode=" + arm["mode"], "--db", db, "--quiet", "--"] + cmd
-    proc = subprocess.run(cmd, cwd=workspace, env=clean_env(), stdin=subprocess.DEVNULL,
-                          capture_output=True, check=False)
-    if proc.returncode:
-        raise RuntimeError(f"{arm['name']}: exit {proc.returncode}. Output suppressed.")
-    return parse_stream(proc.stdout)
+    return claude_turn(arm["binary"], arm["mode"] if arm["binary"] else DIRECT, workspace, db,
+                       sid, first, prompt, None if arm["tools"] == "default" else arm["tools"])
 
 
 def prime(arm, root):
@@ -144,9 +74,9 @@ def session(arm, root, base, rows):
     cold = dict(requests[0], read=0, write_1h=requests[0]["write_1h"] + requests[0]["read"])
     out = dict(
         arm=arm["name"], error=error, turns=len(turns), requests=len(requests),
-        over_100k=sum(prompt_tokens(r) > TIER for r in requests),
-        first_prompt=prompt_tokens(requests[0]), first_read=requests[0]["read"],
-        last_prompt=prompt_tokens(requests[-1]),
+        over_100k=sum(bill.prompt_tokens(r) > TIER[0] for r in requests),
+        first_prompt=bill.prompt_tokens(requests[0]), first_read=requests[0]["read"],
+        last_prompt=bill.prompt_tokens(requests[-1]),
         tokens={k: sum(r[k] for r in requests) for k in KINDS},
         cost_usd=sum(map(cost, requests)),
         cost_usd_untiered=sum(cost(r, tiered=False) for r in requests),

@@ -2,6 +2,12 @@
 
 Run with --skip-live for deterministic checks only. CLI prompts are scripted,
 but agent tool choices, provider routing and server-side cache eviction are not.
+
+The claude driver runs Claude Code as a user would, with every tool and MCP server
+loaded the normal way, and adds a `direct` arm that uses no proxy. Restricting
+--tools removes ToolSearch and makes Claude Code send every MCP schema upfront,
+which inflates the baseline. Every arm is primed by one turn in another directory
+before any session starts, so shared prefixes are warm and session prefixes cold.
 """
 
 import argparse
@@ -17,13 +23,20 @@ import sys
 import tempfile
 import time
 import uuid
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "bench"))  # also imported as bench.run_cache_audit
+
+import bill_breakdown as bill  # noqa: E402
+
 TRAJECTORY = ROOT / "bench/fixtures/trajectory_15turn_anthropic.jsonl"
 MODES = ("passthrough", "safe", "balanced", "aggressive")
+DIRECT = "direct"
+WARMTH_TOLERANCE = 0.05
 DRIVERS = ("opencode-nvidia", "claude", "anthropic-http")
 METRICS = "api_input api_cache_read api_cache_write api_output orig_est_tokens sent_est_tokens proxy_us ttft_ms total_ms saved_logs_bytes saved_dedup_bytes saved_junk_bytes saved_slicer_bytes saved_tools_bytes saved_system_bytes new_stripped_bytes replayed_stripped_bytes cost_usd".split()
 FIELDS = [
@@ -197,17 +210,7 @@ def proxy_child():
         if sid:
             cmd.extend(["--session", sid])
     else:
-        cmd = [
-            "claude",
-            "-p",
-            "--model",
-            CLAUDE,
-            "--resume" if job["turn"] > 1 else "--session-id",
-            sid,
-            "--tools",
-            "Read",
-            "--",
-        ]
+        raise ValueError(f"unexpected driver {driver}")
     os.execvp(cmd[0], cmd + [job["prompt"]])
 
 
@@ -287,7 +290,7 @@ def live_mode(binary, driver, mode, rows, base, root):
     if driver == "opencode-nvidia":
         cmd += ["--openai-upstream", "https://integrate.api.nvidia.com"]
     cmd += ["--", sys.executable, str(Path(__file__).resolve()), "--proxy-child"]
-    sid = str(uuid.uuid4()) if driver == "claude" else ""
+    sid = ""
     results = []
     cursor = 0
     try:
@@ -326,6 +329,159 @@ def live_mode(binary, driver, mode, rows, base, root):
     return results
 
 
+def clean_env():
+    """The user's normal shell: drop variables a parent agent session injected."""
+    drop = ("CLAUDE", "ANTHROPIC", "TRANSFUSION", "AI_AGENT")
+    return {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(drop) and k != "ENABLE_TOOL_SEARCH"
+    }
+
+
+def parse_stream(raw):
+    """Per-request usage plus Claude Code's own totals, which are cumulative across --resume."""
+    requests, result, tools = [], None, Counter()
+    for line in raw.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "result":
+            result = event
+        inner = event.get("event") or {}
+        if inner.get("type") == "message_start":
+            u = inner["message"]["usage"]
+            made = u.get("cache_creation") or {}
+            hour = made.get("ephemeral_1h_input_tokens", 0)
+            requests.append(dict(
+                input=u["input_tokens"],
+                read=u.get("cache_read_input_tokens", 0),
+                write_5m=u.get("cache_creation_input_tokens", 0) - hour,
+                write_1h=hour,
+                output=0,
+            ))
+        elif inner.get("type") == "message_delta" and requests:
+            requests[-1]["output"] = inner["usage"]["output_tokens"]
+        elif inner.get("type") == "content_block_start":
+            block = inner["content_block"]
+            if block["type"] in ("tool_use", "server_tool_use"):
+                name = block["name"]
+                tools["mcp" if name.startswith("mcp__") else name] += 1
+    if result is None or result.get("is_error") or not requests:
+        raise RuntimeError("Claude Code turn failed. Output suppressed for privacy.")
+    usage = result.get("modelUsage", {}).values()
+    reported = dict(
+        cost_usd=result["total_cost_usd"],
+        input=sum(u["inputTokens"] for u in usage),
+        read=sum(u["cacheReadInputTokens"] for u in usage),
+        write=sum(u["cacheCreationInputTokens"] for u in usage),
+        output=sum(u["outputTokens"] for u in usage),
+    )
+    return requests, reported, tools
+
+
+def claude_command(binary, arm, db, sid, first, prompt, tools=None):
+    """Claude Code as a user runs it. `tools` narrows --tools and is never set by this audit."""
+    cmd = ["claude", "-p", "--model", CLAUDE, "--output-format", "stream-json",
+           "--verbose", "--include-partial-messages",
+           "--session-id" if first else "--resume", sid]
+    if tools:
+        cmd += ["--tools", tools]
+    cmd += ["--", prompt]
+    if arm != DIRECT:
+        cmd = [str(binary), "run", "--mode=" + arm, "--db", str(db), "--quiet", "--"] + cmd
+    return cmd
+
+
+def claude_turn(binary, arm, workspace, db, sid, first, prompt, tools=None):
+    proc = subprocess.run(
+        claude_command(binary, arm, db, sid, first, prompt, tools), cwd=workspace,
+        env=clean_env(), stdin=subprocess.DEVNULL, capture_output=True, check=False)
+    if proc.returncode:
+        raise RuntimeError(f"{arm}: exit {proc.returncode}. Agent output suppressed for privacy.")
+    return parse_stream(proc.stdout)
+
+
+def with_background(requests, reported, before):
+    """Add usage that Claude Code billed this turn but did not stream, such as a title request."""
+    turn = {k: reported[k] - before.get(k, 0) for k in reported}
+    extra = {k: turn[k] - sum(q[k] for q in requests) for k in ("input", "read", "output")}
+    extra["write_5m"] = 0
+    extra["write_1h"] = turn["write"] - sum(q["write_5m"] + q["write_1h"] for q in requests)
+    if min(extra.values()) < 0:
+        raise RuntimeError("Claude Code totals are below its streamed usage")
+    return requests + [extra] if any(extra.values()) else requests, turn["cost_usd"]
+
+
+def prime(binary, arm, root):
+    workspace = root / ("prime-" + arm)
+    workspace.mkdir()
+    db = root / f"prime-{arm}.db"
+    try:
+        claude_turn(binary, arm, workspace, db, str(uuid.uuid4()), True, "Reply with ok.")
+    finally:
+        audit_db(db)
+
+
+def live_claude(binary, arm, rows, base, root):
+    """One scripted session. Returns turn rows for the CSV and per-request usage."""
+    workspace, db = root / arm, root / (arm + ".db")
+    shutil.copytree(base, workspace)
+    salt, sid = uuid.uuid4().hex, str(uuid.uuid4())
+    rates, tier = bill.load_rates(CLAUDE), bill.load_tier(CLAUDE)
+    results, usage, before, cursor = [], [], {}, 0
+    try:
+        for row in rows:
+            number = row["turn"]
+            started = time.monotonic()
+            streamed, reported, _ = claude_turn(
+                binary, arm, workspace, db, sid, number == 1, prompt_for(workspace, row, salt))
+            wall_ms = round((time.monotonic() - started) * 1000)
+            requests, said = with_background(streamed, reported, before)
+            before = reported
+            tokens = dict(
+                api_input=sum(q["input"] for q in requests),
+                api_cache_read=sum(q["read"] for q in requests),
+                api_cache_write=sum(q["write_5m"] + q["write_1h"] for q in requests),
+                api_output=sum(q["output"] for q in requests),
+            )
+            if arm == DIRECT:
+                # No proxy, so no proxy timings. Zero savings is a fact here, not a gap.
+                record = {**dict.fromkeys(METRICS, 0), **tokens, "driver": "claude", "mode": arm,
+                          "turn": number, "requests": len(requests), "ttft_ms": None,
+                          "total_ms": None, "tap_ok": 1, "fail_open": 0, "http_errors": 0}
+            else:
+                cursor, record = read_turn(db, cursor, "claude", arm, number)
+                if any(record[k] != v for k, v in tokens.items()):
+                    raise RuntimeError(f"{arm} turn {number}: proxy and Claude Code usage differ")
+            record["cost_usd"] = sum(bill.request_cost(q, rates, tier) for q in requests)
+            record["wall_ms"] = wall_ms
+            results.append(record)
+            usage.append(dict(turn=number, claude_reported_usd=round(said, 10), requests=requests))
+    finally:
+        audit_db(db)
+    return results, usage
+
+
+def warmth(usage):
+    """Cached share of each arm's first request, and whether the arms are comparable."""
+    first = {}
+    for arm, turns in usage.items():
+        q = turns[0]["requests"][0]
+        first[arm] = dict(prompt=bill.prompt_tokens(q), read=q["read"],
+                          share=round(q["read"] / bill.prompt_tokens(q), 4))
+    shares = [f["share"] for f in first.values()]
+    return dict(first_request=first, comparable=max(shares) - min(shares) <= WARMTH_TOLERANCE)
+
+
+def total(turns, key):
+    """Sum over turns, or None when the arm cannot measure it."""
+    values = [t[key] for t in turns]
+    return None if None in values else sum(values)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--binary", type=Path, default=ROOT / "transfusion")
@@ -340,7 +496,7 @@ def main():
         p.error("select --skip-live or an explicit --driver")
     binary = args.binary.resolve()
     live_modes = () if args.skip_live else MODES if args.include_aggressive else MODES[:3]
-    turns = []
+    turns, usage = [], {}
     with tempfile.TemporaryDirectory(prefix="tf-audit-") as tmp:
         root = Path(tmp).resolve()
         checks = prefix_checks(binary, args.trajectory.resolve(), root)
@@ -362,22 +518,39 @@ def main():
                 p.error("expected 15 ordered turns")
             base = root / "project"
             prepare(base, rows)
+            if args.driver == "claude":
+                live_modes = (DIRECT, *live_modes)
+                for arm in live_modes:
+                    prime(binary, arm, root)
             for mode in live_modes:
-                captured = live_mode(binary, args.driver, mode, rows, base, root)
+                if args.driver == "claude":
+                    captured, usage[mode] = live_claude(binary, mode, rows, base, root)
+                else:
+                    captured = live_mode(binary, args.driver, mode, rows, base, root)
                 turns.extend(captured)
                 report["part_b"][mode] = {
                     "turns": captured,
                     "first_turn_cache_read": captured[0]["api_cache_read"],
                     "secret_leaks": 0,
                     "totals": {
-                        k: sum(t[k] for t in captured)
+                        k: total(captured, k)
                         for k in METRICS + ["requests", "fail_open", "http_errors", "wall_ms"]
                     },
                 }
+            if usage:
+                report["part_b"]["setup"] = {"tool_loading": "default", "primed": True,
+                                             "baseline": DIRECT, **warmth(usage)}
     args.results_dir.mkdir(parents=True, exist_ok=True)
     (args.results_dir / "bench2_cache_audit.json").write_text(
         json.dumps(report, indent=2) + "\n"
     )
+    if usage:
+        (args.results_dir / "bench2_cache_requests.json").write_text(json.dumps(
+            {"model": CLAUDE, "source": "Claude Code stream-json usage", "arms": usage},
+            indent=1) + "\n")
+        if not report["part_b"]["setup"]["comparable"]:
+            print("WARNING: arms started with different cache warmth, do not compare their costs",
+                  file=sys.stderr)
     with (args.results_dir / "bench2_cache_turns.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=FIELDS)
         writer.writeheader()
