@@ -717,7 +717,7 @@ priv fn run_p3_15turn_mode(
                 assert sent_str.contains("ultra_secret_p3_value_0123456789abcdef")
             }
             if turn >= 8u64 && (mode == transfusion.compress.CompressionMode.Balanced || mode == transfusion.compress.CompressionMode.Aggressive) {
-                assert sent_str.contains("omitted by transfusion: fn parse_headers")
+                assert sent_str.contains("omitted by transfusion: fn helper_3, fn parse_headers")
             }
             if turn >= 10u64 {
                 assert sent_str.contains("EXPLICIT_RANGE_ESCAPE_P3_VERBATIM_0123456789")
@@ -1010,7 +1010,7 @@ test "Phase 3 extract_compress_context decodes JSON escapes so \\nvalidate_sig k
     let out = std.text.from_utf8_lossy(nb.view_of())
     assert out.contains("pub fn validate_sig<'a>(s: &'a str) -> usize {")
     assert out.contains("let v15 = s.len() + 15;")
-    assert out.contains("omitted by transfusion: fn parse_headers")
+    assert out.contains("omitted by transfusion: fn helper_3, fn parse_headers")
     let _ = std.sync.Mutex.into_inner(move mu)
 }
 
@@ -1383,7 +1383,7 @@ test "Phase 3 ignores system-reminder query blocks and bypasses Codex sed -n ran
     }
     let sr = std.text.from_utf8_lossy(nbr.view_of())
     assert sr.contains("pub fn validate_sig<'a>(s: &'a str) -> usize {")
-    assert sr.contains("omitted by transfusion: fn parse_headers")
+    assert sr.contains("omitted by transfusion: fn helper_3, fn parse_headers")
 
     let req_sed = std.bytes.Bytes.new()
     req_sed.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Fix validate_sig"},{"role":"assistant","content":[{"type":"tool_use","id":"sd1","name":"Bash","input":{"command":"sed -n '1,80p' src/big_parser.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"sd1","content":"#)
@@ -1436,7 +1436,7 @@ test "Phase 3 extended shell/PascalCase escape hatches, whitespace user text fil
     let .Some(nb_ws) = move p_ws.rewritten else { assert false; return }
     let s_ws = std.text.from_utf8_lossy(nb_ws.view_of())
     assert s_ws.contains("pub fn validate_sig<'a>(s: &'a str) -> usize {")
-    assert s_ws.contains("omitted by transfusion: fn parse_headers")
+    assert s_ws.contains("omitted by transfusion: fn helper_3, fn parse_headers")
     let _ = std.sync.Mutex.into_inner(move mu)
 
     // --record redaction edge cases: double-escaped JSON header, space before ':', single-line JSON PEM preserving closing '}'

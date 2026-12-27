@@ -144,9 +144,9 @@ test "slicer keeps relevant Rust function verbatim with lifetimes, raw strings, 
     assert out.pass_name == "slicer"
     // Relevant function kept 100% verbatim including raw string and line gutter
     assert out.comp_text.contains("let marker = r#\"{\"brace\": \"}\"}\"#;")
-    // Non-relevant function collapsed with exact marker and symbol name
-    assert out.comp_text.contains("omitted by transfusion: fn parse_headers")
-    assert out.comp_text.contains("omitted by transfusion: fn helper_fn_11")
+    // Runs of non-relevant functions collapsed with exact markers and symbol names
+    assert out.comp_text.contains("// ... [lines 53-202 omitted by transfusion: fn helper_fn_3, fn parse_headers, fn helper_fn_5, fn helper_fn_6, fn helper_fn_7, +1 more] ...\n")
+    assert out.comp_text.contains("// ... [lines 228-327 omitted by transfusion: fn helper_fn_10, fn helper_fn_11, fn helper_fn_12, fn helper_fn_13] ...\n")
     // Trailing <system-reminder> preserved verbatim
     assert out.comp_text.contains("<system-reminder>Always verify edits.</system-reminder>")
     // Footer hint present
@@ -759,4 +759,355 @@ test "slicer handles OpenCode v2.6.7 Read file header and colon line-number gutt
     assert js_out.comp_text.contains("Read file /tmp/repo/src/emitter.js, lines 1-300")
     assert js_out.comp_text.contains("2:   once(pattern, fn) {")
     assert js_out.comp_text.contains("omitted by transfusion")
+}
+
+priv fn slice_for(path: str, content: str, prompt: str) -> CompressOutcome {
+    slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: path.clone(), meta_known: true, content: content.clone() },
+        CompressContext { latest_user_prompt: prompt.clone() },
+    )
+}
+
+/// Appends `count` irrelevant JS functions of 12 lines each, named `${prefix}0`, `${prefix}1`, ...
+priv fn push_js_pads(mut b: std.bytes.Bytes, prefix: str, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        b.push_str("function $prefix$i(n) {\n")
+        let k: u64 = 0u64
+        while k < 9u64 {
+            b.push_str("  const v$k = n + $k;\n")
+            k += 1u64
+        }
+        b.push_str("  return v0;\n}\n")
+        i += 1u64
+    }
+}
+
+/// Edit-safety: every output line is either a transfusion marker or an untouched source line, in order,
+/// and each `[lines A-B ...]` marker accounts for exactly the source lines skipped at that point.
+priv fn assert_edit_safe(src: str, out: str) {
+    let sb: [u8] = src
+    let ob: [u8] = out
+    let ss = split_line_spans(sb)
+    let os = split_line_spans(ob)
+    let si: u64 = 0u64
+    let oi: u64 = 0u64
+    while oi + 1u64 < os.len() { // the last line is the footer
+        let line: [u8] = ob[os[oi].start..os[oi].content_end]
+        if find_subbytes(line, 0u64, b" ... [lines ") is .Some(p) {
+            assert find_subbytes(line, 0u64, b"omitted by transfusion") is .Some(_)
+            let d: u64 = p + 12u64
+            let from: u64 = 0u64
+            while line[d] != 45u8 {
+                from = from * 10u64 + (line[d] - 48u8).to_u64()
+                d += 1u64
+            }
+            d += 1u64
+            let to: u64 = 0u64
+            while line[d] != 32u8 {
+                to = to * 10u64 + (line[d] - 48u8).to_u64()
+                d += 1u64
+            }
+            assert from == si + 1u64
+            assert to >= from + 3u64
+            si = to
+        } else {
+            assert line == sb[ss[si].start..ss[si].content_end]
+            si += 1u64
+        }
+        oi += 1u64
+    }
+    assert si == ss.len()
+}
+
+test "slicer keeps short symbols that start in the header window whole" {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 1u64
+    while i <= 30u64 {
+        b.push_str("import mod_$i\n")
+        i += 1u64
+    }
+    b.push_str("def _add(a, b):\n") // line 31, runs past line 35
+    let k: u64 = 0u64
+    while k < 10u64 {
+        b.push_str("    add_step_$k = a + $k\n")
+        k += 1u64
+    }
+    b.push_str("    return a + b\n")
+    let f: u64 = 0u64
+    while f < 24u64 {
+        b.push_str("def pad_$f(x):\n")
+        let j: u64 = 0u64
+        while j < 10u64 {
+            b.push_str("    v$j = x + $j\n")
+            j += 1u64
+        }
+        b.push_str("    return v0\n")
+        f += 1u64
+    }
+    b.push_str("def wanted_entry(data):\n    return len(data)\n")
+    let src = std.text.from_utf8_lossy(b.view_of())
+    let out = slice_for("patch.py", src, "fix wanted_entry")
+    assert out.changed
+    assert out.comp_text.contains("    add_step_9 = a + 9\n    return a + b\n# ... [lines 43-")
+    assert_edit_safe(src, out.comp_text)
+
+    // A symbol over 60 lines is still cut at the header window.
+    let lb = std.bytes.Bytes.new()
+    lb.push_str("function giant(n) {\n")
+    let g: u64 = 0u64
+    while g < 70u64 {
+        lb.push_str("  const g$g = n + $g;\n")
+        g += 1u64
+    }
+    lb.push_str("  return g0;\n}\n")
+    push_js_pads(mut lb, "pad", 20u64)
+    lb.push_str("function wantedEntry(d) {\n  return d.length;\n}\n")
+    let lsrc = std.text.from_utf8_lossy(lb.view_of())
+    let lout = slice_for("giant.js", lsrc, "fix wantedEntry")
+    assert lout.changed
+    assert lout.comp_text.contains("  const g33 = n + 33;\n// ... [lines 36-72 omitted by transfusion: function giant] ...\n}\n")
+    assert_edit_safe(lsrc, lout.comp_text)
+}
+
+priv fn make_two_class_js() -> str {
+    let b = std.bytes.Bytes.new()
+    push_js_pads(mut b, "lead", 6u64)
+    let c: u64 = 0u64
+    while c < 2u64 {
+        let cname: str = if c == 0u64 { "CircuitBreaker" } else { "MetricSink" }
+        b.push_str("class $cname {\n")
+        let m: u64 = 0u64
+        while m < 4u64 {
+            b.push_str("  op$c$m(n) {\n")
+            let k: u64 = 0u64
+            while k < 9u64 {
+                b.push_str("    const c${c}m${m}k$k = n + $k;\n")
+                k += 1u64
+            }
+            b.push_str("    return n;\n  }\n\n")
+            m += 1u64
+        }
+        b.push_str("}\n")
+        c += 1u64
+    }
+    push_js_pads(mut b, "trail", 12u64)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+test "slicer scores methods by their container name" {
+    let src = make_two_class_js()
+    // Exact container name: every method of that class is relevant, none of the other class.
+    let out = slice_for("breaker.js", src, "why does CircuitBreaker stay open")
+    assert out.changed
+    let m: u64 = 0u64
+    while m < 4u64 {
+        assert out.comp_text.contains("    const c0m${m}k8 = n + 8;\n")
+        assert !out.comp_text.contains("c1m${m}k8")
+        m += 1u64
+    }
+    // The other class stays visible as header + one marker for its methods + closing brace.
+    assert out.comp_text.contains("class MetricSink {\n// ... [lines ")
+    assert out.comp_text.contains("omitted by transfusion: method MetricSink.op10, method MetricSink.op11, method MetricSink.op12, method MetricSink.op13] ...\n\n}\n")
+    assert_edit_safe(src, out.comp_text)
+
+    // One of two container words is only +20, below the threshold by itself.
+    let weak = slice_for("breaker.js", src, "look at the circuit")
+    assert !weak.comp_text.contains("c0m0k8")
+}
+
+test "slicer promotes same-file callees of relevant symbols, one hop deep and at most 8" {
+    let b = std.bytes.Bytes.new()
+    push_js_pads(mut b, "lead", 6u64)
+    push_js_pads(mut b, "helper", 12u64)
+    b.push_str("function leaf(n) {\n")
+    let k: u64 = 0u64
+    while k < 9u64 {
+        b.push_str("  const leaf$k = n + $k;\n")
+        k += 1u64
+    }
+    b.push_str("  return n;\n}\n")
+    b.push_str("function second(n) {\n")
+    let j: u64 = 0u64
+    while j < 9u64 {
+        b.push_str("  const second$j = n + $j;\n")
+        j += 1u64
+    }
+    b.push_str("  return leaf(n);\n}\n")
+    push_js_pads(mut b, "trail", 14u64)
+    let base = std.text.from_utf8_lossy(b.view_of())
+
+    // `applyPatch` calls `second`; `second` calls `leaf`, which is two hops away.
+    let one = "${base}function applyPatch(p) {\n  return second(p);\n}\n"
+    let out = slice_for("patch.js", one, "fix applyPatch")
+    assert out.changed
+    assert out.comp_text.contains("  const second8 = n + 8;\n  return leaf(n);\n}\n")
+    assert !out.comp_text.contains("leaf8 =")
+    assert_edit_safe(one, out.comp_text)
+
+    // Twelve callees named in reverse: the first eight in declaration order are kept.
+    let calls = std.bytes.Bytes.new()
+    let c: u64 = 12u64
+    while c > 0u64 {
+        c -= 1u64
+        calls.push_str("  helper$c(p);\n")
+    }
+    let many = "${base}function applyPatch(p) {\n${std.text.from_utf8_lossy(calls.view_of())}}\n"
+    let mout = slice_for("patch.js", many, "fix applyPatch")
+    assert mout.changed
+    let h: u64 = 0u64
+    while h < 12u64 {
+        assert mout.comp_text.contains("function helper$h(n) {\n") == (h < 8u64)
+        h += 1u64
+    }
+    assert mout == slice_for("patch.js", many, "fix applyPatch")
+    assert_edit_safe(many, mout.comp_text)
+}
+
+test "slicer callee names match ignoring case only from 4 bytes up" {
+    assert callee_name_matches(b"add", b"add")
+    assert !callee_name_matches(b"Add", b"add")
+    assert callee_name_matches(b"_Add", b"_add")
+    assert !callee_name_matches(b"_adds", b"_add")
+    assert !callee_name_matches(b"_adz", b"_add")
+}
+
+test "slicer keeps the last 15 code lines verbatim" {
+    let b = std.bytes.Bytes.new()
+    push_js_pads(mut b, "lead", 24u64)
+    b.push_str("function wantedEntry(d) {\n  return d.length;\n}\n")
+    push_js_pads(mut b, "trail", 6u64)
+    b.push_str("module.exports = {\n")
+    let i: u64 = 0u64
+    while i < 6u64 {
+        b.push_str("  trail$i,\n")
+        i += 1u64
+    }
+    b.push_str("};\n")
+    let src = std.text.from_utf8_lossy(b.view_of())
+    let out = slice_for("exports.js", src, "fix wantedEntry")
+    assert out.changed
+    // 8 export lines plus the last 7 lines of trail5, which the window cuts rather than coalesces.
+    assert out.comp_text.contains("trail4] ...\nfunction trail5(n) {\n// ... [lines 353-356 omitted by transfusion: function trail5] ...\n  const v4 = n + 4;\n")
+    assert out.comp_text.contains("  return v0;\n}\nmodule.exports = {\n  trail0,\n")
+    assert out.comp_text.contains("  trail5,\n};\n// [transfusion: kept ")
+    assert_edit_safe(src, out.comp_text)
+}
+
+test "slicer coalesces 3+ adjacent omitted symbols and leaves shorter or interrupted runs as signatures" {
+    let b = std.bytes.Bytes.new()
+    push_js_pads(mut b, "lead", 3u64) // lines 1-36, all start in the header window
+    push_js_pads(mut b, "two", 2u64) // lines 37-60
+    b.push_str("const LIMIT = 5;\n") // line 61
+    b.push_str("/**\n * First of a run.\n *\n * Detail.\n */\n") // lines 62-66
+    push_js_pads(mut b, "run", 2u64) // lines 67-90
+    b.push_str("\n// detached note\n\n") // lines 91-93
+    push_js_pads(mut b, "more", 5u64) // lines 94-153
+    b.push_str("function wantedEntry(d) {\n  return d.length;\n}\n")
+    b.push_str("/*\nplain block text\n*/\n") // lines 157-159
+    push_js_pads(mut b, "tail", 12u64)
+    let src = std.text.from_utf8_lossy(b.view_of())
+    let out = slice_for("runs.js", src, "fix wantedEntry")
+    assert out.changed
+    assert out.comp_text.contains("function two0(n) {\n// ... [lines 38-47 omitted by transfusion: function two0] ...\n}\nfunction two1(n) {\n// ... [lines 50-59 omitted by transfusion: function two1] ...\n}\nconst LIMIT = 5;\n// ... [lines 62-153 omitted by transfusion: function run0, function run1, function more0, function more1, function more2, +2 more] ...\nfunction wantedEntry(d) {\n")
+    // A comment opened above the run is closed above the marker.
+    assert out.comp_text.contains("/*\nplain block text\n*/\n// ... [lines 160-")
+    assert out == slice_for("runs.js", src, "fix wantedEntry")
+    assert_edit_safe(src, out.comp_text)
+
+    // Python: methods of one class and the functions after it are separate runs.
+    let py = std.bytes.Bytes.new()
+    let h: u64 = 0u64
+    while h < 36u64 {
+        py.push_str("import mod_$h\n")
+        h += 1u64
+    }
+    py.push_str("class Store:\n")
+    let m: u64 = 0u64
+    while m < 8u64 {
+        let ind: str = if m < 4u64 { "    " } else { "" }
+        py.push_str("${ind}def step_$m(x):\n")
+        let k: u64 = 0u64
+        while k < 9u64 {
+            py.push_str("$ind    v$k = x + $k\n")
+            k += 1u64
+        }
+        py.push_str("\n")
+        m += 1u64
+    }
+    py.push_str("LIMIT = 3\n")
+    py.push_str("def wanted_entry(data):\n    return len(data)\n")
+    let p: u64 = 0u64
+    while p < 165u64 {
+        py.push_str("C_$p=$p\n")
+        p += 1u64
+    }
+    let psrc = std.text.from_utf8_lossy(py.view_of())
+    let pout = slice_for("store.py", psrc, "fix wanted_entry")
+    // Both runs are contiguous up to the blank line between them, which stays.
+    assert pout.changed
+    assert pout.comp_text.contains("def Store.step_3] ...\n\n# ... [lines 82-")
+    assert_edit_safe(psrc, pout.comp_text)
+
+    // Escape hatch: an explicit range is never sliced.
+    assert !slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "runs.js", meta_known: true, has_explicit_range: true, content: src },
+        CompressContext { latest_user_prompt: "fix wantedEntry" },
+    ).changed
+}
+
+test "slicer sanitizes JS test titles into identifier labels" {
+    assert js_test_label(b"\"emits 'x', once: [ok]\", () => {") == Option.Some("emits_x_once_ok")
+    assert js_test_label(b"'it\\'s  _fine_ \xE2\x9C\x93', fn") == Option.Some("it_s_fine")
+    assert js_test_label(b"\"abcdefghij abcdefghij abcdefghij abcdefg hij\"") == Option.Some("abcdefghij_abcdefghij_abcdefghij_abcdefg")
+    assert js_test_label(b"\"abcdefghij abcdefghij abcdefghij abcdef hij\"") == Option.Some("abcdefghij_abcdefghij_abcdefghij_abcdef")
+    assert js_test_label(b"'!!!'") == Option.Some("untitled")
+    assert js_test_label(b"'unclosed") is .None
+    assert js_test_label(b"name, () => {") is .None
+}
+
+test "slicer recognizes top-level test, it, and describe blocks" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("const test = require('node:test');\n")
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let title: str = if i == 9u64 { "wildcard listeners fire" } else { "case number $i" }
+        let opener: str = if i % 2u64 == 0u64 { "test(\"$title\", async () => {" } else { "it('$title', () => {" }
+        b.push_str("$opener\n")
+        let k: u64 = 0u64
+        while k < 10u64 {
+            b.push_str("  assert.equal(t$i + $k, `}${k}`);\n")
+            k += 1u64
+        }
+        b.push_str("});\n\n")
+        i += 1u64
+    }
+    b.push_str("describe('Router', () => {\n")
+    let d: u64 = 0u64
+    while d < 5u64 {
+        b.push_str("  it('route $d', () => {\n")
+        let k: u64 = 0u64
+        while k < 10u64 {
+            b.push_str("    assert.equal(r$d + $k, $k);\n")
+            k += 1u64
+        }
+        b.push_str("  });\n")
+        d += 1u64
+    }
+    b.push_str("});\n")
+    push_js_pads(mut b, "util", 3u64)
+    let src = std.text.from_utf8_lossy(b.view_of())
+    let out = slice_for("emitter.test.js", src, "make wildcard dispatch work")
+    assert out.changed
+    assert out.comp_text.contains("it('wildcard listeners fire', () => {\n  assert.equal(t9 + 0, `}0`);\n")
+    assert out.comp_text.contains("  assert.equal(t9 + 9, `}9`);\n});\n")
+    assert out.comp_text.contains("omitted by transfusion: test case_number_3, test case_number_4, test case_number_5, test case_number_6, test case_number_7, +1 more] ...\n\nit('wildcard")
+    assert out.comp_text.contains("describe('Router', () => {\n// ... [lines ")
+    assert out.comp_text.contains("omitted by transfusion: test Router.route_0, test Router.route_1, test Router.route_2, test Router.route_3, test Router.route_4] ...\n});\n")
+    assert_edit_safe(src, out.comp_text)
+
+    // Querying the describe title keeps its tests (container score plus body match or both words).
+    let rout = slice_for("emitter.test.js", src, "fix Router")
+    assert rout.comp_text.contains("    assert.equal(r4 + 9, 9);\n")
+    assert !rout.comp_text.contains("t9 + 9")
 }
