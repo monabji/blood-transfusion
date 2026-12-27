@@ -373,7 +373,8 @@ def render_latency_comparison(
         lbl = fmt_us(val)
         lines.append(svg_text(plot_x - 8, yy + 4, lbl, size=10, fill="#b91c1c" if is_1ms else C_SUBTLE, weight="600" if is_1ms else "400", anchor="end", mono=True))
         if is_1ms:
-            lines.append(svg_text(plot_x + plot_w - 4, yy - 5, "1 ms target", size=10, fill="#b91c1c", weight="600", anchor="end"))
+            # The axis label already says 1.00 ms; the gap left of the first bars stays clear.
+            lines.append(svg_text(plot_x + 3, yy - 5, "target", size=10, fill="#b91c1c", weight="600"))
 
     # Grouped bars
     n_bkts = len(present_buckets)
@@ -400,7 +401,10 @@ def render_latency_comparison(
             # Value label above p95 bar (clean units, never '2.4m'/'271u')
             if eng == "blood" or ei == len(engines) - 1:
                 lbl_val = fmt_us(vals["p95"])
-                lines.append(svg_text(bx + bar_w / 2.0, y95 - 5, lbl_val, size=9, fill=ENGINE_COLORS[eng], weight="600", anchor="middle", mono=True))
+                # Right-align Blood labels so the taller bar beside them does not cover the text
+                is_blood = eng == "blood" and len(engines) > 1
+                lbl_x = bx + bar_w if is_blood else bx + bar_w / 2.0
+                lines.append(svg_text(lbl_x, y95 - 5, lbl_val, size=9, fill=ENGINE_COLORS[eng], weight="600", anchor="end" if is_blood else "middle", mono=True))
         lines.append(svg_text(cx, plot_y + plot_h + 18, BUCKET_LABELS.get(bkt, bkt), size=11, fill=C_TEXT, weight="500", anchor="middle"))
 
     # X-axis baseline
@@ -523,6 +527,30 @@ def render_latency_comparison(
 # ---------------------------------------------------------------------------
 # Chart 2: Cache Integrity (Live Turn-by-Turn Hit Rate + Deterministic Breaks)
 # ---------------------------------------------------------------------------
+def _live_cache_rows(
+    bench2: Optional[Dict[str, Any]],
+    turns_csv: List[Dict[str, str]],
+    anthropic_audit: Optional[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """Pick live turns and their driver, preferring the main audit unless it was offline."""
+
+    def part_b(audit: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        section = (audit or {}).get("part_b")
+        return section if isinstance(section, dict) and not section.get("skipped") else {}
+
+    main, anthropic = part_b(bench2), part_b(anthropic_audit)
+    if turns_csv and (main or not anthropic):
+        return list(turns_csv), main.get("driver") or turns_csv[0].get("driver")
+    rows = [
+        row
+        for entry in anthropic.values()
+        if isinstance(entry, dict) and isinstance(entry.get("turns"), list)
+        for row in entry["turns"]
+        if isinstance(row, dict)
+    ]
+    return rows, anthropic.get("driver") if rows else None
+
+
 def render_cache_integrity(
     bench2: Optional[Dict[str, Any]],
     turns_csv: List[Dict[str, str]],
@@ -540,7 +568,8 @@ def render_cache_integrity(
     w, h = 1120, 500
     part_a = (bench2 or {}).get("part_a") if isinstance((bench2 or {}).get("part_a"), dict) else {}
     part_b = (bench2 or {}).get("part_b") if isinstance((bench2 or {}).get("part_b"), dict) else {}
-    driver = part_b.get("driver", "unknown") if part_b else "none"
+    live_rows, live_driver = _live_cache_rows(bench2, turns_csv, anthropic_audit)
+    driver = (live_driver or "unknown driver") if live_rows else "no live run"
 
     det_modes_std = [m for m in ("passthrough", "safe", "balanced", "aggressive") if m in part_a and isinstance(part_a[m], dict)]
     det_modes_extra = [m for m in sorted(part_a.keys()) if m not in det_modes_std and isinstance(part_a[m], dict)]
@@ -577,7 +606,7 @@ def render_cache_integrity(
 
     px, py, pw, ph = lx + 52, ly + 52, lw - 74, lh - 102
     by_mode: Dict[str, List[Tuple[int, float]]] = {}
-    for row in turns_csv:
+    for row in live_rows:
         m = row.get("mode", "")
         t = safe_int(row.get("turn", 0))
         if not m or t <= 0:
@@ -627,12 +656,12 @@ def render_cache_integrity(
                 yy = py + ph - (pct / 100.0) * ph
                 lines.append(f'<circle cx="{xx:.1f}" cy="{yy:.1f}" r="3" fill="{col}"/>')
 
-    # Draw 95% target label after polylines/circles on the left side with a clean panel-colored pill
+    # Draw 95% target label after polylines/circles, below the line on the right where hit rates above target leave room
     target_y = py + ph - 0.95 * ph
-    pill_x = px + 2
     pill_w = 58
     pill_h = 13
-    pill_y = target_y - pill_h - 5.5
+    pill_x = px + pw - pill_w
+    pill_y = target_y + 3
     lines.append(f'<rect x="{pill_x:.1f}" y="{pill_y:.1f}" width="{pill_w:.1f}" height="{pill_h:.1f}" rx="3" fill="{C_PANEL}" fill-opacity="0.96"/>')
     lines.append(svg_text(pill_x + 4, pill_y + 9.8, "95% target", size=9, fill="#0d9488", weight="600", anchor="start"))
 
@@ -1011,7 +1040,7 @@ def render_pass_attribution(
     # Benchmark 3 rows
     b3_rows: List[Tuple[str, Dict[str, float]]] = []
     summary = bench3.get("summary", {}) if isinstance(bench3, dict) and isinstance(bench3.get("summary"), dict) else {}
-    for m in ("safe", "balanced"):
+    for m in ("safe", "balanced", "aggressive"):
         s = summary.get(m)
         if not isinstance(s, dict):
             continue
