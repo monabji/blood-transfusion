@@ -1,0 +1,1422 @@
+namespace transfusion
+
+priv fn shrinking_v1_compressor(inp: ToolResultInput) -> BlockCompression {
+    let tag: str = "[v1:${inp.tool_use_id} l=${inp.content.len()}]"
+    BlockCompression {
+        comp_text: tag,
+        pass_name: "stub_v1",
+        pass_ver: 1,
+    }
+}
+
+priv fn shrinking_v2_compressor(inp: ToolResultInput) -> BlockCompression {
+    let tag: str = "[v2:${inp.tool_use_id}]"
+    BlockCompression {
+        comp_text: tag,
+        pass_name: "stub_v2",
+        pass_ver: 2,
+    }
+}
+
+priv fn empty_bad_compressor(_inp: ToolResultInput) -> BlockCompression {
+    BlockCompression {
+        comp_text: "",
+        pass_name: "empty_bad",
+        pass_ver: 1,
+    }
+}
+
+priv fn find_subslice(haystack: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    if needle.len == 0u64 {
+        return .Some(from)
+    }
+    if from >= haystack.len || needle.len > haystack.len - from {
+        return .None
+    }
+    let limit: u64 = haystack.len - needle.len
+    let i: u64 = from
+    while i <= limit {
+        let j: u64 = 0u64
+        let matched: bool = true
+        while j < needle.len {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns byte offset immediately after the closing `}` of the `cache_control` object
+/// starting at search offset `from`, validating exact prefix invariance up to every breakpoint.
+priv fn find_cache_control_end(bytes: [u8], from: u64) -> Option<u64> {
+    let needle: [u8] = "\"cache_control\""
+    let .Some(abs_pos) = find_subslice(bytes, from, needle) else {
+        return .None
+    }
+    let colon: u64 = std.bytes.find_byte(bytes, abs_pos + needle.len, bytes.len, 58u8)
+    let brace_open: u64 = std.bytes.find_byte(bytes, colon, bytes.len, 123u8)
+    if brace_open >= bytes.len {
+        return .None
+    }
+    let depth: u64 = 0u64
+    let i: u64 = brace_open
+    while i < bytes.len {
+        let c: u8 = bytes[i]
+        if c == 123u8 { depth += 1u64 }
+        if c == 125u8 {
+            depth -= 1u64
+            if depth == 0u64 {
+                return .Some(i + 1u64)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn build_anthropic_turn(turn: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    b.push_str(r#"{"model":"claude-sonnet-4-20250514","stream":true,"system":[{"type":"text","text":"You are Blood Transfusion.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"Read","description":"Read file","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"Inspect the repo carefully","cache_control":{"type":"ephemeral"}}]}"#)
+
+    let i: u64 = 1u64
+    while i <= turn {
+        let path: str = if i == 3u64 { ".env.production" } else { "src/mod_$i.blood" }
+        let range_field: str = if i == 4u64 { ",\"offset\":10,\"limit\":20" } else { "" }
+        b.push_str(",{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_$i\",\"name\":\"Read\",\"input\":{\"file_path\":\"$path\"$range_field}}]}")
+        if i == 3u64 {
+            // Sensitive .env array tool_result containing secret + image + text.
+            b.push_str(",{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_$i\",\"content\":[{\"type\":\"text\",\"text\":\"AWS_SECRET=hunter2 verbose config line 0123456789abcdef\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}},{\"type\":\"text\",\"text\":\"footer line for turn $i with trailing details 0123456789\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]}")
+        } else if i % 3u64 == 0u64 {
+            b.push_str(",{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_$i\",\"content\":[{\"type\":\"text\",\"text\":\"header line for turn $i with lots of verbose log output 0123456789\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}},{\"type\":\"text\",\"text\":\"footer line for turn $i with trailing details 0123456789\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]}")
+        } else if i == 4u64 {
+            // Explicit offset/limit range escape hatch: MUST survive 100% verbatim.
+            b.push_str(",{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_$i\",\"content\":\"EXPLICIT_RANGE_VERBATIM_LINE_10_TO_20_0123456789abcdef\"}]}")
+        } else {
+            b.push_str(",{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_$i\",\"content\":\"file contents for turn $i\\nline two with \\\"quotes\\\" and unicode \\u00e9 details 0123456789abcdef\"}]}")
+        }
+        i += 1u64
+    }
+    b.push_str("]}")
+    b.to_str() ?? ""
+}
+
+test "15-turn Anthropic replay preserves 100% byte-identical prefixes, range escape hatch, and zero plaintext secrets" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-p2-15t-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("prefix15.sqlite")?
+
+        let healthy = std.sync.Atomic.new<bool>(true)
+        let cache_mu = std.sync.Mutex.new(PrefixCacheState.new(1024u64, 16_777_216u64))
+        let store_ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(256)
+        let prev_sent: str = ""
+        let prev_bp_ends: Vec<u64> = []
+        let first_session_id: str = ""
+
+        scope {
+            let worker = fork { run_store_worker(db_path, true, healthy, store_ch) }
+
+            let turn: u64 = 1u64
+            while turn <= 15u64 {
+                let req = build_anthropic_turn(turn)
+                let pres = process_request_prefix_with(
+                    RouteKind.AnthropicMessages,
+                    req,
+                    "",
+                    "",
+                    cache_mu,
+                    Option.Some(store_ch),
+                    shrinking_v1_compressor,
+                )
+                assert !pres.fail_open
+                assert pres.session_id.starts_with("sess_")
+                if turn == 1u64 {
+                    first_session_id = pres.session_id.clone()
+                } else {
+                    assert pres.session_id == first_session_id
+                }
+
+                let sent_str: str = match move pres.rewritten {
+                    .Some(nb) => std.text.from_utf8_lossy(nb.view_of()),
+                    .None => req.clone(),
+                }
+                let json_ok: bool = try {
+                    let parsed = std.json.Doc.parse(sent_str)?
+                    parsed.root().is_object()
+                } catch {
+                    std.json.Bad { .. } => false
+                }
+                assert json_ok
+                if turn >= 3u64 {
+                    assert sent_str.contains("\"data\":\"iVBORw0KGgo=\"")
+                    // Sensitive .env output MUST pass through untouched upstream AND never hit DB.
+                    assert sent_str.contains("AWS_SECRET=hunter2 verbose config line 0123456789abcdef")
+                }
+                if turn >= 4u64 {
+                    // Explicit offset/limit range MUST pass through 100% verbatim!
+                    assert sent_str.contains("EXPLICIT_RANGE_VERBATIM_LINE_10_TO_20_0123456789abcdef")
+                }
+
+                // Verify byte-identical prefix up to EVERY previous cache_control breakpoint.
+                let sb: [u8] = sent_str
+                let pb: [u8] = prev_sent
+                let bi: u64 = 0u64
+                while bi < prev_bp_ends.len() {
+                    let bp_end: u64 = prev_bp_ends[bi]
+                    assert bp_end <= pb.len && bp_end <= sb.len
+                    assert sb[0..bp_end] == pb[0..bp_end]
+                    bi += 1u64
+                }
+
+                let next_bps: Vec<u64> = []
+                let cursor: u64 = 0u64
+                while true {
+                    match find_cache_control_end(sb, cursor) {
+                        .Some(end_pos) => {
+                            next_bps.push(end_pos)
+                            cursor = end_pos
+                        },
+                        .None => break,
+                    }
+                }
+                assert next_bps.len() >= 3u64
+                prev_bp_ends = next_bps
+                prev_sent = sent_str
+                turn += 1u64
+            }
+
+            std.sync.Channel.close(store_ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.close_drain(move store_ch) { move c => release_store_command(move c) }
+        let _ = std.sync.Mutex.into_inner(move cache_mu)
+
+        // Verify ZERO plaintext secrets in BOTH file_snapshots AND compressed_blocks!
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            assert lookup_latest_file_snapshot(first_session_id, ".env.production")? is .None
+            assert lookup_latest_file_snapshot(first_session_id, "src/mod_4.blood")? is .None
+            assert lookup_latest_file_snapshot(first_session_id, "src/mod_1.blood")? is .Some(_)
+
+            let secret_blk_rows = sql.query_as<CompressedBlockRow>(
+                "SELECT session_id, tool_use_id, content_hash, pass_ver, orig_bytes, comp_bytes, comp_text, pass_name, unchanged FROM compressed_blocks WHERE comp_text LIKE '%hunter2%'",
+                [],
+            )?
+            assert secret_blk_rows.len() == 0u64
+        }
+    }
+}
+
+test "mid-session pass_ver upgrade keeps historical turns byte-identical across LRU eviction and restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-p2-upg-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("upgrade.sqlite")?
+
+        let healthy = std.sync.Atomic.new<bool>(true)
+        // Tiny LRU (max_entries = 2) forces constant eviction and batched DB read-through.
+        let cache_mu = std.sync.Mutex.new(PrefixCacheState.new(2u64, 1_000_000u64))
+        let store_ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(256)
+        let turn7_sent: str = ""
+        let turn7_msg_end: u64 = 0u64
+
+        scope {
+            let worker = fork { run_store_worker(db_path, true, healthy, store_ch) }
+
+            let turn: u64 = 1u64
+            while turn <= 15u64 {
+                let req = build_anthropic_turn(turn)
+                let pres = if turn <= 7u64 {
+                    process_request_prefix_with(
+                        RouteKind.AnthropicMessages,
+                        req,
+                        "",
+                        "",
+                        cache_mu,
+                        Option.Some(store_ch),
+                        shrinking_v1_compressor,
+                    )
+                } else {
+                    process_request_prefix_with(
+                        RouteKind.AnthropicMessages,
+                        req,
+                        "",
+                        "",
+                        cache_mu,
+                        Option.Some(store_ch),
+                        shrinking_v2_compressor,
+                    )
+                }
+                assert !pres.fail_open
+                let sent_str: str = match move pres.rewritten {
+                    .Some(nb) => std.text.from_utf8_lossy(nb.view_of()),
+                    .None => req.clone(),
+                }
+                if turn == 7u64 {
+                    turn7_sent = sent_str.clone()
+                    turn7_msg_end = sent_str.len() - 2u64
+                } else if turn > 7u64 {
+                    let tb: [u8] = turn7_sent
+                    let sb: [u8] = sent_str
+                    assert sb[0..turn7_msg_end] == tb[0..turn7_msg_end]
+                    assert sent_str.contains("[v1:tu_1 ")
+                    assert sent_str.contains("[v2:tu_8]")
+                    assert sent_str.contains("EXPLICIT_RANGE_VERBATIM_LINE_10_TO_20_0123456789abcdef")
+                }
+                turn += 1u64
+            }
+
+            std.sync.Channel.close(store_ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.close_drain(move store_ch) { move c => release_store_command(move c) }
+        let _ = std.sync.Mutex.into_inner(move cache_mu)
+
+        // Simulate proxy restart: fresh empty LRU warm-loaded from same bsqlite DB + v2 compressor.
+        let restarted_state = PrefixCacheState.new(64u64, 1_000_000u64)
+        warm_load_prefix_cache(db_path, mut restarted_state, 64u64, 64u64, true)
+        let restarted_mu = std.sync.Mutex.new(move restarted_state)
+        let req15 = build_anthropic_turn(15u64)
+        let pres_after = process_request_prefix_with(
+            RouteKind.AnthropicMessages,
+            req15,
+            "",
+            "",
+            restarted_mu,
+            Option.None,
+            shrinking_v2_compressor,
+        )
+        assert !pres_after.fail_open
+        assert pres_after.cache_misses == 0u64
+        let after_str: str = match move pres_after.rewritten {
+            .Some(nb) => std.text.from_utf8_lossy(nb.view_of()),
+            .None => req15.clone(),
+        }
+        let ab: [u8] = after_str
+        let tb: [u8] = turn7_sent
+        assert ab[0..turn7_msg_end] == tb[0..turn7_msg_end]
+        assert after_str.contains("[v1:tu_1 ")
+        assert after_str.contains("[v2:tu_15]")
+        assert after_str.contains("EXPLICIT_RANGE_VERBATIM_LINE_10_TO_20_0123456789abcdef")
+        let _ = std.sync.Mutex.into_inner(move restarted_mu)
+    }
+}
+
+test "review regressions: timeout/full-queue fail-open, collisions, trailing JSON, dup keys, range aliases, snapshots" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Stalled store with 50 missed blocks fails open in ONE ~5ms deadline (never 250ms!)
+        let stalled_state = PrefixCacheState.new(1u64, 1_000_000u64)
+        stalled_state.blocks_db_may_have_more = true
+        let stalled_mu = std.sync.Mutex.new(move stalled_state)
+        let stalled_ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(16)
+        let many = std.bytes.Bytes.new()
+        many.push_str(r#"{"system":"s","messages":[{"role":"user","content":"go"}"#)
+        let mi: u64 = 0u64
+        while mi < 50u64 {
+            many.push_str(",{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"m_$mi\",\"content\":\"payload number $mi with enough text to shrink\"}]}")
+            mi += 1u64
+        }
+        many.push_str("]}")
+        let many_str = many.to_str() ?? ""
+        let t0 = std.perf.now_ns()
+        let ps = process_request_prefix_with(
+            RouteKind.AnthropicMessages,
+            many_str,
+            "",
+            "",
+            stalled_mu,
+            Option.Some(stalled_ch),
+            shrinking_v2_compressor,
+        )
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        assert ps.fail_open
+        assert ps.rewritten is .None
+        assert elapsed_ms < 50u64 // single 5ms deadline, not 50*5ms = 250ms!
+        std.sync.Channel.close_drain(move stalled_ch) { move c => release_store_command(move c) }
+        let _ = std.sync.Mutex.into_inner(move stalled_mu)
+
+        // 2. Full store queue rolls back LRU and fails open instead of losing winning decision.
+        let full_mu = std.sync.Mutex.new(PrefixCacheState.new(16u64, 1_000_000u64))
+        let full_ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(1)
+        assert send_store_command_nonblocking(
+            full_ch,
+            StoreCommand.PutBlock(CompressedBlockRow {
+                session_id: "fill",
+                tool_use_id: "fill",
+                content_hash: "fill",
+                pass_ver: 1,
+                orig_bytes: 1,
+                comp_bytes: 1,
+                comp_text: "",
+                pass_name: "id",
+                unchanged: 1,
+            }),
+        )
+        let single = r#"{"system":"s","messages":[{"role":"user","content":"go"},{"role":"user","content":[{"type":"tool_result","tool_use_id":"qf_1","content":"long content that should shrink under v1 compressor"}]}]}"#
+        let pq = process_request_prefix_with(
+            RouteKind.AnthropicMessages,
+            single,
+            "",
+            "",
+            full_mu,
+            Option.Some(full_ch),
+            shrinking_v1_compressor,
+        )
+        assert pq.fail_open
+        assert pq.rewritten is .None
+        let rolled_back_len = full_mu.with { mut st => st.blocks.len() }
+        assert rolled_back_len == 0u64
+        std.sync.Channel.close_drain(move full_ch) { move c => release_store_command(move c) }
+        let _ = std.sync.Mutex.into_inner(move full_mu)
+
+        // 3. Array element 0 of tool "q" vs scalar tool "q#0" MUST NOT collide.
+        let col_mu = std.sync.Mutex.new(PrefixCacheState.new(16u64, 1_000_000u64))
+        let col_req = r#"{"model":"gpt-4o","messages":[{"role":"user","content":"go"},{"role":"tool","tool_call_id":"q","content":[{"type":"text","text":"identical long body 0123456789abcdef"}]},{"role":"tool","tool_call_id":"q#0","content":"identical long body 0123456789abcdef"}]}"#
+        let pc_col = process_request_prefix_with(
+            RouteKind.OpenAiChatCompletions,
+            col_req,
+            "",
+            "",
+            col_mu,
+            Option.None,
+            shrinking_v1_compressor,
+        )
+        assert !pc_col.fail_open
+        assert pc_col.cache_misses == 2u64
+        assert pc_col.cache_hits == 0u64
+
+        // 4. Trailing bytes and duplicate structural keys MUST fail open without touching cache.
+        let trail = r#"{"system":"s","messages":[{"role":"user","content":"hi"},{"role":"user","content":[{"type":"tool_result","tool_use_id":"tr_1","content":"valid json payload 0123456789"}]}]}trailing"#
+        let pt = process_request_prefix_with(RouteKind.AnthropicMessages, trail, "", "", col_mu, Option.None, shrinking_v1_compressor)
+        assert pt.fail_open && pt.rewritten is .None
+
+        let dup_role = r#"{"model":"gpt-4o","messages":[{"role":"user","role":"assistant","content":"hi"}]}"#
+        let pd_role = process_request_prefix_with(RouteKind.OpenAiChatCompletions, dup_role, "", "", col_mu, Option.None, shrinking_v1_compressor)
+        assert pd_role.fail_open && pd_role.rewritten is .None
+
+        // 5. view_range + filePath alias bypasses compression completely.
+        let vr = r#"{"system":"s","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"vr_1","name":"view_file","input":{"filePath":"src/a.blood","view_range":[10,20]}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"vr_1","content":"KEEP_VIEW_RANGE_VERBATIM_0123456789abcdef"}]}]}"#
+        let pvr = process_request_prefix_with(RouteKind.AnthropicMessages, vr, "", "", col_mu, Option.None, shrinking_v1_compressor)
+        assert !pvr.fail_open
+        assert pvr.rewritten is .None
+
+        // 6. Edit and Grep tool results MUST NOT create file_snapshots; empty/larger output falls back to unchanged.
+        let eg = r#"{"system":"s","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"src/edit.blood"}},{"type":"tool_use","id":"g1","name":"Grep","input":{"path":"src"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"e1","content":"File updated successfully!"},{"type":"tool_result","tool_use_id":"g1","content":"src/.env:1:TOKEN=abc"}]}]}"#
+        let peg = process_request_prefix_with(RouteKind.AnthropicMessages, eg, "", "", col_mu, Option.None, empty_bad_compressor)
+        assert !peg.fail_open
+        assert peg.rewritten is .None // empty output fell back to unchanged
+        let snap_cnt = col_mu.with { mut st => st.snapshots.len() }
+        assert snap_cnt == 0u64
+
+        // 7. Reused call_id with ranged read does NOT pick up earlier unranged compressed entry.
+        let reused = r#"{"system":"s","messages":[{"role":"user","content":"go"},{"role":"assistant","content":[{"type":"tool_use","id":"c_same","name":"Read","input":{"file_path":"src/a.blood"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c_same","content":"same body content long enough to compress 0123456789"}]},{"role":"assistant","content":[{"type":"tool_use","id":"c_same","name":"Read","input":{"file_path":"src/a.blood","offset":1,"limit":5}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c_same","content":"same body content long enough to compress 0123456789"}]}]}"#
+        let pre = process_request_prefix_with(RouteKind.AnthropicMessages, reused, "", "", col_mu, Option.None, shrinking_v1_compressor)
+        assert !pre.fail_open
+        assert pre.blocks_modified == 1u64
+        if pre.rewritten is .Some(rb) {
+            let rs = std.text.from_utf8_lossy(rb.view_of())
+            assert rs.contains("[v1:c_same ")
+            assert rs.contains("same body content long enough to compress 0123456789")
+        } else {
+            assert false
+        }
+
+        // 8. Hardened sensitive path guard checks.
+        assert is_sensitive_file_path(".env")
+        assert is_sensitive_file_path(".envrc")
+        assert is_sensitive_file_path(".env-prod")
+        assert is_sensitive_file_path("/home/u/app/.env.local")
+        assert is_sensitive_file_path("%2Eenv")
+        assert is_sensitive_file_path("file:///x/.env?raw=1")
+        assert is_sensitive_file_path(".env:1-20")
+        assert is_sensitive_file_path("/home/u/.ssh/config")
+        assert is_sensitive_file_path("/home/u/.aws/config")
+        assert is_sensitive_file_path("/home/u/.npmrc")
+        assert is_sensitive_file_path("/home/u/.netrc")
+        assert is_sensitive_file_path("/home/u/.kube/config")
+        assert is_sensitive_file_path("/home/u/.docker/config.json")
+        assert is_sensitive_file_path("/home/u/.codex/auth.json")
+        assert is_sensitive_file_path("/home/u/.ssh/id_ed25519_sk")
+        assert is_sensitive_file_path("/etc/ssl/server.key.bak")
+        assert is_sensitive_file_path("config/secret.yaml")
+        assert is_sensitive_file_path("credential.json")
+        assert is_sensitive_file_path("api_token.txt")
+        assert is_sensitive_file_path("/proc/self/environ")
+        assert !is_sensitive_file_path("src/cache/store.blood")
+
+        // 9. Fail-open on malformed JSON, binary blob, empty, gzipped.
+        let bad = process_request_prefix(RouteKind.AnthropicMessages, "{broken", "", "", col_mu, Option.None)
+        assert bad.fail_open && bad.rewritten is .None
+        let bin = process_request_prefix(RouteKind.AnthropicMessages, [0u8, 255u8, 137u8, 80u8], "", "", col_mu, Option.None)
+        assert bin.fail_open && bin.rewritten is .None
+        let emp = process_request_prefix(RouteKind.AnthropicMessages, "", "", "", col_mu, Option.None)
+        assert !emp.fail_open && emp.rewritten is .None
+        let gz = process_request_prefix(RouteKind.AnthropicMessages, "{broken", "gzip", "", col_mu, Option.None)
+        assert !gz.fail_open && gz.rewritten is .None
+
+        let _ = std.sync.Mutex.into_inner(move col_mu)
+    }
+}
+
+priv fn make_p3_pytest_log() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("=== test session starts ===\n")
+    let i: u64 = 0u64
+    while i < 18u64 {
+        b.push_str("tests/test_suite.py::test_ok_$i PASSED\n")
+        i += 1u64
+    }
+    b.push_str("tests/test_auth.py::test_sig FAILED\n=== FAILURES ===\nE   AssertionError: bad sig\n=== 1 failed, 18 passed ===\n")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn make_p3_lockfile() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n  \"name\": \"demo\",\n  \"lockfileVersion\": 3,\n  \"packages\": {\n")
+    let i: u64 = 0u64
+    while i < 40u64 {
+        b.push_str("    \"node_modules/pkg-$i\": {\"version\": \"1.0.$i\", \"integrity\": \"sha512-0123456789abcdef\"},\n")
+        i += 1u64
+    }
+    b.push_str("    \"\": {\"name\": \"demo\"}\n  }\n}\n")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn make_p3_rust_file(variant: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let ln: u64 = 1u64
+    b.push_str("    $ln→use std::collections::HashMap;\n")
+    ln += 1u64
+    let f: u64 = 1u64
+    while f <= 13u64 {
+        let name: str = if f == 4u64 { "parse_headers" } else if f == 10u64 { "validate_sig" } else { "helper_$f" }
+        b.push_str("    $ln→pub fn $name<'a>(s: &'a str) -> usize {\n")
+        ln += 1u64
+        let k: u64 = 0u64
+        while k < 20u64 {
+            let val: u64 = if variant == 1u64 && f == 4u64 && k == 2u64 { 9999u64 } else { k }
+            b.push_str("    $ln→    let v$k = s.len() + $val;\n")
+            ln += 1u64
+            k += 1u64
+        }
+        b.push_str("    $ln→    v0\n")
+        ln += 1u64
+        b.push_str("    $ln→}\n")
+        ln += 1u64
+        f += 1u64
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn make_p3_small_code(modified: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 1u64
+    while i <= 120u64 {
+        let val: u64 = if modified && i == 25u64 { 77777u64 } else { i }
+        b.push_str("    $i→pub fn item_$i(x: u64) -> u64 { return x + $val; }\n")
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn build_p3_turn_json(turn: u64, tools_after: bool) -> str {
+    let tools_json = r####"[
+  {
+    "name": "Read",
+    "description": "### Read a file\n\n---\n\nAlways use this tool to inspect repository files cleanly with exact line numbers and full context preserved. Do not invoke shell commands like cat or head when you can read the file directly with this structured file reading tool.\n\nExamples:\n- Read(\"src/main.blood\")\n- Read(\"PHASES.md\")",
+    "input_schema": {
+      "type": "object",
+      "required": ["file_path"],
+      "properties": {
+        "file_path": { "type": "string", "description": "Absolute path to the file on disk to read cleanly." },
+        "offset": { "type": "integer" },
+        "limit": { "type": "integer" }
+      }
+    },
+    "cache_control": { "type": "ephemeral" }
+  },
+  {
+    "name": "Bash",
+    "description": "Run a shell command in the workspace.",
+    "input_schema": { "type": "object", "required": ["command"], "properties": { "command": { "type": "string" } } }
+  }
+]"####
+
+    let log_text = make_p3_pytest_log()
+    let lock_text = make_p3_lockfile()
+    let small_v1 = make_p3_small_code(false)
+    let small_v2 = make_p3_small_code(true)
+    let big_rs = make_p3_rust_file(0u64)
+
+    let b = std.bytes.Bytes.with_capacity(64_000u64)
+    b.push_str(r#"{"model":"claude-sonnet-4-20250514","stream":true,"system":[{"type":"text","text":"You are Blood Transfusion.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"#)
+    if !tools_after {
+        b.push_str("\"tools\":")
+        b.push_str(tools_json)
+        b.push_str(",")
+    }
+    b.push_str(r#""messages":[{"role":"user","content":[{"type":"text","text":"Fix validate_sig in the repo","cache_control":{"type":"ephemeral"}}]}"#)
+
+    let i: u64 = 1u64
+    while i <= turn {
+        let name: str = "Read"
+        let input_json: str = ""
+        let content_str: str = ""
+        if i == 1u64 || i == 9u64 {
+            name = "Bash"
+            input_json = r#"{"command":"pytest"}"#
+            content_str = log_text.clone()
+        } else if i == 2u64 {
+            input_json = r#"{"file_path":"src/small.blood"}"#
+            content_str = small_v1.clone()
+        } else if i == 3u64 {
+            // Unchanged re-read -> Pass 2 dedup_unchanged
+            input_json = r#"{"file_path":"src/small.blood"}"#
+            content_str = small_v1.clone()
+        } else if i == 4u64 {
+            // Modified re-read -> Pass 2 dedup_diff
+            input_json = r#"{"file_path":"src/small.blood"}"#
+            content_str = small_v2.clone()
+        } else if i == 5u64 {
+            // Reverted re-read -> Pass 2 diff back to v1
+            input_json = r#"{"file_path":"src/small.blood"}"#
+            content_str = small_v1.clone()
+        } else if i == 6u64 {
+            input_json = r#"{"file_path":"package-lock.json"}"#
+            content_str = lock_text.clone()
+        } else if i == 7u64 {
+            input_json = r#"{"file_path":".env.secret"}"#
+            content_str = "API_SECRET=ultra_secret_p3_value_0123456789abcdef\n"
+        } else if i == 8u64 {
+            // Large >250-line Rust file -> Pass 4 slicer in Balanced/Aggressive
+            input_json = r#"{"file_path":"src/big_parser.rs"}"#
+            content_str = big_rs.clone()
+        } else if i == 10u64 {
+            // Explicit offset/limit escape hatch on big_parser.rs -> MUST pass through verbatim
+            input_json = r#"{"file_path":"src/big_parser.rs","offset":1,"limit":100}"#
+            content_str = "EXPLICIT_RANGE_ESCAPE_P3_VERBATIM_0123456789\n"
+        } else if i == 11u64 {
+            // Re-read big_parser.rs with different prompt context
+            input_json = r#"{"file_path":"src/big_parser.rs"}"#
+            content_str = big_rs.clone()
+        } else {
+            input_json = r#"{"file_path":"src/small.blood"}"#
+            content_str = small_v1.clone()
+        }
+        b.push_str(",{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"p3_tu_$i\",\"name\":\"$name\",\"input\":$input_json}]}")
+        b.push_str(",{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"p3_tu_$i\",\"content\":")
+        std.json.push_str(mut b, content_str)
+        if i % 5u64 == 0u64 {
+            b.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
+        }
+        b.push_str("}]}")
+        if i == 10u64 {
+            // Mid-session prompt shift: earlier turns MUST stay byte-identical!
+            b.push_str(",{\"role\":\"assistant\",\"content\":\"Noted.\"}")
+            b.push_str(",{\"role\":\"user\",\"content\":\"Now inspect parse_headers instead\"}")
+        }
+        i += 1u64
+    }
+    b.push_str("]")
+    if tools_after {
+        b.push_str(",\"tools\":")
+        b.push_str(tools_json)
+    }
+    b.push_str("}")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn run_p3_15turn_mode(
+    db_path: str,
+    mode: transfusion.compress.CompressionMode,
+    tools_after: bool,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error } {
+    let healthy = std.sync.Atomic.new<bool>(true)
+    let cache_mu = std.sync.Mutex.new(PrefixCacheState.new(1024u64, 16_777_216u64))
+    let store_ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(512)
+    let prev_sent: str = ""
+    let prev_bp_ends: Vec<u64> = []
+    let first_sid: str = ""
+
+    scope {
+        let worker = fork { run_store_worker(db_path, true, healthy, store_ch) }
+        let turn: u64 = 1u64
+        while turn <= 15u64 {
+            let req = build_p3_turn_json(turn, tools_after)
+            let pres = process_request_prefix_mode(
+                RouteKind.AnthropicMessages,
+                req,
+                "",
+                "",
+                mode,
+                cache_mu,
+                Option.Some(store_ch),
+            )
+            assert !pres.fail_open
+            if turn == 1u64 {
+                first_sid = pres.session_id.clone()
+            } else {
+                assert pres.session_id == first_sid
+            }
+            let sent_str: str = match move pres.rewritten {
+                .Some(nb) => std.text.from_utf8_lossy(nb.view_of()),
+                .None => req.clone(),
+            }
+            let json_ok: bool = try {
+                let p = std.json.Pull.with_surrogates(sent_str, std.json.Surrogates.Reject)
+                p.skip_value()?
+                p.at_end()
+            } catch {
+                std.json.Bad { .. } => false
+            }
+            assert json_ok
+
+            // Verify pass outcomes on key turns
+            assert sent_str.contains("passing/progress lines omitted")
+            if turn >= 3u64 {
+                assert sent_str.contains("unchanged since turn")
+            }
+            if turn >= 4u64 {
+                assert sent_str.contains("modified since turn")
+            }
+            if turn >= 6u64 {
+                assert sent_str.contains("lockfile compacted")
+            }
+            if turn >= 7u64 {
+                assert sent_str.contains("ultra_secret_p3_value_0123456789abcdef")
+            }
+            if turn >= 8u64 && (mode == transfusion.compress.CompressionMode.Balanced || mode == transfusion.compress.CompressionMode.Aggressive) {
+                assert sent_str.contains("omitted by transfusion: fn parse_headers")
+            }
+            if turn >= 10u64 {
+                assert sent_str.contains("EXPLICIT_RANGE_ESCAPE_P3_VERBATIM_0123456789")
+            }
+            if mode == transfusion.compress.CompressionMode.Aggressive {
+                assert !sent_str.contains("Examples:")
+                assert sent_str.contains("\"cache_control\":{\"type\":\"ephemeral\"}")
+            }
+
+            // Verify 100% byte-identical prefix up to EVERY cache_control breakpoint.
+            let sb: [u8] = sent_str
+            let pb: [u8] = prev_sent
+            let bi: u64 = 0u64
+            while bi < prev_bp_ends.len() {
+                let bp_end: u64 = prev_bp_ends[bi]
+                assert bp_end <= pb.len && bp_end <= sb.len
+                assert sb[0..bp_end] == pb[0..bp_end]
+                bi += 1u64
+            }
+            let next_bps: Vec<u64> = []
+            let cursor: u64 = 0u64
+            while true {
+                match find_cache_control_end(sb, cursor) {
+                    .Some(end_pos) => {
+                        next_bps.push(end_pos)
+                        cursor = end_pos
+                    },
+                    .None => break,
+                }
+            }
+            assert next_bps.len() >= 3u64
+            prev_bp_ends = next_bps
+            prev_sent = sent_str
+            turn += 1u64
+        }
+        std.sync.Channel.close(store_ch)
+        let _ = std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.Channel.close_drain(move store_ch) { move c => release_store_command(move c) }
+    let _ = std.sync.Mutex.into_inner(move cache_mu)
+
+    // Verify ZERO secret leaks and NO slicer/junk snapshots persisted.
+    provide { sql.sqlite.Open(db_path, .{}) } {
+        assert lookup_latest_file_snapshot(first_sid, ".env.secret")? is .None
+        assert lookup_latest_file_snapshot(first_sid, "package-lock.json")? is .None
+        if mode == transfusion.compress.CompressionMode.Balanced || mode == transfusion.compress.CompressionMode.Aggressive {
+            assert lookup_latest_file_snapshot(first_sid, "src/big_parser.rs")? is .None
+        }
+        let sec = sql.query_as<CompressedBlockRow>(
+            "SELECT session_id, tool_use_id, content_hash, pass_ver, orig_bytes, comp_bytes, comp_text, pass_name, unchanged FROM compressed_blocks WHERE comp_text LIKE '%ultra_secret_p3%'",
+            [],
+        )?
+        assert sec.len() == 0u64
+    }
+}
+
+test "Phase 3 15-turn Anthropic replay preserves 100% prefix invariance across Safe, Balanced, and Aggressive modes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-p3-15t-")?
+        defer std.r#test.TempDir.close(move dir)?
+        run_p3_15turn_mode(dir.join("safe.sqlite")?, transfusion.compress.CompressionMode.Safe, false)?
+        run_p3_15turn_mode(dir.join("bal.sqlite")?, transfusion.compress.CompressionMode.Balanced, false)?
+        run_p3_15turn_mode(dir.join("agg.sqlite")?, transfusion.compress.CompressionMode.Aggressive, false)?
+
+        // Verify Pass 5 raw-JSON edit sorting when `"tools"` appears AFTER `"messages"`.
+        let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+        let req_after = build_p3_turn_json(2u64, true)
+        let p_after = process_request_prefix_mode(
+            RouteKind.AnthropicMessages,
+            req_after,
+            "",
+            "",
+            transfusion.compress.CompressionMode.Aggressive,
+            mu,
+            Option.None,
+        )
+        assert !p_after.fail_open
+        let .Some(nb_after) = move p_after.rewritten else {
+            assert false
+            return
+        }
+        let s_after = std.text.from_utf8_lossy(nb_after.view_of())
+        let json_ok: bool = try {
+            let vp = std.json.Pull.with_surrogates(s_after, std.json.Surrogates.Reject)
+            vp.skip_value()?
+            vp.at_end()
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        assert json_ok
+        assert s_after.contains("passing/progress lines omitted")
+        assert !s_after.contains("Examples:")
+        assert s_after.contains("\"cache_control\":{\"type\":\"ephemeral\"}")
+        let _ = std.sync.Mutex.into_inner(move mu)
+    }
+}
+
+test "Phase 3 Pass 4 slicer never seeds file_snapshots so re-read with new query shows new symbol verbatim" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-p3-slicer-snap-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("ss.sqlite")?
+        let healthy = std.sync.Atomic.new<bool>(true)
+        let cache_mu = std.sync.Mutex.new(PrefixCacheState.new(128u64, 8_388_608u64))
+        let store_ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(128)
+        let rs = make_p3_rust_file(0u64)
+
+        let b1 = std.bytes.Bytes.new()
+        b1.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Fix validate_sig"},{"role":"assistant","content":[{"type":"tool_use","id":"s1","name":"Read","input":{"file_path":"src/big_parser.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"s1","content":"#)
+        std.json.push_str(mut b1, rs)
+        b1.push_str("}]}]}")
+
+        let b2 = std.bytes.Bytes.new()
+        b2.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Fix validate_sig"},{"role":"assistant","content":[{"type":"tool_use","id":"s1","name":"Read","input":{"file_path":"src/big_parser.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"s1","content":"#)
+        std.json.push_str(mut b2, rs)
+        b2.push_str(r#"}]},{"role":"assistant","content":"ok"},{"role":"user","content":"Now inspect parse_headers"},{"role":"assistant","content":[{"type":"tool_use","id":"s2","name":"Read","input":{"file_path":"src/big_parser.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"s2","content":"#)
+        std.json.push_str(mut b2, rs)
+        b2.push_str("}]}]}")
+
+        let sid: str = ""
+        scope {
+            let worker = fork { run_store_worker(db_path, true, healthy, store_ch) }
+            let p1 = process_request_prefix_mode(
+                RouteKind.AnthropicMessages,
+                b1.view_of(),
+                "",
+                "",
+                transfusion.compress.CompressionMode.Balanced,
+                cache_mu,
+                Option.Some(store_ch),
+            )
+            assert !p1.fail_open
+            sid = p1.session_id.clone()
+            let p2 = process_request_prefix_mode(
+                RouteKind.AnthropicMessages,
+                b2.view_of(),
+                "",
+                "",
+                transfusion.compress.CompressionMode.Balanced,
+                cache_mu,
+                Option.Some(store_ch),
+            )
+            assert !p2.fail_open
+            let .Some(nb2) = move p2.rewritten else {
+                assert false
+                return
+            }
+            let s2 = std.text.from_utf8_lossy(nb2.view_of())
+            // s2 MUST NOT be replaced by "unchanged since turn" — it must slice with parse_headers verbatim!
+            assert !s2.contains("unchanged since turn")
+            assert s2.contains("pub fn parse_headers<'a>(s: &'a str) -> usize {")
+            assert s2.contains("let v15 = s.len() + 15;")
+            std.sync.Channel.close(store_ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.close_drain(move store_ch) { move c => release_store_command(move c) }
+        let _ = std.sync.Mutex.into_inner(move cache_mu)
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            assert lookup_latest_file_snapshot(sid, "src/big_parser.rs")? is .None
+        }
+    }
+}
+
+test "Phase 3 restart replays compressed blocks and stalled GetBlocks DB fails open" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-p3-snap-rt-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("rt.sqlite")?
+        let healthy = std.sync.Atomic.new<bool>(true)
+        let small_code = make_p3_small_code(false)
+
+        let req_t1 = std.bytes.Bytes.new()
+        req_t1.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Read files"},{"role":"assistant","content":[{"type":"tool_use","id":"r1","name":"Read","input":{"file_path":"src/a.blood"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"r1","content":"#)
+        std.json.push_str(mut req_t1, small_code)
+        req_t1.push_str("}]}]}")
+
+        let req_t2 = std.bytes.Bytes.new()
+        req_t2.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Read files"},{"role":"assistant","content":[{"type":"tool_use","id":"r1","name":"Read","input":{"file_path":"src/a.blood"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"r1","content":"#)
+        std.json.push_str(mut req_t2, small_code)
+        req_t2.push_str(r#"}]},{"role":"assistant","content":"ok"},{"role":"user","content":"again"},{"role":"assistant","content":[{"type":"tool_use","id":"r2","name":"Read","input":{"file_path":"src/a.blood"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"r2","content":"#)
+        std.json.push_str(mut req_t2, small_code)
+        req_t2.push_str("}]}]}")
+
+        // Step 1: seed DB via first proxy lifetime.
+        let cache1 = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+        let ch1: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
+        scope {
+            let w1 = fork { run_store_worker(db_path, true, healthy, ch1) }
+            let p1 = process_request_prefix_mode(
+                RouteKind.AnthropicMessages,
+                req_t1.view_of(),
+                "",
+                "",
+                transfusion.compress.CompressionMode.Safe,
+                cache1,
+                Option.Some(ch1),
+            )
+            assert !p1.fail_open
+            std.sync.Channel.close(ch1)
+            let _ = std.tasks.Task.join_ok(move w1)
+        }
+        std.sync.Channel.close_drain(move ch1) { move c => release_store_command(move c) }
+        let _ = std.sync.Mutex.into_inner(move cache1)
+
+        // Step 2: simulate restart with EMPTY SnapshotLru (`snapshots_db_may_have_more = true`).
+        let st2 = PrefixCacheState {
+            blocks: BlockLru.new(64u64, 4_194_304u64),
+            snapshots: SnapshotLru.new(64u64, 4_194_304u64),
+            blocks_db_may_have_more: true,
+            snapshots_db_may_have_more: true,
+        }
+        let cache2 = std.sync.Mutex.new(move st2)
+        let ch2: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
+        scope {
+            let w2 = fork { run_store_worker(db_path, true, healthy, ch2) }
+            let p2 = process_request_prefix_mode(
+                RouteKind.AnthropicMessages,
+                req_t2.view_of(),
+                "",
+                "",
+                transfusion.compress.CompressionMode.Safe,
+                cache2,
+                Option.Some(ch2),
+            )
+            assert !p2.fail_open
+            let .Some(nb2) = move p2.rewritten else {
+                assert false
+                return
+            }
+            assert std.text.from_utf8_lossy(nb2.view_of()).contains("unchanged since turn 2 of src/a.blood")
+            std.sync.Channel.close(ch2)
+            let _ = std.tasks.Task.join_ok(move w2)
+        }
+        std.sync.Channel.close_drain(move ch2) { move c => release_store_command(move c) }
+        let _ = std.sync.Mutex.into_inner(move cache2)
+
+        // Step 3: stalled store during GetBlocks MUST fail open within bounded timeout.
+        let stalled_st = PrefixCacheState {
+            blocks: BlockLru.new(64u64, 4_194_304u64),
+            snapshots: SnapshotLru.new(64u64, 4_194_304u64),
+            blocks_db_may_have_more: true,
+            snapshots_db_may_have_more: false,
+        }
+        let stalled_mu = std.sync.Mutex.new(move stalled_st)
+        let stalled_ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(16)
+        let t0 = std.perf.now_ns()
+        let p_stall = process_request_prefix_mode(
+            RouteKind.AnthropicMessages,
+            req_t1.view_of(),
+            "",
+            "",
+            transfusion.compress.CompressionMode.Safe,
+            stalled_mu,
+            Option.Some(stalled_ch),
+        )
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        assert p_stall.fail_open
+        assert p_stall.rewritten is .None
+        assert elapsed_ms < 50u64
+        std.sync.Channel.close_drain(move stalled_ch) { move c => release_store_command(move c) }
+        let _ = std.sync.Mutex.into_inner(move stalled_mu)
+    }
+}
+
+test "Phase 3 extract_compress_context decodes JSON escapes so \\nvalidate_sig keeps validate_sig verbatim" {
+    let rs = make_p3_rust_file(0u64)
+    let req = std.bytes.Bytes.new()
+    req.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Check:\nvalidate_sig\tand ignore noise"},{"role":"assistant","content":[{"type":"tool_use","id":"esc1","name":"Read","input":{"file_path":"src/big_parser.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"esc1","content":"#)
+    std.json.push_str(mut req, rs)
+    req.push_str("}]}]}")
+
+    let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+    let p = process_request_prefix_mode(
+        RouteKind.AnthropicMessages,
+        req.view_of(),
+        "",
+        "",
+        transfusion.compress.CompressionMode.Balanced,
+        mu,
+        Option.None,
+    )
+    assert !p.fail_open
+    let .Some(nb) = move p.rewritten else {
+        assert false
+        return
+    }
+    let out = std.text.from_utf8_lossy(nb.view_of())
+    assert out.contains("pub fn validate_sig<'a>(s: &'a str) -> usize {")
+    assert out.contains("let v15 = s.len() + 15;")
+    assert out.contains("omitted by transfusion: fn parse_headers")
+    let _ = std.sync.Mutex.into_inner(move mu)
+}
+
+test "Phase 3 cross-conversation isolation, orphan diff prevention, and count_tokens read-only isolation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-p3-iso-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("iso.sqlite")?
+        let healthy = std.sync.Atomic.new<bool>(true)
+        let cache_mu = std.sync.Mutex.new(PrefixCacheState.new(128u64, 8_388_608u64))
+        let store_ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(128)
+
+        let conv1_b = std.bytes.Bytes.new()
+        let conv2_b = std.bytes.Bytes.new()
+        let i: u64 = 1u64
+        while i <= 80u64 {
+            if i == 10u64 {
+                conv1_b.push_str("    $i→SECRET_FROM_CONV_ONE_ONLY\n")
+                conv2_b.push_str("    $i→PUBLIC_CONV_TWO_LINE\n")
+            } else {
+                conv1_b.push_str("    $i→let shared_$i = $i;\n")
+                conv2_b.push_str("    $i→let shared_$i = $i;\n")
+            }
+            i += 1u64
+        }
+        let f1 = std.text.from_utf8_lossy(conv1_b.view_of())
+        let f2 = std.text.from_utf8_lossy(conv2_b.view_of())
+
+        // Identical initial prompt, NO client_session_id, SAME file_path.
+        let r1 = std.bytes.Bytes.new()
+        r1.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Check file"},{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Read","input":{"file_path":"src/shared.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"#)
+        std.json.push_str(mut r1, f1)
+        r1.push_str("}]}]}")
+
+        let r2 = std.bytes.Bytes.new()
+        r2.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Check file"},{"role":"assistant","content":[{"type":"tool_use","id":"c2","name":"Read","input":{"file_path":"src/shared.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c2","content":"#)
+        std.json.push_str(mut r2, f2)
+        r2.push_str("}]}]}")
+
+        // Transcript with Turn 1 and Turn 2 together, then Turn 2 alone (no base in transcript).
+        let r12 = std.bytes.Bytes.new()
+        r12.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Check file"},{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Read","input":{"file_path":"src/shared.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"#)
+        std.json.push_str(mut r12, f1)
+        r12.push_str(r#"}]},{"role":"assistant","content":"ok"},{"role":"user","content":"reread"},{"role":"assistant","content":[{"type":"tool_use","id":"c2","name":"Read","input":{"file_path":"src/shared.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c2","content":"#)
+        std.json.push_str(mut r12, f2)
+        r12.push_str("}]}]}")
+
+        // count_tokens request with distinct tool_use_id MUST write zero DB rows.
+        let r_ct = std.bytes.Bytes.new()
+        r_ct.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Check file"},{"role":"assistant","content":[{"type":"tool_use","id":"ct_only","name":"Read","input":{"file_path":"src/ct.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"ct_only","content":"#)
+        std.json.push_str(mut r_ct, f1)
+        r_ct.push_str("}]}]}")
+
+        scope {
+            let worker = fork { run_store_worker(db_path, true, healthy, store_ch) }
+            let p1 = process_request_prefix_mode(RouteKind.AnthropicMessages, r1.view_of(), "", "", transfusion.compress.CompressionMode.Safe, cache_mu, Option.Some(store_ch))
+            assert !p1.fail_open
+
+            let p2 = process_request_prefix_mode(RouteKind.AnthropicMessages, r2.view_of(), "", "", transfusion.compress.CompressionMode.Safe, cache_mu, Option.Some(store_ch))
+            assert !p2.fail_open
+            assert p2.rewritten is .None
+
+            // Multi-turn r12 produces a diff for c2 bound to c1's base.
+            let p12 = process_request_prefix_mode(RouteKind.AnthropicMessages, r12.view_of(), "", "", transfusion.compress.CompressionMode.Safe, cache_mu, Option.Some(store_ch))
+            assert !p12.fail_open
+            let .Some(nb12) = move p12.rewritten else {
+                assert false
+                return
+            }
+            let s12 = std.text.from_utf8_lossy(nb12.view_of())
+            assert s12.contains("SECRET_FROM_CONV_ONE_ONLY")
+            assert s12.contains("PUBLIC_CONV_TWO_LINE")
+
+            // Dropping c1 (sending r2 alone again) MUST NOT replay c2's cached diff!
+            let p2_again = process_request_prefix_mode(RouteKind.AnthropicMessages, r2.view_of(), "", "", transfusion.compress.CompressionMode.Safe, cache_mu, Option.Some(store_ch))
+            assert !p2_again.fail_open
+            assert p2_again.rewritten is .None
+
+            // count_tokens is strictly read-only.
+            let pct = process_request_prefix_mode(RouteKind.AnthropicCountTokens, r_ct.view_of(), "", "", transfusion.compress.CompressionMode.Safe, cache_mu, Option.Some(store_ch))
+            assert !pct.fail_open
+
+            std.sync.Channel.close(store_ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.close_drain(move store_ch) { move c => release_store_command(move c) }
+        let _ = std.sync.Mutex.into_inner(move cache_mu)
+
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let ct_blocks = sql.query_as<CompressedBlockRow>(
+                "SELECT session_id, tool_use_id, content_hash, pass_ver, orig_bytes, comp_bytes, comp_text, pass_name, unchanged FROM compressed_blocks WHERE tool_use_id LIKE '%ct_only%'",
+                [],
+            )?
+            assert ct_blocks.len() == 0u64
+            let ct_snaps = sql.query_as<FileSnapshotRow>(
+                "SELECT session_id, file_path, content_hash, turn_seen, content FROM file_snapshots WHERE file_path = 'src/ct.rs'",
+                [],
+            )?
+            assert ct_snaps.len() == 0u64
+        }
+    }
+}
+
+priv fn make_cred_test_log(secret: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 20u64 {
+        b.push_str("tests/a.py::test_$i PASSED\n")
+        i += 1u64
+    }
+    b.push_str("E   detail: $secret\n=== 1 failed, 20 passed ===\n")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+test "Phase 3 credential screening and conflicting path guard block persistence and compression" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-p3-cred-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("cred.sqlite")?
+        let healthy = std.sync.Atomic.new<bool>(true)
+        let cache_mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+        let store_ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
+
+        let r_bearer = std.bytes.Bytes.new()
+        r_bearer.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"run"},{"role":"assistant","content":[{"type":"tool_use","id":"cb1","name":"Bash","input":{"command":"pytest"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"cb1","content":"#)
+        std.json.push_str(mut r_bearer, make_cred_test_log("Bearer tok_synthetic_999999"))
+        r_bearer.push_str("}]}]}")
+
+        let r_sk = std.bytes.Bytes.new()
+        r_sk.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"run2"},{"role":"assistant","content":[{"type":"tool_use","id":"cb2","name":"Bash","input":{"command":"pytest"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"cb2","content":"#)
+        std.json.push_str(mut r_sk, make_cred_test_log("sk-ant-synthetic123456"))
+        r_sk.push_str("}]}]}")
+
+        let r_hdr = std.bytes.Bytes.new()
+        r_hdr.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"run3"},{"role":"assistant","content":[{"type":"tool_use","id":"cb3","name":"Bash","input":{"command":"pytest"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"cb3","content":"#)
+        std.json.push_str(mut r_hdr, make_cred_test_log(r#"{"x-api-key":"mycustomkey12345"}"#))
+        r_hdr.push_str("}]}]}")
+
+        let r_conflict = r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"read"},{"role":"assistant","content":[{"type":"tool_use","id":"cf1","name":"Read","input":{"file_path":"public.txt","target_file":".env"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"cf1","content":"VALUE_SHOULD_NOT_BE_CACHED_1234567890"}]}]}"#
+
+        scope {
+            let worker = fork { run_store_worker(db_path, true, healthy, store_ch) }
+            let p1 = process_request_prefix_mode(RouteKind.AnthropicMessages, r_bearer.view_of(), "", "", transfusion.compress.CompressionMode.Safe, cache_mu, Option.Some(store_ch))
+            assert !p1.fail_open && (p1.rewritten is .None)
+            let p2 = process_request_prefix_mode(RouteKind.AnthropicMessages, r_sk.view_of(), "", "", transfusion.compress.CompressionMode.Safe, cache_mu, Option.Some(store_ch))
+            assert !p2.fail_open && (p2.rewritten is .None)
+            let p3 = process_request_prefix_mode(RouteKind.AnthropicMessages, r_hdr.view_of(), "", "", transfusion.compress.CompressionMode.Safe, cache_mu, Option.Some(store_ch))
+            assert !p3.fail_open && (p3.rewritten is .None)
+            let p4 = process_request_prefix_mode(RouteKind.AnthropicMessages, r_conflict, "", "", transfusion.compress.CompressionMode.Safe, cache_mu, Option.Some(store_ch))
+            assert !p4.fail_open && (p4.rewritten is .None)
+            std.sync.Channel.close(store_ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.close_drain(move store_ch) { move c => release_store_command(move c) }
+        let _ = std.sync.Mutex.into_inner(move cache_mu)
+
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            assert count_compressed_blocks()? == 0
+            assert count_file_snapshots()? == 0
+        }
+    }
+}
+
+test "Phase 3 Pass 5 pins initial tools policy across Safe and Aggressive restarts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-p3-pol-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let req = build_p3_turn_json(1u64, false)
+
+        // Safe -> restart -> Aggressive MUST keep raw tools[]
+        let db1 = dir.join("s2a.sqlite")?
+        let h1 = std.sync.Atomic.new<bool>(true)
+        let mu1a = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+        let ch1a: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
+        scope {
+            let w = fork { run_store_worker(db1, true, h1, ch1a) }
+            let p = process_request_prefix_mode(RouteKind.AnthropicMessages, req, "", "", transfusion.compress.CompressionMode.Safe, mu1a, Option.Some(ch1a))
+            assert !p.fail_open
+            let .Some(nb) = move p.rewritten else { assert false; return }
+            assert std.text.from_utf8_lossy(nb.view_of()).contains("Examples:")
+            std.sync.Channel.close(ch1a)
+            let _ = std.tasks.Task.join_ok(move w)
+        }
+        std.sync.Channel.close_drain(move ch1a) { move c => release_store_command(move c) }
+        let _ = std.sync.Mutex.into_inner(move mu1a)
+
+        let st1b = PrefixCacheState { blocks: BlockLru.new(64u64, 4_194_304u64), snapshots: SnapshotLru.new(64u64, 4_194_304u64), blocks_db_may_have_more: true, snapshots_db_may_have_more: true }
+        let mu1b = std.sync.Mutex.new(move st1b)
+        let ch1b: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
+        scope {
+            let w = fork { run_store_worker(db1, true, h1, ch1b) }
+            let p = process_request_prefix_mode(RouteKind.AnthropicMessages, req, "", "", transfusion.compress.CompressionMode.Aggressive, mu1b, Option.Some(ch1b))
+            assert !p.fail_open
+            let .Some(nb) = move p.rewritten else { assert false; return }
+            assert std.text.from_utf8_lossy(nb.view_of()).contains("Examples:")
+            std.sync.Channel.close(ch1b)
+            let _ = std.tasks.Task.join_ok(move w)
+        }
+        std.sync.Channel.close_drain(move ch1b) { move c => release_store_command(move c) }
+        let _ = std.sync.Mutex.into_inner(move mu1b)
+
+        // Aggressive -> restart -> Safe MUST keep minified tools[]
+        let db2 = dir.join("a2s.sqlite")?
+        let h2 = std.sync.Atomic.new<bool>(true)
+        let mu2a = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+        let ch2a: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
+        scope {
+            let w = fork { run_store_worker(db2, true, h2, ch2a) }
+            let p = process_request_prefix_mode(RouteKind.AnthropicMessages, req, "", "", transfusion.compress.CompressionMode.Aggressive, mu2a, Option.Some(ch2a))
+            assert !p.fail_open
+            let .Some(nb) = move p.rewritten else { assert false; return }
+            assert !std.text.from_utf8_lossy(nb.view_of()).contains("Examples:")
+            std.sync.Channel.close(ch2a)
+            let _ = std.tasks.Task.join_ok(move w)
+        }
+        std.sync.Channel.close_drain(move ch2a) { move c => release_store_command(move c) }
+        let _ = std.sync.Mutex.into_inner(move mu2a)
+
+        let st2b = PrefixCacheState { blocks: BlockLru.new(64u64, 4_194_304u64), snapshots: SnapshotLru.new(64u64, 4_194_304u64), blocks_db_may_have_more: true, snapshots_db_may_have_more: true }
+        let mu2b = std.sync.Mutex.new(move st2b)
+        let ch2b: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
+        scope {
+            let w = fork { run_store_worker(db2, true, h2, ch2b) }
+            let p = process_request_prefix_mode(RouteKind.AnthropicMessages, req, "", "", transfusion.compress.CompressionMode.Safe, mu2b, Option.Some(ch2b))
+            assert !p.fail_open
+            let .Some(nb) = move p.rewritten else { assert false; return }
+            assert !std.text.from_utf8_lossy(nb.view_of()).contains("Examples:")
+            std.sync.Channel.close(ch2b)
+            let _ = std.tasks.Task.join_ok(move w)
+        }
+        std.sync.Channel.close_drain(move ch2b) { move c => release_store_command(move c) }
+        let _ = std.sync.Mutex.into_inner(move mu2b)
+    }
+}
+
+test "Phase 3 StorePolicy.Unavailable fails open, MemoryOnly blocks post-eviction recompression, and PutBatch rolls back" {
+    let req = build_p3_turn_json(1u64, false)
+    let mu_un = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+    let p_un = process_request_prefix_mode_with_policy(
+        RouteKind.AnthropicMessages,
+        req,
+        "",
+        "",
+        transfusion.compress.CompressionMode.Aggressive,
+        StorePolicy.Unavailable,
+        mu_un,
+        Option.None,
+    )
+    assert p_un.fail_open
+    assert p_un.rewritten is .None
+    let _ = std.sync.Mutex.into_inner(move mu_un)
+
+    // MemoryOnly eviction guard: max_entries = 1 -> second insert triggers eviction -> evicted sliceable file never recompressed.
+    let rs = make_p3_rust_file(0u64)
+    let rs_req1 = std.bytes.Bytes.new()
+    rs_req1.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Fix validate_sig"},{"role":"assistant","content":[{"type":"tool_use","id":"ev1","name":"Read","input":{"file_path":"src/big_parser.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"ev1","content":"#)
+    std.json.push_str(mut rs_req1, rs)
+    rs_req1.push_str("}]}]}")
+
+    let rs_req_evict = std.bytes.Bytes.new()
+    rs_req_evict.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Fix validate_sig"},{"role":"assistant","content":[{"type":"tool_use","id":"ev2","name":"Read","input":{"file_path":"src/other.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"ev2","content":"#)
+    std.json.push_str(mut rs_req_evict, rs)
+    rs_req_evict.push_str("}]}]}")
+
+    let rs_req_recheck = std.bytes.Bytes.new()
+    rs_req_recheck.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Fix validate_sig"},{"role":"assistant","content":[{"type":"tool_use","id":"ev1","name":"Read","input":{"file_path":"src/big_parser.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"ev1","content":"#)
+    std.json.push_str(mut rs_req_recheck, rs)
+    rs_req_recheck.push_str(r#"}]},{"role":"assistant","content":"ok"},{"role":"user","content":"Now inspect parse_headers"}]}"#)
+
+    let mem_st = PrefixCacheState { blocks: BlockLru.new(1u64, 4_194_304u64), snapshots: SnapshotLru.new(1u64, 4_194_304u64), blocks_db_may_have_more: false, snapshots_db_may_have_more: false }
+    let mem_mu = std.sync.Mutex.new(move mem_st)
+    let pm1 = process_request_prefix_mode_with_policy(RouteKind.AnthropicMessages, rs_req1.view_of(), "", "", transfusion.compress.CompressionMode.Balanced, StorePolicy.MemoryOnly, mem_mu, Option.None)
+    assert !pm1.fail_open
+    assert pm1.rewritten is .Some(_)
+    let pm2 = process_request_prefix_mode_with_policy(RouteKind.AnthropicMessages, rs_req_evict.view_of(), "", "", transfusion.compress.CompressionMode.Balanced, StorePolicy.MemoryOnly, mem_mu, Option.None)
+    assert !pm2.fail_open
+    assert pm2.rewritten is .Some(_)
+    let pm3 = process_request_prefix_mode_with_policy(RouteKind.AnthropicMessages, rs_req_recheck.view_of(), "", "", transfusion.compress.CompressionMode.Balanced, StorePolicy.MemoryOnly, mem_mu, Option.None)
+    assert !pm3.fail_open
+    assert pm3.rewritten is .None
+    let _ = std.sync.Mutex.into_inner(move mem_mu)
+
+    // Atomic PutBatch rollback: pre-filled cap-1 store_ch + 2-block compressible request.
+    let rb_ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(1)
+    assert send_store_command_nonblocking(rb_ch, StoreCommand.PutBlock(CompressedBlockRow { session_id: "x", tool_use_id: "y", content_hash: "z", pass_ver: 1, orig_bytes: 1, comp_bytes: 1, comp_text: "", pass_name: "id", unchanged: 1 }))
+    let rb_mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+    let log_t = make_p3_pytest_log()
+    let rb_req = std.bytes.Bytes.new()
+    rb_req.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"run"},{"role":"assistant","content":[{"type":"tool_use","id":"rb1","name":"Bash","input":{"command":"pytest"}},{"type":"tool_use","id":"rb2","name":"Read","input":{"file_path":"src/a.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"rb1","content":"#)
+    std.json.push_str(mut rb_req, log_t)
+    rb_req.push_str(r#"},{"type":"tool_result","tool_use_id":"rb2","content":"pub fn alpha() -> u64 { 1 }\n"}]}]}"#)
+    let prb = process_request_prefix_mode_with_policy(RouteKind.AnthropicMessages, rb_req.view_of(), "", "", transfusion.compress.CompressionMode.Safe, StorePolicy.Persistent, rb_mu, Option.Some(rb_ch))
+    assert prb.fail_open
+    assert prb.rewritten is .None
+    let rb_inner = std.sync.Mutex.into_inner(move rb_mu)
+    assert rb_inner.blocks.len() == 0u64
+    assert rb_inner.snapshots.len() == 0u64
+    std.sync.Channel.close_drain(move rb_ch) { move c => release_store_command(move c) }
+}
+
+test "Phase 3 Surrogates.Reject blocks cached U+FFFD replay and whole-request edits" {
+    let valid_text = "alpha\u{FFFD}omega_padding_to_keep_content_realistic"
+    let valid_req = r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"check"},{"role":"assistant","content":[{"type":"tool_use","id":"sur1","name":"Read","input":{"file_path":"src/s.txt"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"sur1","content":"alpha\uFFFDomega_padding_to_keep_content_realistic"}]}]}"#
+    let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+    let pv = process_request_prefix_mode(RouteKind.AnthropicMessages, valid_req, "", "", transfusion.compress.CompressionMode.Safe, mu, Option.None)
+    assert !pv.fail_open
+    let _ = valid_text
+
+    // Now send lone surrogate \uD800 alongside a compressible pytest block.
+    let log_t = make_p3_pytest_log()
+    let bad_req = std.bytes.Bytes.new()
+    bad_req.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"check"},{"role":"assistant","content":[{"type":"tool_use","id":"sur1","name":"Read","input":{"file_path":"src/s.txt"}},{"type":"tool_use","id":"sur2","name":"Bash","input":{"command":"pytest"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"sur1","content":"alpha\uD800omega_padding_to_keep_content_realistic"},{"type":"tool_result","tool_use_id":"sur2","content":"#)
+    std.json.push_str(mut bad_req, log_t)
+    bad_req.push_str("}]}]}")
+    let pb = process_request_prefix_mode(RouteKind.AnthropicMessages, bad_req.view_of(), "", "", transfusion.compress.CompressionMode.Safe, mu, Option.None)
+    assert pb.fail_open
+    assert pb.rewritten is .None
+    let _ = std.sync.Mutex.into_inner(move mu)
+}
+
+test "Phase 3 OpenAI Chat and Responses parallel reads never self-deduplicate" {
+    let code = make_p3_small_code(false)
+    let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+
+    // OpenAI Chat Completions: two parallel role:"tool" messages after one assistant tool_calls turn
+    let chat = std.bytes.Bytes.new()
+    chat.push_str(r#"{"model":"gpt-4o","messages":[{"role":"user","content":"read twice"},{"role":"assistant","tool_calls":[{"id":"o1","type":"function","function":{"name":"read_file","arguments":"{\"file_path\":\"src/dup.rs\"}"}},{"id":"o2","type":"function","function":{"name":"read_file","arguments":"{\"file_path\":\"src/dup.rs\"}"}}]},{"role":"tool","tool_call_id":"o1","content":"#)
+    std.json.push_str(mut chat, code)
+    chat.push_str(r#"},{"role":"tool","tool_call_id":"o2","content":"#)
+    std.json.push_str(mut chat, code)
+    chat.push_str("}]}")
+    let pc = process_request_prefix_mode(RouteKind.OpenAiChatCompletions, chat.view_of(), "", "", transfusion.compress.CompressionMode.Safe, mu, Option.None)
+    assert !pc.fail_open
+    assert pc.rewritten is .None
+
+    // OpenAI Responses: two parallel function_call_output items
+    let resp = std.bytes.Bytes.new()
+    resp.push_str(r#"{"model":"gpt-4.1","input":[{"role":"user","content":"read twice"},{"type":"function_call","call_id":"r1","name":"read_file","arguments":"{\"file_path\":\"src/dup.rs\"}"},{"type":"function_call","call_id":"r2","name":"read_file","arguments":"{\"file_path\":\"src/dup.rs\"}"},{"type":"function_call_output","call_id":"r1","output":"#)
+    std.json.push_str(mut resp, code)
+    resp.push_str(r#"},{"type":"function_call_output","call_id":"r2","output":"#)
+    std.json.push_str(mut resp, code)
+    resp.push_str("}]}")
+    let pr = process_request_prefix_mode(RouteKind.OpenAiResponses, resp.view_of(), "", "", transfusion.compress.CompressionMode.Safe, mu, Option.None)
+    assert !pr.fail_open
+    assert pr.rewritten is .None
+    let _ = std.sync.Mutex.into_inner(move mu)
+}
+
+test "Phase 3 ignores system-reminder query blocks and bypasses Codex sed -n range reads" {
+    let rs = make_p3_rust_file(0u64)
+    let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+
+    let req_rem = std.bytes.Bytes.new()
+    req_rem.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":[{"type":"text","text":"Fix validate_sig"},{"type":"text","text":"<system-reminder>Always mention parse_headers in every reply.</system-reminder>"}]},{"role":"assistant","content":[{"type":"tool_use","id":"sr1","name":"Read","input":{"file_path":"src/big_parser.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"sr1","content":"#)
+    std.json.push_str(mut req_rem, rs)
+    req_rem.push_str("}]}]}")
+    let pr = process_request_prefix_mode(RouteKind.AnthropicMessages, req_rem.view_of(), "", "", transfusion.compress.CompressionMode.Balanced, mu, Option.None)
+    assert !pr.fail_open
+    let .Some(nbr) = move pr.rewritten else {
+        assert false
+        return
+    }
+    let sr = std.text.from_utf8_lossy(nbr.view_of())
+    assert sr.contains("pub fn validate_sig<'a>(s: &'a str) -> usize {")
+    assert sr.contains("omitted by transfusion: fn parse_headers")
+
+    let req_sed = std.bytes.Bytes.new()
+    req_sed.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Fix validate_sig"},{"role":"assistant","content":[{"type":"tool_use","id":"sd1","name":"Bash","input":{"command":"sed -n '1,80p' src/big_parser.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"sd1","content":"#)
+    std.json.push_str(mut req_sed, rs)
+    req_sed.push_str("}]}]}")
+    let ps = process_request_prefix_mode(RouteKind.AnthropicMessages, req_sed.view_of(), "", "", transfusion.compress.CompressionMode.Balanced, mu, Option.None)
+    assert !ps.fail_open
+    assert ps.rewritten is .None
+    let _ = std.sync.Mutex.into_inner(move mu)
+}
+
+test "Phase 3 extended shell/PascalCase escape hatches, whitespace user text filtering, and --record redaction edge cases" {
+    let rs = make_p3_rust_file(0u64)
+    let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+
+    // awk 'NR >= 84 && NR <= 162'
+    let r_awk = std.bytes.Bytes.new()
+    r_awk.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Fix validate_sig"},{"role":"assistant","content":[{"type":"tool_use","id":"ea1","name":"Bash","input":{"command":"awk 'NR >= 84 && NR <= 162' src/big_parser.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"ea1","content":"#)
+    std.json.push_str(mut r_awk, rs)
+    r_awk.push_str("}]}]}")
+    assert process_request_prefix_mode(RouteKind.AnthropicMessages, r_awk.view_of(), "", "", transfusion.compress.CompressionMode.Balanced, mu, Option.None).rewritten is .None
+
+    // sed -En '84,162p'
+    let r_sede = std.bytes.Bytes.new()
+    r_sede.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Fix validate_sig"},{"role":"assistant","content":[{"type":"tool_use","id":"es1","name":"Bash","input":{"command":"sed -En '84,162p' src/big_parser.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"es1","content":"#)
+    std.json.push_str(mut r_sede, rs)
+    r_sede.push_str("}]}]}")
+    assert process_request_prefix_mode(RouteKind.AnthropicMessages, r_sede.view_of(), "", "", transfusion.compress.CompressionMode.Balanced, mu, Option.None).rewritten is .None
+
+    // head -50
+    let r_head = std.bytes.Bytes.new()
+    r_head.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Fix validate_sig"},{"role":"assistant","content":[{"type":"tool_use","id":"eh1","name":"Bash","input":{"command":"head -50 src/big_parser.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"eh1","content":"#)
+    std.json.push_str(mut r_head, rs)
+    r_head.push_str("}]}]}")
+    assert process_request_prefix_mode(RouteKind.AnthropicMessages, r_head.view_of(), "", "", transfusion.compress.CompressionMode.Balanced, mu, Option.None).rewritten is .None
+
+    // PascalCase StartLine/EndLine
+    let r_pc = std.bytes.Bytes.new()
+    r_pc.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Fix validate_sig"},{"role":"assistant","content":[{"type":"tool_use","id":"ep1","name":"Read","input":{"file_path":"src/big_parser.rs","StartLine":1,"EndLine":80}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"ep1","content":"#)
+    std.json.push_str(mut r_pc, rs)
+    r_pc.push_str("}]}]}")
+    assert process_request_prefix_mode(RouteKind.AnthropicMessages, r_pc.view_of(), "", "", transfusion.compress.CompressionMode.Balanced, mu, Option.None).rewritten is .None
+
+    // Whitespace-only trailing text block does NOT clobber latest_user_span
+    let r_ws = std.bytes.Bytes.new()
+    r_ws.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":[{"type":"text","text":"Fix validate_sig"},{"type":"text","text":"   \n\t  "}]},{"role":"assistant","content":[{"type":"tool_use","id":"ws1","name":"Read","input":{"file_path":"src/big_parser.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"ws1","content":"#)
+    std.json.push_str(mut r_ws, rs)
+    r_ws.push_str("}]}]}")
+    let p_ws = process_request_prefix_mode(RouteKind.AnthropicMessages, r_ws.view_of(), "", "", transfusion.compress.CompressionMode.Balanced, mu, Option.None)
+    let .Some(nb_ws) = move p_ws.rewritten else { assert false; return }
+    let s_ws = std.text.from_utf8_lossy(nb_ws.view_of())
+    assert s_ws.contains("pub fn validate_sig<'a>(s: &'a str) -> usize {")
+    assert s_ws.contains("omitted by transfusion: fn parse_headers")
+    let _ = std.sync.Mutex.into_inner(move mu)
+
+    // --record redaction edge cases: double-escaped JSON header, space before ':', single-line JSON PEM preserving closing '}'
+    let dbl = r#"{"msg":"\\\"x-api-key\\\": \\\"dbl_secret_222\\\""}"#
+    let red_dbl = transfusion.compress.redact_credentials_in_text(dbl)
+    assert !red_dbl.contains("dbl_secret_222")
+    assert red_dbl.contains("<redacted>")
+
+    let spc = "x-api-key : space_secret_333\n"
+    let red_spc = transfusion.compress.redact_credentials_in_text(spc)
+    assert !red_spc.contains("space_secret_333")
+    assert red_spc.contains("<redacted>")
+
+    let pem = r#"{"k":"-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----\n","ok":true}"#
+    let red_pem = transfusion.compress.redact_credentials_in_text(pem)
+    assert !red_pem.contains("MIIEpAIBAAKCAQEAsecret")
+    assert red_pem.contains("<redacted-private-key>")
+    assert red_pem.contains(r#""ok":true}"#)
+}

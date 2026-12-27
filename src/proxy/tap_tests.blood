@@ -1,0 +1,241 @@
+namespace transfusion
+
+priv fn feed_in_slices(mut tap: ResponseTap, data: [u8], step: u64) {
+    let pos: u64 = 0
+    while pos < data.len {
+        let end: u64 = if pos + step < data.len { pos + step } else { data.len }
+        tap.on_chunk(data[pos..end])
+        pos = end
+    }
+}
+
+test "content encoding parsing" {
+    assert parse_content_encoding(.None) == BodyEncoding.Identity
+    assert parse_content_encoding(.Some("")) == BodyEncoding.Identity
+    assert parse_content_encoding(.Some("identity")) == BodyEncoding.Identity
+    assert parse_content_encoding(.Some(" gzip ")) == BodyEncoding.Gzip
+    assert parse_content_encoding(.Some("x-gzip")) == BodyEncoding.Gzip
+    assert parse_content_encoding(.Some("zstd")) == BodyEncoding.Zstd
+    assert parse_content_encoding(.Some("br")) == BodyEncoding.Unsupported
+    assert body_encoding_name(BodyEncoding.Gzip) == "gzip"
+}
+
+test "Anthropic plain SSE preserves message_start counts across message_delta" {
+    let sse = concat_sse([
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-20250514\",\"usage\":{\"input_tokens\":120,\"cache_creation_input_tokens\":2500,\"cache_read_input_tokens\":8000,\"output_tokens\":1,\"cache_creation\":{\"ephemeral_1h_input_tokens\":500}}}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hi\"}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":42}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    ])
+    let cfg = TapConfig {
+        route: .AnthropicMessages,
+        status: 200,
+        is_sse: true,
+        is_json: false,
+        encoding: .Identity,
+        record_body: true,
+        record_max_bytes: 100_000,
+    }
+    let tap1 = ResponseTap.new(cfg)
+    tap1.on_chunk(sse)
+    let s1 = tap1.finish()
+
+    let tap2 = ResponseTap.new(cfg)
+    feed_in_slices(mut tap2, sse, 17)
+    let s2 = tap2.finish()
+
+    assert s1 == s2 // determinism across arbitrary chunking
+    assert s1.tap_ok
+    assert s1.model == "claude-sonnet-4-20250514"
+    assert s1.sse_events == 4
+    assert s1.usage.input == 120
+    assert s1.usage.cache_write == 2500
+    assert s1.usage.cache_write_1h == 500
+    assert s1.usage.cache_read == 8000
+    assert s1.usage.output == 42
+    assert s1.recorded_body == sse
+    assert !s1.recorded_truncated
+}
+
+priv fn concat_sse(parts: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < parts.len {
+        b.push_str(parts[i])
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+test "Anthropic gzipped SSE works across tiny slices and multi-member gzip streams" {
+    let part1 = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-haiku-4-5-20251001\",\"usage\":{\"input_tokens\":50,\"cache_creation_input_tokens\":1000,\"cache_read_input_tokens\":4000,\"output_tokens\":1}}}\n\n"
+    let part2 = "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":19}}\n\n"
+
+    // Single gzip member sliced into 13-byte chunks
+    let full = "$part1$part2"
+    let gz_single = std.compress.gzip.compress(full)
+    let cfg = TapConfig {
+        route: .AnthropicMessages,
+        status: 200,
+        is_sse: true,
+        is_json: false,
+        encoding: .Gzip,
+        record_body: true,
+        record_max_bytes: 100_000,
+    }
+    let tap1 = ResponseTap.new(cfg)
+    feed_in_slices(mut tap1, gz_single.view_of(), 13)
+    let s1 = tap1.finish()
+    assert s1.tap_ok
+    assert s1.model == "claude-haiku-4-5-20251001"
+    assert s1.sse_events == 2
+    assert s1.usage.input == 50
+    assert s1.usage.cache_write == 1000
+    assert s1.usage.cache_read == 4000
+    assert s1.usage.output == 19
+    assert s1.recorded_body == full
+
+    // Concatenated multi-member gzip stream (simulates independently flushed SSE frames)
+    let gz1 = std.compress.gzip.compress(part1)
+    let gz2 = std.compress.gzip.compress(part2)
+    let tap2 = ResponseTap.new(cfg)
+    tap2.on_chunk(gz1.view_of())
+    tap2.on_chunk(gz2.view_of())
+    let s2 = tap2.finish()
+    assert s2.tap_ok
+    assert s2.model == s1.model
+    assert s2.usage == s1.usage
+    assert s2.recorded_body == full
+}
+
+test "Anthropic non-streaming JSON and count_tokens JSON" {
+    let body = r#"{"id":"msg_1","model":"claude-opus-4-6","usage":{"input_tokens":300,"cache_creation_input_tokens":100,"cache_read_input_tokens":900,"output_tokens":77}}"#
+    let tap = ResponseTap.new(TapConfig {
+        route: .AnthropicMessages,
+        status: 200,
+        is_sse: false,
+        is_json: true,
+        encoding: .Identity,
+        record_body: false,
+        record_max_bytes: 0,
+    })
+    tap.on_chunk(body)
+    let s = tap.finish()
+    assert s.tap_ok
+    assert s.model == "claude-opus-4-6"
+    assert s.usage.input == 300
+    assert s.usage.cache_write == 100
+    assert s.usage.cache_read == 900
+    assert s.usage.output == 77
+
+    let ct_tap = ResponseTap.new(TapConfig {
+        route: .AnthropicCountTokens,
+        status: 200,
+        is_sse: false,
+        is_json: true,
+        encoding: .Identity,
+        record_body: false,
+        record_max_bytes: 0,
+    })
+    ct_tap.on_chunk(r#"{"input_tokens":4321}"#)
+    let ct = ct_tap.finish()
+    assert ct.tap_ok
+    assert ct.usage.input == 4321
+    assert ct.usage.output == 0
+}
+
+test "OpenAI Responses and Chat Completions normalize cached_tokens" {
+    let resp_sse = concat_sse([
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-4.1-mini\"}}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-4.1-mini\",\"usage\":{\"input_tokens\":1000,\"input_tokens_details\":{\"cached_tokens\":750},\"output_tokens\":88}}}\n\n",
+    ])
+    let r_tap = ResponseTap.new(TapConfig {
+        route: .OpenAiResponses,
+        status: 200,
+        is_sse: true,
+        is_json: false,
+        encoding: .Identity,
+        record_body: false,
+        record_max_bytes: 0,
+    })
+    r_tap.on_chunk(resp_sse)
+    let rs = r_tap.finish()
+    assert rs.tap_ok
+    assert rs.model == "gpt-4.1-mini"
+    assert rs.usage.input == 250 // 1000 - 750
+    assert rs.usage.cache_read == 750
+    assert rs.usage.output == 88
+
+    let chat_sse = concat_sse([
+        "data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}],\"usage\":null}\n\n",
+        "data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":500,\"prompt_tokens_details\":{\"cached_tokens\":300},\"completion_tokens\":25}}\n\n",
+        "data: [DONE]\n\n",
+    ])
+    let c_tap = ResponseTap.new(TapConfig {
+        route: .OpenAiChatCompletions,
+        status: 200,
+        is_sse: true,
+        is_json: false,
+        encoding: .Identity,
+        record_body: false,
+        record_max_bytes: 0,
+    })
+    c_tap.on_chunk(chat_sse)
+    let cs = c_tap.finish()
+    assert cs.tap_ok
+    assert cs.model == "gpt-4o"
+    assert cs.sse_events == 3
+    assert cs.usage.input == 200 // 500 - 300
+    assert cs.usage.cache_read == 300
+    assert cs.usage.output == 25
+}
+
+test "zstd-compressed SSE decodes cleanly" {
+    let sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-20250514\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n"
+    let z = std.compress.zstd.compress(sse)
+    let tap = ResponseTap.new(TapConfig {
+        route: .AnthropicMessages,
+        status: 200,
+        is_sse: true,
+        is_json: false,
+        encoding: .Zstd,
+        record_body: true,
+        record_max_bytes: 100_000,
+    })
+    feed_in_slices(mut tap, z.view_of(), 11)
+    let s = tap.finish()
+    assert s.tap_ok
+    assert s.model == "claude-sonnet-4-20250514"
+    assert s.usage.input == 10
+    assert s.usage.output == 2
+    assert s.recorded_body == sse
+}
+
+test "corrupt gzip and malformed SSE JSON fail open cleanly" {
+    let bad_gz = ResponseTap.new(TapConfig {
+        route: .AnthropicMessages,
+        status: 200,
+        is_sse: true,
+        is_json: false,
+        encoding: .Gzip,
+        record_body: false,
+        record_max_bytes: 0,
+    })
+    bad_gz.on_chunk([31u8, 139u8, 8u8, 0u8, 255u8, 255u8, 255u8])
+    let s1 = bad_gz.finish()
+    assert !s1.tap_ok
+
+    let bad_json = ResponseTap.new(TapConfig {
+        route: .AnthropicMessages,
+        status: 200,
+        is_sse: true,
+        is_json: false,
+        encoding: .Identity,
+        record_body: false,
+        record_max_bytes: 0,
+    })
+    bad_json.on_chunk("event: message_start\ndata: {not-valid-json\n\n")
+    let s2 = bad_json.finish()
+    assert !s2.tap_ok
+    assert s2.sse_events == 1
+}

@@ -1,0 +1,153 @@
+namespace transfusion
+
+test "block LRU enforces first-writer-wins immutability and LRU eviction order" {
+    let lru = BlockLru.new(2u64, 1_000_000u64)
+
+    let e1 = BlockCacheEntry {
+        pass_ver: 1,
+        orig_bytes: 100,
+        comp_bytes: 20,
+        comp_text: "compressed-v1-a",
+        pass_name: "logs",
+        unchanged: false,
+    }
+    let (w1, ins1) = lru.put_if_absent("k1", move e1)
+    assert ins1
+    assert w1.comp_text == "compressed-v1-a"
+    assert lru.len() == 1u64
+
+    // Attempt overwrite with v2: must preserve v1 identically.
+    let e1_v2 = BlockCacheEntry {
+        pass_ver: 2,
+        orig_bytes: 100,
+        comp_bytes: 10,
+        comp_text: "compressed-v2-overwrite",
+        pass_name: "slicer",
+        unchanged: false,
+    }
+    let (w1_again, ins1_again) = lru.put_if_absent("k1", move e1_v2)
+    assert !ins1_again
+    assert w1_again.pass_ver == 1
+    assert w1_again.comp_text == "compressed-v1-a"
+    assert lru.len() == 1u64
+
+    let (_, ins2) = lru.put_if_absent("k2", BlockCacheEntry { comp_text: "b", unchanged: false })
+    assert ins2
+    assert lru.len() == 2u64
+
+    // Promote k1 so k2 becomes tail (LRU).
+    assert lru.get("k1") is .Some(_)
+    assert lru.hits() == 1u64
+
+    // Inserting k3 must evict k2, keeping k1 and k3.
+    let (_, ins3) = lru.put_if_absent("k3", BlockCacheEntry { comp_text: "c", unchanged: false })
+    assert ins3
+    assert lru.len() == 2u64
+    assert lru.evictions() == 1u64
+    assert lru.get("k2") is .None
+    assert lru.misses() == 1u64
+    if lru.get("k1") is .Some(found1) {
+        assert found1.comp_text == "compressed-v1-a"
+    } else {
+        assert false
+    }
+}
+
+test "block LRU honors byte budget and skips oversized entries" {
+    // Key "k1"(2) + "aaaa"(4) + "logs"(4) + 64 = 74 bytes. Budget allows ~2 entries.
+    let lru = BlockLru.new(100u64, 160u64)
+    let (_, _) = lru.put_if_absent("k1", BlockCacheEntry { comp_text: "aaaa", pass_name: "logs", unchanged: false })
+    let (_, _) = lru.put_if_absent("k2", BlockCacheEntry { comp_text: "bbbb", pass_name: "logs", unchanged: false })
+    assert lru.len() == 2u64
+    assert lru.cur_bytes() == 148u64
+
+    let (_, _) = lru.put_if_absent("k3", BlockCacheEntry { comp_text: "cccc", pass_name: "logs", unchanged: false })
+    assert lru.len() == 2u64
+    assert lru.cur_bytes() <= 160u64
+    assert lru.get("k1") is .None
+
+    // Oversized entry exceeding max_bytes is returned directly without polluting RAM.
+    let big = BlockCacheEntry { comp_text: "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789", unchanged: false }
+    let (wbig, inserted) = lru.put_if_absent("big", move big)
+    assert inserted
+    assert wbig.comp_text.len() == 100u64
+    assert lru.get("big") is .None
+    assert lru.len() == 2u64
+}
+
+test "block LRU reuses free slots across 500 insert/evict cycles" {
+    let lru = BlockLru.new(16u64, 1_000_000u64)
+    let i: u64 = 0
+    while i < 500 {
+        let (_, _) = lru.put_if_absent("k_$i", BlockCacheEntry { comp_text: "val_$i", pass_ver: i.to_i64(), unchanged: false })
+        assert lru.len() <= 16u64
+        i += 1
+    }
+    assert lru.len() == 16u64
+    assert lru.evictions() == 484u64
+    assert lru.get("k_0") is .None
+    assert lru.get("k_499") is .Some(_)
+}
+
+test "cache keys are injective across delimiter collisions" {
+    let a = make_block_cache_key("s:1", "t", "h")
+    let b = make_block_cache_key("s", "1:t", "h")
+    assert a != b
+
+    let sa = make_snapshot_cache_key("s:1", "a/b")
+    let sb = make_snapshot_cache_key("s", "1:a/b")
+    assert sa != sb
+}
+
+test "snapshot LRU tracks latest turn and respects eviction" {
+    let lru = SnapshotLru.new(2u64, 1_000_000u64)
+    assert lru.put_latest(
+        make_snapshot_cache_key("sess_1", "src/a.blood"),
+        FileSnapshotEntry {
+            session_id: "sess_1",
+            file_path: "src/a.blood",
+            content_hash: "h1",
+            turn_seen: 1,
+            content: "v1",
+        },
+    )
+    // Older turn must not overwrite newer turn.
+    assert !lru.put_latest(
+        make_snapshot_cache_key("sess_1", "src/a.blood"),
+        FileSnapshotEntry {
+            session_id: "sess_1",
+            file_path: "src/a.blood",
+            content_hash: "h0",
+            turn_seen: 0,
+            content: "v0",
+        },
+    )
+    // Newer turn with changed hash updates in place.
+    assert lru.put_latest(
+        make_snapshot_cache_key("sess_1", "src/a.blood"),
+        FileSnapshotEntry {
+            session_id: "sess_1",
+            file_path: "src/a.blood",
+            content_hash: "h2",
+            turn_seen: 3,
+            content: "v2-longer",
+        },
+    )
+    if snapshot_lru_get_latest(mut lru, make_snapshot_cache_key("sess_1", "src/a.blood")) is .Some(snap) {
+        assert snap.content == "v2-longer"
+        assert snap.turn_seen == 3
+    } else {
+        assert false
+    }
+    assert lru.put_latest(
+        make_snapshot_cache_key("sess_1", "src/b.blood"),
+        FileSnapshotEntry { session_id: "sess_1", file_path: "src/b.blood", content_hash: "hb", turn_seen: 4, content: "b" },
+    )
+    assert lru.put_latest(
+        make_snapshot_cache_key("sess_1", "src/c.blood"),
+        FileSnapshotEntry { session_id: "sess_1", file_path: "src/c.blood", content_hash: "hc", turn_seen: 5, content: "c" },
+    )
+    assert lru.len() == 2u64
+    assert lru.evictions() == 1u64
+    assert snapshot_lru_get_latest(mut lru, make_snapshot_cache_key("sess_1", "src/a.blood")) is .None
+}

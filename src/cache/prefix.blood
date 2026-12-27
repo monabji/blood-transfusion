@@ -1,0 +1,3100 @@
+namespace transfusion
+
+pub const MAX_PERSIST_BLOCK_BYTES: u64 = 4_194_304 // 4 MiB
+pub const MAX_SNAPSHOT_BYTES: u64 = 1_048_576 // 1 MiB
+priv const DB_READ_THROUGH_TIMEOUT_NS: u64 = 5_000_000u64 // 5 ms total request deadline
+priv const TOOLS_POLICY_KEY: str = "__session_tools_policy__"
+
+/// Persistence state distinguishing intentional `--no-db` memory-only mode from an unavailable configured DB.
+@derive(std.Eq, std.Show, Copy)
+pub enum StorePolicy {
+    MemoryOnly,
+    Persistent,
+    Unavailable,
+}
+
+/// Pure immutable input passed to a compression pass for one `tool_result` block.
+pub struct ToolResultInput {
+    pub session_id: str,
+    pub tool_use_id: str,
+    pub block_key: str,
+    pub tool_name: str,
+    pub file_path: str,
+    pub meta_known: bool,
+    pub has_explicit_range: bool,
+    pub is_error: bool,
+    pub turn_index: u64,
+    pub content: str,
+}
+
+/// Output produced by a compression pass for one `tool_result` block.
+@derive(std.Eq, std.Show)
+pub struct BlockCompression {
+    pub comp_text: str,
+    pub pass_name: str,
+    pub pass_ver: i64,
+}
+
+/// Raw JSON string span metadata for one compressible `tool_result` text field.
+pub struct ToolResultTarget {
+    pub tool_use_id: str,
+    pub block_key: str,
+    pub tool_name: str,
+    pub file_path: str,
+    pub meta_known: bool,
+    pub has_explicit_range: bool,
+    pub has_sensitive_path: bool = false,
+    pub ambiguous_path: bool = false,
+    pub is_error: bool,
+    pub is_multi_part: bool,
+    pub turn_index: u64,
+    pub span_start: u64,
+    pub span_end: u64,
+    pub content_hash: str,
+    pub orig_bytes: u64,
+}
+
+/// Result of a single-pass `std.json.Pull` scan over an LLM request body.
+pub struct ScannedRequest {
+    pub model: str = "",
+    pub stream: bool = false,
+    pub fingerprint: SessionFingerprint = SessionFingerprint {},
+    pub targets: Vec<ToolResultTarget> = [],
+    pub tools_span_start: u64 = 0,
+    pub tools_span_end: u64 = 0,
+    pub latest_user_span_start: u64 = 0,
+    pub latest_user_span_end: u64 = 0,
+    pub recent_error_spans: Vec<(u64, u64)> = [],
+    pub recent_tool_arg_spans: Vec<(u64, u64)> = [],
+    pub last_decoded_tidx: Option<u64> = Option.None,
+    pub last_decoded_span_start: u64 = 0,
+    pub last_decoded_span_end: u64 = 0,
+    pub last_decoded_bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub fail_open: bool = false,
+}
+
+priv struct ScanContextMeta {
+    latest_user_span_start: u64 = 0,
+    latest_user_span_end: u64 = 0,
+    recent_error_spans: Vec<(u64, u64)> = [],
+    recent_tool_arg_spans: Vec<(u64, u64)> = [],
+    last_decoded_tidx: Option<u64> = Option.None,
+    last_decoded_span_start: u64 = 0,
+    last_decoded_span_end: u64 = 0,
+}
+
+priv fn push_capped_span(mut spans: Vec<(u64, u64)>, s: u64, e: u64, cap: u64) {
+    if e <= s || cap == 0u64 {
+        return
+    }
+    if spans.len() >= cap {
+        let i: u64 = 0u64
+        while i + 1u64 < spans.len() {
+            spans[i] = spans[i + 1u64]
+            i += 1u64
+        }
+        spans[spans.len() - 1u64] = (s, e)
+    } else {
+        spans.push((s, e))
+    }
+}
+
+/// One validated byte-range replacement for a quoted JSON string literal (`"..."`).
+pub struct SpanEdit {
+    pub start: u64,
+    pub end: u64,
+    pub comp_text: str,
+}
+
+/// Unified edit supporting both quoted JSON string replacements (`"..."`) and raw JSON array
+/// replacements (`[...]`, used by Pass 5 `tools[]` minification).
+pub struct RawSpanEdit {
+    pub start: u64,
+    pub end: u64,
+    pub is_raw_json: bool,
+    pub text: str,
+    pub raw_bytes: Vec<u8>,
+}
+
+/// Outcome of running the prefix-stability engine on one request body.
+pub struct PrefixProcessResult {
+    pub session_id: str = "",
+    pub model: str = "",
+    pub stream: bool = false,
+    pub rewritten: Option<Vec<u8>> = Option.None,
+    pub orig_bytes: u64 = 0,
+    pub sent_bytes: u64 = 0,
+    pub blocks_seen: u64 = 0,
+    pub cache_hits: u64 = 0,
+    pub cache_misses: u64 = 0,
+    pub blocks_modified: u64 = 0,
+    pub fail_open: bool = false,
+}
+
+priv struct ToolCallMeta {
+    name: str = "",
+    file_path: str = "",
+    meta_known: bool = false,
+    has_explicit_range: bool = false,
+    has_sensitive_path: bool = false,
+    ambiguous_path: bool = false,
+}
+
+/// Phase 2 default pass-through compressor (replaced by Phase 3 passes in safe/balanced modes).
+pub fn identity_compressor(inp: ToolResultInput) -> BlockCompression {
+    BlockCompression {
+        comp_text: inp.content.clone(),
+        pass_name: "identity",
+        pass_ver: 1,
+    }
+}
+
+/// Collision-free scalar block key distinguishing scalar IDs from array elements and range flags.
+priv fn make_scalar_block_key(tool_use_id: str, ranged: bool) -> str {
+    let rtag: str = if ranged { "r1" } else { "r0" }
+    "s:${tool_use_id.len()}:$tool_use_id:$rtag"
+}
+
+/// Collision-free array-element block key (`q` elem 0 never collides with scalar `q#0`).
+priv fn make_array_block_key(tool_use_id: str, elem_idx: u64, ranged: bool) -> str {
+    let rtag: str = if ranged { "r1" } else { "r0" }
+    "a:${tool_use_id.len()}:$tool_use_id:$elem_idx:$rtag"
+}
+
+/// Strict whitelist of known file-read tools eligible to populate `file_snapshots`.
+pub fn is_file_read_tool(tool_name: str) -> bool {
+    let lower = ascii_to_lower(tool_name)
+    lower == "read"
+        || lower == "read_file"
+        || lower == "view_file"
+        || lower == "readfile"
+        || lower == "viewfile"
+        || lower == "file_read"
+        || lower == "open_file"
+        || lower == "cat"
+}
+
+priv fn is_ascii_whitespace_only(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn strip_trailing_line_range(s: str) -> str {
+    let b: [u8] = s
+    let last_colon: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == 58u8 { // ':'
+            last_colon = i
+            found = true
+        }
+        i += 1u64
+    }
+    if !found || last_colon + 1u64 >= b.len {
+        return s.clone()
+    }
+    let j: u64 = last_colon + 1u64
+    let has_digit: bool = false
+    while j < b.len {
+        let c: u8 = b[j]
+        if c >= 48u8 && c <= 57u8 {
+            has_digit = true
+        } else if c == 45u8 || c == 44u8 { // '-' or ','
+            ()
+        } else {
+            return s.clone()
+        }
+        j += 1u64
+    }
+    if !has_digit {
+        return s.clone()
+    }
+    std.text.from_utf8_lossy(b[0..last_colon])
+}
+
+priv fn normalize_path_for_guard(path: str) -> str {
+    let decoded = percent_decode_ascii(path)
+    let lower = ascii_to_lower(decoded)
+    let stripped: str = if lower.starts_with("file://") {
+        let lb: [u8] = lower
+        std.text.from_utf8_lossy(lb[7..lb.len])
+    } else {
+        lower
+    }
+    // Strip ?query and #fragment
+    let sb: [u8] = stripped
+    let cut: u64 = sb.len
+    let q: u64 = std.bytes.find_byte(sb, 0u64, sb.len, 63u8) // '?'
+    let hash: u64 = std.bytes.find_byte(sb, 0u64, sb.len, 35u8) // '#'
+    if q < cut { cut = q }
+    if hash < cut { cut = hash }
+    let no_qf = std.text.from_utf8_lossy(sb[0..cut])
+    let trimmed = std.text.from_utf8_lossy(std.text.trim_view(no_qf))
+    let no_range = strip_trailing_line_range(trimmed)
+    // Normalize backslashes to '/' and trim trailing slashes
+    let nb: [u8] = no_range
+    let out = std.bytes.Bytes.with_capacity(nb.len)
+    let i: u64 = 0u64
+    while i < nb.len {
+        let c: u8 = nb[i]
+        out.push_byte(if c == 92u8 { 47u8 } else { c })
+        i += 1u64
+    }
+    let end_len: u64 = out.len()
+    let ov = out.view_of()
+    while end_len > 1u64 && ov[end_len - 1u64] == 47u8 {
+        end_len -= 1u64
+    }
+    std.text.from_utf8_lossy(ov[0..end_len])
+}
+
+/// Returns true for common secret/credential file paths that must never be cached or snapshotted.
+/// Normalizes percent-encoding, `file://` URIs, `?query`/`#fragment`, line suffixes, and slashes.
+pub fn is_sensitive_file_path(path: str) -> bool {
+    if path.len() == 0u64 {
+        return false
+    }
+    let norm = normalize_path_for_guard(path)
+    if norm.len() == 0u64 {
+        return false
+    }
+    if norm.starts_with(".ssh/")
+        || norm.contains("/.ssh/")
+        || norm.starts_with(".aws/")
+        || norm.contains("/.aws/")
+        || norm.starts_with(".kube/")
+        || norm.contains("/.kube/")
+        || norm.starts_with(".docker/")
+        || norm.contains("/.docker/")
+        || norm.starts_with(".gnupg/")
+        || norm.contains("/.gnupg/")
+        || norm.starts_with("/proc/")
+        || norm.starts_with("proc/")
+    {
+        return true
+    }
+
+    let nb: [u8] = norm
+    let base_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < nb.len {
+        if nb[i] == 47u8 {
+            base_start = i + 1u64
+        }
+        i += 1u64
+    }
+    let base = std.text.from_utf8_lossy(nb[base_start..nb.len])
+
+    if base == ".env"
+        || base.starts_with(".env")
+        || base.ends_with(".env")
+        || base == ".dev.vars"
+        || base == ".npmrc"
+        || base == ".netrc"
+        || base == "_netrc"
+        || base == ".pgpass"
+        || base == ".pypirc"
+        || base == ".htpasswd"
+        || base == ".vault-token"
+        || base == ".bash_history"
+        || base == ".zsh_history"
+        || base == "auth.json"
+        || base == "hosts.yml"
+        || base == "wrangler.toml"
+        || base == "terraform.tfstate"
+    {
+        return true
+    }
+    if base.ends_with(".pem")
+        || base.ends_with(".key")
+        || base.ends_with(".key.bak")
+        || base.ends_with(".p8")
+        || base.ends_with(".p12")
+        || base.ends_with(".pfx")
+        || base.ends_with(".jks")
+        || base.ends_with(".keystore")
+        || base.ends_with(".kdbx")
+        || base.ends_with(".ppk")
+        || base.ends_with(".tfvars")
+        || base.ends_with(".tfstate")
+    {
+        return true
+    }
+    if base.starts_with("id_rsa")
+        || base.starts_with("id_ed25519")
+        || base.starts_with("id_ecdsa")
+        || base.starts_with("id_dsa")
+    {
+        return true
+    }
+    if norm.contains("secret")
+        || norm.contains("credential")
+        || norm.contains("password")
+        || norm.contains("passwd")
+        || norm.contains("token")
+        || norm.contains("private_key")
+        || norm.contains("private-key")
+        || norm.contains("service-account")
+        || norm.contains("service_account")
+    {
+        return true
+    }
+    false
+}
+
+priv fn skip_json_ws(bytes: [u8], start: u64) -> u64 {
+    let i: u64 = start
+    while i < bytes.len {
+        let c: u8 = bytes[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn is_valid_quoted_span(body: [u8], start: u64, end: u64) -> bool {
+    end <= body.len
+        && end >= start + 2u64
+        && body[start] == 34u8
+        && body[end - 1u64] == 34u8
+}
+
+priv fn has_head_or_tail_num_flag(lower: str) -> bool {
+    let b: [u8] = lower
+    let i: u64 = 0u64
+    while i + 6u64 <= b.len {
+        let is_ht: bool =
+            (i + 6u64 <= b.len
+                && b[i] == 104u8 && b[i + 1u64] == 101u8 && b[i + 2u64] == 97u8 && b[i + 3u64] == 100u8
+                && b[i + 4u64] == 32u8 && b[i + 5u64] == 45u8)
+            || (i + 6u64 <= b.len
+                && b[i] == 116u8 && b[i + 1u64] == 97u8 && b[i + 2u64] == 105u8 && b[i + 3u64] == 108u8
+                && b[i + 4u64] == 32u8 && b[i + 5u64] == 45u8)
+        let boundary_ok: bool = i == 0u64 || {
+            let p = b[i - 1u64]
+            !((p >= 97u8 && p <= 122u8) || (p >= 48u8 && p <= 57u8) || p == 95u8)
+        }
+        if is_ht && boundary_ok && i + 6u64 < b.len && b[i + 6u64] >= 48u8 && b[i + 6u64] <= 57u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn has_awk_nr_filter(lower: str) -> bool {
+    if !lower.contains("awk ") {
+        return false
+    }
+    let b: [u8] = lower
+    let i: u64 = 0u64
+    while i + 3u64 <= b.len {
+        if b[i] == 110u8 && b[i + 1u64] == 114u8 {
+            let boundary_ok: bool = i == 0u64 || {
+                let p = b[i - 1u64]
+                !((p >= 97u8 && p <= 122u8) || (p >= 48u8 && p <= 57u8) || p == 95u8)
+            }
+            if boundary_ok {
+                let j: u64 = i + 2u64
+                while j < b.len && (b[j] == 32u8 || b[j] == 9u8) {
+                    j += 1u64
+                }
+                if j < b.len && (b[j] == 62u8 || b[j] == 60u8 || (b[j] == 61u8 && j + 1u64 < b.len && b[j + 1u64] == 61u8)) {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_shell_range_command(cmd: [u8]) -> bool {
+    let lower = ascii_to_lower(std.text.from_utf8_lossy(cmd))
+    lower.contains("sed -n")
+        || lower.contains("sed -en")
+        || lower.contains("sed -rn")
+        || lower.contains("sed -ne")
+        || lower.contains("sed -nr")
+        || lower.contains("sed --quiet")
+        || lower.contains("sed --silent")
+        || lower.contains("head -n")
+        || lower.contains("tail -n")
+        || has_head_or_tail_num_flag(lower)
+        || has_awk_nr_filter(lower)
+}
+
+priv fn is_non_reminder_user_raw(raw: [u8], mut scratch: std.bytes.Bytes) -> bool {
+    if raw.len >= 2u64 && raw[0] == 34u8 {
+        let ok: bool = try {
+            let p = std.json.Pull.with_surrogates(raw, std.json.Surrogates.Reject)
+            let decoded = p.read_str_bytes(mut scratch)?
+            let tstr = std.text.from_utf8_lossy(std.text.trim_start_view(std.text.from_utf8_lossy(decoded)))
+            tstr.len() > 0u64 && !tstr.starts_with("<system-reminder>")
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        return ok
+    }
+    raw.len > 0u64
+}
+
+priv fn parse_tool_input_meta(raw_input: [u8], mut meta: ToolCallMeta) fails { std.json.Bad } {
+    let scratch = std.bytes.Bytes.with_capacity(128)
+    let p = std.json.Pull.with_surrogates(raw_input, std.json.Surrogates.Reject)
+    if !(p.peek_kind()? is .Object) {
+        return
+    }
+    p.enter_object()?
+    while true {
+        let fk_opt = p.next_field_key()?
+        let .Some(fk) = fk_opt else { break }
+        if std.json.key_eq(fk, "file_path")
+            || std.json.key_eq(fk, "path")
+            || std.json.key_eq(fk, "filePath")
+            || std.json.key_eq(fk, "filepath")
+            || std.json.key_eq(fk, "target_file")
+            || std.json.key_eq(fk, "absolute_path")
+            || std.json.key_eq(fk, "filename")
+            || std.json.key_eq(fk, "file")
+        {
+            if p.peek_kind()? is .Str {
+                let val_bytes = p.read_str_bytes(mut scratch)?
+                let val_str = std.text.from_utf8_lossy(val_bytes)
+                if is_sensitive_file_path(val_str) {
+                    meta.has_sensitive_path = true
+                }
+                if val_str.len() > 0u64 {
+                    if meta.file_path.len() == 0u64 {
+                        meta.file_path = val_str
+                    } else if meta.file_path != val_str {
+                        meta.ambiguous_path = true
+                    }
+                }
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(fk, "command") || std.json.key_eq(fk, "cmd") {
+            if p.peek_kind()? is .Str {
+                let cmd_bytes = p.read_str_bytes(mut scratch)?
+                if is_shell_range_command(cmd_bytes) {
+                    meta.has_explicit_range = true
+                }
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(fk, "offset")
+            || std.json.key_eq(fk, "limit")
+            || std.json.key_eq(fk, "start_line")
+            || std.json.key_eq(fk, "end_line")
+            || std.json.key_eq(fk, "startLine")
+            || std.json.key_eq(fk, "endLine")
+            || std.json.key_eq(fk, "StartLine")
+            || std.json.key_eq(fk, "EndLine")
+            || std.json.key_eq(fk, "view_range")
+            || std.json.key_eq(fk, "ViewRange")
+            || std.json.key_eq(fk, "line_range")
+            || std.json.key_eq(fk, "LineRange")
+            || std.json.key_eq(fk, "lines")
+        {
+            if !(p.peek_kind()? is .Null) {
+                meta.has_explicit_range = true
+            }
+            p.skip_value()?
+        } else {
+            p.skip_value()?
+        }
+    }
+}
+
+priv fn scan_tool_result_array_content(
+    body: [u8],
+    arr_base: u64,
+    arr_raw: [u8],
+    tool_use_id: str,
+    meta: ToolCallMeta,
+    is_error: bool,
+    turn_index: u64,
+    mut target_scratch: std.bytes.Bytes,
+    mut targets: Vec<ToolResultTarget>,
+    mut ctx_meta: ScanContextMeta,
+) -> bool fails { std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(arr_raw, std.json.Surrogates.Reject)
+    if !(p.peek_kind()? is .Array) {
+        return true
+    }
+    p.enter_array()?
+    let elem_spans_s: Vec<u64> = []
+    let elem_spans_e: Vec<u64> = []
+    let elem_is_obj: Vec<bool> = []
+    while true {
+        let ek_opt = p.next_elem_kind()?
+        let .Some(ek) = ek_opt else { break }
+        let es = skip_json_ws(arr_raw, p.offset())
+        p.skip_value()?
+        let ee = p.offset()
+        elem_spans_s.push(es)
+        elem_spans_e.push(ee)
+        elem_is_obj.push(ek is .Object)
+    }
+    let is_multi_part: bool = elem_spans_s.len() != 1u64
+    let elem_idx: u64 = 0u64
+    while elem_idx < elem_spans_s.len() {
+        if elem_is_obj[elem_idx] {
+            let el_start = elem_spans_s[elem_idx]
+            let el_end = elem_spans_e[elem_idx]
+            let el_raw = arr_raw[el_start..el_end]
+            let ep = std.json.Pull.with_surrogates(el_raw, std.json.Surrogates.Reject)
+            ep.enter_object()?
+            let el_type: str = ""
+            let type_count: u64 = 0u64
+            let text_count: u64 = 0u64
+            let t_start: u64 = 0u64
+            let t_end: u64 = 0u64
+            let t_hash: str = ""
+            let t_orig_bytes: u64 = 0u64
+
+            while true {
+                let fk_opt = ep.next_field_key()?
+                let .Some(fk) = fk_opt else { break }
+                if std.json.key_eq(fk, "type") {
+                    type_count += 1u64
+                    if ep.peek_kind()? is .Str {
+                        el_type = ep.read_str()?
+                    } else {
+                        ep.skip_value()?
+                    }
+                } else if std.json.key_eq(fk, "text") {
+                    text_count += 1u64
+                    if ep.peek_kind()? is .Str && text_count == 1u64 {
+                        ctx_meta.last_decoded_tidx = Option.None
+                        let ls = skip_json_ws(el_raw, ep.offset())
+                        let decoded = ep.read_str_bytes(mut target_scratch)?
+                        let hash = sha256_hex(decoded)
+                        let orig_b = decoded.len
+                        let le = ep.offset()
+                        t_start = arr_base + el_start + ls
+                        t_end = arr_base + el_start + le
+                        t_hash = hash
+                        t_orig_bytes = orig_b
+                    } else {
+                        ep.skip_value()?
+                    }
+                } else {
+                    ep.skip_value()?
+                }
+            }
+
+            if type_count > 1u64 || text_count > 1u64 {
+                return false
+            }
+            let is_text_el: bool =
+                type_count == 1u64
+                && text_count == 1u64
+                && (el_type == "text" || el_type == "input_text" || el_type == "output_text")
+            if is_text_el && is_valid_quoted_span(body, t_start, t_end) {
+                targets.push(ToolResultTarget {
+                    tool_use_id: tool_use_id.clone(),
+                    block_key: make_array_block_key(tool_use_id, elem_idx, meta.has_explicit_range),
+                    tool_name: meta.name.clone(),
+                    file_path: meta.file_path.clone(),
+                    meta_known: meta.meta_known,
+                    has_explicit_range: meta.has_explicit_range,
+                    has_sensitive_path: meta.has_sensitive_path,
+                    ambiguous_path: meta.ambiguous_path,
+                    is_error,
+                    is_multi_part,
+                    turn_index,
+                    span_start: t_start,
+                    span_end: t_end,
+                    content_hash: t_hash,
+                    orig_bytes: t_orig_bytes,
+                })
+                if text_count == 1u64 && elem_spans_s.len() == 1u64 {
+                    ctx_meta.last_decoded_tidx = Option.Some(targets.len() - 1u64)
+                    ctx_meta.last_decoded_span_start = t_start
+                    ctx_meta.last_decoded_span_end = t_end
+                }
+            }
+        }
+        elem_idx += 1u64
+    }
+    true
+}
+
+priv fn scan_anthropic_assistant_block_pull(
+    base_off: u64,
+    buf: [u8],
+    mut p: std.json.Pull,
+    mut tool_calls: std.Map<str, ToolCallMeta>,
+    mut ctx_meta: ScanContextMeta,
+) -> bool fails { std.json.Bad } {
+    p.enter_object()?
+    let btype: str = ""
+    let type_count: u64 = 0u64
+    let id: str = ""
+    let meta = ToolCallMeta { meta_known: true }
+    let input_start: u64 = 0u64
+    let input_end: u64 = 0u64
+
+    while true {
+        let k_opt = p.next_field_key()?
+        let .Some(k) = k_opt else { break }
+        if std.json.key_eq(k, "type") {
+            type_count += 1u64
+            if p.peek_kind()? is .Str {
+                btype = p.read_str()?
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(k, "id") {
+            if p.peek_kind()? is .Str {
+                id = p.read_str()?
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(k, "name") {
+            if p.peek_kind()? is .Str {
+                meta.name = p.read_str()?
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(k, "input") {
+            let s = skip_json_ws(buf, p.offset())
+            p.skip_value()?
+            input_start = s
+            input_end = p.offset()
+        } else {
+            p.skip_value()?
+        }
+    }
+
+    if type_count > 1u64 {
+        return false
+    }
+    if type_count == 1u64 && btype == "tool_use" {
+        if input_end > input_start && input_end <= buf.len {
+            push_capped_span(mut ctx_meta.recent_tool_arg_spans, base_off + input_start, base_off + input_end, 4u64)
+        }
+        if id.len() > 0u64 {
+            if input_end > input_start && input_end <= buf.len {
+                parse_tool_input_meta(buf[input_start..input_end], mut meta)?
+            }
+            tool_calls.insert(id, move meta)
+        }
+    }
+    true
+}
+
+priv fn scan_anthropic_user_block_pull(
+    body: [u8],
+    base_off: u64,
+    buf: [u8],
+    mut p: std.json.Pull,
+    turn_index: u64,
+    tool_calls: std.Map<str, ToolCallMeta>,
+    mut fp_scratch: std.bytes.Bytes,
+    mut target_scratch: std.bytes.Bytes,
+    mut targets: Vec<ToolResultTarget>,
+    mut ctx_meta: ScanContextMeta,
+) -> bool fails { std.json.Bad } {
+    p.enter_object()?
+    let btype: str = ""
+    let type_count: u64 = 0u64
+    let tool_use_id: str = ""
+    let id_count: u64 = 0u64
+    let content_count: u64 = 0u64
+    let is_error: bool = false
+    let content_is_str: bool = false
+    let content_is_arr: bool = false
+    let c_local_start: u64 = 0u64
+    let c_local_end: u64 = 0u64
+    let c_hash: str = ""
+    let c_orig_bytes: u64 = 0u64
+    let has_non_reminder_text: bool = false
+    let text_start: u64 = 0u64
+    let text_end: u64 = 0u64
+
+    while true {
+        let k_opt = p.next_field_key()?
+        let .Some(k) = k_opt else { break }
+        if std.json.key_eq(k, "type") {
+            type_count += 1u64
+            if p.peek_kind()? is .Str {
+                btype = p.read_str()?
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(k, "tool_use_id") {
+            id_count += 1u64
+            if p.peek_kind()? is .Str {
+                tool_use_id = p.read_str()?
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(k, "is_error") {
+            if p.peek_kind()? is .Bool {
+                is_error = p.read_bool()?
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(k, "content") {
+            content_count += 1u64
+            let ck = p.peek_kind()?
+            if content_count == 1u64 && (ck is .Str) && (type_count == 0u64 || btype == "tool_result") {
+                ctx_meta.last_decoded_tidx = Option.None
+                let ls = skip_json_ws(buf, p.offset())
+                let decoded = p.read_str_bytes(mut target_scratch)?
+                let hash = sha256_hex(decoded)
+                let orig_b = decoded.len
+                let le = p.offset()
+                content_is_str = true
+                c_local_start = ls
+                c_local_end = le
+                c_hash = hash
+                c_orig_bytes = orig_b
+            } else if content_count == 1u64 && (ck is .Array) && (type_count == 0u64 || btype == "tool_result") {
+                let ls = skip_json_ws(buf, p.offset())
+                p.skip_value()?
+                let le = p.offset()
+                content_is_arr = true
+                c_local_start = ls
+                c_local_end = le
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(k, "text") {
+            if (type_count == 0u64 || btype == "text" || btype == "input_text") && (p.peek_kind()? is .Str) {
+                let ts = skip_json_ws(buf, p.offset())
+                let tbytes = p.read_str_bytes(mut fp_scratch)?
+                let te = p.offset()
+                let tstr = std.text.from_utf8_lossy(std.text.trim_start_view(std.text.from_utf8_lossy(tbytes)))
+                if tstr.len() > 0u64 && !tstr.starts_with("<system-reminder>") {
+                    has_non_reminder_text = true
+                    text_start = ts
+                    text_end = te
+                }
+            } else {
+                p.skip_value()?
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+
+    if type_count > 1u64 {
+        return false
+    }
+    if type_count == 1u64 && btype == "tool_result" {
+        if id_count > 1u64 || content_count > 1u64 {
+            return false
+        }
+        if id_count != 1u64 || tool_use_id.len() == 0u64 || content_count != 1u64 {
+            return true
+        }
+        let meta: ToolCallMeta = match tool_calls.get_cloned_str(tool_use_id) {
+            .Some(m) => m,
+            .None => ToolCallMeta {},
+        }
+        if is_error && c_local_end > c_local_start && c_local_end <= buf.len {
+            push_capped_span(mut ctx_meta.recent_error_spans, base_off + c_local_start, base_off + c_local_end, 2u64)
+        }
+        if content_is_str {
+            let abs_start = base_off + c_local_start
+            let abs_end = base_off + c_local_end
+            if is_valid_quoted_span(body, abs_start, abs_end) {
+                targets.push(ToolResultTarget {
+                    tool_use_id: tool_use_id.clone(),
+                    block_key: make_scalar_block_key(tool_use_id, meta.has_explicit_range),
+                    tool_name: meta.name,
+                    file_path: meta.file_path,
+                    meta_known: meta.meta_known,
+                    has_explicit_range: meta.has_explicit_range,
+                    has_sensitive_path: meta.has_sensitive_path,
+                    ambiguous_path: meta.ambiguous_path,
+                    is_error,
+                    is_multi_part: false,
+                    turn_index,
+                    span_start: abs_start,
+                    span_end: abs_end,
+                    content_hash: c_hash,
+                    orig_bytes: c_orig_bytes,
+                })
+                ctx_meta.last_decoded_tidx = Option.Some(targets.len() - 1u64)
+                ctx_meta.last_decoded_span_start = abs_start
+                ctx_meta.last_decoded_span_end = abs_end
+            }
+            return true
+        } else if content_is_arr && c_local_end > c_local_start && c_local_end <= buf.len {
+            return scan_tool_result_array_content(
+                body,
+                base_off + c_local_start,
+                buf[c_local_start..c_local_end],
+                tool_use_id,
+                meta,
+                is_error,
+                turn_index,
+                mut target_scratch,
+                mut targets,
+                mut ctx_meta,
+            )?
+        }
+        return true
+    }
+    if type_count == 1u64 && (btype == "text" || btype == "input_text") && has_non_reminder_text {
+        ctx_meta.latest_user_span_start = base_off + text_start
+        ctx_meta.latest_user_span_end = base_off + text_end
+    }
+    true
+}
+
+priv fn scan_anthropic_message(
+    body: [u8],
+    mut p: std.json.Pull,
+    turn_index: u64,
+    mut acc: FingerprintAccumulator,
+    mut tool_calls: std.Map<str, ToolCallMeta>,
+    mut fp_scratch: std.bytes.Bytes,
+    mut target_scratch: std.bytes.Bytes,
+    mut targets: Vec<ToolResultTarget>,
+    mut ctx_meta: ScanContextMeta,
+) -> bool fails { std.json.Bad } {
+    p.enter_object()?
+    let role: str = ""
+    let role_count: u64 = 0u64
+    let content_count: u64 = 0u64
+    let c_abs_start: u64 = 0u64
+    let c_abs_end: u64 = 0u64
+    let c_is_arr: bool = false
+    let streamed_content: bool = false
+
+    while true {
+        let k_opt = p.next_field_key()?
+        let .Some(k) = k_opt else { break }
+        if std.json.key_eq(k, "role") {
+            role_count += 1u64
+            if p.peek_kind()? is .Str {
+                role = p.read_str()?
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(k, "content") {
+            content_count += 1u64
+            let ck = p.peek_kind()?
+            if content_count == 1u64
+                && role_count == 1u64
+                && (ck is .Array)
+                && (role == "assistant" || (role == "user" && acc.has_user()))
+            {
+                streamed_content = true
+                p.enter_array()?
+                while true {
+                    let ek_opt = p.next_elem_kind()?
+                    let .Some(ek) = ek_opt else { break }
+                    if ek is .Object {
+                        if role == "assistant" {
+                            if !scan_anthropic_assistant_block_pull(0u64, body, mut p, mut tool_calls, mut ctx_meta)? {
+                                return false
+                            }
+                        } else if role == "user" {
+                            if !scan_anthropic_user_block_pull(
+                                body,
+                                0u64,
+                                body,
+                                mut p,
+                                turn_index,
+                                tool_calls,
+                                mut fp_scratch,
+                                mut target_scratch,
+                                mut targets,
+                                mut ctx_meta,
+                            )? {
+                                return false
+                            }
+                        }
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+            } else {
+                c_is_arr = content_count == 1u64 && (ck is .Array)
+                let ls = skip_json_ws(body, p.offset())
+                p.skip_value()?
+                if content_count == 1u64 {
+                    c_abs_start = ls
+                    c_abs_end = p.offset()
+                }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+
+    if role_count > 1u64 || content_count > 1u64 {
+        return false
+    }
+    if streamed_content || content_count == 0u64 || c_abs_end <= c_abs_start || c_abs_end > body.len {
+        return true
+    }
+    let content_raw = body[c_abs_start..c_abs_end]
+    if role == "user" && !acc.has_user() {
+        acc.feed_user_content_raw(content_raw, mut fp_scratch)?
+    }
+    if !c_is_arr {
+        if role == "user" && is_non_reminder_user_raw(content_raw, mut fp_scratch) {
+            ctx_meta.latest_user_span_start = c_abs_start
+            ctx_meta.latest_user_span_end = c_abs_end
+        }
+        return true
+    }
+
+    let cp = std.json.Pull.with_surrogates(content_raw, std.json.Surrogates.Reject)
+    cp.enter_array()?
+    while true {
+        let ek_opt = cp.next_elem_kind()?
+        let .Some(ek) = ek_opt else { break }
+        if ek is .Object {
+            if role == "assistant" {
+                if !scan_anthropic_assistant_block_pull(c_abs_start, content_raw, mut cp, mut tool_calls, mut ctx_meta)? {
+                    return false
+                }
+            } else if role == "user" {
+                if !scan_anthropic_user_block_pull(
+                    body,
+                    c_abs_start,
+                    content_raw,
+                    mut cp,
+                    turn_index,
+                    tool_calls,
+                    mut fp_scratch,
+                    mut target_scratch,
+                    mut targets,
+                    mut ctx_meta,
+                )? {
+                    return false
+                }
+            } else {
+                cp.skip_value()?
+            }
+        } else {
+            cp.skip_value()?
+        }
+    }
+    true
+}
+
+priv fn record_openai_chat_tool_calls(
+    arr_base: u64,
+    arr_raw: [u8],
+    mut tool_calls: std.Map<str, ToolCallMeta>,
+    mut ctx_meta: ScanContextMeta,
+) fails { std.json.Bad } {
+    let scratch = std.bytes.Bytes.with_capacity(128)
+    let p = std.json.Pull.with_surrogates(arr_raw, std.json.Surrogates.Reject)
+    if !(p.peek_kind()? is .Array) {
+        return
+    }
+    p.enter_array()?
+    while true {
+        let ek_opt = p.next_elem_kind()?
+        let .Some(ek) = ek_opt else { break }
+        if ek is .Object {
+            let bs = skip_json_ws(arr_raw, p.offset())
+            p.skip_value()?
+            let be = p.offset()
+            let tp = std.json.Pull.with_surrogates(arr_raw[bs..be], std.json.Surrogates.Reject)
+            tp.enter_object()?
+            let id: str = ""
+            let meta = ToolCallMeta { meta_known: true }
+            while true {
+                let k_opt = tp.next_field_key()?
+                let .Some(k) = k_opt else { break }
+                if std.json.key_eq(k, "id") {
+                    if tp.peek_kind()? is .Str {
+                        id = tp.read_str()?
+                    } else {
+                        tp.skip_value()?
+                    }
+                } else if std.json.key_eq(k, "function") && (tp.peek_kind()? is .Object) {
+                    tp.enter_object()?
+                    while true {
+                        let fk_opt = tp.next_field_key()?
+                        let .Some(fk) = fk_opt else { break }
+                        if std.json.key_eq(fk, "name") {
+                            if tp.peek_kind()? is .Str {
+                                meta.name = tp.read_str()?
+                            } else {
+                                tp.skip_value()?
+                            }
+                        } else if std.json.key_eq(fk, "arguments") {
+                            if tp.peek_kind()? is .Str {
+                                let as_off = skip_json_ws(arr_raw[bs..be], tp.offset())
+                                let args_bytes = tp.read_str_bytes(mut scratch)?
+                                let ae_off = tp.offset()
+                                push_capped_span(mut ctx_meta.recent_tool_arg_spans, arr_base + bs + as_off, arr_base + bs + ae_off, 4u64)
+                                parse_tool_input_meta(args_bytes, mut meta)?
+                            } else {
+                                tp.skip_value()?
+                            }
+                        } else {
+                            tp.skip_value()?
+                        }
+                    }
+                } else {
+                    tp.skip_value()?
+                }
+            }
+            if id.len() > 0u64 {
+                tool_calls.insert(id, move meta)
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+}
+
+priv fn scan_openai_chat_message(
+    body: [u8],
+    msg_base: u64,
+    msg_raw: [u8],
+    turn_index: u64,
+    mut acc: FingerprintAccumulator,
+    mut tool_calls: std.Map<str, ToolCallMeta>,
+    mut fp_scratch: std.bytes.Bytes,
+    mut target_scratch: std.bytes.Bytes,
+    mut targets: Vec<ToolResultTarget>,
+    mut ctx_meta: ScanContextMeta,
+) -> bool fails { std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(msg_raw, std.json.Surrogates.Reject)
+    p.enter_object()?
+    let role: str = ""
+    let role_count: u64 = 0u64
+    let tool_call_id: str = ""
+    let id_count: u64 = 0u64
+    let content_count: u64 = 0u64
+    let c_local_start: u64 = 0u64
+    let c_local_end: u64 = 0u64
+    let c_is_str: bool = false
+    let c_is_arr: bool = false
+    let c_hash: str = ""
+    let c_orig_bytes: u64 = 0u64
+    let tc_start: u64 = 0u64
+    let tc_end: u64 = 0u64
+
+    while true {
+        let k_opt = p.next_field_key()?
+        let .Some(k) = k_opt else { break }
+        if std.json.key_eq(k, "role") {
+            role_count += 1u64
+            if p.peek_kind()? is .Str {
+                role = p.read_str()?
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(k, "tool_call_id") {
+            id_count += 1u64
+            if p.peek_kind()? is .Str {
+                tool_call_id = p.read_str()?
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(k, "tool_calls") {
+            let ls = skip_json_ws(msg_raw, p.offset())
+            p.skip_value()?
+            tc_start = ls
+            tc_end = p.offset()
+        } else if std.json.key_eq(k, "content") {
+            content_count += 1u64
+            let ck = p.peek_kind()?
+            if content_count == 1u64 && (ck is .Str) {
+                ctx_meta.last_decoded_tidx = Option.None
+                let ls = skip_json_ws(msg_raw, p.offset())
+                let decoded = p.read_str_bytes(mut target_scratch)?
+                let hash = sha256_hex(decoded)
+                let orig_b = decoded.len
+                let le = p.offset()
+                c_is_str = true
+                c_local_start = ls
+                c_local_end = le
+                c_hash = hash
+                c_orig_bytes = orig_b
+            } else {
+                c_is_arr = content_count == 1u64 && (ck is .Array)
+                let ls = skip_json_ws(msg_raw, p.offset())
+                p.skip_value()?
+                if content_count == 1u64 {
+                    c_local_start = ls
+                    c_local_end = p.offset()
+                }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+
+    if role_count > 1u64 || id_count > 1u64 || content_count > 1u64 {
+        return false
+    }
+    if role == "assistant" && tc_end > tc_start && tc_end <= msg_raw.len {
+        record_openai_chat_tool_calls(msg_base + tc_start, msg_raw[tc_start..tc_end], mut tool_calls, mut ctx_meta)?
+    }
+    if role == "user" && content_count == 1u64 && c_local_end > c_local_start && c_local_end <= msg_raw.len {
+        if is_non_reminder_user_raw(msg_raw[c_local_start..c_local_end], mut fp_scratch) {
+            ctx_meta.latest_user_span_start = msg_base + c_local_start
+            ctx_meta.latest_user_span_end = msg_base + c_local_end
+        }
+    }
+    if !acc.has_user() && content_count == 1u64 && c_local_end > c_local_start && c_local_end <= msg_raw.len {
+        if role == "system" || role == "developer" {
+            acc.feed_system_content_raw(msg_raw[c_local_start..c_local_end], mut fp_scratch)?
+        } else if role == "user" {
+            acc.feed_user_content_raw(msg_raw[c_local_start..c_local_end], mut fp_scratch)?
+        }
+    }
+    if role == "tool" && id_count == 1u64 && tool_call_id.len() > 0u64 && content_count == 1u64 {
+        let meta: ToolCallMeta = match tool_calls.get_cloned_str(tool_call_id) {
+            .Some(m) => m,
+            .None => ToolCallMeta {},
+        }
+        if c_is_str {
+            let abs_start = msg_base + c_local_start
+            let abs_end = msg_base + c_local_end
+            if is_valid_quoted_span(body, abs_start, abs_end) {
+                targets.push(ToolResultTarget {
+                    tool_use_id: tool_call_id.clone(),
+                    block_key: make_scalar_block_key(tool_call_id, meta.has_explicit_range),
+                    tool_name: meta.name,
+                    file_path: meta.file_path,
+                    meta_known: meta.meta_known,
+                    has_explicit_range: meta.has_explicit_range,
+                    has_sensitive_path: meta.has_sensitive_path,
+                    ambiguous_path: meta.ambiguous_path,
+                    is_error: false,
+                    is_multi_part: false,
+                    turn_index,
+                    span_start: abs_start,
+                    span_end: abs_end,
+                    content_hash: c_hash,
+                    orig_bytes: c_orig_bytes,
+                })
+                ctx_meta.last_decoded_tidx = Option.Some(targets.len() - 1u64)
+                ctx_meta.last_decoded_span_start = abs_start
+                ctx_meta.last_decoded_span_end = abs_end
+            }
+        } else if c_is_arr && c_local_end > c_local_start && c_local_end <= msg_raw.len {
+            if !scan_tool_result_array_content(
+                body,
+                msg_base + c_local_start,
+                msg_raw[c_local_start..c_local_end],
+                tool_call_id,
+                meta,
+                false,
+                turn_index,
+                mut target_scratch,
+                mut targets,
+                mut ctx_meta,
+            )? {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn scan_openai_responses_item(
+    body: [u8],
+    item_base: u64,
+    item_raw: [u8],
+    turn_index: u64,
+    mut acc: FingerprintAccumulator,
+    mut tool_calls: std.Map<str, ToolCallMeta>,
+    mut fp_scratch: std.bytes.Bytes,
+    mut target_scratch: std.bytes.Bytes,
+    mut targets: Vec<ToolResultTarget>,
+    mut ctx_meta: ScanContextMeta,
+) -> bool fails { std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(item_raw, std.json.Surrogates.Reject)
+    p.enter_object()?
+    let item_type: str = ""
+    let type_count: u64 = 0u64
+    let role: str = ""
+    let role_count: u64 = 0u64
+    let name: str = ""
+    let call_id: str = ""
+    let call_id_count: u64 = 0u64
+    let output_count: u64 = 0u64
+    let content_count: u64 = 0u64
+    let args_bytes_buf = std.bytes.Bytes.new()
+    let has_args: bool = false
+    let a_local_start: u64 = 0u64
+    let a_local_end: u64 = 0u64
+    let c_local_start: u64 = 0u64
+    let c_local_end: u64 = 0u64
+    let o_local_start: u64 = 0u64
+    let o_local_end: u64 = 0u64
+    let o_is_str: bool = false
+    let o_is_arr: bool = false
+    let o_hash: str = ""
+    let o_orig_bytes: u64 = 0u64
+
+    while true {
+        let k_opt = p.next_field_key()?
+        let .Some(k) = k_opt else { break }
+        if std.json.key_eq(k, "type") {
+            type_count += 1u64
+            if p.peek_kind()? is .Str {
+                item_type = p.read_str()?
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(k, "role") {
+            role_count += 1u64
+            if p.peek_kind()? is .Str {
+                role = p.read_str()?
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(k, "name") {
+            if p.peek_kind()? is .Str {
+                name = p.read_str()?
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(k, "call_id") {
+            call_id_count += 1u64
+            if p.peek_kind()? is .Str {
+                call_id = p.read_str()?
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(k, "arguments") {
+            if p.peek_kind()? is .Str {
+                let ls = skip_json_ws(item_raw, p.offset())
+                let ab = p.read_str_bytes(mut fp_scratch)?
+                a_local_start = ls
+                a_local_end = p.offset()
+                args_bytes_buf.clear()
+                args_bytes_buf.push_bytes(ab)
+                has_args = true
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(k, "content") {
+            content_count += 1u64
+            let ls = skip_json_ws(item_raw, p.offset())
+            p.skip_value()?
+            if content_count == 1u64 {
+                c_local_start = ls
+                c_local_end = p.offset()
+            }
+        } else if std.json.key_eq(k, "output") {
+            output_count += 1u64
+            let ok = p.peek_kind()?
+            if output_count == 1u64 && (ok is .Str) {
+                ctx_meta.last_decoded_tidx = Option.None
+                let ls = skip_json_ws(item_raw, p.offset())
+                let decoded = p.read_str_bytes(mut target_scratch)?
+                let hash = sha256_hex(decoded)
+                let orig_b = decoded.len
+                let le = p.offset()
+                o_is_str = true
+                o_local_start = ls
+                o_local_end = le
+                o_hash = hash
+                o_orig_bytes = orig_b
+            } else {
+                o_is_arr = output_count == 1u64 && (ok is .Array)
+                let ls = skip_json_ws(item_raw, p.offset())
+                p.skip_value()?
+                if output_count == 1u64 {
+                    o_local_start = ls
+                    o_local_end = p.offset()
+                }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+
+    if type_count > 1u64 || role_count > 1u64 || call_id_count > 1u64 || output_count > 1u64 || content_count > 1u64 {
+        return false
+    }
+    if item_type == "function_call" && call_id.len() > 0u64 {
+        let meta = ToolCallMeta { name, meta_known: true }
+        if has_args {
+            push_capped_span(mut ctx_meta.recent_tool_arg_spans, item_base + a_local_start, item_base + a_local_end, 4u64)
+            parse_tool_input_meta(args_bytes_buf.view_of(), mut meta)?
+        }
+        tool_calls.insert(call_id, move meta)
+        return true
+    }
+    if item_type == "function_call_output" && call_id_count == 1u64 && call_id.len() > 0u64 && output_count == 1u64 {
+        let meta: ToolCallMeta = match tool_calls.get_cloned_str(call_id) {
+            .Some(m) => m,
+            .None => ToolCallMeta {},
+        }
+        if o_is_str {
+            let abs_start = item_base + o_local_start
+            let abs_end = item_base + o_local_end
+            if is_valid_quoted_span(body, abs_start, abs_end) {
+                targets.push(ToolResultTarget {
+                    tool_use_id: call_id.clone(),
+                    block_key: make_scalar_block_key(call_id, meta.has_explicit_range),
+                    tool_name: meta.name,
+                    file_path: meta.file_path,
+                    meta_known: meta.meta_known,
+                    has_explicit_range: meta.has_explicit_range,
+                    has_sensitive_path: meta.has_sensitive_path,
+                    ambiguous_path: meta.ambiguous_path,
+                    is_error: false,
+                    is_multi_part: false,
+                    turn_index,
+                    span_start: abs_start,
+                    span_end: abs_end,
+                    content_hash: o_hash,
+                    orig_bytes: o_orig_bytes,
+                })
+                ctx_meta.last_decoded_tidx = Option.Some(targets.len() - 1u64)
+                ctx_meta.last_decoded_span_start = abs_start
+                ctx_meta.last_decoded_span_end = abs_end
+            }
+        } else if o_is_arr && o_local_end > o_local_start && o_local_end <= item_raw.len {
+            if !scan_tool_result_array_content(
+                body,
+                item_base + o_local_start,
+                item_raw[o_local_start..o_local_end],
+                call_id,
+                meta,
+                false,
+                turn_index,
+                mut target_scratch,
+                mut targets,
+                mut ctx_meta,
+            )? {
+                return false
+            }
+        }
+        return true
+    }
+    if role == "user" && content_count == 1u64 && c_local_end > c_local_start && c_local_end <= item_raw.len {
+        if is_non_reminder_user_raw(item_raw[c_local_start..c_local_end], mut fp_scratch) {
+            ctx_meta.latest_user_span_start = item_base + c_local_start
+            ctx_meta.latest_user_span_end = item_base + c_local_end
+        }
+    }
+    if !acc.has_user() && content_count == 1u64 && c_local_end > c_local_start && c_local_end <= item_raw.len {
+        if role == "system" || role == "developer" {
+            acc.feed_system_content_raw(item_raw[c_local_start..c_local_end], mut fp_scratch)?
+        } else if role == "user" {
+            acc.feed_user_content_raw(item_raw[c_local_start..c_local_end], mut fp_scratch)?
+        }
+    }
+    true
+}
+
+/// Pure, single-pass `std.json.Pull` scanner extracting `model`, `stream`, `SessionFingerprint`,
+/// and every compressible `tool_result` string literal byte span from `body`.
+/// Strictly fail-open: enforces `p.at_end()` and rejects duplicate structural keys.
+pub fn scan_llm_request(
+    route: RouteKind,
+    body: [u8],
+    client_session_id: str,
+) -> ScannedRequest {
+    let out = ScannedRequest {}
+    if route == RouteKind.Passthrough || body.len == 0u64 {
+        return out
+    }
+    let acc = FingerprintAccumulator.new()
+    let tool_calls: std.Map<str, ToolCallMeta> = std.Map.new<str, ToolCallMeta>()
+    let ctx_meta = ScanContextMeta {}
+    let fp_scratch = std.bytes.Bytes.with_capacity(256)
+    let target_scratch = std.bytes.Bytes.with_capacity(1024)
+    let seen_model: bool = false
+    let seen_stream: bool = false
+    let sys_count: u64 = 0u64
+    let tools_count: u64 = 0u64
+    let msgs_count: u64 = 0u64
+    let input_count: u64 = 0u64
+
+    let ok: bool = try {
+        let p = std.json.Pull.with_surrogates(body, std.json.Surrogates.Reject)
+        if !(p.peek_kind()? is .Object) {
+            return ScannedRequest { fail_open: true }
+        }
+        p.enter_object()?
+        while true {
+            let k_opt = p.next_field_key()?
+            let .Some(k) = k_opt else { break }
+            if std.json.key_eq(k, "model") && !seen_model {
+                if p.peek_kind()? is .Str {
+                    out.model = p.read_str()?
+                    seen_model = true
+                } else {
+                    p.skip_value()?
+                }
+            } else if std.json.key_eq(k, "stream") && !seen_stream {
+                if p.peek_kind()? is .Bool {
+                    out.stream = p.read_bool()?
+                    seen_stream = true
+                } else {
+                    p.skip_value()?
+                }
+            } else if route == RouteKind.AnthropicMessages || route == RouteKind.AnthropicCountTokens {
+                if std.json.key_eq(k, "system") {
+                    sys_count += 1u64
+                    if sys_count > 1u64 { return ScannedRequest { fail_open: true } }
+                    acc.feed_system_pull(mut p, mut fp_scratch)?
+                } else if std.json.key_eq(k, "tools") {
+                    tools_count += 1u64
+                    if tools_count > 1u64 { return ScannedRequest { fail_open: true } }
+                    let ts_off = skip_json_ws(body, p.offset())
+                    let tk = p.peek_kind()?
+                    acc.feed_tools_pull(mut p, mut fp_scratch)?
+                    let te_off = p.offset()
+                    if tk is .Array && te_off > ts_off && te_off <= body.len {
+                        out.tools_span_start = ts_off
+                        out.tools_span_end = te_off
+                    }
+                } else if std.json.key_eq(k, "messages") {
+                    msgs_count += 1u64
+                    if msgs_count > 1u64 { return ScannedRequest { fail_open: true } }
+                    if p.peek_kind()? is .Array {
+                        p.enter_array()?
+                        let turn_idx: u64 = 0u64
+                        while true {
+                            let ek_opt = p.next_elem_kind()?
+                            let .Some(ek) = ek_opt else { break }
+                            if ek is .Object {
+                                if !scan_anthropic_message(
+                                    body,
+                                    mut p,
+                                    turn_idx,
+                                    mut acc,
+                                    mut tool_calls,
+                                    mut fp_scratch,
+                                    mut target_scratch,
+                                    mut out.targets,
+                                    mut ctx_meta,
+                                )? {
+                                    return ScannedRequest { fail_open: true }
+                                }
+                            } else {
+                                p.skip_value()?
+                            }
+                            turn_idx += 1u64
+                        }
+                    } else {
+                        p.skip_value()?
+                    }
+                } else {
+                    p.skip_value()?
+                }
+            } else if route == RouteKind.OpenAiChatCompletions {
+                if std.json.key_eq(k, "tools") || std.json.key_eq(k, "functions") {
+                    tools_count += 1u64
+                    if tools_count > 1u64 { return ScannedRequest { fail_open: true } }
+                    let ts_off = skip_json_ws(body, p.offset())
+                    let tk = p.peek_kind()?
+                    acc.feed_tools_pull(mut p, mut fp_scratch)?
+                    let te_off = p.offset()
+                    if tk is .Array && te_off > ts_off && te_off <= body.len {
+                        out.tools_span_start = ts_off
+                        out.tools_span_end = te_off
+                    }
+                } else if std.json.key_eq(k, "messages") {
+                    msgs_count += 1u64
+                    if msgs_count > 1u64 { return ScannedRequest { fail_open: true } }
+                    if p.peek_kind()? is .Array {
+                        p.enter_array()?
+                        let turn_group: u64 = 0u64
+                        let prev_was_tool: bool = false
+                        while true {
+                            let ek_opt = p.next_elem_kind()?
+                            let .Some(ek) = ek_opt else { break }
+                            if ek is .Object {
+                                let ms = skip_json_ws(body, p.offset())
+                                p.skip_value()?
+                                let me = p.offset()
+                                let is_tool_msg: bool = peek_object_str_eq(body[ms..me], "role", "tool") || peek_object_str_eq(body[ms..me], "role", "function")
+                                if !(is_tool_msg && prev_was_tool) {
+                                    turn_group += 1u64
+                                }
+                                prev_was_tool = is_tool_msg
+                                if !scan_openai_chat_message(
+                                    body,
+                                    ms,
+                                    body[ms..me],
+                                    turn_group,
+                                    mut acc,
+                                    mut tool_calls,
+                                    mut fp_scratch,
+                                    mut target_scratch,
+                                    mut out.targets,
+                                    mut ctx_meta,
+                                )? {
+                                    return ScannedRequest { fail_open: true }
+                                }
+                            } else {
+                                prev_was_tool = false
+                                turn_group += 1u64
+                                p.skip_value()?
+                            }
+                        }
+                    } else {
+                        p.skip_value()?
+                    }
+                } else {
+                    p.skip_value()?
+                }
+            } else if route == RouteKind.OpenAiResponses {
+                if std.json.key_eq(k, "instructions") {
+                    sys_count += 1u64
+                    if sys_count > 1u64 { return ScannedRequest { fail_open: true } }
+                    acc.feed_system_pull(mut p, mut fp_scratch)?
+                } else if std.json.key_eq(k, "tools") {
+                    tools_count += 1u64
+                    if tools_count > 1u64 { return ScannedRequest { fail_open: true } }
+                    let ts_off = skip_json_ws(body, p.offset())
+                    let tk = p.peek_kind()?
+                    acc.feed_tools_pull(mut p, mut fp_scratch)?
+                    let te_off = p.offset()
+                    if tk is .Array && te_off > ts_off && te_off <= body.len {
+                        out.tools_span_start = ts_off
+                        out.tools_span_end = te_off
+                    }
+                } else if std.json.key_eq(k, "input") {
+                    input_count += 1u64
+                    if input_count > 1u64 { return ScannedRequest { fail_open: true } }
+                    let ik = p.peek_kind()?
+                    if ik is .Str {
+                        let ls = skip_json_ws(body, p.offset())
+                        let text = p.read_str_bytes(mut fp_scratch)?
+                        let tstr = std.text.from_utf8_lossy(std.text.trim_start_view(std.text.from_utf8_lossy(text)))
+                        if tstr.len() > 0u64 && !tstr.starts_with("<system-reminder>") {
+                            ctx_meta.latest_user_span_start = ls
+                            ctx_meta.latest_user_span_end = p.offset()
+                        }
+                        acc.feed_user_str(text)
+                    } else if ik is .Array {
+                        p.enter_array()?
+                        let turn_group: u64 = 0u64
+                        let prev_was_fco: bool = false
+                        while true {
+                            let ek_opt = p.next_elem_kind()?
+                            let .Some(ek) = ek_opt else { break }
+                            if ek is .Str {
+                                prev_was_fco = false
+                                turn_group += 1u64
+                                let ls = skip_json_ws(body, p.offset())
+                                let text = p.read_str_bytes(mut fp_scratch)?
+                                let tstr = std.text.from_utf8_lossy(std.text.trim_start_view(std.text.from_utf8_lossy(text)))
+                                if tstr.len() > 0u64 && !tstr.starts_with("<system-reminder>") {
+                                    ctx_meta.latest_user_span_start = ls
+                                    ctx_meta.latest_user_span_end = p.offset()
+                                }
+                                acc.feed_user_str(text)
+                            } else if ek is .Object {
+                                let is_s = skip_json_ws(body, p.offset())
+                                p.skip_value()?
+                                let is_e = p.offset()
+                                let is_fco: bool = peek_object_str_eq(body[is_s..is_e], "type", "function_call_output")
+                                if !(is_fco && prev_was_fco) {
+                                    turn_group += 1u64
+                                }
+                                prev_was_fco = is_fco
+                                if !scan_openai_responses_item(
+                                    body,
+                                    is_s,
+                                    body[is_s..is_e],
+                                    turn_group,
+                                    mut acc,
+                                    mut tool_calls,
+                                    mut fp_scratch,
+                                    mut target_scratch,
+                                    mut out.targets,
+                                    mut ctx_meta,
+                                )? {
+                                    return ScannedRequest { fail_open: true }
+                                }
+                            } else {
+                                prev_was_fco = false
+                                turn_group += 1u64
+                                p.skip_value()?
+                            }
+                        }
+                    } else {
+                        p.skip_value()?
+                    }
+                } else {
+                    p.skip_value()?
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+        p.at_end()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+
+    if !ok {
+        return ScannedRequest { fail_open: true }
+    }
+    out.latest_user_span_start = ctx_meta.latest_user_span_start
+    out.latest_user_span_end = ctx_meta.latest_user_span_end
+    out.recent_error_spans = ctx_meta.recent_error_spans
+    out.recent_tool_arg_spans = ctx_meta.recent_tool_arg_spans
+    out.last_decoded_tidx = ctx_meta.last_decoded_tidx
+    out.last_decoded_span_start = ctx_meta.last_decoded_span_start
+    out.last_decoded_span_end = ctx_meta.last_decoded_span_end
+    if ctx_meta.last_decoded_tidx is .Some(_) {
+        out.last_decoded_bytes = move target_scratch
+    }
+    out.fingerprint = acc.finish(route, client_session_id)
+    out
+}
+
+priv fn peek_object_str_eq(raw_obj: [u8], field: str, want: str) -> bool {
+    try {
+        let p = std.json.Pull.with_surrogates(raw_obj, std.json.Surrogates.Reject)
+        p.enter_object()?
+        while true {
+            let k_opt = p.next_field_key()?
+            let .Some(k) = k_opt else { break }
+            if std.json.key_eq(k, field) {
+                if p.peek_kind()? is .Str {
+                    return p.read_str()? == want
+                }
+                return false
+            }
+            p.skip_value()?
+        }
+        false
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+/// Sorts edit indices O(N log N) without cloning raw JSON buffers, validates non-overlapping
+/// bounds and delimiters, and splices both string (`"..."`) and raw array (`[...]`) edits.
+pub fn splice_json_raw_edits(orig: [u8], move edits: Vec<RawSpanEdit>) -> Option<Vec<u8>> {
+    let n: u64 = edits.len()
+    if n == 0u64 {
+        return .None
+    }
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let tmp: Vec<u64> = Vec.with_capacity<u64>(n)
+    let oi_init: u64 = 0u64
+    while oi_init < n {
+        order.push(oi_init)
+        tmp.push(0u64)
+        oi_init += 1u64
+    }
+    if n > 1u64 {
+        let width: u64 = 1u64
+        while width < n {
+            let left: u64 = 0u64
+            while left < n {
+                let mid: u64 = if left + width < n { left + width } else { n }
+                let right: u64 = if left + width * 2u64 < n { left + width * 2u64 } else { n }
+                let a: u64 = left
+                let b: u64 = mid
+                let out_i: u64 = left
+                while a < mid && b < right {
+                    if edits[order[a]].start <= edits[order[b]].start {
+                        tmp[out_i] = order[a]
+                        a += 1u64
+                    } else {
+                        tmp[out_i] = order[b]
+                        b += 1u64
+                    }
+                    out_i += 1u64
+                }
+                while a < mid {
+                    tmp[out_i] = order[a]
+                    a += 1u64
+                    out_i += 1u64
+                }
+                while b < right {
+                    tmp[out_i] = order[b]
+                    b += 1u64
+                    out_i += 1u64
+                }
+                left += width * 2u64
+            }
+            let ci: u64 = 0u64
+            while ci < n {
+                order[ci] = tmp[ci]
+                ci += 1u64
+            }
+            width *= 2u64
+        }
+    }
+
+    let cursor: u64 = 0u64
+    let v: u64 = 0u64
+    while v < n {
+        let ed = edits[order[v]]
+        if ed.start < cursor || ed.end > orig.len || ed.end <= ed.start {
+            return .None
+        }
+        if ed.is_raw_json {
+            if ed.raw_bytes.len() == 0u64 || orig[ed.start] != 91u8 || orig[ed.end - 1u64] != 93u8 {
+                return .None
+            }
+        } else if !is_valid_quoted_span(orig, ed.start, ed.end) {
+            return .None
+        }
+        cursor = ed.end
+        v += 1u64
+    }
+
+    let out = std.bytes.Bytes.with_capacity(orig.len)
+    let pos: u64 = 0u64
+    let k: u64 = 0u64
+    while k < n {
+        let ed = edits[order[k]]
+        if ed.start > pos {
+            out.push_bytes(orig[pos..ed.start])
+        }
+        if ed.is_raw_json {
+            out.push_bytes(ed.raw_bytes.view_of())
+        } else {
+            std.json.push_str(mut out, ed.text)
+        }
+        pos = ed.end
+        k += 1u64
+    }
+    if pos < orig.len {
+        out.push_bytes(orig[pos..orig.len])
+    }
+    .Some(out.into_vec())
+}
+
+/// Splices JSON-escaped string replacements strictly inside validated `"..."` spans of `orig`.
+/// Returns `Option.None` if `edits` is empty, out of order, overlapping, or not quote-bounded.
+priv fn splice_json_string_edits(orig: [u8], edits: [SpanEdit]) -> Option<Vec<u8>> {
+    if edits.len == 0u64 {
+        return .None
+    }
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    while i < edits.len {
+        let ed = edits[i]
+        if ed.start < cursor || !is_valid_quoted_span(orig, ed.start, ed.end) {
+            return .None
+        }
+        cursor = ed.end
+        i += 1u64
+    }
+
+    let out = std.bytes.Bytes.with_capacity(orig.len)
+    let pos: u64 = 0u64
+    let j: u64 = 0u64
+    while j < edits.len {
+        let ed = edits[j]
+        if ed.start > pos {
+            out.push_bytes(orig[pos..ed.start])
+        }
+        std.json.push_str(mut out, ed.comp_text)
+        pos = ed.end
+        j += 1u64
+    }
+    if pos < orig.len {
+        out.push_bytes(orig[pos..orig.len])
+    }
+    .Some(out.into_vec())
+}
+
+priv fn lookup_blocks_read_through(
+    store_ch: std.sync.Channel<StoreCommand>,
+    move keys: Vec<BlockLookupKey>,
+    timeout_ns: u64,
+) -> Option<Vec<BlockLookupOutcome>> {
+    let want_len: u64 = keys.len()
+    if want_len == 0u64 {
+        return .Some([])
+    }
+    if timeout_ns == 0u64 {
+        return .None
+    }
+    let reply_ch: std.sync.Channel<Vec<BlockLookupOutcome>> = std.sync.Channel.new<Vec<BlockLookupOutcome>>(1)
+    let sink = reply_ch.sink()
+    let sent = send_store_command_nonblocking(
+        store_ch,
+        StoreCommand.GetBlocks { keys: move keys, reply: move sink },
+    )
+    if !sent {
+        std.sync.Channel.release(move reply_ch)
+        return .None
+    }
+    let res = reply_ch.recv_timeout(timeout_ns)
+    std.sync.Channel.release(move reply_ch)
+    match move res {
+        .Ok(outcomes) => {
+            if outcomes.len() == want_len {
+                Option.Some(move outcomes)
+            } else {
+                Option.None
+            }
+        },
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn append_json_strings_bounded(
+    raw: [u8],
+    mut out: std.bytes.Bytes,
+    mut scratch: std.bytes.Bytes,
+    max_bytes: u64,
+    depth: u64,
+) fails { std.json.Bad } {
+    if out.len() >= max_bytes || depth > 16u64 || raw.len == 0u64 {
+        return
+    }
+    let p = std.json.Pull.with_surrogates(raw, std.json.Surrogates.Reject)
+    let k = p.peek_kind()?
+    match k {
+        .Str => {
+            let decoded = p.read_str_bytes(mut scratch)?
+            if decoded.len == 0u64 {
+                return
+            }
+            if out.len() > 0u64 && out.len() < max_bytes {
+                out.push_byte(10u8)
+            }
+            let rem: u64 = max_bytes.saturating_sub(out.len())
+            let take: u64 = if decoded.len < rem { decoded.len } else { rem }
+            out.push_bytes(decoded[0..take])
+        },
+        .Array => {
+            p.enter_array()?
+            while out.len() < max_bytes {
+                let .Some(_) = p.next_elem_kind()? else { break }
+                let eraw = p.read_raw()?
+                append_json_strings_bounded(eraw, mut out, mut scratch, max_bytes, depth + 1u64)?
+            }
+        },
+        .Object => {
+            p.enter_object()?
+            while out.len() < max_bytes {
+                let .Some(_) = p.next_field_key()? else { break }
+                let vraw = p.read_raw()?
+                append_json_strings_bounded(vraw, mut out, mut scratch, max_bytes, depth + 1u64)?
+            }
+        },
+        _ => p.skip_value()?,
+    }
+}
+
+priv fn extract_span_text_decoded(body: [u8], s: u64, e: u64, max_bytes: u64) -> str {
+    if e <= s || e > body.len {
+        return ""
+    }
+    let raw: [u8] = body[s..e]
+    let out = std.bytes.Bytes.with_capacity(if raw.len < max_bytes { raw.len } else { max_bytes })
+    let scratch = std.bytes.Bytes.with_capacity(256u64)
+    let ok: bool = try {
+        append_json_strings_bounded(raw, mut out, mut scratch, max_bytes, 0u64)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok {
+        out.clear()
+        let cap: u64 = if raw.len < max_bytes { raw.len } else { max_bytes }
+        out.push_bytes(raw[0..cap])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn extract_compress_context(body: [u8], scan: ScannedRequest) -> transfusion.compress.CompressContext {
+    let user_prompt = extract_span_text_decoded(body, scan.latest_user_span_start, scan.latest_user_span_end, 16_384u64)
+    let err_b = std.bytes.Bytes.new()
+    let ei: u64 = 0u64
+    while ei < scan.recent_error_spans.len() {
+        let (es, ee) = scan.recent_error_spans[ei]
+        if ei > 0u64 { err_b.push_byte(10u8) }
+        err_b.push_str(extract_span_text_decoded(body, es, ee, 8_192u64))
+        ei += 1u64
+    }
+    let arg_b = std.bytes.Bytes.new()
+    let ai: u64 = 0u64
+    while ai < scan.recent_tool_arg_spans.len() {
+        let (as_i, ae_i) = scan.recent_tool_arg_spans[ai]
+        if ai > 0u64 { arg_b.push_byte(10u8) }
+        arg_b.push_str(extract_span_text_decoded(body, as_i, ae_i, 4_096u64))
+        ai += 1u64
+    }
+    transfusion.compress.CompressContext {
+        latest_user_prompt: user_prompt,
+        recent_error_text: std.text.from_utf8_lossy(err_b.view_of()),
+        recent_tool_args: std.text.from_utf8_lossy(arg_b.view_of()),
+    }
+}
+
+priv fn decode_json_string_span_strict(body: [u8], start: u64, end: u64) -> Option<str> {
+    if !is_valid_quoted_span(body, start, end) {
+        return .None
+    }
+    try {
+        let p = std.json.Pull.with_surrogates(body[start..end], std.json.Surrogates.Reject)
+        Option.Some(p.read_str()?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+}
+
+priv struct BlockInsertArgs {
+    key: str,
+    session_id: str,
+    tool_use_id: str,
+    content_hash: str,
+    orig_bytes: u64,
+    comp_bytes: u64,
+    stored_comp_text: str,
+    pass_name: str,
+    unchanged: bool,
+    new_entry: BlockCacheEntry,
+}
+
+priv fn insert_and_enqueue_block(
+    mut st: PrefixCacheState,
+    args: BlockInsertArgs,
+    store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
+) -> (BlockCacheEntry, bool) {
+    let (win, inserted) = st.blocks.put_if_absent(args.key, args.new_entry.clone())
+    if !inserted {
+        return (win, false)
+    }
+    if store_ch_opt is .Some(ch) {
+        let sent_ok = send_store_command_nonblocking(
+            ch,
+            StoreCommand.PutBlock(CompressedBlockRow {
+                session_id: args.session_id.clone(),
+                tool_use_id: args.tool_use_id.clone(),
+                content_hash: args.content_hash.clone(),
+                pass_ver: win.pass_ver,
+                orig_bytes: args.orig_bytes.to_i64(),
+                comp_bytes: args.comp_bytes.to_i64(),
+                comp_text: args.stored_comp_text.clone(),
+                pass_name: args.pass_name.clone(),
+                unchanged: if args.unchanged { 1 } else { 0 },
+            }),
+        )
+        if !sent_ok {
+            let _ = st.blocks.remove(args.key)
+            return (win, true)
+        }
+    }
+    (win, false)
+}
+
+priv fn resolve_miss_block(
+    t: ToolResultTarget,
+    key: str,
+    session_id: str,
+    has_first_user: bool,
+    is_sensitive: bool,
+    orig_text: str,
+    cache_mu: view std.sync.Mutex<PrefixCacheState>,
+    store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
+    compress_fn: fn(ToolResultInput) -> BlockCompression,
+) -> (BlockCacheEntry, bool) {
+    // Persist file snapshot ONLY for validated, single-part, non-sensitive file-read tools
+    // in sessions with a real first user prompt.
+    if has_first_user
+        && t.meta_known
+        && is_file_read_tool(t.tool_name)
+        && t.file_path.len() > 0u64
+        && !t.has_explicit_range
+        && !t.is_error
+        && !t.is_multi_part
+        && !is_sensitive
+        && orig_text.len() <= MAX_SNAPSHOT_BYTES
+    {
+        let skey = make_snapshot_cache_key(session_id, t.file_path)
+        let snap_changed: bool = cache_mu.with { mut st =>
+            st.snapshots.put_latest(
+                skey,
+                FileSnapshotEntry {
+                    session_id: session_id.clone(),
+                    file_path: t.file_path.clone(),
+                    content_hash: t.content_hash.clone(),
+                    turn_seen: t.turn_index.to_i64(),
+                    content: orig_text.clone(),
+                },
+            )
+        }
+        if snap_changed {
+            if store_ch_opt is .Some(ch) {
+                let _ = send_store_command_nonblocking(
+                    ch,
+                    StoreCommand.PutSnapshot(FileSnapshotRow {
+                        session_id: session_id.clone(),
+                        file_path: t.file_path.clone(),
+                        content_hash: t.content_hash.clone(),
+                        turn_seen: t.turn_index.to_i64(),
+                        content: orig_text.clone(),
+                    }),
+                )
+            }
+        }
+    }
+
+    let comp = compress_fn(ToolResultInput {
+        session_id: session_id.clone(),
+        tool_use_id: t.tool_use_id.clone(),
+        block_key: t.block_key.clone(),
+        tool_name: t.tool_name.clone(),
+        file_path: t.file_path.clone(),
+        meta_known: t.meta_known,
+        has_explicit_range: t.has_explicit_range,
+        is_error: t.is_error,
+        turn_index: t.turn_index,
+        content: orig_text.clone(),
+    })
+
+    // Reject empty, whitespace-only, non-shrinking, or unpersistably large outputs.
+    let comp_len: u64 = comp.comp_text.len()
+    let unchanged: bool =
+        comp_len == 0u64
+        || is_ascii_whitespace_only(comp.comp_text)
+        || comp_len >= orig_text.len()
+        || comp_len > MAX_PERSIST_BLOCK_BYTES
+        || comp.comp_text == orig_text
+    let stored_comp_text: str = if unchanged { "" } else { comp.comp_text.clone() }
+    let comp_bytes_val: u64 = if unchanged { orig_text.len() } else { comp_len }
+    let new_entry = BlockCacheEntry {
+        pass_ver: comp.pass_ver,
+        orig_bytes: t.orig_bytes,
+        comp_bytes: comp_bytes_val,
+        comp_text: stored_comp_text.clone(),
+        pass_name: comp.pass_name.clone(),
+        unchanged,
+    }
+
+    // Atomic LRU insert + FIFO PutBlock enqueue under mutex so another worker cannot
+    // evict and issue GetBlocks before PutBlock enters the store queue.
+    let ins_args = BlockInsertArgs {
+        key: key.clone(),
+        session_id: session_id.clone(),
+        tool_use_id: t.block_key.clone(),
+        content_hash: t.content_hash.clone(),
+        orig_bytes: t.orig_bytes,
+        comp_bytes: comp_bytes_val,
+        stored_comp_text,
+        pass_name: comp.pass_name,
+        unchanged,
+        new_entry,
+    }
+    cache_mu.with { mut st =>
+        insert_and_enqueue_block(mut st, ins_args, store_ch_opt)
+    }
+}
+
+/// Runs the full prefix-stability pipeline using a caller-supplied compression callback.
+/// - Enforces explicit-range escape hatch and sensitive-path bypass before lookup/compression.
+/// - Issues at most ONE batched `GetBlocks` read-through per request with a single 5 ms deadline.
+/// - Fails open cleanly on DB `Unavailable` or `PutBlock` queue saturation (rolling back LRU).
+/// - Persists `unchanged = 1` with empty `comp_text` so raw tool outputs never hit disk in plaintext.
+priv fn process_request_prefix_with(
+    route: RouteKind,
+    body: [u8],
+    content_encoding: str,
+    client_session_id: str,
+    cache_mu: view std.sync.Mutex<PrefixCacheState>,
+    store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
+    compress_fn: fn(ToolResultInput) -> BlockCompression,
+) -> PrefixProcessResult {
+    let res = PrefixProcessResult {
+        orig_bytes: body.len,
+        sent_bytes: body.len,
+    }
+    if route == RouteKind.Passthrough || body.len == 0u64 {
+        return res
+    }
+    let enc_trimmed = std.text.trim_view(content_encoding)
+    if enc_trimmed.len > 0u64 && !ascii_eq_lower(enc_trimmed, "identity") {
+        return res
+    }
+
+    let scan = scan_llm_request(route, body, client_session_id)
+    if scan.fail_open {
+        res.fail_open = true
+        return res
+    }
+    res.model = scan.model.clone()
+    res.stream = scan.stream
+    res.session_id = scan.fingerprint.session_id.clone()
+    if !scan.fingerprint.valid || scan.targets.len() == 0u64 {
+        return res
+    }
+
+    let session_id = scan.fingerprint.session_id
+    let has_first_user = scan.fingerprint.has_first_user
+    let n_targets: u64 = scan.targets.len()
+    res.blocks_seen = n_targets
+
+    // Pre-compute cache keys and bypass flags ONCE before acquiring Mutex.
+    let keys: Vec<str> = Vec.with_capacity<str>(n_targets)
+    let bypassed: Vec<bool> = Vec.with_capacity<bool>(n_targets)
+    let sensitive_flags: Vec<bool> = Vec.with_capacity<bool>(n_targets)
+    let pi: u64 = 0u64
+    while pi < n_targets {
+        let t = scan.targets[pi]
+        let is_sens = is_sensitive_file_path(t.file_path)
+        keys.push(make_block_cache_key(session_id, t.block_key, t.content_hash))
+        sensitive_flags.push(is_sens)
+        bypassed.push(t.has_explicit_range || is_sens)
+        pi += 1u64
+    }
+
+    // Step 1: batch LRU lookup under ONE short Mutex lock.
+    let cached_entries: Vec<Option<BlockCacheEntry>> = Vec.with_capacity<Option<BlockCacheEntry>>(n_targets)
+    let should_read_db: bool = cache_mu.with { mut st =>
+        let li: u64 = 0u64
+        while li < n_targets {
+            if bypassed[li] {
+                cached_entries.push(Option.None)
+            } else {
+                cached_entries.push(st.blocks.get(keys[li]))
+            }
+            li += 1u64
+        }
+        st.blocks_db_may_have_more || st.blocks.evictions() > 0u64
+    }
+
+    // Step 2: collect non-bypassed LRU misses and issue ONE batched DB read-through.
+    let miss_indices: Vec<u64> = []
+    let mi: u64 = 0u64
+    while mi < n_targets {
+        if !bypassed[mi] && (cached_entries[mi] is .None) {
+            miss_indices.push(mi)
+        }
+        mi += 1u64
+    }
+
+    let db_resolved: Vec<Option<BlockCacheEntry>> = Vec.with_capacity<Option<BlockCacheEntry>>(n_targets)
+    let di: u64 = 0u64
+    while di < n_targets {
+        db_resolved.push(Option.None)
+        di += 1u64
+    }
+
+    if miss_indices.len() > 0u64 && should_read_db {
+        if store_ch_opt is .Some(ch) {
+            let lookup_keys: Vec<BlockLookupKey> = Vec.with_capacity<BlockLookupKey>(miss_indices.len())
+            let ki: u64 = 0u64
+            while ki < miss_indices.len() {
+                let idx = miss_indices[ki]
+                let t = scan.targets[idx]
+                lookup_keys.push(BlockLookupKey {
+                    session_id: session_id.clone(),
+                    tool_use_id: t.block_key.clone(),
+                    content_hash: t.content_hash.clone(),
+                })
+                ki += 1u64
+            }
+
+            let outcomes_opt = lookup_blocks_read_through(ch, move lookup_keys, DB_READ_THROUGH_TIMEOUT_NS)
+            let .Some(outcomes) = move outcomes_opt else {
+                // DB unavailable / timeout / queue full: fail open immediately (never recompress).
+                res.fail_open = true
+                res.rewritten = Option.None
+                res.sent_bytes = body.len
+                return res
+            }
+
+            let oi: u64 = 0u64
+            while oi < outcomes.len() {
+                let idx = miss_indices[oi]
+                let t = scan.targets[idx]
+                let out_item = outcomes[oi].clone()
+                match move out_item {
+                    .Unavailable => {
+                        res.fail_open = true
+                        res.rewritten = Option.None
+                        res.sent_bytes = body.len
+                        return res
+                    },
+                    .Absent => (),
+                    .Found(row) => {
+                        let unchanged: bool =
+                            row.unchanged != 0
+                            || (row.comp_text.len() == 0u64 && row.orig_bytes > 0)
+                            || sha256_hex(row.comp_text) == t.content_hash
+                        let orig_b: u64 = if row.orig_bytes > 0 { row.orig_bytes.to_u64() } else { t.orig_bytes }
+                        let comp_b: u64 = if row.comp_bytes > 0 { row.comp_bytes.to_u64() } else { row.comp_text.len() }
+                        let hydrated = BlockCacheEntry {
+                            pass_ver: row.pass_ver,
+                            orig_bytes: orig_b,
+                            comp_bytes: comp_b,
+                            comp_text: if unchanged { "" } else { row.comp_text },
+                            pass_name: row.pass_name,
+                            unchanged,
+                        }
+                        let (winning, _) = cache_mu.with { mut st =>
+                            st.blocks.put_if_absent(keys[idx].clone(), move hydrated)
+                        }
+                        db_resolved[idx] = Option.Some(winning)
+                    },
+                }
+                oi += 1u64
+            }
+        }
+    }
+
+    // Step 3: resolve each target (bypassed, cache hit, DB hit, or confirmed miss).
+    let edits: Vec<SpanEdit> = []
+    let i: u64 = 0u64
+    while i < n_targets {
+        if bypassed[i] {
+            // Explicit-range escape hatch or sensitive path: pass through 100% verbatim.
+            i += 1u64
+            continue
+        }
+        let t = scan.targets[i]
+        let key = keys[i]
+        let resolved_opt: Option<BlockCacheEntry> = match cached_entries[i].clone() {
+            .Some(e) => Option.Some(e),
+            .None => db_resolved[i].clone(),
+        }
+
+        let resolved: BlockCacheEntry = match move resolved_opt {
+            .Some(hit) => {
+                res.cache_hits += 1u64
+                hit
+            },
+            .None => {
+                res.cache_misses += 1u64
+                let orig_opt = decode_json_string_span_strict(body, t.span_start, t.span_end)
+                let decoded_ok: bool = orig_opt is .Some(_)
+                if !decoded_ok {
+                    // Lone surrogate or malformed escape in this block: leave bytes untouched.
+                    i += 1u64
+                    continue
+                }
+                let orig_text: str = orig_opt ?? ""
+
+                let (winning, enqueue_failed) = resolve_miss_block(
+                    t,
+                    key,
+                    session_id,
+                    has_first_user,
+                    sensitive_flags[i],
+                    orig_text,
+                    cache_mu,
+                    store_ch_opt,
+                    compress_fn,
+                )
+                if enqueue_failed {
+                    res.fail_open = true
+                    res.rewritten = Option.None
+                    res.sent_bytes = body.len
+                    return res
+                }
+                winning
+            },
+        }
+
+        if !resolved.unchanged {
+            edits.push(SpanEdit {
+                start: t.span_start,
+                end: t.span_end,
+                comp_text: resolved.comp_text,
+            })
+        }
+        i += 1u64
+    }
+
+    if edits.len() > 0u64 {
+        match splice_json_string_edits(body, edits.view_of()) {
+            .Some(new_body) => {
+                res.sent_bytes = new_body.len()
+                res.blocks_modified = edits.len()
+                res.rewritten = Option.Some(move new_body)
+            },
+            .None => {
+                res.fail_open = true
+                res.rewritten = Option.None
+                res.sent_bytes = body.len
+            },
+        }
+    }
+    res
+}
+
+priv fn short_hash8_str(hex: str) -> str {
+    let b: [u8] = hex
+    if b.len <= 8u64 {
+        return hex.clone()
+    }
+    std.text.from_utf8_lossy(b[0..8u64])
+}
+
+priv struct StagedBlock {
+    key: str,
+    tool_use_id: str,
+    content_hash: str,
+    orig_bytes: u64,
+    comp_bytes: u64,
+    stored_comp_text: str,
+    pass_name: str,
+    unchanged: bool,
+    entry: BlockCacheEntry,
+    edit_idx: Option<u64>,
+    span_start: u64,
+    span_end: u64,
+    is_tools_policy: bool,
+}
+
+priv fn hydrate_db_block_entry(row: CompressedBlockRow, fallback_orig_bytes: u64, content_hash: str) -> BlockCacheEntry {
+    let unchanged: bool =
+        row.unchanged != 0
+        || (row.comp_text.len() == 0u64 && row.orig_bytes > 0)
+        || sha256_hex(row.comp_text) == content_hash
+    let orig_b: u64 = if row.orig_bytes > 0 { row.orig_bytes.to_u64() } else { fallback_orig_bytes }
+    let comp_b: u64 = if row.comp_bytes > 0 { row.comp_bytes.to_u64() } else { row.comp_text.len() }
+    BlockCacheEntry {
+        pass_ver: row.pass_ver,
+        orig_bytes: orig_b,
+        comp_bytes: comp_b,
+        comp_text: if unchanged { "" } else { row.comp_text.clone() },
+        pass_name: row.pass_name.clone(),
+        unchanged,
+    }
+}
+
+/// Production Phase 3 entrypoint with explicit `StorePolicy`:
+/// - `StorePolicy.Unavailable`: fails open immediately (zero compression, zero `tools[]` minification).
+/// - `StorePolicy.MemoryOnly` (`--no-db`): never recompresses contextual blocks or policy after LRU eviction.
+/// - `StorePolicy.Persistent`: atomic request-wide `PutBatch` publication with full LRU rollback on queue full.
+/// Pass 2 bases are strictly transcript-local and bound into cache keys (`:b<hash8>`) so cross-conversation
+/// disclosure is structurally impossible. `AnthropicCountTokens` is strictly read-only.
+pub fn process_request_prefix_mode_with_policy(
+    route: RouteKind,
+    body: [u8],
+    content_encoding: str,
+    client_session_id: str,
+    mode: transfusion.compress.CompressionMode,
+    store_policy: StorePolicy,
+    cache_mu: view std.sync.Mutex<PrefixCacheState>,
+    store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
+) -> PrefixProcessResult {
+    let res = PrefixProcessResult {
+        orig_bytes: body.len,
+        sent_bytes: body.len,
+    }
+    if route == RouteKind.Passthrough || body.len == 0u64 {
+        return res
+    }
+    let enc_trimmed = std.text.trim_view(content_encoding)
+    if enc_trimmed.len > 0u64 && !ascii_eq_lower(enc_trimmed, "identity") {
+        return res
+    }
+
+    let scan = scan_llm_request(route, body, client_session_id)
+    if scan.fail_open {
+        res.fail_open = true
+        return res
+    }
+    res.model = scan.model.clone()
+    res.stream = scan.stream
+    res.session_id = scan.fingerprint.session_id.clone()
+    if mode == transfusion.compress.CompressionMode.Passthrough || !scan.fingerprint.valid {
+        return res
+    }
+    if store_policy == StorePolicy.Unavailable {
+        res.fail_open = true
+        return res
+    }
+    if store_policy == StorePolicy.Persistent && (store_ch_opt is .None) {
+        res.fail_open = true
+        return res
+    }
+
+    let is_readonly_route: bool = route == RouteKind.AnthropicCountTokens
+    let session_id = scan.fingerprint.session_id.clone()
+    let has_first_user = scan.fingerprint.has_first_user
+    let n_targets: u64 = scan.targets.len()
+    res.blocks_seen = n_targets
+    let has_tools_policy_key: bool =
+        scan.fingerprint.tools_hash.len() > 0u64 && scan.tools_span_end > scan.tools_span_start
+    let tools_pol_cache_key: str = if has_tools_policy_key {
+        make_block_cache_key(session_id, TOOLS_POLICY_KEY, scan.fingerprint.tools_hash)
+    } else {
+        ""
+    }
+
+    let deadline_ns: u64 = std.perf.now_ns() + DB_READ_THROUGH_TIMEOUT_NS
+
+    // Precompute bypass flags, transcript-local preceding base binding (`:b<hash8>`), and cache keys.
+    let eff_block_keys: Vec<str> = Vec.with_capacity<str>(n_targets)
+    let keys: Vec<str> = Vec.with_capacity<str>(n_targets)
+    let bypassed: Vec<bool> = Vec.with_capacity<bool>(n_targets)
+    let snap_elig_static: Vec<bool> = Vec.with_capacity<bool>(n_targets)
+    let prev_base_tidx: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n_targets)
+    let cand_base_by_path: std.Map<str, u64> = std.Map.new<str, u64>()
+
+    let pi: u64 = 0u64
+    while pi < n_targets {
+        let t = scan.targets[pi]
+        let is_sens: bool = t.has_sensitive_path || is_sensitive_file_path(t.file_path)
+        let is_byp: bool = t.has_explicit_range || t.ambiguous_path || is_sens
+        bypassed.push(is_byp)
+
+        let elig: bool =
+            !is_byp
+            && has_first_user
+            && t.meta_known
+            && is_file_read_tool(t.tool_name)
+            && t.file_path.len() > 0u64
+            && !t.is_error
+            && !t.is_multi_part
+        snap_elig_static.push(elig)
+
+        let eff_key: str = t.block_key.clone()
+        let p_opt: Option<u64> = Option.None
+        if elig {
+            if cand_base_by_path.get_cloned_str(t.file_path) is .Some(pidx) {
+                let pt = scan.targets[pidx]
+                if pt.turn_index < t.turn_index {
+                    p_opt = Option.Some(pidx)
+                    let btag = short_hash8_str(sha256_hex("${pt.block_key}:${pt.content_hash}"))
+                    eff_key = "${t.block_key}:b$btag"
+                }
+                if pt.content_hash != t.content_hash && pt.turn_index < t.turn_index {
+                    cand_base_by_path.insert(t.file_path.clone(), pi)
+                }
+            } else {
+                cand_base_by_path.insert(t.file_path.clone(), pi)
+            }
+        }
+        prev_base_tidx.push(p_opt)
+        keys.push(make_block_cache_key(session_id, eff_key, t.content_hash))
+        eff_block_keys.push(eff_key)
+        pi += 1u64
+    }
+
+    // Step 1: ONE short Mutex lock to batch-check BlockLru for all targets + session tools policy.
+    let cached_entries: Vec<Option<BlockCacheEntry>> = Vec.with_capacity<Option<BlockCacheEntry>>(n_targets)
+    let tools_pol_cached: Option<BlockCacheEntry> = Option.None
+    let blocks_evicted: bool = false
+    let should_read_blocks_db: bool = cache_mu.with { mut st =>
+        let li: u64 = 0u64
+        while li < n_targets {
+            if bypassed[li] {
+                cached_entries.push(Option.None)
+            } else {
+                cached_entries.push(st.blocks.get(keys[li]))
+            }
+            li += 1u64
+        }
+        if has_tools_policy_key {
+            tools_pol_cached = st.blocks.get(tools_pol_cache_key)
+        }
+        blocks_evicted = st.blocks.evictions() > 0u64
+        st.blocks_db_may_have_more || blocks_evicted
+    }
+
+    // Step 2: ONE batched GetBlocks DB read-through for LRU misses (targets + optional tools policy).
+    let miss_indices: Vec<u64> = []
+    let mi: u64 = 0u64
+    while mi < n_targets {
+        if !bypassed[mi] && (cached_entries[mi] is .None) {
+            miss_indices.push(mi)
+        }
+        mi += 1u64
+    }
+    let need_tools_pol_db: bool = has_tools_policy_key && (tools_pol_cached is .None)
+    let db_resolved: Vec<Option<BlockCacheEntry>> = Vec.with_capacity<Option<BlockCacheEntry>>(n_targets)
+    let di: u64 = 0u64
+    while di < n_targets {
+        db_resolved.push(Option.None)
+        di += 1u64
+    }
+    let tools_pol_db: Option<BlockCacheEntry> = Option.None
+
+    if (miss_indices.len() > 0u64 || need_tools_pol_db) && should_read_blocks_db && store_policy == StorePolicy.Persistent {
+        if store_ch_opt is .Some(ch) {
+            let lookup_keys: Vec<BlockLookupKey> = Vec.with_capacity<BlockLookupKey>(
+                miss_indices.len() + (if need_tools_pol_db { 1u64 } else { 0u64 })
+            )
+            let ki: u64 = 0u64
+            while ki < miss_indices.len() {
+                let idx = miss_indices[ki]
+                let t = scan.targets[idx]
+                lookup_keys.push(BlockLookupKey {
+                    session_id: session_id.clone(),
+                    tool_use_id: eff_block_keys[idx].clone(),
+                    content_hash: t.content_hash.clone(),
+                })
+                ki += 1u64
+            }
+            if need_tools_pol_db {
+                lookup_keys.push(BlockLookupKey {
+                    session_id: session_id.clone(),
+                    tool_use_id: TOOLS_POLICY_KEY,
+                    content_hash: scan.fingerprint.tools_hash.clone(),
+                })
+            }
+            let now_ns = std.perf.now_ns()
+            let rem_ns: u64 = if deadline_ns > now_ns { deadline_ns - now_ns } else { 0u64 }
+            let outcomes_opt = lookup_blocks_read_through(ch, move lookup_keys, rem_ns)
+            let .Some(outcomes) = move outcomes_opt else {
+                res.fail_open = true
+                return res
+            }
+            let mlen: u64 = miss_indices.len()
+            let oi: u64 = 0u64
+            while oi < mlen {
+                let idx = miss_indices[oi]
+                let t = scan.targets[idx]
+                let out_item = outcomes[oi].clone()
+                match move out_item {
+                    .Unavailable => {
+                        res.fail_open = true
+                        return res
+                    },
+                    .Absent => (),
+                    .Found(row) => {
+                        let hydrated = hydrate_db_block_entry(row, t.orig_bytes, t.content_hash)
+                        let (winning, _) = cache_mu.with { mut st =>
+                            st.blocks.put_if_absent(keys[idx].clone(), move hydrated)
+                        }
+                        db_resolved[idx] = Option.Some(winning)
+                    },
+                }
+                oi += 1u64
+            }
+            if need_tools_pol_db {
+                let pol_item = outcomes[mlen].clone()
+                match move pol_item {
+                    .Unavailable => {
+                        res.fail_open = true
+                        return res
+                    },
+                    .Absent => (),
+                    .Found(row) => {
+                        let hydrated = hydrate_db_block_entry(row, 0u64, scan.fingerprint.tools_hash)
+                        let (winning, _) = cache_mu.with { mut st =>
+                            st.blocks.put_if_absent(tools_pol_cache_key.clone(), move hydrated)
+                        }
+                        tools_pol_db = Option.Some(winning)
+                    },
+                }
+            }
+        }
+    }
+
+    // Resolve session-pinned Pass 5 tools[] policy (never shifts mid-session across mode changes).
+    let staged_blocks: Vec<StagedBlock> = []
+    let staged_snaps: Vec<FileSnapshotEntry> = []
+    let apply_pass5: bool = false
+    let pol_entry_opt: Option<BlockCacheEntry> = match tools_pol_cached {
+        .Some(e) => Option.Some(e),
+        .None => tools_pol_db,
+    }
+    if has_tools_policy_key {
+        match pol_entry_opt {
+            .Some(pe) => {
+                apply_pass5 = pe.pass_name == "tools_minified_v1"
+            },
+            .None => {
+                if store_policy == StorePolicy.MemoryOnly && blocks_evicted {
+                    apply_pass5 = false
+                } else {
+                    apply_pass5 = mode == transfusion.compress.CompressionMode.Aggressive
+                    let pol_pass: str = if apply_pass5 { "tools_minified_v1" } else { "tools_raw" }
+                    let pol_comp: str = if apply_pass5 { "v1" } else { "" }
+                    let pol_unch: bool = !apply_pass5
+                    let pol_entry = BlockCacheEntry {
+                        pass_ver: transfusion.compress.PIPELINE_PASS_VER,
+                        orig_bytes: 0u64,
+                        comp_bytes: pol_comp.len(),
+                        comp_text: pol_comp.clone(),
+                        pass_name: pol_pass.clone(),
+                        unchanged: pol_unch,
+                    }
+                    if !is_readonly_route {
+                        staged_blocks.push(StagedBlock {
+                            key: tools_pol_cache_key.clone(),
+                            tool_use_id: TOOLS_POLICY_KEY,
+                            content_hash: scan.fingerprint.tools_hash.clone(),
+                            orig_bytes: 0u64,
+                            comp_bytes: pol_comp.len(),
+                            stored_comp_text: pol_comp,
+                            pass_name: pol_pass,
+                            unchanged: pol_unch,
+                            entry: pol_entry,
+                            edit_idx: Option.None,
+                            span_start: 0u64,
+                            span_end: 0u64,
+                            is_tools_policy: true,
+                        })
+                    }
+                }
+            },
+        }
+    }
+
+    // Lazily materialize query context ONLY when there is >= 1 confirmed miss and Balanced/Aggressive mode.
+    let has_any_confirmed_miss: bool = false
+    let hc: u64 = 0u64
+    while hc < n_targets {
+        if !bypassed[hc] && (cached_entries[hc] is .None) && (db_resolved[hc] is .None) {
+            has_any_confirmed_miss = true
+            break
+        }
+        hc += 1u64
+    }
+    let need_ctx: bool =
+        has_any_confirmed_miss
+        && (mode == transfusion.compress.CompressionMode.Balanced
+            || mode == transfusion.compress.CompressionMode.Aggressive)
+    let comp_ctx: transfusion.compress.CompressContext = if need_ctx {
+        extract_compress_context(body, scan)
+    } else {
+        transfusion.compress.CompressContext {}
+    }
+
+    // Move zero-copy last-decoded target buffer out AFTER extract_compress_context borrows `scan`.
+    let last_dec_tidx: Option<u64> = scan.last_decoded_tidx
+    let last_dec_s: u64 = scan.last_decoded_span_start
+    let last_dec_e: u64 = scan.last_decoded_span_end
+    let last_dec_opt: Option<std.bytes.Bytes> = if last_dec_tidx is .Some(_) {
+        Option.Some(move scan.last_decoded_bytes)
+    } else {
+        Option.None
+    }
+
+    // Step 3: resolve targets in chronological order, tracking strictly transcript-local bases.
+    let edits: Vec<RawSpanEdit> = []
+    let block_edits_count: u64 = 0u64
+    let transcript_bases: std.Map<str, u64> = std.Map.new<str, u64>()
+    let i: u64 = 0u64
+    while i < n_targets {
+        if bypassed[i] {
+            i += 1u64
+            continue
+        }
+        let t = scan.targets[i]
+        let resolved_opt: Option<BlockCacheEntry> = match cached_entries[i].clone() {
+            .Some(e) => Option.Some(e),
+            .None => db_resolved[i].clone(),
+        }
+
+        match move resolved_opt {
+            .Some(hit) => {
+                res.cache_hits += 1u64
+                if snap_elig_static[i]
+                    && hit.pass_name != "slicer"
+                    && hit.pass_name != "junk"
+                    && hit.pass_name != "dedup_unchanged"
+                {
+                    let should_upd: bool = match transcript_bases.get_cloned_str(t.file_path) {
+                        .Some(prev_idx) => scan.targets[prev_idx].content_hash != t.content_hash && scan.targets[prev_idx].turn_index < t.turn_index,
+                        .None => true,
+                    }
+                    if should_upd {
+                        transcript_bases.insert(t.file_path.clone(), i)
+                    }
+                }
+                if !hit.unchanged {
+                    block_edits_count += 1u64
+                    edits.push(RawSpanEdit {
+                        start: t.span_start,
+                        end: t.span_end,
+                        is_raw_json: false,
+                        text: hit.comp_text,
+                        raw_bytes: [],
+                    })
+                }
+            },
+            .None => {
+                res.cache_misses += 1u64
+                // In --no-db memory-only mode, never recompress evicted contextual blocks.
+                if store_policy == StorePolicy.MemoryOnly && blocks_evicted {
+                    i += 1u64
+                    continue
+                }
+                let orig_opt: Option<str> = if last_dec_tidx == Option.Some(i)
+                    && last_dec_s == t.span_start
+                    && last_dec_e == t.span_end
+                {
+                    last_dec_tidx = Option.None
+                    let taken = move last_dec_opt
+                    last_dec_opt = Option.None
+                    match move taken {
+                        .Some(buf) => {
+                            if buf.len() == t.orig_bytes {
+                                try {
+                                    Option.Some(std.text.Builder.from_bytes(move buf)?.finish())
+                                } catch {
+                                    std.Malformed { .. } => decode_json_string_span_strict(body, t.span_start, t.span_end)
+                                }
+                            } else {
+                                decode_json_string_span_strict(body, t.span_start, t.span_end)
+                            }
+                        },
+                        .None => decode_json_string_span_strict(body, t.span_start, t.span_end),
+                    }
+                } else {
+                    decode_json_string_span_strict(body, t.span_start, t.span_end)
+                }
+                let decoded_ok: bool = orig_opt is .Some(_)
+                if !decoded_ok {
+                    i += 1u64
+                    continue
+                }
+                let orig_text: str = orig_opt ?? ""
+                let orig_len: u64 = orig_text.len()
+
+                // Credential screening BEFORE compression & persistence.
+                if transfusion.compress.contains_credential_pattern(orig_text) {
+                    i += 1u64
+                    continue
+                }
+
+                // Strictly transcript-local base lookup matching bound cache key `:b<hash8>`.
+                let snap_ref_opt: Option<transfusion.compress.FileSnapshotRef> = Option.None
+                if snap_elig_static[i] {
+                    if prev_base_tidx[i] is .Some(bound_pidx) {
+                        if transcript_bases.get_cloned_str(t.file_path) is .Some(live_pidx) {
+                            if live_pidx == bound_pidx {
+                                let pt = scan.targets[live_pidx]
+                                if pt.turn_index < t.turn_index {
+                                    if decode_json_string_span_strict(body, pt.span_start, pt.span_end) is .Some(prev_text) {
+                                        if sha256_hex(prev_text) == pt.content_hash {
+                                            snap_ref_opt = Option.Some(transfusion.compress.FileSnapshotRef {
+                                                content_hash: pt.content_hash.clone(),
+                                                turn_seen: pt.turn_index.to_i64(),
+                                                content: prev_text,
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let comp_inp = transfusion.compress.CompressInput {
+                    tool_use_id: t.tool_use_id.clone(),
+                    tool_name: t.tool_name.clone(),
+                    file_path: t.file_path.clone(),
+                    meta_known: t.meta_known,
+                    has_explicit_range: t.has_explicit_range,
+                    is_error: t.is_error,
+                    is_multi_part: t.is_multi_part,
+                    turn_index: t.turn_index,
+                    content: move orig_text,
+                    content_hash: t.content_hash.clone(),
+                }
+                let out = transfusion.compress.run_compression_pipeline(mode, comp_inp, snap_ref_opt, comp_ctx)
+
+                // Credential screening AFTER compression too (fail-open, never persist).
+                if out.changed && transfusion.compress.contains_credential_pattern(out.comp_text) {
+                    i += 1u64
+                    continue
+                }
+
+                // Update transcript-local base + stage snapshot ONLY for full/diff eligible reads.
+                let can_save_base: bool =
+                    snap_elig_static[i]
+                    && out.pass_name != "slicer"
+                    && out.pass_name != "junk"
+                    && out.pass_name != "dedup_unchanged"
+                if can_save_base {
+                    let should_upd: bool = match transcript_bases.get_cloned_str(t.file_path) {
+                        .Some(prev_idx) => scan.targets[prev_idx].content_hash != t.content_hash && scan.targets[prev_idx].turn_index < t.turn_index,
+                        .None => true,
+                    }
+                    if should_upd {
+                        transcript_bases.insert(t.file_path.clone(), i)
+                    }
+                    if !is_readonly_route && orig_len <= MAX_SNAPSHOT_BYTES {
+                        staged_snaps.push(FileSnapshotEntry {
+                            session_id: session_id.clone(),
+                            file_path: t.file_path.clone(),
+                            content_hash: t.content_hash.clone(),
+                            turn_seen: t.turn_index.to_i64(),
+                            content: comp_inp.content.clone(),
+                        })
+                    }
+                }
+
+                let comp_len: u64 = out.comp_text.len()
+                let unchanged: bool =
+                    !out.changed
+                    || comp_len == 0u64
+                    || is_ascii_whitespace_only(out.comp_text)
+                    || comp_len >= orig_len
+                    || comp_len > MAX_PERSIST_BLOCK_BYTES
+                let stored_comp_text: str = if unchanged { "" } else { out.comp_text.clone() }
+                let comp_bytes_val: u64 = if unchanged { orig_len } else { comp_len }
+
+                let edit_idx_opt: Option<u64> = if !unchanged {
+                    let eidx = edits.len()
+                    block_edits_count += 1u64
+                    edits.push(RawSpanEdit {
+                        start: t.span_start,
+                        end: t.span_end,
+                        is_raw_json: false,
+                        text: stored_comp_text.clone(),
+                        raw_bytes: [],
+                    })
+                    Option.Some(eidx)
+                } else {
+                    Option.None
+                }
+
+                if !is_readonly_route {
+                    let new_entry = BlockCacheEntry {
+                        pass_ver: out.pass_ver,
+                        orig_bytes: t.orig_bytes,
+                        comp_bytes: comp_bytes_val,
+                        comp_text: stored_comp_text.clone(),
+                        pass_name: out.pass_name.clone(),
+                        unchanged,
+                    }
+                    staged_blocks.push(StagedBlock {
+                        key: keys[i].clone(),
+                        tool_use_id: eff_block_keys[i].clone(),
+                        content_hash: t.content_hash.clone(),
+                        orig_bytes: t.orig_bytes,
+                        comp_bytes: comp_bytes_val,
+                        stored_comp_text,
+                        pass_name: out.pass_name,
+                        unchanged,
+                        entry: new_entry,
+                        edit_idx: edit_idx_opt,
+                        span_start: t.span_start,
+                        span_end: t.span_end,
+                        is_tools_policy: false,
+                    })
+                }
+            },
+        }
+        i += 1u64
+    }
+
+    // Step 4: ATOMIC request-wide publish (skipped for read-only count_tokens).
+    if !is_readonly_route && (staged_blocks.len() > 0u64 || staged_snaps.len() > 0u64) {
+        let final_pass5_init: bool = apply_pass5
+        let (publish_failed, next_pass5, edit_overrides, new_edits): (bool, bool, Vec<(u64, str)>, Vec<(u64, u64, str)>) = cache_mu.with { mut st =>
+            let inserted_keys: Vec<str> = []
+            let batch_blocks: Vec<CompressedBlockRow> = []
+            let winning_pass5: bool = final_pass5_init
+            let overrides: Vec<(u64, str)> = []
+            let added_edits: Vec<(u64, u64, str)> = []
+            let bi: u64 = 0u64
+            while bi < staged_blocks.len() {
+                let sb = staged_blocks[bi]
+                let (win, inserted) = st.blocks.put_if_absent(sb.key.clone(), sb.entry.clone())
+                if inserted {
+                    inserted_keys.push(sb.key.clone())
+                    if store_policy == StorePolicy.Persistent {
+                        batch_blocks.push(CompressedBlockRow {
+                            session_id: session_id.clone(),
+                            tool_use_id: sb.tool_use_id.clone(),
+                            content_hash: sb.content_hash.clone(),
+                            pass_ver: win.pass_ver,
+                            orig_bytes: sb.orig_bytes.to_i64(),
+                            comp_bytes: sb.comp_bytes.to_i64(),
+                            comp_text: sb.stored_comp_text.clone(),
+                            pass_name: sb.pass_name.clone(),
+                            unchanged: if sb.unchanged { 1 } else { 0 },
+                        })
+                    }
+                } else if sb.is_tools_policy {
+                    winning_pass5 = win.pass_name == "tools_minified_v1"
+                } else if sb.edit_idx is .Some(eidx) {
+                    overrides.push((eidx, if win.unchanged { "" } else { win.comp_text }))
+                } else if !win.unchanged && win.comp_text.len() > 0u64 && sb.span_end > sb.span_start {
+                    added_edits.push((sb.span_start, sb.span_end, win.comp_text))
+                }
+                bi += 1u64
+            }
+
+            let batch_snaps: Vec<FileSnapshotRow> = []
+            if store_policy == StorePolicy.Persistent {
+                let si: u64 = 0u64
+                while si < staged_snaps.len() {
+                    let sn = staged_snaps[si]
+                    batch_snaps.push(FileSnapshotRow {
+                        session_id: sn.session_id.clone(),
+                        file_path: sn.file_path.clone(),
+                        content_hash: sn.content_hash.clone(),
+                        turn_seen: sn.turn_seen,
+                        content: sn.content.clone(),
+                    })
+                    si += 1u64
+                }
+                if batch_blocks.len() > 0u64 || batch_snaps.len() > 0u64 {
+                    if store_ch_opt is .Some(ch) {
+                        let sent_ok = send_store_command_nonblocking(
+                            ch,
+                            StoreCommand.PutBatch { blocks: move batch_blocks, snapshots: move batch_snaps },
+                        )
+                        if !sent_ok {
+                            // Full rollback: remove every block inserted by THIS request; leave snapshots untouched.
+                            let rk: u64 = 0u64
+                            while rk < inserted_keys.len() {
+                                let _ = st.blocks.remove(inserted_keys[rk])
+                                rk += 1u64
+                            }
+                            return (true, winning_pass5, [], [])
+                        }
+                    } else {
+                        let rk: u64 = 0u64
+                        while rk < inserted_keys.len() {
+                            let _ = st.blocks.remove(inserted_keys[rk])
+                            rk += 1u64
+                        }
+                        return (true, winning_pass5, [], [])
+                    }
+                }
+            }
+
+            // Update SnapshotLru ONLY after PutBatch succeeded (or in MemoryOnly mode).
+            let su: u64 = 0u64
+            while su < staged_snaps.len() {
+                let sn = staged_snaps[su]
+                let skey = make_snapshot_cache_key(sn.session_id, sn.file_path)
+                let _ = st.snapshots.put_latest(skey, sn.clone())
+                su += 1u64
+            }
+            (false, winning_pass5, overrides, added_edits)
+        }
+        if publish_failed {
+            res.fail_open = true
+            res.rewritten = Option.None
+            res.sent_bytes = body.len
+            return res
+        }
+        apply_pass5 = next_pass5
+        let ovi: u64 = 0u64
+        while ovi < edit_overrides.len() {
+            let (eidx, txt) = edit_overrides[ovi]
+            edits[eidx].text = txt.clone()
+            ovi += 1u64
+        }
+        let nei: u64 = 0u64
+        while nei < new_edits.len() {
+            let (es, ee, etxt) = new_edits[nei]
+            edits.push(RawSpanEdit {
+                start: es,
+                end: ee,
+                is_raw_json: false,
+                text: etxt.clone(),
+                raw_bytes: [],
+            })
+            nei += 1u64
+        }
+    }
+
+    // Apply Pass 5 ONLY after session policy is finalized (handles concurrent winner cleanly).
+    if apply_pass5 && scan.tools_span_end > scan.tools_span_start {
+        if transfusion.compress.minify_tools_json(body[scan.tools_span_start..scan.tools_span_end]) is .Some(min_tools) {
+            edits.push(RawSpanEdit {
+                start: scan.tools_span_start,
+                end: scan.tools_span_end,
+                is_raw_json: true,
+                text: "",
+                raw_bytes: move min_tools,
+            })
+        }
+    }
+
+    // Filter out any edit cleared by a concurrent winner (`win.unchanged == true`).
+    let final_edits: Vec<RawSpanEdit> = []
+    let fe: u64 = 0u64
+    let final_block_mods: u64 = 0u64
+    while fe < edits.len() {
+        let ed = edits[fe]
+        if ed.is_raw_json || ed.text.len() > 0u64 {
+            if !ed.is_raw_json {
+                final_block_mods += 1u64
+            }
+            final_edits.push(ed.clone())
+        }
+        fe += 1u64
+    }
+
+    if final_edits.len() > 0u64 {
+        match splice_json_raw_edits(body, move final_edits) {
+            .Some(new_body) => {
+                res.sent_bytes = new_body.len()
+                res.blocks_modified = final_block_mods
+                res.rewritten = Option.Some(move new_body)
+            },
+            .None => {
+                res.fail_open = true
+                res.rewritten = Option.None
+                res.sent_bytes = body.len
+            },
+        }
+    }
+    res
+}
+
+/// Convenience wrapper deriving `StorePolicy` from `store_ch_opt`.
+pub fn process_request_prefix_mode(
+    route: RouteKind,
+    body: [u8],
+    content_encoding: str,
+    client_session_id: str,
+    mode: transfusion.compress.CompressionMode,
+    cache_mu: view std.sync.Mutex<PrefixCacheState>,
+    store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
+) -> PrefixProcessResult {
+    let pol: StorePolicy = if store_ch_opt is .Some(_) {
+        StorePolicy.Persistent
+    } else {
+        StorePolicy.MemoryOnly
+    }
+    process_request_prefix_mode_with_policy(
+        route,
+        body,
+        content_encoding,
+        client_session_id,
+        mode,
+        pol,
+        cache_mu,
+        store_ch_opt,
+    )
+}
+
+/// Production entrypoint using Safe compression mode (Passes 1–3).
+pub fn process_request_prefix(
+    route: RouteKind,
+    body: [u8],
+    content_encoding: str,
+    client_session_id: str,
+    cache_mu: view std.sync.Mutex<PrefixCacheState>,
+    store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
+) -> PrefixProcessResult {
+    process_request_prefix_mode(
+        route,
+        body,
+        content_encoding,
+        client_session_id,
+        transfusion.compress.CompressionMode.Safe,
+        cache_mu,
+        store_ch_opt,
+    )
+}

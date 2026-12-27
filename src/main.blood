@@ -16,17 +16,29 @@ priv fn parse_port_arg(s: str) -> u16 fails { std.Malformed } {
     parsed.to_u16()
 }
 
+priv fn parse_u64_arg(s: str) -> u64 fails { std.Malformed } {
+    let parsed: u64 = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail std.Malformed { at: 0 }
+    }
+    if parsed == 0 {
+        fail std.Malformed { at: 0 }
+    }
+    parsed
+}
+
 priv fn run_bench_spike() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let body_b = std.bytes.Bytes.with_capacity(204_800)
     body_b.push_str("{\"model\":\"claude-sonnet-4-20250514\",\"messages\":[{\"role\":\"user\",\"content\":\"")
     while body_b.len() < 204_700 {
         body_b.push_str("fn parse_headers(buf: [u8]) -> u64 { return buf.len }\n")
     }
-    body_b.push_str("\"}]}")
+    body_b.push_str("\"}],\"stream\":true}")
     let body_len = body_b.len()
 
     let req_b = std.bytes.Bytes.with_capacity(body_len + 512)
-    req_b.push_str("POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nContent-Type: application/json\r\nx-api-key: sk-test\r\nanthropic-version: 2023-06-01\r\nanthropic-beta: prompt-caching-2024-07-31\r\nContent-Length: ")
+    req_b.push_str("POST /v1/messages?beta=true HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nContent-Type: application/json\r\nx-api-key: sk-test\r\nanthropic-version: 2023-06-01\r\nanthropic-beta: prompt-caching-2024-07-31\r\nContent-Length: ")
     req_b.push_u64(body_len)
     req_b.push_str("\r\n\r\n")
     req_b.push_bytes(body_b)
@@ -48,19 +60,23 @@ priv fn run_bench_spike() needs { std.sys.Stdio } fails { std.sys.IoError } {
         let ok: bool = try {
             let head_end = http.scan_head(raw.view_of(), mut scan_pos)?
             let head = http.parse_head(raw.view_of(), head_end, limits)?
+            let fwd = copy_forward_headers(raw.view_of(), head.headers)
+            let ri = classify_route(head.method, "/v1/messages?beta=true", fwd)
+            let body_slice = raw.view_of()[head_end..head_end + body_len]
+            let meta = extract_request_meta(ri.route, body_slice, "")
             let body_copy = std.bytes.Bytes.with_capacity(body_len)
-            body_copy.push_bytes(raw.view_of()[head_end..head_end + body_len])
-            let up_req = build_upstream_request(cfg, head, raw.view_of(), body_copy.into_vec())
+            body_copy.push_bytes(body_slice)
+            let up_req = build_upstream_request(cfg, head, raw.view_of(), move fwd, ri.provider, body_copy.into_vec())
             let resp_head = std.bytes.Bytes.with_capacity(512)
             build_downstream_response_head(
                 200,
                 up_req.headers,
-                ResponseFraming { use_chunked: true, keep_alive: true },
+                ResponseFraming { mode: FramingMode.Chunked, keep_alive: true },
                 mut resp_head,
             )
             let chunk_buf = std.bytes.Bytes.with_capacity(2048)
             encode_http_chunk(mut chunk_buf, "event: content_block_delta\ndata: {\"delta\":{\"text\":\"ok\"}}\n\n")
-            resp_head.len() > 0 && chunk_buf.len() > 0
+            resp_head.len() > 0 && chunk_buf.len() > 0 && meta.model.len() > 0
         } catch {
             std.NotFound { .. } | http.Rejected { .. } => false
         }
@@ -79,6 +95,339 @@ priv fn run_bench_spike() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(
         "bench-spike (200KB payload, n=$n): p50=${p50_us}us p95=${p95_us}us p99=${p99_us}us\n"
     )?
+
+    // Phase 2 full hot-path microbenchmark: realistic ~200KB multi-turn Anthropic JSON
+    // with system, tools, and 10 tool_result blocks warm in BlockLru.
+    let p2_body = std.bytes.Bytes.with_capacity(210_000)
+    p2_body.push_str(r#"{"model":"claude-sonnet-4-20250514","stream":true,"system":[{"type":"text","text":"You are a coding assistant.","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"Read","description":"Read file","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"Audit this repository"}"#)
+    let chunk_pad = std.bytes.Bytes.with_capacity(20_000)
+    while chunk_pad.len() < 19_000 {
+        chunk_pad.push_str("fn parse_headers(buf: [u8]) -> u64 { return buf.len }\\n")
+    }
+    let pad_str = chunk_pad.to_str() ?? ""
+    let b_idx: u64 = 1u64
+    while b_idx <= 10u64 {
+        p2_body.push_str(",{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_$b_idx\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/f$b_idx.blood\"}}]}")
+        p2_body.push_str(",{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_$b_idx\",\"content\":\"$pad_str\"}]}")
+        b_idx += 1u64
+    }
+    p2_body.push_str("]}")
+    let p2_body_len = p2_body.len()
+    let p2_req = std.bytes.Bytes.with_capacity(p2_body_len + 512)
+    p2_req.push_str("POST /v1/messages?beta=true HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nContent-Type: application/json\r\nx-api-key: sk-test\r\nanthropic-version: 2023-06-01\r\nContent-Length: ")
+    p2_req.push_u64(p2_body_len)
+    p2_req.push_str("\r\n\r\n")
+    p2_req.push_bytes(p2_body)
+    let p2_raw: Vec<u8> = p2_req.into_vec()
+
+    let p2_mu = std.sync.Mutex.new(PrefixCacheState.new(DEFAULT_LRU_MAX_ENTRIES, DEFAULT_LRU_MAX_BYTES))
+    // Warm the LRU once before timing steady-state warm turns.
+    let p2_head_scan: u64 = 0
+    let p2_head_end: u64 = try { http.scan_head(p2_raw.view_of(), mut p2_head_scan)? } catch { std.NotFound {} => 0u64 }
+    let warm_body = p2_raw.view_of()[p2_head_end..p2_head_end + p2_body_len]
+    let _ = process_request_prefix(RouteKind.AnthropicMessages, warm_body, "", "", p2_mu, Option.None)
+
+    let p2_samples: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let j: u64 = 0
+    while j < iters {
+        let t0: u64 = std.perf.now_ns()
+        let sp: u64 = 0
+        let ok: bool = try {
+            let hend = http.scan_head(p2_raw.view_of(), mut sp)?
+            let head = http.parse_head(p2_raw.view_of(), hend, limits)?
+            let fwd = copy_forward_headers(p2_raw.view_of(), head.headers)
+            let ri = classify_route(head.method, "/v1/messages?beta=true", fwd)
+            let bslice = p2_raw.view_of()[hend..hend + p2_body_len]
+            let pres = process_request_prefix(ri.route, bslice, "", "", p2_mu, Option.None)
+            let bcopy = std.bytes.Bytes.with_capacity(p2_body_len)
+            bcopy.push_bytes(bslice)
+            let up_req = build_upstream_request(cfg, head, p2_raw.view_of(), move fwd, ri.provider, bcopy.into_vec())
+            !pres.fail_open && pres.cache_hits == 10u64 && pres.session_id.len() > 0 && up_req.url.len() > 0
+        } catch {
+            std.NotFound { .. } | http.Rejected { .. } => false
+        }
+        let elapsed: u64 = std.perf.now_ns() - t0
+        if ok {
+            p2_samples.push(elapsed)
+        }
+        j += 1
+    }
+    let _ = std.sync.Mutex.into_inner(move p2_mu)
+
+    p2_samples.sort()
+    let pn = p2_samples.len()
+    let pp50_us: u64 = if pn > 0 { p2_samples[pn / 2] / 1000u64 } else { 0 }
+    let pp95_us: u64 = if pn > 0 { p2_samples[(pn * 95) / 100] / 1000u64 } else { 0 }
+    let pp99_us: u64 = if pn > 0 { p2_samples[(pn * 99) / 100] / 1000u64 } else { 0 }
+    std.sys.Stdio.write_out(
+        "bench-phase2 (200KB 10-block warm LRU, n=$pn/$iters): p50=${pp50_us}us p95=${pp95_us}us p99=${pp99_us}us\n"
+    )?
+    if n != iters || pn != iters || pp95_us >= 1000u64 {
+        fail std.sys.IoError { kind: .Other { code: 1 }, path: "bench-spike" }
+    }
+
+    // Phase 3 microbenchmarks (all 200KB payloads, n=200 iterations, enforcing p95 < 1000us).
+    let p3_iters: u64 = 200u64
+
+    // 1. Pass 1 (logs): 200KB verbose pytest + cargo output
+    let log_b = std.bytes.Bytes.with_capacity(210_000u64)
+    log_b.push_str("=== test session starts ===\n")
+    let li: u64 = 0u64
+    while log_b.len() < 204_000u64 {
+        log_b.push_str("tests/suite/test_mod_$li.py::test_behavior_$li PASSED\n")
+        li += 1u64
+    }
+    log_b.push_str("tests/suite/test_auth.py::test_sig FAILED\n=== 1 failed in 2.3s ===\n")
+    let log_str = std.text.from_utf8_lossy(log_b.view_of())
+    let log_p95 = bench_pure_pass(p3_iters, log_str, "bench-phase3-logs")?
+
+    // 2. Pass 2 (dedup diff): 200KB file with 2-line modification
+    let d1 = std.bytes.Bytes.with_capacity(210_000u64)
+    let d2 = std.bytes.Bytes.with_capacity(210_000u64)
+    let di: u64 = 1u64
+    while d1.len() < 204_000u64 {
+        d1.push_str("    $di→pub fn step_$di(v: u64) -> u64 { return v + $di; }\n")
+        if di == 200u64 {
+            d2.push_str("    $di→pub fn step_$di(v: u64) -> u64 { return v + 999999; }\n")
+        } else {
+            d2.push_str("    $di→pub fn step_$di(v: u64) -> u64 { return v + $di; }\n")
+        }
+        di += 1u64
+    }
+    let d1_s = std.text.from_utf8_lossy(d1.view_of())
+    let d2_s = std.text.from_utf8_lossy(d2.view_of())
+    let dedup_p95 = bench_dedup_pass(p3_iters, d1_s, d2_s)?
+
+    // 3. Pass 3 (junk): 200KB package-lock.json
+    let jk = std.bytes.Bytes.with_capacity(210_000u64)
+    jk.push_str("{\n  \"name\": \"app\",\n  \"lockfileVersion\": 3,\n  \"packages\": {\n")
+    let ji: u64 = 0u64
+    while jk.len() < 204_000u64 {
+        jk.push_str("    \"node_modules/pkg-$ji\": {\"version\": \"1.0.$ji\", \"integrity\": \"sha512-abcdef0123456789\"},\n")
+        ji += 1u64
+    }
+    jk.push_str("    \"\": {}\n  }\n}\n")
+    let jk_s = std.text.from_utf8_lossy(jk.view_of())
+    let junk_p95 = bench_junk_pass(p3_iters, jk_s)?
+
+    // 4. Pass 4 (slicer): 200KB Rust source file with query
+    let sl = std.bytes.Bytes.with_capacity(210_000u64)
+    sl.push_str("use std::collections::HashMap;\n")
+    let si: u64 = 1u64
+    while sl.len() < 204_000u64 {
+        let fn_name: str = if si == 50u64 { "validate_sig" } else { "helper_$si" }
+        sl.push_str("pub fn $fn_name<'a>(x: &'a str) -> usize {\n")
+        let sk: u64 = 0u64
+        while sk < 20u64 {
+            sl.push_str("    let v$sk = x.len() + $sk;\n")
+            sk += 1u64
+        }
+        sl.push_str("    v0\n}\n")
+        si += 1u64
+    }
+    let sl_s = std.text.from_utf8_lossy(sl.view_of())
+    let slice_p95 = bench_slicer_pass(p3_iters, sl_s)?
+
+    // 5. Pass 5 (tools): 200KB tools[] schema array
+    let tb = std.bytes.Bytes.with_capacity(210_000u64)
+    tb.push_str("[\n")
+    let ti: u64 = 0u64
+    while tb.len() < 204_000u64 {
+        if ti > 0u64 { tb.push_str(",\n") }
+        tb.push_str("  {\n    \"name\": \"tool_$ti\",\n    \"description\": \"### Tool $ti\\n\\nDoes work with verbose documentation repeated here for size testing.\\n\\nExamples:\\n- run()\",\n    \"input_schema\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Path to file on disk\"}}}\n  }")
+        ti += 1u64
+    }
+    tb.push_str("\n]")
+    let tools_p95 = bench_tools_pass(p3_iters, tb.view_of())?
+
+    // 6. Full E2E Phase 3 warm-LRU pipeline (200KB request in Safe mode)
+    let e2e_p95 = bench_phase3_e2e(p3_iters, p2_raw.view_of(), p2_head_end, p2_body_len)?
+
+    // 7. Adversarial 200KB Rust file with 4,500 short functions (Astra stress case)
+    let adv = std.bytes.Bytes.with_capacity(210_000u64)
+    adv.push_str("use std::io;\n")
+    let ai: u64 = 0u64
+    while ai < 4500u64 {
+        let aname: str = if ai == 2250u64 { "validate_sig" } else { "f_$ai" }
+        adv.push_str("pub fn $aname() -> u64 {\n    let x = $ai;\n    x\n}\n")
+        ai += 1u64
+    }
+    let adv_s = std.text.from_utf8_lossy(adv.view_of())
+    let adv_p95 = bench_slicer_label(50u64, adv_s, "bench-phase3-slicer-4500fn")?
+
+    // 8. Cold-miss 200KB pytest request (Safe mode, fresh MemoryOnly LRU per iter)
+    let cold_log_req = std.bytes.Bytes.with_capacity(210_000u64)
+    cold_log_req.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Fix test_sig"},{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"pytest"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"#)
+    std.json.push_str(mut cold_log_req, log_str)
+    cold_log_req.push_str("}]}]}")
+    let cold_safe_p95 = bench_cold_req(50u64, cold_log_req.view_of(), transfusion.compress.CompressionMode.Safe, "bench-phase3-cold-safe")?
+
+    // 9. Cold-miss 200KB Rust Read request (Balanced mode, fresh MemoryOnly LRU per iter)
+    let cold_rs_req = std.bytes.Bytes.with_capacity(210_000u64)
+    cold_rs_req.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Fix validate_sig"},{"role":"assistant","content":[{"type":"tool_use","id":"r1","name":"Read","input":{"file_path":"src/big.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"r1","content":"#)
+    std.json.push_str(mut cold_rs_req, sl_s)
+    cold_rs_req.push_str("}]}]}")
+    let cold_bal_p95 = bench_cold_req(50u64, cold_rs_req.view_of(), transfusion.compress.CompressionMode.Balanced, "bench-phase3-cold-bal")?
+
+    if log_p95 >= 1000u64
+        || dedup_p95 >= 1000u64
+        || junk_p95 >= 1000u64
+        || slice_p95 >= 1000u64
+        || tools_p95 >= 1000u64
+        || e2e_p95 >= 1000u64
+        || adv_p95 >= 1500u64
+        || cold_safe_p95 >= 1000u64
+        || cold_bal_p95 >= 1000u64
+    {
+        fail std.sys.IoError { kind: .Other { code: 2 }, path: "bench-phase3" }
+    }
+}
+
+priv fn report_samples(label: str, mut samples: Vec<u64>, expected: u64) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    samples.sort()
+    let n = samples.len()
+    let p50: u64 = if n > 0 { samples[n / 2] / 1000u64 } else { 0 }
+    let p95: u64 = if n > 0 { samples[(n * 95) / 100] / 1000u64 } else { 0 }
+    let p99: u64 = if n > 0 { samples[(n * 99) / 100] / 1000u64 } else { 0 }
+    std.sys.Stdio.write_out("$label (n=$n/$expected): p50=${p50}us p95=${p95}us p99=${p99}us\n")?
+    if n != expected { 999_999u64 } else { p95 }
+}
+
+priv fn bench_pure_pass(iters: u64, log_str: str, label: str) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let samples: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let i: u64 = 0u64
+    while i < iters {
+        let inp = transfusion.compress.CompressInput { tool_name: "Bash", meta_known: true, content: log_str.clone() }
+        let t0 = std.perf.now_ns()
+        let out = transfusion.compress.compact_logs(inp)
+        let el = std.perf.now_ns() - t0
+        if out.changed { samples.push(el) }
+        i += 1u64
+    }
+    report_samples(label, mut samples, iters)?
+}
+
+priv fn bench_dedup_pass(iters: u64, d1: str, d2: str) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let samples: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let i: u64 = 0u64
+    while i < iters {
+        let snap = transfusion.compress.FileSnapshotRef { content_hash: "11111111aaaaaaaa", turn_seen: 1, content: d1.clone() }
+        let inp = transfusion.compress.CompressInput { tool_name: "Read", file_path: "src/big.rs", meta_known: true, turn_index: 5, content: d2.clone(), content_hash: "22222222bbbbbbbb" }
+        let t0 = std.perf.now_ns()
+        let out = transfusion.compress.dedup_file_read(inp, snap)
+        let el = std.perf.now_ns() - t0
+        if out.changed { samples.push(el) }
+        i += 1u64
+    }
+    report_samples("bench-phase3-dedup", mut samples, iters)?
+}
+
+priv fn bench_junk_pass(iters: u64, jk: str) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let samples: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let i: u64 = 0u64
+    while i < iters {
+        let inp = transfusion.compress.CompressInput { tool_name: "Read", file_path: "package-lock.json", meta_known: true, content: jk.clone() }
+        let t0 = std.perf.now_ns()
+        let out = transfusion.compress.guard_junk_blob(inp)
+        let el = std.perf.now_ns() - t0
+        if out.changed { samples.push(el) }
+        i += 1u64
+    }
+    report_samples("bench-phase3-junk", mut samples, iters)?
+}
+
+priv fn bench_slicer_pass(iters: u64, sl: str) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let samples: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let ctx = transfusion.compress.CompressContext { latest_user_prompt: "Fix validate_sig" }
+    let i: u64 = 0u64
+    while i < iters {
+        let inp = transfusion.compress.CompressInput { tool_name: "Read", file_path: "src/big.rs", meta_known: true, content: sl.clone() }
+        let t0 = std.perf.now_ns()
+        let out = transfusion.compress.slice_code_query_aware(inp, ctx)
+        let el = std.perf.now_ns() - t0
+        if out.changed { samples.push(el) }
+        i += 1u64
+    }
+    report_samples("bench-phase3-slicer", mut samples, iters)?
+}
+
+priv fn bench_tools_pass(iters: u64, tools_raw: [u8]) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let samples: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let i: u64 = 0u64
+    while i < iters {
+        let t0 = std.perf.now_ns()
+        let out = transfusion.compress.minify_tools_json(tools_raw)
+        let el = std.perf.now_ns() - t0
+        if out is .Some(_) { samples.push(el) }
+        i += 1u64
+    }
+    report_samples("bench-phase3-tools", mut samples, iters)?
+}
+
+priv fn bench_slicer_label(iters: u64, sl: str, label: str) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let samples: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let ctx = transfusion.compress.CompressContext { latest_user_prompt: "Fix validate_sig" }
+    let i: u64 = 0u64
+    while i < iters {
+        let inp = transfusion.compress.CompressInput { tool_name: "Read", file_path: "src/big.rs", meta_known: true, content: sl.clone() }
+        let t0 = std.perf.now_ns()
+        let out = transfusion.compress.slice_code_query_aware(inp, ctx)
+        let el = std.perf.now_ns() - t0
+        let _ = out.changed
+        samples.push(el)
+        i += 1u64
+    }
+    report_samples(label, mut samples, iters)?
+}
+
+priv fn bench_cold_req(
+    iters: u64,
+    req_body: [u8],
+    mode: transfusion.compress.CompressionMode,
+    label: str,
+) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let samples: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let i: u64 = 0u64
+    while i < iters {
+        let mu = std.sync.Mutex.new(PrefixCacheState.new(DEFAULT_LRU_MAX_ENTRIES, DEFAULT_LRU_MAX_BYTES))
+        let t0 = std.perf.now_ns()
+        let pres = process_request_prefix_mode_with_policy(
+            RouteKind.AnthropicMessages,
+            req_body,
+            "",
+            "",
+            mode,
+            StorePolicy.MemoryOnly,
+            mu,
+            Option.None,
+        )
+        let el = std.perf.now_ns() - t0
+        let _ = std.sync.Mutex.into_inner(move mu)
+        if !pres.fail_open { samples.push(el) }
+        i += 1u64
+    }
+    report_samples(label, mut samples, iters)?
+}
+
+priv fn bench_phase3_e2e(iters: u64, raw: [u8], head_end: u64, body_len: u64) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let mu = std.sync.Mutex.new(PrefixCacheState.new(DEFAULT_LRU_MAX_ENTRIES, DEFAULT_LRU_MAX_BYTES))
+    let bslice = raw[head_end..head_end + body_len]
+    let _ = process_request_prefix_mode(RouteKind.AnthropicMessages, bslice, "", "", transfusion.compress.CompressionMode.Safe, mu, Option.None)
+    let samples: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let i: u64 = 0u64
+    while i < iters {
+        let t0 = std.perf.now_ns()
+        let pres = process_request_prefix_mode(RouteKind.AnthropicMessages, bslice, "", "", transfusion.compress.CompressionMode.Safe, mu, Option.None)
+        let el = std.perf.now_ns() - t0
+        if !pres.fail_open && pres.cache_hits == 10u64 { samples.push(el) }
+        i += 1u64
+    }
+    let _ = std.sync.Mutex.into_inner(move mu)
+    report_samples("bench-phase3-e2e", mut samples, iters)?
+}
+
+priv fn usage_text() -> str {
+    "usage: transfusion [OPTIONS]\n       transfusion probe\n       transfusion bench-spike\n\noptions:\n  --port PORT                 Listen port on 127.0.0.1 (env: TRANSFUSION_PORT, default: 7777)\n  --mode MODE                 Compression mode: safe|balanced|aggressive|passthrough (env: TRANSFUSION_MODE, default: safe)\n  --passthrough               Alias for --mode passthrough\n  --db PATH                   SQLite telemetry DB path (env: TRANSFUSION_DB)\n  --no-db                     Disable SQLite persistence\n  --record                    Save sanitized request/response traces (env: TRANSFUSION_RECORD=1)\n  --record-max-bytes N        Max bytes per recorded trace body (default: 20971520)\n  --upstream URL              Force all routes to one upstream (env: TRANSFUSION_UPSTREAM)\n  --anthropic-upstream URL    Anthropic upstream base URL (env: TRANSFUSION_ANTHROPIC_UPSTREAM)\n  --openai-upstream URL       OpenAI upstream base URL (env: TRANSFUSION_OPENAI_UPSTREAM)\n  --allow-http                Allow cleartext HTTP and private/loopback upstreams\n  --quiet                     Suppress per-request stderr logs\n  --version                   Print version and exit\n  -h, --help                  Print this help message and exit\n"
 }
 
 pub fn main() -> u8 {
@@ -134,10 +483,25 @@ pub fn main() -> u8 {
         if std.sys.Env.var("TRANSFUSION_PORT") is .Some(p_env) {
             port = try { parse_port_arg(p_env)? } catch { std.Malformed { .. } => DEFAULT_PORT }
         }
+        let anthropic_upstream: str = std.sys.Env.var("TRANSFUSION_ANTHROPIC_UPSTREAM") ?? DEFAULT_ANTHROPIC_UPSTREAM
+        let openai_upstream: str = std.sys.Env.var("TRANSFUSION_OPENAI_UPSTREAM") ?? DEFAULT_OPENAI_UPSTREAM
         let force_upstream: Option<str> = std.sys.Env.var("TRANSFUSION_UPSTREAM")
+        let db_path: str = default_db_path()
+        let no_db: bool = false
+        let record: bool = match std.sys.Env.var("TRANSFUSION_RECORD") {
+            .Some(v) => v == "1" || ascii_eq_lower(v, "true"),
+            .None => false,
+        }
+        let record_max_bytes: u64 = DEFAULT_RECORD_MAX_BYTES
         let allow_http: bool = false
         let allow_private: bool = false
         let quiet: bool = false
+        let mode: transfusion.compress.CompressionMode = transfusion.compress.CompressionMode.Safe
+        if std.sys.Env.var("TRANSFUSION_MODE") is .Some(m_env) {
+            if transfusion.compress.parse_compression_mode(m_env) is .Some(parsed_m) {
+                mode = parsed_m
+            }
+        }
 
         let i: u64 = 0
         while i < args.len() {
@@ -152,9 +516,49 @@ pub fn main() -> u8 {
                         return 2u8
                     }
                 }
+            } else if arg == "--mode" && i + 1 < args.len() {
+                i += 1
+                let .Some(parsed_m) = transfusion.compress.parse_compression_mode(args[i]) else {
+                    std.sys.Stdio.eprintln("transfusion: invalid --mode value (expected safe|balanced|aggressive|passthrough)")
+                    return 2u8
+                }
+                mode = parsed_m
+            } else if arg.starts_with("--mode=") {
+                let ab: [u8] = arg
+                let mval = std.text.from_utf8_lossy(ab[7u64..ab.len])
+                let .Some(parsed_m) = transfusion.compress.parse_compression_mode(mval) else {
+                    std.sys.Stdio.eprintln("transfusion: invalid --mode value (expected safe|balanced|aggressive|passthrough)")
+                    return 2u8
+                }
+                mode = parsed_m
+            } else if arg == "--passthrough" {
+                mode = transfusion.compress.CompressionMode.Passthrough
+            } else if arg == "--db" && i + 1 < args.len() {
+                i += 1
+                db_path = args[i].clone()
+            } else if arg == "--no-db" {
+                no_db = true
+            } else if arg == "--record" {
+                record = true
+            } else if arg == "--record-max-bytes" && i + 1 < args.len() {
+                i += 1
+                record_max_bytes = try {
+                    parse_u64_arg(args[i])?
+                } catch {
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("transfusion: invalid --record-max-bytes value")
+                        return 2u8
+                    }
+                }
             } else if arg == "--upstream" && i + 1 < args.len() {
                 i += 1
                 force_upstream = Option.Some(args[i].clone())
+            } else if arg == "--anthropic-upstream" && i + 1 < args.len() {
+                i += 1
+                anthropic_upstream = args[i].clone()
+            } else if arg == "--openai-upstream" && i + 1 < args.len() {
+                i += 1
+                openai_upstream = args[i].clone()
             } else if arg == "--allow-http" {
                 allow_http = true
                 allow_private = true
@@ -162,23 +566,31 @@ pub fn main() -> u8 {
                 quiet = true
             } else if arg == "--help" || arg == "-h" {
                 return try {
-                    std.sys.Stdio.write_out(
-                        "usage: transfusion [--port PORT] [--upstream URL] [--allow-http] [--quiet]\n       transfusion probe\n       transfusion bench-spike\n"
-                    )?
+                    std.sys.Stdio.write_out(usage_text())?
                     0u8
                 } catch {
                     std.sys.IoError { .. } => 1u8
                 }
+            } else {
+                std.sys.Stdio.eprintln("transfusion: unknown option: $arg")
+                return 2u8
             }
             i += 1
         }
 
         let cfg = ProxyConfig {
             port,
+            anthropic_upstream,
+            openai_upstream,
             force_upstream,
+            db_path,
+            no_db,
+            record,
+            record_max_bytes,
             allow_http,
             allow_private_ips: allow_private,
             quiet,
+            mode,
         }
 
         try {

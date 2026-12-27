@@ -1,0 +1,2000 @@
+namespace transfusion.compress
+
+@derive(std.Eq, Copy)
+priv enum SliceLang {
+    Unsupported,
+    TsJs,
+    Python,
+    Rust,
+    Go,
+    Blood,
+    CCpp,
+}
+
+priv struct SymbolBlock {
+    name: str,
+    kind_label: str,
+    container_name: str,
+    sig_start: u64,
+    sig_end: u64,
+    body_start: u64,
+    body_end: u64,
+    is_container: bool,
+    score: u64,
+}
+
+priv struct QueryInfo {
+    terms: Vec<str>,
+    term_set: std.Map<str, bool>,
+    term_hashes: std.Map<u64, u64>,
+    min_term_len: u64,
+    max_term_len: u64,
+    first_char_mask: u64,
+    second_char_mask: u64,
+    ref_lines: Vec<u64>,
+}
+
+priv fn ident_first_char_bit(b: u8) -> u64 {
+    if b >= 97u8 && b <= 122u8 {
+        return 1u64 << (b - 97u8).to_u64()
+    }
+    if b >= 65u8 && b <= 90u8 {
+        return 1u64 << (b - 65u8).to_u64()
+    }
+    if b == 95u8 {
+        return 1u64 << 26u64
+    }
+    0u64
+}
+
+priv fn ident_char_bit(b: u8) -> u64 {
+    if b >= 97u8 && b <= 122u8 {
+        return 1u64 << (b - 97u8).to_u64()
+    }
+    if b >= 65u8 && b <= 90u8 {
+        return 1u64 << (b - 65u8).to_u64()
+    }
+    if b >= 48u8 && b <= 57u8 {
+        return 1u64 << (26u64 + (b - 48u8).to_u64())
+    }
+    if b == 95u8 {
+        return 1u64 << 36u64
+    }
+    1u64 << 37u64
+}
+
+@overflow(wrap)
+priv fn fnv1a_64_ascii_lower(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let c: u8 = bytes[i]
+        let f: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        h = h ^ f.to_u64()
+        h = h * 1099511628211u64
+        i += 1u64
+    }
+    h
+}
+
+priv fn detect_slice_lang(file_path: str, bytes: [u8]) -> SliceLang {
+    let ext = path_ext_lower(file_path)
+    if ext.len() > 0u64 {
+        if ext == ".ts" || ext == ".tsx" || ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs" {
+            return SliceLang.TsJs
+        }
+        if ext == ".py" || ext == ".pyi" {
+            return SliceLang.Python
+        }
+        if ext == ".rs" {
+            return SliceLang.Rust
+        }
+        if ext == ".go" {
+            return SliceLang.Go
+        }
+        if ext == ".blood" || ext == ".bl" {
+            return SliceLang.Blood
+        }
+        if ext == ".c" || ext == ".h" || ext == ".cc" || ext == ".cpp" || ext == ".cxx" || ext == ".hpp" || ext == ".hh" {
+            return SliceLang.CCpp
+        }
+        return SliceLang.Unsupported
+    }
+    // No extension: conservative content sniff.
+    let head_len: u64 = if bytes.len < 2048u64 { bytes.len } else { 2048u64 }
+    let head: [u8] = bytes[0..head_len]
+    if bytes_contains(head, b"namespace ") && (bytes_contains(head, b"pub fn ") || bytes_contains(head, b"priv fn ")) {
+        return SliceLang.Blood
+    }
+    if bytes_contains(head, b"func ") && bytes_contains(head, b"package ") {
+        return SliceLang.Go
+    }
+    if bytes_contains(head, b"fn ") && bytes_contains(head, b"->") && bytes_contains(head, b"let ") {
+        return SliceLang.Rust
+    }
+    if bytes_contains(head, b"def ") && bytes_contains(head, b"import ") {
+        return SliceLang.Python
+    }
+    if bytes_contains(head, b"function ") || bytes_contains(head, b"export ") {
+        return SliceLang.TsJs
+    }
+    SliceLang.Unsupported
+}
+
+priv fn is_ident_start_byte(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+priv fn is_ident_byte(c: u8) -> bool {
+    is_ident_start_byte(c) || (c >= 48u8 && c <= 57u8)
+}
+
+priv fn is_control_keyword(name: str) -> bool {
+    name == "if"
+        || name == "else"
+        || name == "for"
+        || name == "while"
+        || name == "switch"
+        || name == "catch"
+        || name == "return"
+        || name == "new"
+        || name == "do"
+        || name == "match"
+        || name == "loop"
+        || name == "try"
+        || name == "finally"
+        || name == "synchronized"
+        || name == "sizeof"
+        || name == "typeof"
+        || name == "delete"
+        || name == "throw"
+        || name == "yield"
+        || name == "await"
+}
+
+priv fn is_stopword(tok: str) -> bool {
+    tok.len() < 3u64
+        || tok == "the"
+        || tok == "and"
+        || tok == "for"
+        || tok == "with"
+        || tok == "this"
+        || tok == "that"
+        || tok == "from"
+        || tok == "into"
+        || tok == "file"
+        || tok == "files"
+        || tok == "line"
+        || tok == "lines"
+        || tok == "function"
+        || tok == "class"
+        || tok == "struct"
+        || tok == "enum"
+        || tok == "const"
+        || tok == "let"
+        || tok == "var"
+        || tok == "pub"
+        || tok == "priv"
+        || tok == "return"
+        || tok == "error"
+        || tok == "true"
+        || tok == "false"
+        || tok == "null"
+        || tok == "none"
+        || tok == "some"
+        || tok == "code"
+        || tok == "please"
+        || tok == "fix"
+        || tok == "add"
+        || tok == "update"
+        || tok == "check"
+        || tok == "make"
+        || tok == "use"
+        || tok == "using"
+        || tok == "have"
+        || tok == "has"
+        || tok == "not"
+        || tok == "are"
+        || tok == "was"
+        || tok == "were"
+        || tok == "will"
+        || tok == "can"
+        || tok == "should"
+        || tok == "would"
+        || tok == "self"
+        || tok == "def"
+        || tok == "async"
+        || tok == "export"
+        || tok == "import"
+        || tok == "string"
+        || tok == "bool"
+        || tok == "void"
+        || tok == "any"
+}
+
+priv fn add_query_term(mut q: QueryInfo, raw_tok: str) {
+    if q.terms.len() >= 128u64 {
+        return
+    }
+    let low = ascii_lower_str(raw_tok)
+    if is_stopword(low) {
+        return
+    }
+    if !q.term_set.contains_str(low) {
+        let lb: [u8] = low
+        if lb.len < q.min_term_len { q.min_term_len = lb.len }
+        if lb.len > q.max_term_len { q.max_term_len = lb.len }
+        if lb.len > 0u64 {
+            q.first_char_mask = q.first_char_mask | ident_first_char_bit(lb[0])
+        }
+        if lb.len > 1u64 {
+            q.second_char_mask = q.second_char_mask | ident_char_bit(lb[1])
+        }
+        q.term_hashes.insert(fnv1a_64_ascii_lower(lb), q.terms.len())
+        q.term_set.insert(low.clone(), true)
+        q.terms.push(low)
+    }
+}
+
+priv fn push_split_ident_terms(mut q: QueryInfo, ident: [u8]) {
+    if ident.len < 3u64 {
+        return
+    }
+    add_query_term(mut q, std.text.from_utf8_lossy(ident))
+    // Split on '_' and camelCase transitions.
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= ident.len {
+        let is_end: bool = i == ident.len
+        let is_us: bool = !is_end && ident[i] == 95u8
+        let is_camel: bool =
+            !is_end
+            && i > seg_start
+            && ident[i] >= 65u8
+            && ident[i] <= 90u8
+            && ident[i - 1u64] >= 97u8
+            && ident[i - 1u64] <= 122u8
+        if is_end || is_us || is_camel {
+            if i > seg_start && i - seg_start >= 3u64 {
+                add_query_term(mut q, std.text.from_utf8_lossy(ident[seg_start..i]))
+            }
+            seg_start = if is_us { i + 1u64 } else { i }
+        }
+        i += 1u64
+    }
+}
+
+priv fn extract_line_refs_from_text(text: str, basename: str, mut out_lines: Vec<u64>) {
+    let b: [u8] = text
+    let lower = ascii_lower_str(text)
+    let lb: [u8] = lower
+
+    // 1. "<basename>:<digits>"
+    if basename.len() > 0u64 {
+        let bb: [u8] = basename
+        let pos: u64 = 0u64
+        while pos < lb.len && out_lines.len() < 32u64 {
+            let .Some(idx) = find_subbytes(lb, pos, bb) else { break }
+            let after: u64 = idx + bb.len
+            if after + 1u64 < lb.len && lb[after] == 58u8 && lb[after + 1u64] >= 48u8 && lb[after + 1u64] <= 57u8 {
+                let d: u64 = after + 1u64
+                let num: u64 = 0u64
+                while d < lb.len && lb[d] >= 48u8 && lb[d] <= 57u8 && num < 1_000_000u64 {
+                    num = num * 10u64 + (lb[d] - 48u8).to_u64()
+                    d += 1u64
+                }
+                if num > 0u64 {
+                    out_lines.push(num)
+                }
+            }
+            pos = after
+        }
+    }
+
+    // 2. "line <digits>"
+    let lpos: u64 = 0u64
+    while lpos < lb.len && out_lines.len() < 32u64 {
+        let .Some(idx) = find_subbytes(lb, lpos, b"line ") else { break }
+        let d: u64 = idx + 5u64
+        if d < b.len && b[d] >= 48u8 && b[d] <= 57u8 {
+            let num: u64 = 0u64
+            while d < b.len && b[d] >= 48u8 && b[d] <= 57u8 && num < 1_000_000u64 {
+                num = num * 10u64 + (b[d] - 48u8).to_u64()
+                d += 1u64
+            }
+            if num > 0u64 {
+                out_lines.push(num)
+            }
+        }
+        lpos = idx + 5u64
+    }
+}
+
+priv fn build_query_info(ctx: CompressContext, file_path: str) -> QueryInfo {
+    let q = QueryInfo {
+        terms: [],
+        term_set: std.Map.new<str, bool>(),
+        term_hashes: std.Map.new<u64, u64>(),
+        min_term_len: 999_999u64,
+        max_term_len: 0u64,
+        first_char_mask: 0u64,
+        second_char_mask: 0u64,
+        ref_lines: [],
+    }
+    let sources: [str; 3] = [ctx.latest_user_prompt.clone(), ctx.recent_error_text.clone(), ctx.recent_tool_args.clone()]
+    let basename = path_basename_lower(file_path)
+    let si: u64 = 0u64
+    while si < 3u64 {
+        let src = sources[si]
+        let sb: [u8] = src
+        let i: u64 = 0u64
+        while i < sb.len && q.terms.len() < 128u64 {
+            if is_ident_start_byte(sb[i]) {
+                let st: u64 = i
+                i += 1u64
+                while i < sb.len && is_ident_byte(sb[i]) {
+                    i += 1u64
+                }
+                push_split_ident_terms(mut q, sb[st..i])
+            } else {
+                i += 1u64
+            }
+        }
+        extract_line_refs_from_text(src, basename, mut q.ref_lines)
+        si += 1u64
+    }
+    q
+}
+
+priv fn split_ident_subtokens(name: str) -> Vec<str> {
+    let b: [u8] = name
+    let out: Vec<str> = []
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= b.len {
+        let is_end: bool = i == b.len
+        let is_us: bool = !is_end && b[i] == 95u8
+        let is_camel: bool =
+            !is_end
+            && i > seg_start
+            && b[i] >= 65u8
+            && b[i] <= 90u8
+            && b[i - 1u64] >= 97u8
+            && b[i - 1u64] <= 122u8
+        if is_end || is_us || is_camel {
+            if i > seg_start && i - seg_start >= 3u64 {
+                out.push(ascii_lower_str(std.text.from_utf8_lossy(b[seg_start..i])))
+            }
+            seg_start = if is_us { i + 1u64 } else { i }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv struct BraceLexState {
+    in_block_comment: bool = false,
+    block_comment_depth: u64 = 0,
+    in_raw_str: bool = false,
+    raw_hashes: u64 = 0,
+    in_cpp_raw_str: bool = false,
+    cpp_delim: [u8; 16] = [0u8; 16],
+    cpp_delim_len: u64 = 0,
+    in_template_str: bool = false,
+    template_depth: u64 = 0,
+    template_brace_depth: [u64; 8] = [0u64; 8],
+    in_go_raw_str: bool = false,
+}
+
+@derive(Copy)
+priv struct LineBraceInfo {
+    depth_before: u64,
+    depth_after: u64,
+    first_open_depth: u64,
+    has_open_brace: bool,
+    has_semi_before_brace: bool,
+}
+
+priv fn is_ts_regex_prev(b: u8) -> bool {
+    b == 0u8
+        || b == 40u8 // '('
+        || b == 91u8 // '['
+        || b == 123u8 // '{'
+        || b == 44u8 // ','
+        || b == 59u8 // ';'
+        || b == 58u8 // ':'
+        || b == 61u8 // '='
+        || b == 33u8 // '!'
+        || b == 38u8 // '&'
+        || b == 124u8 // '|'
+        || b == 63u8 // '?'
+        || b == 43u8 // '+'
+        || b == 45u8 // '-'
+        || b == 42u8 // '*'
+        || b == 37u8 // '%'
+        || b == 94u8 // '^'
+        || b == 126u8 // '~'
+        || b == 60u8 // '<'
+        || b == 62u8 // '>'
+}
+
+priv fn scan_line_braces(
+    lang: SliceLang,
+    code: [u8],
+    mut st: BraceLexState,
+    mut depth: u64,
+) -> LineBraceInfo {
+    let depth_before: u64 = depth
+    let first_open_depth: u64 = depth
+    let has_open_brace: bool = false
+    let has_semi_before_brace: bool = false
+    let nested_bc: bool = lang == SliceLang.Rust || lang == SliceLang.Blood
+    let has_raw_str: bool = lang == SliceLang.Rust || lang == SliceLang.Blood
+    let has_cpp_raw: bool = lang == SliceLang.CCpp
+    let has_template: bool = lang == SliceLang.TsJs
+    let has_go_raw: bool = lang == SliceLang.Go
+    let lifetime_safe: bool = lang == SliceLang.Rust || lang == SliceLang.Blood || lang == SliceLang.CCpp
+    let prev_byte: u8 = 0u8
+
+    let in_special: bool =
+        st.in_block_comment
+        || st.in_raw_str
+        || st.in_cpp_raw_str
+        || st.in_template_str
+        || st.in_go_raw_str
+    let i: u64 = 0u64
+    while i < code.len {
+        if in_special {
+            if st.in_block_comment {
+                if nested_bc && code[i] == 47u8 && i + 1u64 < code.len && code[i + 1u64] == 42u8 {
+                    st.block_comment_depth += 1u64
+                    i += 2u64
+                    continue
+                }
+                if code[i] == 42u8 && i + 1u64 < code.len && code[i + 1u64] == 47u8 {
+                    if nested_bc && st.block_comment_depth > 1u64 {
+                        st.block_comment_depth -= 1u64
+                    } else {
+                        st.in_block_comment = false
+                        st.block_comment_depth = 0u64
+                        in_special = false
+                    }
+                    i += 2u64
+                    continue
+                }
+                i += 1u64
+                continue
+            }
+
+            if st.in_raw_str {
+                if code[i] == 34u8 { // '"'
+                    let h: u64 = 0u64
+                    while h < st.raw_hashes && i + 1u64 + h < code.len && code[i + 1u64 + h] == 35u8 {
+                        h += 1u64
+                    }
+                    if h == st.raw_hashes {
+                        st.in_raw_str = false
+                        in_special = false
+                        prev_byte = 34u8
+                        i += 1u64 + h
+                        continue
+                    }
+                }
+                i += 1u64
+                continue
+            }
+
+            if st.in_cpp_raw_str {
+                if code[i] == 41u8 && i + 1u64 + st.cpp_delim_len < code.len {
+                    let di: u64 = 0u64
+                    let ok: bool = true
+                    while di < st.cpp_delim_len {
+                        if code[i + 1u64 + di] != st.cpp_delim[di] {
+                            ok = false
+                            break
+                        }
+                        di += 1u64
+                    }
+                    if ok && code[i + 1u64 + st.cpp_delim_len] == 34u8 {
+                        st.in_cpp_raw_str = false
+                        in_special = false
+                        prev_byte = 34u8
+                        i += 2u64 + st.cpp_delim_len
+                        continue
+                    }
+                }
+                i += 1u64
+                continue
+            }
+
+            if st.in_template_str {
+                if code[i] == 92u8 { // '\\'
+                    i += 2u64
+                    continue
+                }
+                if code[i] == 36u8 && i + 1u64 < code.len && code[i + 1u64] == 123u8 { // '${'
+                    st.in_template_str = false
+                    in_special = false
+                    depth += 1u64
+                    prev_byte = 123u8
+                    i += 2u64
+                    continue
+                }
+                if code[i] == 96u8 { // '`'
+                    st.in_template_str = false
+                    in_special = false
+                    if st.template_depth > 0u64 {
+                        st.template_depth -= 1u64
+                    }
+                    prev_byte = 96u8
+                }
+                i += 1u64
+                continue
+            }
+
+            // Go backtick raw strings: backslashes do NOT escape; only '`' terminates.
+            if st.in_go_raw_str {
+                if code[i] == 96u8 { // '`'
+                    st.in_go_raw_str = false
+                    in_special = false
+                    prev_byte = 96u8
+                }
+                i += 1u64
+                continue
+            }
+        }
+
+        let c: u8 = code[i]
+        if (c >= 60u8 && c <= 95u8 && !(has_cpp_raw && c == 82u8))
+            || (c >= 97u8 && c <= 122u8 && c != 114u8)
+            || (c >= 48u8 && c <= 57u8)
+        {
+            prev_byte = c
+            i += 1u64
+            continue
+        }
+        if c == 32u8 || c == 9u8 {
+            i += 1u64
+            continue
+        }
+        // Line comment '//'
+        if c == 47u8 && i + 1u64 < code.len && code[i + 1u64] == 47u8 {
+            break
+        }
+        // Block comment '/*'
+        if c == 47u8 && i + 1u64 < code.len && code[i + 1u64] == 42u8 {
+            st.in_block_comment = true
+            st.block_comment_depth = 1u64
+            in_special = true
+            i += 2u64
+            continue
+        }
+        // TS/JS regex literal /.../ when preceded by expression-prefix punctuation
+        if has_template && c == 47u8 && is_ts_regex_prev(prev_byte) {
+            let rj: u64 = i + 1u64
+            let in_cls: bool = false
+            let closed_re: bool = false
+            while rj < code.len {
+                let rb: u8 = code[rj]
+                if rb == 92u8 {
+                    rj += 2u64
+                    continue
+                }
+                if rb == 91u8 {
+                    in_cls = true
+                } else if rb == 93u8 {
+                    in_cls = false
+                } else if rb == 47u8 && !in_cls {
+                    closed_re = true
+                    rj += 1u64
+                    break
+                }
+                rj += 1u64
+            }
+            if closed_re {
+                while rj < code.len && ((code[rj] >= 97u8 && code[rj] <= 122u8) || (code[rj] >= 65u8 && code[rj] <= 90u8)) {
+                    rj += 1u64
+                }
+                prev_byte = 41u8
+                i = rj
+                continue
+            }
+        }
+        // Raw string r#"..."#, r"...", br#"..."#, cr#"..."# (Rust / Blood)
+        if has_raw_str
+            && c == 114u8
+            && i + 1u64 < code.len
+            && (code[i + 1u64] == 34u8 || code[i + 1u64] == 35u8)
+            && (i == 0u64
+                || !is_ident_byte(code[i - 1u64])
+                || ((code[i - 1u64] == 98u8 || code[i - 1u64] == 99u8)
+                    && (i == 1u64 || !is_ident_byte(code[i - 2u64]))))
+        {
+            let hpos: u64 = i + 1u64
+            let hashes: u64 = 0u64
+            while hpos < code.len && code[hpos] == 35u8 && hashes < 16u64 {
+                hashes += 1u64
+                hpos += 1u64
+            }
+            if hpos < code.len && code[hpos] == 34u8 {
+                st.in_raw_str = true
+                st.raw_hashes = hashes
+                in_special = true
+                i = hpos + 1u64
+                continue
+            }
+        }
+        // C++ raw string R"delim(...)delim"
+        if has_cpp_raw
+            && c == 82u8
+            && i + 2u64 < code.len
+            && code[i + 1u64] == 34u8
+            && (i == 0u64 || !is_ident_byte(code[i - 1u64]))
+        {
+            let dp: u64 = i + 2u64
+            let dlen: u64 = 0u64
+            let ok_d: bool = true
+            let found_lp: bool = false
+            while dp < code.len {
+                let db: u8 = code[dp]
+                if db == 40u8 {
+                    found_lp = true
+                    break
+                }
+                if dlen >= 16u64 || db == 32u8 || db == 9u8 || db == 41u8 || db == 92u8 {
+                    ok_d = false
+                    break
+                }
+                st.cpp_delim[dlen] = db
+                dlen += 1u64
+                dp += 1u64
+            }
+            if ok_d && found_lp {
+                st.cpp_delim_len = dlen
+                st.in_cpp_raw_str = true
+                in_special = true
+                i = dp + 1u64
+                continue
+            }
+        }
+        // Template literal (TS/JS) or raw string (Go)
+        if has_template && c == 96u8 {
+            if st.template_depth < 8u64 {
+                st.template_brace_depth[st.template_depth] = depth
+                st.template_depth += 1u64
+            }
+            st.in_template_str = true
+            in_special = true
+            i += 1u64
+            continue
+        }
+        if has_go_raw && c == 96u8 {
+            st.in_go_raw_str = true
+            in_special = true
+            i += 1u64
+            continue
+        }
+        // Double-quoted string "..."
+        if c == 34u8 {
+            i += 1u64
+            while i < code.len {
+                if code[i] == 92u8 {
+                    i += 2u64
+                    continue
+                }
+                if code[i] == 34u8 {
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            prev_byte = 34u8
+            continue
+        }
+        // Single-quoted literal / lifetime guard
+        if c == 39u8 {
+            if lifetime_safe {
+                let lim: u64 = if i + 12u64 < code.len { i + 12u64 } else { code.len }
+                let j: u64 = i + 1u64
+                let closed: bool = false
+                if j < code.len && code[j] == 92u8 {
+                    j += 2u64
+                    while j < lim {
+                        if code[j] == 39u8 {
+                            i = j + 1u64
+                            closed = true
+                            break
+                        }
+                        j += 1u64
+                    }
+                } else if j + 1u64 < code.len && code[j + 1u64] == 39u8 {
+                    i = j + 2u64
+                    closed = true
+                }
+                if !closed {
+                    prev_byte = 39u8
+                    i += 1u64
+                } else {
+                    prev_byte = 39u8
+                }
+                continue
+            } else {
+                i += 1u64
+                while i < code.len {
+                    if code[i] == 92u8 {
+                        i += 2u64
+                        continue
+                    }
+                    if code[i] == 39u8 {
+                        i += 1u64
+                        break
+                    }
+                    i += 1u64
+                }
+                prev_byte = 39u8
+                continue
+            }
+        }
+
+        if c == 59u8 && !has_open_brace { // ';'
+            has_semi_before_brace = true
+        }
+        if c == 123u8 { // '{'
+            if !has_open_brace {
+                has_open_brace = true
+                first_open_depth = depth
+            }
+            depth += 1u64
+        } else if c == 125u8 { // '}'
+            if depth > 0u64 {
+                depth -= 1u64
+                if has_template && st.template_depth > 0u64 && depth == st.template_brace_depth[st.template_depth - 1u64] {
+                    st.in_template_str = true
+                    in_special = true
+                    prev_byte = 125u8
+                    i += 1u64
+                    continue
+                }
+            }
+        }
+        prev_byte = c
+        i += 1u64
+    }
+
+    LineBraceInfo {
+        depth_before,
+        depth_after: depth,
+        first_open_depth,
+        has_open_brace,
+        has_semi_before_brace,
+    }
+}
+
+priv fn read_ident_at(s: [u8], pos: u64) -> (str, u64) {
+    let i: u64 = pos
+    while i < s.len && (s[i] == 32u8 || s[i] == 9u8) {
+        i += 1u64
+    }
+    if i >= s.len || !is_ident_start_byte(s[i]) {
+        return ("", i)
+    }
+    let st: u64 = i
+    i += 1u64
+    while i < s.len && is_ident_byte(s[i]) {
+        i += 1u64
+    }
+    (std.text.from_utf8_lossy(s[st..i]), i)
+}
+
+priv fn strip_keyword_prefix(tr: [u8], kw: [u8]) -> Option<[u8]> {
+    if bytes_starts_with(tr, kw) {
+        return .Some(trim_ascii_slice(tr[kw.len..tr.len]))
+    }
+    .None
+}
+
+priv fn parse_rust_blood_decl(tr: [u8]) -> Option<(str, str, bool)> {
+    let cur: [u8] = tr
+    // Strip visibility & modifier prefixes
+    let loop_n: u64 = 0u64
+    while loop_n < 6u64 {
+        if strip_keyword_prefix(cur, b"pub ") is .Some(rest) {
+            cur = rest
+        } else if bytes_starts_with(cur, b"pub(") {
+            let cp = std.bytes.find_byte(cur, 4u64, cur.len, 41u8) // ')'
+            if cp < cur.len {
+                cur = trim_ascii_slice(cur[cp + 1u64..cur.len])
+            } else {
+                break
+            }
+        } else if strip_keyword_prefix(cur, b"priv ") is .Some(rest) {
+            cur = rest
+        } else if strip_keyword_prefix(cur, b"async ") is .Some(rest) {
+            cur = rest
+        } else if strip_keyword_prefix(cur, b"unsafe ") is .Some(rest) {
+            cur = rest
+        } else if strip_keyword_prefix(cur, b"const ") is .Some(rest) {
+            cur = rest
+        } else if strip_keyword_prefix(cur, b"default ") is .Some(rest) {
+            cur = rest
+        } else if bytes_starts_with(cur, b"extern \"") {
+            let q2 = std.bytes.find_byte(cur, 8u64, cur.len, 34u8)
+            if q2 < cur.len {
+                cur = trim_ascii_slice(cur[q2 + 1u64..cur.len])
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+        loop_n += 1u64
+    }
+
+    if strip_keyword_prefix(cur, b"fn ") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0u64)
+        if name.len() > 0u64 {
+            return .Some(("fn", name, false))
+        }
+    }
+    if strip_keyword_prefix(cur, b"struct ") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0u64)
+        if name.len() > 0u64 {
+            return .Some(("struct", name, false))
+        }
+    }
+    if strip_keyword_prefix(cur, b"enum ") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0u64)
+        if name.len() > 0u64 {
+            return .Some(("enum", name, false))
+        }
+    }
+    if strip_keyword_prefix(cur, b"trait ") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0u64)
+        if name.len() > 0u64 {
+            return .Some(("trait", name, true))
+        }
+    }
+    if strip_keyword_prefix(cur, b"impl") is .Some(rest) {
+        if rest.len > 0u64 && (rest[0] == 32u8 || rest[0] == 60u8) || bytes_starts_with(cur, b"impl ") {
+            let skip: u64 = 0u64
+            if cur.len > 4u64 && cur[4] == 60u8 {
+                let gt = std.bytes.find_byte(cur, 5u64, cur.len, 62u8)
+                if gt < cur.len { skip = gt + 1u64 }
+            }
+            let impl_tail: [u8] = if skip > 0u64 { cur[skip..cur.len] } else { rest }
+            let name_src: [u8] = match find_subbytes(impl_tail, 0u64, b" for ") {
+                .Some(fi) => impl_tail[fi + 5u64..impl_tail.len],
+                .None => impl_tail,
+            }
+            let (name, _) = read_ident_at(name_src, 0u64)
+            let label = if name.len() > 0u64 { name } else { "impl" }
+            return .Some(("impl", label, true))
+        }
+    }
+    if strip_keyword_prefix(cur, b"mod ") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0u64)
+        if name.len() > 0u64 {
+            return .Some(("mod", name, true))
+        }
+    }
+    if bytes_starts_with(cur, b"test \"") {
+        let q2 = std.bytes.find_byte(cur, 6u64, cur.len, 34u8)
+        if q2 < cur.len && q2 > 6u64 {
+            let tname = std.text.from_utf8_lossy(cur[6u64..q2])
+            return .Some(("test", tname, false))
+        }
+    }
+    .None
+}
+
+priv fn parse_tsjs_decl(tr: [u8], inside_class: bool) -> Option<(str, str, bool)> {
+    let cur: [u8] = tr
+    let loop_n: u64 = 0u64
+    while loop_n < 6u64 {
+        if strip_keyword_prefix(cur, b"export ") is .Some(rest) {
+            cur = rest
+        } else if strip_keyword_prefix(cur, b"default ") is .Some(rest) {
+            cur = rest
+        } else if strip_keyword_prefix(cur, b"declare ") is .Some(rest) {
+            cur = rest
+        } else if strip_keyword_prefix(cur, b"async ") is .Some(rest) {
+            cur = rest
+        } else if strip_keyword_prefix(cur, b"public ") is .Some(rest) {
+            cur = rest
+        } else if strip_keyword_prefix(cur, b"private ") is .Some(rest) {
+            cur = rest
+        } else if strip_keyword_prefix(cur, b"protected ") is .Some(rest) {
+            cur = rest
+        } else if strip_keyword_prefix(cur, b"static ") is .Some(rest) {
+            cur = rest
+        } else if strip_keyword_prefix(cur, b"readonly ") is .Some(rest) {
+            cur = rest
+        } else if strip_keyword_prefix(cur, b"override ") is .Some(rest) {
+            cur = rest
+        } else if strip_keyword_prefix(cur, b"abstract ") is .Some(rest) {
+            cur = rest
+        } else {
+            break
+        }
+        loop_n += 1u64
+    }
+
+    if strip_keyword_prefix(cur, b"function ") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0u64)
+        if name.len() > 0u64 {
+            return .Some(("function", name, false))
+        }
+    }
+    if strip_keyword_prefix(cur, b"function* ") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0u64)
+        if name.len() > 0u64 {
+            return .Some(("function", name, false))
+        }
+    }
+    if strip_keyword_prefix(cur, b"class ") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0u64)
+        if name.len() > 0u64 {
+            return .Some(("class", name, true))
+        }
+    }
+    if strip_keyword_prefix(cur, b"interface ") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0u64)
+        if name.len() > 0u64 {
+            return .Some(("interface", name, true))
+        }
+    }
+    if strip_keyword_prefix(cur, b"type ") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0u64)
+        if name.len() > 0u64 && bytes_contains(rest, b"=") {
+            return .Some(("type", name, false))
+        }
+    }
+    // Arrow function: const/let/var NAME = (...) => { (skip single-line expression arrows)
+    let var_rest: Option<[u8]> = strip_keyword_prefix(cur, b"const ")
+    if var_rest is .None { var_rest = strip_keyword_prefix(cur, b"let ") }
+    if var_rest is .None { var_rest = strip_keyword_prefix(cur, b"var ") }
+    if var_rest is .Some(rest) {
+        if find_subbytes(rest, 0u64, b"=>") is .Some(ar_pos) {
+            let after_ar = trim_ascii_slice(rest[ar_pos + 2u64..rest.len])
+            if after_ar.len == 0u64 || after_ar[0] == 123u8 {
+                let (name, _) = read_ident_at(rest, 0u64)
+                if name.len() > 0u64 {
+                    return .Some(("fn", name, false))
+                }
+            }
+        }
+    }
+    // Class method inside container (strip getter/setter prefixes)
+    if inside_class {
+        let m_cur: [u8] = cur
+        if strip_keyword_prefix(m_cur, b"get ") is .Some(gr) {
+            m_cur = gr
+        } else if strip_keyword_prefix(m_cur, b"set ") is .Some(sr) {
+            m_cur = sr
+        }
+        let (name, after) = read_ident_at(m_cur, 0u64)
+        if name.len() > 0u64 && !is_control_keyword(name) {
+            let p_idx: u64 = after
+            while p_idx < m_cur.len && m_cur[p_idx] == 32u8 { p_idx += 1u64 }
+            if p_idx < m_cur.len && (m_cur[p_idx] == 40u8 || m_cur[p_idx] == 60u8) {
+                return .Some(("method", name, false))
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_go_decl(tr: [u8]) -> Option<(str, str, bool)> {
+    if strip_keyword_prefix(tr, b"func ") is .Some(rest) {
+        if rest.len > 0u64 && rest[0] == 40u8 {
+            // Method with receiver: func (r *Recv) Name(...)
+            let cp = std.bytes.find_byte(rest, 1u64, rest.len, 41u8)
+            if cp < rest.len {
+                let (name, _) = read_ident_at(rest[cp + 1u64..rest.len], 0u64)
+                if name.len() > 0u64 {
+                    return .Some(("func", name, false))
+                }
+            }
+        } else {
+            let (name, _) = read_ident_at(rest, 0u64)
+            if name.len() > 0u64 {
+                return .Some(("func", name, false))
+            }
+        }
+    }
+    if strip_keyword_prefix(tr, b"type ") is .Some(rest) {
+        let (name, after) = read_ident_at(rest, 0u64)
+        if name.len() > 0u64 {
+            let tail = trim_ascii_slice(rest[after..rest.len])
+            if bytes_starts_with(tail, b"struct") {
+                return .Some(("struct", name, false))
+            }
+            if bytes_starts_with(tail, b"interface") {
+                return .Some(("interface", name, true))
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_ccpp_decl(tr: [u8]) -> Option<(str, str, bool)> {
+    if strip_keyword_prefix(tr, b"namespace ") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0u64)
+        return .Some(("namespace", if name.len() > 0u64 { name } else { "anon" }, true))
+    }
+    if strip_keyword_prefix(tr, b"class ") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0u64)
+        if name.len() > 0u64 && !bytes_contains(tr, b";") {
+            return .Some(("class", name, true))
+        }
+    }
+    if strip_keyword_prefix(tr, b"struct ") is .Some(rest) {
+        let (name, _) = read_ident_at(rest, 0u64)
+        if name.len() > 0u64 && !bytes_contains(tr, b";") {
+            return .Some(("struct", name, false))
+        }
+    }
+    // Function definition heuristic: contains '(' and ')' and ends/opens with '{', excluding control keywords.
+    let lp = std.bytes.find_byte(tr, 0u64, tr.len, 40u8) // '('
+    if lp > 0u64 && lp < tr.len && bytes_contains(tr[lp..tr.len], b")") && !bytes_starts_with(tr, b"#") {
+        // Walk backwards from '(' to read function name.
+        let ne: u64 = lp
+        while ne > 0u64 && tr[ne - 1u64] == 32u8 {
+            ne -= 1u64
+        }
+        let ns: u64 = ne
+        while ns > 0u64 && is_ident_byte(tr[ns - 1u64]) {
+            ns -= 1u64
+        }
+        if ne > ns && ns > 0u64 {
+            let fname = std.text.from_utf8_lossy(tr[ns..ne])
+            if !is_control_keyword(fname) && !bytes_starts_with(tr, b"typedef ") {
+                return .Some(("fn", fname, false))
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_doc_or_attr_line(lang: SliceLang, tr: [u8]) -> bool {
+    if tr.len == 0u64 {
+        return false
+    }
+    if lang == SliceLang.Python {
+        return bytes_starts_with(tr, b"@") || bytes_starts_with(tr, b"#")
+    }
+    bytes_starts_with(tr, b"///")
+        || bytes_starts_with(tr, b"//!")
+        || bytes_starts_with(tr, b"/**")
+        || bytes_starts_with(tr, b"/*")
+        || bytes_starts_with(tr, b"//")
+        || bytes_starts_with(tr, b"* ")
+        || bytes_starts_with(tr, b"*/")
+        || bytes_starts_with(tr, b"#[")
+        || bytes_starts_with(tr, b"@")
+}
+
+priv fn attach_leading_docs(lang: SliceLang, bytes: [u8], spans: [LineSpan], strip_gutter: bool, start_idx: u64) -> u64 {
+    let cur: u64 = start_idx
+    while cur > 0u64 {
+        let prev = cur - 1u64
+        let sp = spans[prev]
+        let line: [u8] = bytes[sp.start..sp.content_end]
+        let code: [u8] = if strip_gutter {
+            let (ln_opt, off) = strip_line_gutter(line)
+            if ln_opt is .Some(_) { line[off..line.len] } else { line }
+        } else {
+            line
+        }
+        if is_doc_or_attr_line(lang, trim_ascii_slice(code)) {
+            cur = prev
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+priv fn looks_like_decl_start(lang: SliceLang, tr: [u8]) -> bool {
+    match lang {
+        .Rust | .Blood =>
+            bytes_starts_with(tr, b"pub ")
+                || bytes_starts_with(tr, b"pub(")
+                || bytes_starts_with(tr, b"priv ")
+                || bytes_starts_with(tr, b"async ")
+                || bytes_starts_with(tr, b"unsafe ")
+                || bytes_starts_with(tr, b"const ")
+                || bytes_starts_with(tr, b"extern ")
+                || bytes_starts_with(tr, b"static ")
+                || bytes_starts_with(tr, b"type ")
+                || bytes_starts_with(tr, b"use ")
+                || bytes_starts_with(tr, b"fn ")
+                || bytes_starts_with(tr, b"struct ")
+                || bytes_starts_with(tr, b"enum ")
+                || bytes_starts_with(tr, b"impl ")
+                || bytes_starts_with(tr, b"trait ")
+                || bytes_starts_with(tr, b"mod ")
+                || bytes_starts_with(tr, b"test \""),
+        .TsJs =>
+            bytes_starts_with(tr, b"export ")
+                || bytes_starts_with(tr, b"declare ")
+                || bytes_starts_with(tr, b"abstract ")
+                || bytes_starts_with(tr, b"import ")
+                || bytes_starts_with(tr, b"module.exports")
+                || bytes_starts_with(tr, b"describe(")
+                || bytes_starts_with(tr, b"it(")
+                || bytes_starts_with(tr, b"test(")
+                || bytes_starts_with(tr, b"function ")
+                || bytes_starts_with(tr, b"async function ")
+                || bytes_starts_with(tr, b"class ")
+                || bytes_starts_with(tr, b"interface ")
+                || bytes_starts_with(tr, b"type ")
+                || bytes_starts_with(tr, b"const ")
+                || bytes_starts_with(tr, b"let ")
+                || bytes_starts_with(tr, b"var "),
+        .Go =>
+            bytes_starts_with(tr, b"func ")
+                || bytes_starts_with(tr, b"type ")
+                || bytes_starts_with(tr, b"var ")
+                || bytes_starts_with(tr, b"const ")
+                || bytes_starts_with(tr, b"import ")
+                || bytes_starts_with(tr, b"package "),
+        .CCpp =>
+            bytes_starts_with(tr, b"namespace ")
+                || bytes_starts_with(tr, b"class ")
+                || bytes_starts_with(tr, b"struct ")
+                || bytes_starts_with(tr, b"static ")
+                || bytes_starts_with(tr, b"extern ")
+                || bytes_starts_with(tr, b"typedef ")
+                || bytes_starts_with(tr, b"template")
+                || bytes_starts_with(tr, b"using ")
+                || bytes_starts_with(tr, b"inline ")
+                || bytes_starts_with(tr, b"constexpr ")
+                || bytes_starts_with(tr, b"virtual ")
+                || bytes_starts_with(tr, b"enum "),
+        _ => false,
+    }
+}
+
+priv fn scan_brace_symbols(
+    lang: SliceLang,
+    bytes: [u8],
+    spans: [LineSpan],
+    first_code_idx: u64,
+    code_end_idx: u64,
+    strip_gutter: bool,
+) -> (Vec<SymbolBlock>, bool) {
+    let code_count: u64 = code_end_idx - first_code_idx
+    let infos: Vec<LineBraceInfo> = Vec.with_capacity<LineBraceInfo>(code_count)
+    let code_slices_off: Vec<u64> = Vec.with_capacity<u64>(code_count)
+    let lex = BraceLexState {}
+    let depth: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < code_count {
+        let sp = spans[first_code_idx + i]
+        let line: [u8] = bytes[sp.start..sp.content_end]
+        let off: u64 = if strip_gutter {
+            let (ln_opt, o) = strip_line_gutter(line)
+            if ln_opt is .Some(_) { o } else { 0u64 }
+        } else {
+            0u64
+        }
+        code_slices_off.push(sp.start + off)
+        let code: [u8] = bytes[sp.start + off..sp.content_end]
+        let info = scan_line_braces(lang, code, mut lex, mut depth)
+        infos.push(info)
+        i += 1u64
+    }
+
+    // Fail open if lexical/brace state ends unbalanced so we never drop relevant code.
+    let balanced_ok: bool =
+        depth == 0u64
+        && !lex.in_block_comment
+        && !lex.in_raw_str
+        && !lex.in_cpp_raw_str
+        && !lex.in_template_str
+        && lex.template_depth == 0u64
+        && !lex.in_go_raw_str
+    if !balanced_ok {
+        return ([], false)
+    }
+
+    let symbols: Vec<SymbolBlock> = []
+    let container_end_stack: Vec<u64> = []
+    let container_is_class_stack: Vec<bool> = []
+    let container_name_stack: Vec<str> = []
+
+    let li: u64 = 0u64
+    while li < code_count {
+        let abs_li: u64 = first_code_idx + li
+        while container_end_stack.len() > 0u64 && abs_li > container_end_stack[container_end_stack.len() - 1u64] {
+            let _ = try { container_end_stack.pop()? } catch { std.NotFound {} => 0u64 }
+            let _ = try { container_is_class_stack.pop()? } catch { std.NotFound {} => false }
+            let _ = try { container_name_stack.pop()? } catch { std.NotFound {} => "<empty>" }
+        }
+
+        let info = infos[li]
+        let in_container: bool = container_end_stack.len() > 0u64
+        let is_depth_ok: bool =
+            info.depth_before == 0u64
+            || (in_container && info.depth_before == 1u64)
+
+        if is_depth_ok {
+            let sp = spans[abs_li]
+            let tr = trim_ascii_slice(bytes[code_slices_off[li]..sp.content_end])
+            if tr.len > 0u64 && !is_doc_or_attr_line(lang, tr) {
+                let inside_class: bool =
+                    container_is_class_stack.len() > 0u64
+                    && container_is_class_stack[container_is_class_stack.len() - 1u64]
+                let cur_container: str = if container_name_stack.len() > 0u64 {
+                    container_name_stack[container_name_stack.len() - 1u64].clone()
+                } else {
+                    ""
+                }
+                let decl_opt: Option<(str, str, bool)> = match lang {
+                    .Rust | .Blood => parse_rust_blood_decl(tr),
+                    .TsJs => parse_tsjs_decl(tr, inside_class),
+                    .Go => parse_go_decl(tr),
+                    .CCpp => parse_ccpp_decl(tr),
+                    _ => Option.None,
+                }
+                if decl_opt is .Some((kind_label, name, is_container)) {
+                    let sig_end_rel: u64 = li
+                    let found_open: bool = false
+                    let open_depth: u64 = info.depth_before
+                    let aborted: bool = false
+                    // Semicolon-less TS `type` aliases must open '{' on the decl line or next line.
+                    let max_look: u64 = if kind_label == "type" { 2u64 } else { 8u64 }
+                    let look: u64 = li
+                    let look_lim: u64 = if li + max_look < code_count { li + max_look } else { code_count }
+                    let go_pdepth: i64 = 0i64
+                    while look < look_lim {
+                        let li_info = infos[look]
+                        let l_tr = trim_ascii_slice(bytes[code_slices_off[look]..spans[first_code_idx + look].content_end])
+                        if look > li && li_info.depth_before == info.depth_before {
+                            if looks_like_decl_start(lang, l_tr) {
+                                aborted = true
+                                break
+                            }
+                        }
+                        if li_info.has_open_brace {
+                            sig_end_rel = look
+                            open_depth = li_info.first_open_depth
+                            found_open = true
+                            break
+                        }
+                        if li_info.has_semi_before_brace {
+                            aborted = true
+                            break
+                        }
+                        if lang == SliceLang.Go && kind_label == "func" {
+                            let gp: u64 = 0u64
+                            while gp < l_tr.len {
+                                if l_tr[gp] == 40u8 { go_pdepth += 1i64 }
+                                else if l_tr[gp] == 41u8 { go_pdepth -= 1i64 }
+                                gp += 1u64
+                            }
+                            if go_pdepth <= 0i64 {
+                                aborted = true
+                                break
+                            }
+                        }
+                        look += 1u64
+                    }
+                    if found_open && !aborted {
+                        let body_end_rel: u64 = sig_end_rel
+                        let scan: u64 = sig_end_rel
+                        while scan < code_count {
+                            if infos[scan].depth_after <= open_depth {
+                                body_end_rel = scan
+                                break
+                            }
+                            body_end_rel = scan
+                            scan += 1u64
+                        }
+                        let sig_start_abs = attach_leading_docs(lang, bytes, spans, strip_gutter, abs_li)
+                        if sig_start_abs < first_code_idx {
+                            sig_start_abs = first_code_idx
+                        }
+                        let sig_end_abs: u64 = first_code_idx + sig_end_rel
+                        let body_end_abs: u64 = first_code_idx + body_end_rel
+                        let is_cls_iface: bool = kind_label == "class"
+                        let push_cname = name.clone()
+                        symbols.push(SymbolBlock {
+                            name,
+                            kind_label,
+                            container_name: cur_container,
+                            sig_start: sig_start_abs,
+                            sig_end: sig_end_abs,
+                            body_start: sig_end_abs,
+                            body_end: body_end_abs,
+                            is_container,
+                            score: 0u64,
+                        })
+                        if is_container && body_end_rel > sig_end_rel {
+                            container_end_stack.push(body_end_abs)
+                            container_is_class_stack.push(is_cls_iface)
+                            container_name_stack.push(push_cname)
+                            li = sig_end_rel + 1u64
+                            continue
+                        }
+                        li = body_end_rel + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        li += 1u64
+    }
+    (symbols, true)
+}
+
+priv fn count_indent(code: [u8]) -> u64 {
+    let ind: u64 = 0u64
+    let i: u64 = 0u64
+    while i < code.len {
+        if code[i] == 32u8 {
+            ind += 1u64
+        } else if code[i] == 9u8 {
+            ind += 4u64
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    ind
+}
+
+/// Scans a Python def/class header line for its closing `:` at paren depth 0 outside strings/comments.
+/// Returns `(found_colon, has_inline_suite)`.
+priv fn python_header_colon_info(line: [u8], mut pdepth: i64) -> (bool, bool) {
+    let i: u64 = 0u64
+    let in_q: u8 = 0u8
+    while i < line.len {
+        let c: u8 = line[i]
+        if in_q != 0u8 {
+            if c == 92u8 {
+                i += 2u64
+                continue
+            }
+            if c == in_q {
+                in_q = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if c == 35u8 { // '#'
+            return (false, false)
+        }
+        if c == 34u8 || c == 39u8 {
+            in_q = c
+            i += 1u64
+            continue
+        }
+        if c == 40u8 || c == 91u8 || c == 123u8 {
+            pdepth += 1i64
+        } else if (c == 41u8 || c == 93u8 || c == 125u8) && pdepth > 0i64 {
+            pdepth -= 1i64
+        } else if c == 58u8 && pdepth == 0i64 {
+            let j: u64 = i + 1u64
+            while j < line.len && (line[j] == 32u8 || line[j] == 9u8) {
+                j += 1u64
+            }
+            let has_inline: bool = j < line.len && line[j] != 35u8
+            return (true, has_inline)
+        }
+        i += 1u64
+    }
+    (false, false)
+}
+
+priv fn scan_python_symbols(
+    bytes: [u8],
+    spans: [LineSpan],
+    first_code_idx: u64,
+    code_end_idx: u64,
+    strip_gutter: bool,
+) -> (Vec<SymbolBlock>, bool) {
+    let code_count: u64 = code_end_idx - first_code_idx
+    let indents: Vec<u64> = Vec.with_capacity<u64>(code_count)
+    let is_blank: Vec<bool> = Vec.with_capacity<bool>(code_count)
+    let in_triple_state: Vec<bool> = Vec.with_capacity<bool>(code_count)
+    let offs: Vec<u64> = Vec.with_capacity<u64>(code_count)
+
+    let in_triple: bool = false
+    let triple_byte: u8 = 0u8
+    let i: u64 = 0u64
+    while i < code_count {
+        let sp = spans[first_code_idx + i]
+        let line: [u8] = bytes[sp.start..sp.content_end]
+        let off: u64 = if strip_gutter {
+            let (ln_opt, o) = strip_line_gutter(line)
+            if ln_opt is .Some(_) { o } else { 0u64 }
+        } else {
+            0u64
+        }
+        offs.push(sp.start + off)
+        let code: [u8] = bytes[sp.start + off..sp.content_end]
+        let tr = trim_ascii_slice(code)
+        indents.push(count_indent(code))
+        is_blank.push(tr.len == 0u64 || tr[0] == 35u8)
+        in_triple_state.push(in_triple)
+
+        let j: u64 = 0u64
+        while j < code.len {
+            if !in_triple && code[j] == 35u8 {
+                break
+            }
+            if code[j] == 92u8 {
+                j += 2u64
+                continue
+            }
+            if j + 2u64 < code.len
+                && (code[j] == 34u8 || code[j] == 39u8)
+                && code[j + 1u64] == code[j]
+                && code[j + 2u64] == code[j]
+            {
+                if !in_triple {
+                    in_triple = true
+                    triple_byte = code[j]
+                } else if code[j] == triple_byte {
+                    in_triple = false
+                    triple_byte = 0u8
+                }
+                j += 3u64
+                continue
+            }
+            if !in_triple && (code[j] == 34u8 || code[j] == 39u8) {
+                let q: u8 = code[j]
+                j += 1u64
+                while j < code.len {
+                    if code[j] == 92u8 {
+                        j += 2u64
+                        continue
+                    }
+                    if code[j] == q {
+                        j += 1u64
+                        break
+                    }
+                    j += 1u64
+                }
+                continue
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    if in_triple {
+        return ([], false)
+    }
+
+    let symbols: Vec<SymbolBlock> = []
+    let cur_class_name: str = ""
+    let cur_class_indent: u64 = 0u64
+    let in_class: bool = false
+    let li: u64 = 0u64
+    while li < code_count {
+        if in_triple_state[li] || is_blank[li] {
+            li += 1u64
+            continue
+        }
+        let ind = indents[li]
+        if in_class && ind <= cur_class_indent {
+            in_class = false
+            cur_class_name = ""
+        }
+        let tr = trim_ascii_slice(bytes[offs[li]..spans[first_code_idx + li].content_end])
+        let decl_opt: Option<(str, str, bool)> = if strip_keyword_prefix(tr, b"def ") is .Some(rest) {
+            let (name, _) = read_ident_at(rest, 0u64)
+            if name.len() > 0u64 { .Some(("def", name, false)) } else { .None }
+        } else if strip_keyword_prefix(tr, b"async def ") is .Some(rest) {
+            let (name, _) = read_ident_at(rest, 0u64)
+            if name.len() > 0u64 { .Some(("def", name, false)) } else { .None }
+        } else if strip_keyword_prefix(tr, b"class ") is .Some(rest) {
+            let (name, _) = read_ident_at(rest, 0u64)
+            if name.len() > 0u64 { .Some(("class", name, true)) } else { .None }
+        } else {
+            .None
+        }
+
+        if decl_opt is .Some((kind_label, name, is_container)) {
+            if ind == 0u64 || (in_class && ind <= 4u64) {
+                let sig_end_rel: u64 = li
+                let has_inline_suite: bool = false
+                let found_colon: bool = false
+                let pdepth: i64 = 0i64
+                let scan_sig: u64 = li
+                let sig_lim: u64 = if li + 6u64 < code_count { li + 6u64 } else { code_count }
+                while scan_sig < sig_lim {
+                    let s_tr = trim_ascii_slice(bytes[offs[scan_sig]..spans[first_code_idx + scan_sig].content_end])
+                    let (fc, inl) = python_header_colon_info(s_tr, mut pdepth)
+                    sig_end_rel = scan_sig
+                    if fc {
+                        found_colon = true
+                        has_inline_suite = inl
+                        break
+                    }
+                    scan_sig += 1u64
+                }
+                if !found_colon {
+                    li += 1u64
+                    continue
+                }
+                let body_end_rel: u64 = sig_end_rel
+                if !has_inline_suite {
+                    let scan: u64 = sig_end_rel + 1u64
+                    while scan < code_count {
+                        if !in_triple_state[scan] && !is_blank[scan] && indents[scan] <= ind {
+                            break
+                        }
+                        if !is_blank[scan] {
+                            body_end_rel = scan
+                        }
+                        scan += 1u64
+                    }
+                }
+                let abs_li: u64 = first_code_idx + li
+                let sig_start_abs = attach_leading_docs(SliceLang.Python, bytes, spans, strip_gutter, abs_li)
+                if sig_start_abs < first_code_idx {
+                    sig_start_abs = first_code_idx
+                }
+                let cname: str = if in_class && !is_container { cur_class_name.clone() } else { "" }
+                let next_class_name = name.clone()
+                symbols.push(SymbolBlock {
+                    name,
+                    kind_label,
+                    container_name: cname,
+                    sig_start: sig_start_abs,
+                    sig_end: first_code_idx + sig_end_rel,
+                    body_start: first_code_idx + sig_end_rel,
+                    body_end: first_code_idx + body_end_rel,
+                    is_container,
+                    score: 0u64,
+                })
+                if is_container && !has_inline_suite {
+                    in_class = true
+                    cur_class_name = next_class_name
+                    cur_class_indent = ind
+                    li = sig_end_rel + 1u64
+                    continue
+                }
+                li = body_end_rel + 1u64
+                continue
+            }
+        }
+        li += 1u64
+    }
+    (symbols, true)
+}
+
+priv fn term_slice_matches_idx(bytes: [u8], term: str) -> bool {
+    let tb: [u8] = term
+    if bytes.len != tb.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < tb.len {
+        let c: u8 = bytes[i]
+        let f: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if f != tb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn score_symbol(
+    sym: SymbolBlock,
+    bytes: [u8],
+    spans: [LineSpan],
+    line_nums: [u64],
+    q: QueryInfo,
+    mut hit_stamp: Vec<u64>,
+    stamp_id: u64,
+) -> u64 {
+    if sym.is_container {
+        return 0u64
+    }
+    let score: u64 = 0u64
+
+    // Zero-allocation exact lowercase name lookup via hash -> term index.
+    let nb: [u8] = sym.name
+    if q.terms.len() > 0u64
+        && nb.len >= q.min_term_len
+        && nb.len <= q.max_term_len
+        && (q.first_char_mask & ident_first_char_bit(nb[0])) != 0u64
+        && (q.second_char_mask & ident_char_bit(nb[1])) != 0u64
+    {
+        if q.term_hashes.get_cloned(fnv1a_64_ascii_lower(nb)) is .Some(tidx) {
+            if term_slice_matches_idx(nb, q.terms[tidx]) {
+                score += 100u64
+            }
+        }
+    }
+
+    // Referenced line numbers
+    let s_ln: u64 = line_nums[sym.sig_start]
+    let e_ln: u64 = line_nums[sym.body_end]
+    let ri: u64 = 0u64
+    while ri < q.ref_lines.len() {
+        let rl: u64 = q.ref_lines[ri]
+        if rl >= s_ln && rl <= e_ln {
+            score += 120u64
+            break
+        }
+        ri += 1u64
+    }
+
+    // Zero-allocation inline snake_case / camelCase sub-token matching
+    if q.terms.len() > 0u64 {
+        let seg_start: u64 = 0u64
+        let ni: u64 = 0u64
+        while ni <= nb.len {
+            let is_end: bool = ni == nb.len
+            let is_us: bool = !is_end && nb[ni] == 95u8
+            let is_camel: bool =
+                !is_end
+                && ni > seg_start
+                && nb[ni] >= 65u8
+                && nb[ni] <= 90u8
+                && nb[ni - 1u64] >= 97u8
+                && nb[ni - 1u64] <= 122u8
+            if is_end || is_us || is_camel {
+                let slen: u64 = ni - seg_start
+                if slen >= q.min_term_len
+                    && slen <= q.max_term_len
+                    && (q.first_char_mask & ident_first_char_bit(nb[seg_start])) != 0u64
+                    && (q.second_char_mask & ident_char_bit(nb[seg_start + 1u64])) != 0u64
+                {
+                    let seg: [u8] = nb[seg_start..ni]
+                    if q.term_hashes.get_cloned(fnv1a_64_ascii_lower(seg)) is .Some(tidx) {
+                        if term_slice_matches_idx(seg, q.terms[tidx]) {
+                            score += 35u64
+                        }
+                    }
+                }
+                seg_start = if is_us { ni + 1u64 } else { ni }
+            }
+            ni += 1u64
+        }
+    }
+
+    // Single linear zero-allocation identifier scan over body bytes (+15 per distinct match, cap +60)
+    // Skip when already >= 35 (symbol is already marked relevant and kept verbatim).
+    if score < 35u64 && q.terms.len() > 0u64 && sym.body_end > sym.body_start {
+        let body_score: u64 = 0u64
+        let start_byte: u64 = spans[sym.body_start].start
+        let end_byte: u64 = spans[sym.body_end].content_end
+        let i: u64 = start_byte
+        while i < end_byte && body_score < 60u64 {
+            if is_ident_start_byte(bytes[i]) {
+                let st: u64 = i
+                i += 1u64
+                while i < end_byte && is_ident_byte(bytes[i]) {
+                    i += 1u64
+                }
+                let tlen: u64 = i - st
+                if tlen >= q.min_term_len
+                    && tlen <= q.max_term_len
+                    && (q.first_char_mask & ident_first_char_bit(bytes[st])) != 0u64
+                    && (q.second_char_mask & ident_char_bit(bytes[st + 1u64])) != 0u64
+                {
+                    let tok: [u8] = bytes[st..i]
+                    if q.term_hashes.get_cloned(fnv1a_64_ascii_lower(tok)) is .Some(tidx) {
+                        if hit_stamp[tidx] != stamp_id && term_slice_matches_idx(tok, q.terms[tidx]) {
+                            hit_stamp[tidx] = stamp_id
+                            body_score += 15u64
+                        }
+                    }
+                }
+            } else {
+                i += 1u64
+            }
+        }
+        score += body_score
+    }
+    score
+}
+
+priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> Option<CompressOutcome> {
+    if inp.has_explicit_range || inp.is_error || inp.is_multi_part {
+        return .None
+    }
+    let bytes: [u8] = inp.content
+    let lang = detect_slice_lang(inp.file_path, bytes)
+    if lang == SliceLang.Unsupported {
+        return .None
+    }
+
+    let spans = split_line_spans(bytes)
+    let gutter = detect_gutter(bytes, spans.view_of())
+    let first_code_idx: u64 = if gutter.has_gutter { gutter.first_code_idx } else { 0u64 }
+    let code_end_idx: u64 = if gutter.has_gutter { gutter.code_end_idx } else { spans.len() }
+    let code_count: u64 = code_end_idx - first_code_idx
+    if code_count <= 250u64 {
+        return .None
+    }
+
+    let line_nums: Vec<u64> = Vec.with_capacity<u64>(spans.len())
+    let base_ln: u64 = if gutter.has_gutter { gutter.start_line } else { 1u64 }
+    let li: u64 = 0u64
+    while li < spans.len() {
+        if gutter.has_gutter && li >= first_code_idx && li < code_end_idx {
+            let (ln_opt, _) = strip_line_gutter(bytes[spans[li].start..spans[li].content_end])
+            match ln_opt {
+                .Some(n) => line_nums.push(n),
+                .None => line_nums.push(base_ln + (li - first_code_idx)),
+            }
+        } else if gutter.has_gutter && li < first_code_idx {
+            line_nums.push(base_ln)
+        } else {
+            line_nums.push(base_ln + (li - first_code_idx))
+        }
+        li += 1u64
+    }
+
+    let symbols: Vec<SymbolBlock> = if lang == SliceLang.Python {
+        let (p_syms, py_ok) = scan_python_symbols(bytes, spans.view_of(), first_code_idx, code_end_idx, gutter.has_gutter)
+        if !py_ok {
+            return .None
+        }
+        p_syms
+    } else {
+        let (b_syms, balanced_ok) = scan_brace_symbols(lang, bytes, spans.view_of(), first_code_idx, code_end_idx, gutter.has_gutter)
+        if !balanced_ok {
+            return .None
+        }
+        b_syms
+    }
+    if symbols.len() < 3u64 {
+        return .None
+    }
+
+    let q = build_query_info(ctx, inp.file_path)
+    let hit_stamp: Vec<u64> = Vec.with_capacity<u64>(q.terms.len())
+    let hsi: u64 = 0u64
+    while hsi < q.terms.len() {
+        hit_stamp.push(0u64)
+        hsi += 1u64
+    }
+    let any_relevant: bool = false
+    let si: u64 = 0u64
+    while si < symbols.len() {
+        let sc = score_symbol(symbols[si], bytes, spans.view_of(), line_nums.view_of(), q, mut hit_stamp, si + 1u64)
+        symbols[si].score = sc
+        if !symbols[si].is_container && sc >= 35u64 {
+            any_relevant = true
+        }
+        si += 1u64
+    }
+
+    let keep: Vec<bool> = Vec.with_capacity<bool>(spans.len())
+    let ki: u64 = 0u64
+    while ki < spans.len() {
+        keep.push(true)
+        ki += 1u64
+    }
+
+    let sj: u64 = 0u64
+    let non_container_indices: Vec<u64> = []
+    while sj < symbols.len() {
+        let sym = symbols[sj]
+        if !sym.is_container {
+            non_container_indices.push(sj)
+            let span_len: u64 = sym.body_end - sym.sig_start + 1u64
+            let keep_full: bool = span_len <= 6u64 || (any_relevant && sym.score >= 35u64)
+            if !keep_full && sym.body_end > sym.sig_end {
+                let first_omit: u64 = sym.sig_end + 1u64
+                let last_omit: u64 = if lang == SliceLang.Python {
+                    sym.body_end + 1u64
+                } else {
+                    sym.body_end
+                }
+                let oi: u64 = first_omit
+                while oi < last_omit && oi < code_end_idx {
+                    keep[oi] = false
+                    oi += 1u64
+                }
+            }
+        }
+        sj += 1u64
+    }
+
+    if !any_relevant {
+        let kept_fn_head: u64 = 0u64
+        let last_fn_idx: Option<u64> = Option.None
+        let fi: u64 = 0u64
+        while fi < non_container_indices.len() {
+            let sym = symbols[non_container_indices[fi]]
+            let is_type_def: bool =
+                sym.kind_label == "struct"
+                || sym.kind_label == "enum"
+                || sym.kind_label == "type"
+                || sym.kind_label == "interface"
+            let span_len: u64 = sym.body_end - sym.sig_start + 1u64
+            if is_type_def && span_len <= 25u64 {
+                let k: u64 = sym.sig_start
+                while k <= sym.body_end && k < code_end_idx {
+                    keep[k] = true
+                    k += 1u64
+                }
+            } else if sym.kind_label == "fn" || sym.kind_label == "function" || sym.kind_label == "func" || sym.kind_label == "def" || sym.kind_label == "method" {
+                if kept_fn_head < 2u64 {
+                    let k: u64 = sym.sig_start
+                    while k <= sym.body_end && k < code_end_idx {
+                        keep[k] = true
+                        k += 1u64
+                    }
+                    kept_fn_head += 1u64
+                }
+                last_fn_idx = Option.Some(non_container_indices[fi])
+            }
+            fi += 1u64
+        }
+        if last_fn_idx is .Some(lidx) {
+            let sym = symbols[lidx]
+            let k: u64 = sym.sig_start
+            while k <= sym.body_end && k < code_end_idx {
+                keep[k] = true
+                k += 1u64
+            }
+        }
+    }
+
+    // Always keep leading wrapper lines, top header/imports (35 lines of code), and trailing metadata.
+    let hdr_keep_end: u64 = if first_code_idx + 35u64 < code_end_idx { first_code_idx + 35u64 } else { code_end_idx }
+    let hi: u64 = 0u64
+    while hi < hdr_keep_end {
+        keep[hi] = true
+        hi += 1u64
+    }
+    let ti: u64 = code_end_idx
+    while ti < spans.len() {
+        keep[ti] = true
+        ti += 1u64
+    }
+
+    // Never omit tiny gaps (< 4 contiguous lines).
+    let gi: u64 = first_code_idx
+    while gi < code_end_idx {
+        if !keep[gi] {
+            let ge: u64 = gi
+            while ge < code_end_idx && !keep[ge] {
+                ge += 1u64
+            }
+            if ge - gi < 4u64 {
+                let gf: u64 = gi
+                while gf < ge {
+                    keep[gf] = true
+                    gf += 1u64
+                }
+            }
+            gi = ge
+        } else {
+            gi += 1u64
+        }
+    }
+
+    let comment_pfx: str = if lang == SliceLang.Python { "#" } else { "//" }
+    let sep_str: str = if lang == SliceLang.TsJs || lang == SliceLang.Python { "." } else { "::" }
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let kept_code: u64 = 0u64
+    let omitted_code: u64 = 0u64
+    let sym_cursor: u64 = 0u64
+    let nc_len: u64 = non_container_indices.len()
+
+    let ei: u64 = 0u64
+    while ei < spans.len() {
+        if keep[ei] {
+            let sp = spans[ei]
+            out.push_bytes(bytes[sp.start..sp.end])
+            if ei >= first_code_idx && ei < code_end_idx {
+                kept_code += 1u64
+            }
+            ei += 1u64
+        } else {
+            let run_end: u64 = ei
+            while run_end < spans.len() && !keep[run_end] {
+                run_end += 1u64
+            }
+            let last_idx: u64 = run_end - 1u64
+            omitted_code += run_end - ei
+
+            // O(R + S) monotonic symbol cursor + zero-map linear dedup over <= 5 labels.
+            while sym_cursor < nc_len && symbols[non_container_indices[sym_cursor]].body_end < ei {
+                sym_cursor += 1u64
+            }
+            let labels: Vec<str> = []
+            let total_labels: u64 = 0u64
+            let sc_i: u64 = sym_cursor
+            while sc_i < nc_len {
+                let sym = symbols[non_container_indices[sc_i]]
+                if sym.sig_start > last_idx {
+                    break
+                }
+                if sym.body_end >= ei {
+                    let lbl: str = if sym.container_name.len() > 0u64 {
+                        "${sym.kind_label} ${sym.container_name}$sep_str${sym.name}"
+                    } else {
+                        "${sym.kind_label} ${sym.name}"
+                    }
+                    let dup: bool = false
+                    let di: u64 = 0u64
+                    while di < labels.len() {
+                        if labels[di] == lbl {
+                            dup = true
+                            break
+                        }
+                        di += 1u64
+                    }
+                    if !dup {
+                        total_labels += 1u64
+                        if labels.len() < 5u64 {
+                            labels.push(lbl)
+                        }
+                    }
+                }
+                sc_i += 1u64
+            }
+
+            out.push_str(comment_pfx)
+            out.push_str(" ... [lines ")
+            out.push_u64(line_nums[ei])
+            out.push_str("-")
+            out.push_u64(line_nums[last_idx])
+            out.push_str(" omitted by transfusion")
+            if labels.len() > 0u64 {
+                out.push_str(": ")
+                let lb_i: u64 = 0u64
+                while lb_i < labels.len() {
+                    if lb_i > 0u64 { out.push_str(", ") }
+                    out.push_str(labels[lb_i])
+                    lb_i += 1u64
+                }
+                if total_labels > labels.len() {
+                    out.push_str(", +")
+                    out.push_u64(total_labels - labels.len())
+                    out.push_str(" more")
+                }
+            }
+            out.push_str("] ...\n")
+            ei = run_end
+        }
+    }
+
+    // Append 1-line footer comment at the end (never shifting line 1).
+    let ov: [u8] = out.view_of()
+    if ov.len > 0u64 && ov[ov.len - 1u64] != 10u8 {
+        out.push_byte(10u8)
+    }
+    out.push_str(comment_pfx)
+    out.push_str(" [transfusion: kept ")
+    out.push_u64(kept_code)
+    out.push_str("/")
+    out.push_u64(code_count)
+    out.push_str(" lines; request omitted line ranges with offset/limit for verbatim code]")
+
+    let comp_text = std.text.from_utf8_lossy(out.view_of())
+    if omitted_code >= 30u64
+        && comp_text.len() * 100u64 < inp.content.len() * 80u64
+        && !is_ws_only_str(comp_text)
+    {
+        return Option.Some(CompressOutcome {
+            comp_text,
+            pass_name: "slicer",
+            pass_ver: PIPELINE_PASS_VER,
+            changed: true,
+        })
+    }
+    .None
+}
+
+/// Pass 4 — Line-Number-Preserving Query-Aware Code Slicer (Balanced Mode).
+/// Triggers only on supported languages with `> 250` code lines and no explicit line range.
+/// Keeps verbatim code + exact line numbers for relevant symbols, fails open on unbalanced
+/// lexical/brace state, and emits O(R + S) line-numbered omission markers with qualified names.
+pub fn slice_code_query_aware(inp: CompressInput, ctx: CompressContext) -> CompressOutcome {
+    slice_code_query_aware_opt(inp, ctx) ?? unchanged_outcome(inp.content)
+}

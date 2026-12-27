@@ -1,0 +1,336 @@
+namespace transfusion.compress
+
+priv const MAX_TOOLS_JSON_DEPTH: u64 = 64u64
+priv const TOOL_TOP_DESC_CAP: u64 = 240u64
+priv const TOOL_PROP_DESC_CAP: u64 = 140u64
+
+priv fn is_markdown_hr_line(tr: [u8]) -> bool {
+    if tr.len < 3u64 {
+        return false
+    }
+    let ch: u8 = tr[0]
+    if ch != 45u8 && ch != 42u8 && ch != 95u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < tr.len {
+        if tr[i] != ch && tr[i] != 32u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn strip_heading_hashes(tr: [u8]) -> [u8] {
+    let i: u64 = 0u64
+    while i < tr.len && tr[i] == 35u8 && i < 6u64 {
+        i += 1u64
+    }
+    if i > 0u64 && i < tr.len && tr[i] == 32u8 {
+        return tr[i + 1u64..tr.len]
+    }
+    tr
+}
+
+priv fn compact_description_text(raw: str, max_len: u64) -> str {
+    let spans = split_line_spans(raw)
+    let orig_bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let emitted_lines: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < spans.len() {
+        let sp = spans[i]
+        let tr = trim_ascii_slice(orig_bytes[sp.start..sp.content_end])
+        if tr.len == 0u64 || is_markdown_hr_line(tr) {
+            i += 1u64
+            continue
+        }
+        let cleaned = strip_heading_hashes(tr)
+        if emitted_lines > 0u64 {
+            out.push_byte(10u8)
+        }
+        let prev_sp: bool = false
+        let j: u64 = 0u64
+        while j < cleaned.len {
+            let c: u8 = cleaned[j]
+            if c == 32u8 || c == 9u8 {
+                if !prev_sp {
+                    out.push_byte(32u8)
+                    prev_sp = true
+                }
+            } else {
+                out.push_byte(c)
+                prev_sp = false
+            }
+            j += 1u64
+        }
+        emitted_lines += 1u64
+        i += 1u64
+    }
+
+    let norm = std.text.from_utf8_lossy(out.view_of())
+    if norm.len() == 0u64 {
+        return raw.clone()
+    }
+    if norm.len() <= max_len {
+        return norm
+    }
+
+    // Strip trailing Examples section if substantive text precedes it.
+    let nb: [u8] = norm
+    let lower = ascii_lower_str(norm)
+    let lb: [u8] = lower
+    let cut: u64 = nb.len
+    if find_subbytes(lb, 0u64, b"\nexamples:") is .Some(idx) {
+        if idx >= 24u64 && idx < cut { cut = idx }
+    }
+    if find_subbytes(lb, 0u64, b"\nexample:") is .Some(idx) {
+        if idx >= 24u64 && idx < cut { cut = idx }
+    }
+    if find_subbytes(lb, 0u64, b"<example>") is .Some(idx) {
+        if idx >= 24u64 && idx < cut { cut = idx }
+    }
+    let work: [u8] = trim_ascii_slice(nb[0..cut])
+    if work.len <= max_len && work.len > 0u64 {
+        return std.text.from_utf8_lossy(work)
+    }
+
+    // Trim cleanly at sentence/newline/word boundary within max_len without splitting backticks.
+    let limit: u64 = if max_len > 3u64 { max_len - 3u64 } else { max_len }
+    if limit >= work.len {
+        return std.text.from_utf8_lossy(work)
+    }
+    let safe_end: u64 = limit
+    while safe_end > 0u64 && (work[safe_end] & 192u8) == 128u8 {
+        safe_end -= 1u64
+    }
+
+    // Prefer sentence end ('. ' / '.\n') or newline or space.
+    let best: u64 = safe_end
+    let back_min: u64 = safe_end / 2u64
+    let found_sent: bool = false
+    let s: u64 = safe_end
+    while s > back_min {
+        if work[s - 1u64] == 10u8 || (work[s - 1u64] == 46u8 && (s == work.len || work[s] == 32u8 || work[s] == 10u8)) {
+            best = s
+            found_sent = true
+            break
+        }
+        s -= 1u64
+    }
+    if !found_sent {
+        let w: u64 = safe_end
+        while w > back_min {
+            if work[w - 1u64] == 32u8 || work[w - 1u64] == 9u8 {
+                best = w - 1u64
+                break
+            }
+            w -= 1u64
+        }
+    }
+
+    // Avoid cutting inside an inline backtick span.
+    let ticks: u64 = 0u64
+    let last_tick: u64 = 0u64
+    let t: u64 = 0u64
+    while t < best {
+        if work[t] == 96u8 {
+            ticks += 1u64
+            last_tick = t
+        }
+        t += 1u64
+    }
+    if (ticks & 1u64) == 1u64 && last_tick > 16u64 {
+        best = last_tick
+    }
+
+    let trimmed = trim_ascii_slice(work[0..best])
+    if trimmed.len == 0u64 {
+        return std.text.from_utf8_lossy(work[0..safe_end])
+    }
+    let res = std.bytes.Bytes.with_capacity(trimmed.len + 3u64)
+    res.push_bytes(trimmed)
+    res.push_str("...")
+    std.text.from_utf8_lossy(res.view_of())
+}
+
+@derive(std.Eq, Copy)
+priv enum ToolSchemaCtx {
+    RootArray,
+    ToolObj,
+    ToolFuncObj,
+    SchemaObj,
+    PropertiesMap,
+    LiteralSubtree,
+}
+
+priv fn is_literal_subtree_key(k: str) -> bool {
+    k == "const" || k == "enum" || k == "default" || k == "examples" || k == "cache_control"
+}
+
+priv fn is_properties_map_key(k: str) -> bool {
+    k == "properties" || k == "patternProperties" || k == r#"$defs"# || k == "definitions"
+}
+
+priv fn is_nested_schema_key(k: str) -> bool {
+    k == "items" || k == "additionalProperties" || k == "not" || k == "if" || k == "then" || k == "else"
+}
+
+priv fn is_schema_array_key(k: str) -> bool {
+    k == "anyOf" || k == "oneOf" || k == "allOf" || k == "prefixItems"
+}
+
+priv fn write_minified_json_value(
+    mut p: std.json.Pull,
+    mut out: std.bytes.Bytes,
+    depth: u64,
+    ctx: ToolSchemaCtx,
+    desc_cap: u64,
+) fails { std.json.Bad } {
+    if depth > MAX_TOOLS_JSON_DEPTH {
+        fail std.json.Bad { at: 0, expected: "nesting <= 64", found: .Other }
+    }
+    let kind = p.peek_kind()?
+    match kind {
+        .Object => {
+            p.enter_object()?
+            out.push_byte(123u8) // '{'
+            let seen_keys: std.Map<str, bool> = std.Map.new<str, bool>()
+            let first: bool = true
+            while true {
+                let k_opt = p.next_field_key()?
+                let .Some(k) = k_opt else { break }
+                let key_str = std.json.key_str(k)?
+                // Reject duplicate keys fail-open so schema semantics can never shift.
+                if seen_keys.contains_str(key_str) {
+                    fail std.json.Bad { at: p.offset(), expected: "unique object key", found: .Other }
+                }
+                seen_keys.insert(key_str.clone(), true)
+                if !first {
+                    out.push_byte(44u8) // ','
+                }
+                first = false
+                std.json.push_str(mut out, key_str)
+                out.push_byte(58u8) // ':'
+
+                let child_ctx: ToolSchemaCtx = ToolSchemaCtx.LiteralSubtree
+                let child_desc_cap: u64 = 0u64
+                if ctx == ToolSchemaCtx.LiteralSubtree || is_literal_subtree_key(key_str) {
+                    child_ctx = ToolSchemaCtx.LiteralSubtree
+                } else if ctx == ToolSchemaCtx.ToolObj {
+                    if key_str == "function" {
+                        child_ctx = ToolSchemaCtx.ToolFuncObj
+                    } else if key_str == "input_schema" || key_str == "parameters" {
+                        child_ctx = ToolSchemaCtx.SchemaObj
+                    } else if key_str == "description" {
+                        child_desc_cap = TOOL_TOP_DESC_CAP
+                    }
+                } else if ctx == ToolSchemaCtx.ToolFuncObj {
+                    if key_str == "parameters" {
+                        child_ctx = ToolSchemaCtx.SchemaObj
+                    } else if key_str == "description" {
+                        child_desc_cap = TOOL_TOP_DESC_CAP
+                    }
+                } else if ctx == ToolSchemaCtx.PropertiesMap {
+                    // User-defined property name: its value is a JSON Schema object.
+                    child_ctx = ToolSchemaCtx.SchemaObj
+                } else if ctx == ToolSchemaCtx.SchemaObj {
+                    if is_properties_map_key(key_str) {
+                        child_ctx = ToolSchemaCtx.PropertiesMap
+                    } else if is_nested_schema_key(key_str) || is_schema_array_key(key_str) {
+                        child_ctx = ToolSchemaCtx.SchemaObj
+                    } else if key_str == "description" {
+                        child_desc_cap = if depth <= 2u64 { TOOL_TOP_DESC_CAP } else { TOOL_PROP_DESC_CAP }
+                    }
+                }
+                write_minified_json_value(mut p, mut out, depth + 1u64, child_ctx, child_desc_cap)?
+            }
+            out.push_byte(125u8) // '}'
+        },
+        .Array => {
+            p.enter_array()?
+            out.push_byte(91u8) // '['
+            let elem_ctx: ToolSchemaCtx = if ctx == ToolSchemaCtx.RootArray {
+                ToolSchemaCtx.ToolObj
+            } else if ctx == ToolSchemaCtx.SchemaObj {
+                ToolSchemaCtx.SchemaObj
+            } else {
+                ToolSchemaCtx.LiteralSubtree
+            }
+            let first: bool = true
+            while true {
+                let ek_opt = p.next_elem_kind()?
+                let .Some(_) = ek_opt else { break }
+                if !first {
+                    out.push_byte(44u8) // ','
+                }
+                first = false
+                write_minified_json_value(mut p, mut out, depth + 1u64, elem_ctx, 0u64)?
+            }
+            out.push_byte(93u8) // ']'
+        },
+        .Str => {
+            let s = p.read_str()?
+            if desc_cap > 0u64 {
+                let min_s = compact_description_text(s, desc_cap)
+                std.json.push_str(mut out, min_s)
+            } else {
+                std.json.push_str(mut out, s)
+            }
+        },
+        .Number => {
+            let raw_num = p.read_raw()?
+            out.push_bytes(raw_num)
+        },
+        .Bool => {
+            let bv = p.read_bool()?
+            if bv { out.push_str("true") } else { out.push_str("false") }
+        },
+        .Null => {
+            p.read_null()?
+            out.push_str("null")
+        },
+    }
+}
+
+/// Pass 5 — Deterministic Tool-Schema Minifier (Aggressive Mode, Opt-in).
+/// Pure function of `tools[]` bytes alone so output is byte-identical from Turn 1 onward.
+/// Restricts description trimming strictly to recognized tool/schema annotation positions,
+/// preserves literal subtrees (`const`, `enum`, `default`, `examples`, `cache_control`),
+/// rejects duplicate keys, and fails open on malformed JSON or lone surrogates.
+pub fn minify_tools_json(tools_raw: [u8]) -> Option<Vec<u8>> {
+    if tools_raw.len == 0u64 {
+        return .None
+    }
+    let out_opt: Option<Vec<u8>> = try {
+        let p = std.json.Pull.with_surrogates(tools_raw, std.json.Surrogates.Reject)
+        if !(p.peek_kind()? is .Array) {
+            return .None
+        }
+        let out = std.bytes.Bytes.with_capacity(tools_raw.len)
+        write_minified_json_value(mut p, mut out, 0u64, ToolSchemaCtx.RootArray, 0u64)?
+        if !p.at_end() {
+            return .None
+        }
+        let res = out.into_vec()
+        // Validate emitted JSON parses cleanly end-to-end before returning.
+        let vp = std.json.Pull.with_surrogates(res.view_of(), std.json.Surrogates.Reject)
+        if !(vp.peek_kind()? is .Array) {
+            return .None
+        }
+        vp.skip_value()?
+        if !vp.at_end() {
+            return .None
+        }
+        if res.len() < tools_raw.len {
+            Option.Some(move res)
+        } else {
+            Option.None
+        }
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    out_opt
+}

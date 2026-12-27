@@ -1,0 +1,71 @@
+namespace transfusion.compress
+
+priv fn accept_opt(orig_len: u64, move out_opt: Option<CompressOutcome>) -> Option<CompressOutcome> {
+    let .Some(out) = move out_opt else {
+        return .None
+    }
+    if !out.changed
+        || out.comp_text.len() == 0u64
+        || out.comp_text.len() >= orig_len
+        || is_ws_only_str(out.comp_text)
+    {
+        return .None
+    }
+    Option.Some(move out)
+}
+
+/// Pure orchestrator executing the Phase 3 compression pipeline in strict ROI-to-safety order.
+/// - `Passthrough`: returns input untouched.
+/// - `Safe`: Passes 1 (logs), 2 (dedup/diff), and 3 (junk guard).
+/// - `Balanced` / `Aggressive`: Passes 1–4 (adds query-aware code slicer; Pass 5 runs on `tools[]`).
+pub fn run_compression_pipeline(
+    mode: CompressionMode,
+    inp: CompressInput,
+    prev_snap: Option<FileSnapshotRef>,
+    ctx: CompressContext,
+) -> CompressOutcome {
+    let orig_len: u64 = inp.content.len()
+    if mode == CompressionMode.Passthrough || inp.has_explicit_range || orig_len == 0u64 {
+        return unchanged_outcome(inp.content)
+    }
+
+    let ran_junk: bool = false
+    // 1. Pass 2 (redundant file-read dedup / diff-on-reread) when a prior snapshot exists.
+    if prev_snap is .Some(snap) {
+        if snap.content_hash.len() > 0u64 && snap.content_hash == inp.content_hash {
+            if accept_opt(orig_len, dedup_file_read_opt(inp, snap)) is .Some(dedup_same) {
+                return dedup_same
+            }
+        } else {
+            // Never diff a lockfile, minified bundle, or binary blob — guard it first.
+            ran_junk = true
+            if accept_opt(orig_len, guard_junk_blob_opt(inp)) is .Some(junk_mod) {
+                return junk_mod
+            }
+            if accept_opt(orig_len, dedup_file_read_opt(inp, snap)) is .Some(dedup_diff) {
+                return dedup_diff
+            }
+        }
+    }
+
+    // 2. Pass 3 (lockfile, minified, binary, base64, SVG, large JSON/CSV guard).
+    if !ran_junk {
+        if accept_opt(orig_len, guard_junk_blob_opt(inp)) is .Some(junk_out) {
+            return junk_out
+        }
+    }
+
+    // 3. Pass 1 (build, test & CLI log compactor — internally skipped on file-read tools).
+    if accept_opt(orig_len, compact_logs_opt(inp)) is .Some(log_out) {
+        return log_out
+    }
+
+    // 4. Pass 4 (query-aware line-number-preserving code slicer — Balanced / Aggressive only).
+    if mode == CompressionMode.Balanced || mode == CompressionMode.Aggressive {
+        if accept_opt(orig_len, slice_code_query_aware_opt(inp, ctx)) is .Some(slice_out) {
+            return slice_out
+        }
+    }
+
+    unchanged_outcome(inp.content)
+}

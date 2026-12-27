@@ -1,0 +1,433 @@
+namespace transfusion
+
+priv fn sample_event(id: str, with_trace: bool) -> TelemetryEvent {
+    let trace: Option<TraceRecord> = if with_trace {
+        Option.Some(TraceRecord {
+            req_headers_json: r#"{"anthropic-version":"2023-06-01"}"#,
+            req_body: r#"{"model":"claude-sonnet-4-20250514"}"#,
+            req_truncated: false,
+            resp_headers_json: r#"{"content-type":"text/event-stream"}"#,
+            resp_body: "event: message_stop\ndata: {}\n\n",
+            resp_truncated: false,
+            resp_encoding: "gzip",
+        })
+    } else {
+        Option.None
+    }
+    TelemetryEvent {
+        id: id.clone(),
+        ts_ms: 1_766_800_000_000,
+        session_id: "sess_test",
+        provider: "anthropic",
+        route: "anthropic.messages",
+        method: "POST",
+        path: "/v1/messages?beta=true",
+        status: 200,
+        model: "claude-sonnet-4-20250514",
+        stream: true,
+        req_bytes: 4096,
+        resp_bytes: 1024,
+        sse_events: 12,
+        orig_est_tokens: 1024,
+        sent_est_tokens: 1024,
+        api_input: 100,
+        api_cache_read: 900,
+        api_cache_write: 50,
+        api_output: 42,
+        proxy_us: 64,
+        ttft_ms: 350,
+        total_ms: 900,
+        cost_usd: 0.0014,
+        saved_usd: 0.0,
+        tap_ok: true,
+        fail_open: false,
+        trace,
+    }
+}
+
+test "in-memory schema init is idempotent and roundtrips requests, traces, blocks, and snapshots" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_telemetry_schema()?
+        init_telemetry_schema()?
+
+        insert_telemetry_event(sample_event("req_1", true))?
+
+        let req = sql.query_one<RequestRow>(
+            "SELECT id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open FROM requests WHERE id = ?",
+            [sql.text("req_1")],
+        )?
+        assert req.id == "req_1"
+        assert req.provider == "anthropic"
+        assert req.status == 200
+        assert req.api_input == 100
+        assert req.api_cache_read == 900
+        assert req.api_cache_write == 50
+        assert req.api_output == 42
+        assert req.proxy_us == 64
+        assert req.tap_ok == 1
+        assert req.fail_open == 0
+
+        let tr = sql.query_one<TraceRow>(
+            "SELECT request_id, ts, provider, route, method, path, status, req_headers_json, req_body, req_truncated, resp_headers_json, resp_body, resp_truncated, resp_encoding FROM traces WHERE request_id = ?",
+            [sql.text("req_1")],
+        )?
+        assert tr.request_id == "req_1"
+        assert tr.resp_encoding == "gzip"
+        assert tr.resp_body.contains("message_stop")
+
+        // First-writer-wins INSERT OR IGNORE on compressed_blocks
+        let ins_v1 = insert_compressed_block(CompressedBlockRow {
+            session_id: "sess_1",
+            tool_use_id: "tu_1",
+            content_hash: "h_1",
+            pass_ver: 1,
+            orig_bytes: 500,
+            comp_bytes: 120,
+            comp_text: "v1-bytes",
+            pass_name: "logs",
+            unchanged: 0,
+        })?
+        assert ins_v1
+
+        let ins_v2 = insert_compressed_block(CompressedBlockRow {
+            session_id: "sess_1",
+            tool_use_id: "tu_1",
+            content_hash: "h_1",
+            pass_ver: 2,
+            orig_bytes: 500,
+            comp_bytes: 80,
+            comp_text: "v2-must-not-overwrite",
+            pass_name: "slicer",
+            unchanged: 0,
+        })?
+        assert !ins_v2
+
+        if lookup_compressed_block("sess_1", "tu_1", "h_1")? is .Some(blk) {
+            assert blk.pass_ver == 1
+            assert blk.comp_text == "v1-bytes"
+            assert blk.pass_name == "logs"
+            assert blk.unchanged == 0
+        } else {
+            assert false
+        }
+
+        // Unchanged rows MUST store empty comp_text so raw content never lands on disk.
+        let ins_unch = insert_compressed_block(CompressedBlockRow {
+            session_id: "sess_1",
+            tool_use_id: "tu_secret",
+            content_hash: sha256_hex("AWS_SECRET=hunter2"),
+            pass_ver: 1,
+            orig_bytes: 18,
+            comp_bytes: 18,
+            comp_text: "AWS_SECRET=hunter2",
+            pass_name: "identity",
+            unchanged: 1,
+        })?
+        assert ins_unch
+        if lookup_compressed_block("sess_1", "tu_secret", sha256_hex("AWS_SECRET=hunter2"))? is .Some(ublk) {
+            assert ublk.unchanged == 1
+            assert ublk.comp_text == ""
+        } else {
+            assert false
+        }
+        assert count_compressed_blocks()? == 2
+
+        let recent_blocks = load_recent_compressed_blocks_page(10, 0)?
+        assert recent_blocks.len() == 2
+
+        // Multi-version file_snapshots including A -> B -> A reversion.
+        assert insert_file_snapshot(FileSnapshotRow {
+            session_id: "sess_1",
+            file_path: "src/foo.blood",
+            content_hash: "ha",
+            turn_seen: 1,
+            content: "version A",
+        })?
+        assert insert_file_snapshot(FileSnapshotRow {
+            session_id: "sess_1",
+            file_path: "src/foo.blood",
+            content_hash: "hb",
+            turn_seen: 2,
+            content: "version B",
+        })?
+        // Reversion back to A at turn 3 must advance turn_seen so latest returns A!
+        assert insert_file_snapshot(FileSnapshotRow {
+            session_id: "sess_1",
+            file_path: "src/foo.blood",
+            content_hash: "ha",
+            turn_seen: 3,
+            content: "version A",
+        })?
+        assert count_file_snapshots()? == 2
+        if lookup_latest_file_snapshot("sess_1", "src/foo.blood")? is .Some(snap) {
+            assert snap.turn_seen == 3
+            assert snap.content == "version A"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "run_store_worker drains concurrent producers and guarantees batched read-your-writes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-store-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("telemetry.sqlite")?
+        let healthy = std.sync.Atomic.new<bool>(true)
+        let ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
+
+        scope {
+            let writer = fork {
+                run_store_worker(db_path, true, healthy, ch)
+            }
+            let p1 = fork {
+                let i: u64 = 0
+                while i < 5 {
+                    assert send_store_command_nonblocking(ch, StoreCommand.Telemetry(sample_event("p1_$i", i == 0)))
+                    i += 1
+                }
+            }
+            let p2 = fork {
+                let i: u64 = 0
+                while i < 5 {
+                    assert send_store_command_nonblocking(ch, StoreCommand.Telemetry(sample_event("p2_$i", i == 0)))
+                    i += 1
+                }
+            }
+            let _ = std.tasks.Task.join_ok(move p1)
+            let _ = std.tasks.Task.join_ok(move p2)
+
+            // Queue PutBlock (unchanged=1) then batched GetBlocks in FIFO order.
+            assert send_store_command_nonblocking(
+                ch,
+                StoreCommand.PutBlock(CompressedBlockRow {
+                    session_id: "sess_rw",
+                    tool_use_id: "tu_rw",
+                    content_hash: sha256_hex("raw"),
+                    pass_ver: 1,
+                    orig_bytes: 3,
+                    comp_bytes: 3,
+                    comp_text: "",
+                    pass_name: "identity",
+                    unchanged: 1,
+                }),
+            )
+            let rch: std.sync.Channel<Vec<BlockLookupOutcome>> = std.sync.Channel.new<Vec<BlockLookupOutcome>>(1)
+            let rsink = rch.sink()
+            let keys: Vec<BlockLookupKey> = [
+                BlockLookupKey { session_id: "sess_rw", tool_use_id: "tu_rw", content_hash: sha256_hex("raw") },
+                BlockLookupKey { session_id: "sess_rw", tool_use_id: "tu_missing", content_hash: "none" },
+            ]
+            assert send_store_command_nonblocking(
+                ch,
+                StoreCommand.GetBlocks { keys: move keys, reply: move rsink },
+            )
+            let got = rch.recv_timeout(500_000_000u64)
+            std.sync.Channel.release(move rch)
+            match got {
+                .Ok(outcomes) => {
+                    assert outcomes.len() == 2u64
+                    if outcomes[0] is .Found(row) {
+                        assert row.unchanged == 1
+                        assert row.comp_text == ""
+                        assert row.pass_ver == 1
+                    } else {
+                        assert false
+                    }
+                    assert outcomes[1] is .Absent
+                },
+                _ => assert false,
+            }
+
+            // Queue PutSnapshot then GetLatestSnapshot.
+            assert send_store_command_nonblocking(
+                ch,
+                StoreCommand.PutSnapshot(FileSnapshotRow {
+                    session_id: "sess_rw",
+                    file_path: "src/a.blood",
+                    content_hash: "hs1",
+                    turn_seen: 2,
+                    content: "fn a() {}",
+                }),
+            )
+            let sch: std.sync.Channel<Option<FileSnapshotRow>> = std.sync.Channel.new<Option<FileSnapshotRow>>(1)
+            let ssink = sch.sink()
+            assert send_store_command_nonblocking(
+                ch,
+                StoreCommand.GetLatestSnapshot {
+                    session_id: "sess_rw",
+                    file_path: "src/a.blood",
+                    reply: move ssink,
+                },
+            )
+            let sgot = sch.recv_timeout(500_000_000u64)
+            std.sync.Channel.release(move sch)
+            match sgot {
+                .Ok(.Some(srow)) => {
+                    assert srow.turn_seen == 2
+                    assert srow.content == "fn a() {}"
+                },
+                _ => assert false,
+            }
+
+            // Queue batched GetLatestSnapshots (1 hit + 1 miss).
+            let sbch: std.sync.Channel<Vec<SnapshotLookupOutcome>> = std.sync.Channel.new<Vec<SnapshotLookupOutcome>>(1)
+            let sbsink = sbch.sink()
+            assert send_store_command_nonblocking(
+                ch,
+                StoreCommand.GetLatestSnapshots {
+                    keys: [
+                        SnapshotLookupKey { session_id: "sess_rw", file_path: "src/a.blood" },
+                        SnapshotLookupKey { session_id: "sess_rw", file_path: "src/missing.blood" },
+                    ],
+                    reply: move sbsink,
+                },
+            )
+            let sbgot = sbch.recv_timeout(500_000_000u64)
+            std.sync.Channel.release(move sbch)
+            match sbgot {
+                .Ok(outs) => {
+                    assert outs.len() == 2u64
+                    assert outs[0] is .Found(_)
+                    assert outs[1] is .Absent
+                },
+                _ => assert false,
+            }
+
+            std.sync.Channel.close(ch)
+            let _ = std.tasks.Task.join_ok(move writer)
+        }
+        std.sync.Channel.close_drain(move ch) { move cmd =>
+            release_store_command(move cmd)
+        }
+        assert healthy.load(.Acquire)
+
+        // Verify via direct bsqlite reader
+        let db = bsqlite.Database.open(db_path)?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query_params("SELECT COUNT(*) FROM requests", [])?
+        assert rows.len() == 1
+        if rows.cell(0, 0) is .Some(val) {
+            if val is bsqlite.OwnedVal.Int(n) {
+                assert n == 10
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        let trows = db.query_params("SELECT COUNT(*) FROM traces", [])?
+        assert trows.len() == 1
+        if trows.cell(0, 0) is .Some(val) {
+            if val is bsqlite.OwnedVal.Int(n) {
+                assert n == 2
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        // Verify warm-load populates fresh LRU state (unchanged=1 stores empty comp_text in RAM).
+        let warmed = PrefixCacheState.new(16u64, 1_000_000u64)
+        warm_load_prefix_cache(db_path, mut warmed, 16u64, 16u64, true)
+        assert !warmed.blocks_db_may_have_more
+        let wkey = make_block_cache_key("sess_rw", "tu_rw", sha256_hex("raw"))
+        if warmed.blocks.get(wkey) is .Some(entry) {
+            assert entry.unchanged
+            assert entry.comp_text == ""
+            assert entry.pass_ver == 1
+        } else {
+            assert false
+        }
+        let skey = make_snapshot_cache_key("sess_rw", "src/a.blood")
+        if snapshot_lru_get_latest(mut warmed.snapshots, skey) is .Some(snap) {
+            assert snap.content == "fn a() {}"
+            assert snap.turn_seen == 2
+        } else {
+            assert false
+        }
+    }
+}
+
+test "run_store_worker fails open on unusable DB path, marks unhealthy, and keeps warm-load conservative" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-bad-db-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let blocker = dir.join("not-a-dir")?
+        std.sys.Fs.write_atomic(blocker, "x")?
+        let impossible_db = "$blocker/sub/telemetry.sqlite"
+
+        // Failed warm-load MUST leave blocks_db_may_have_more = true (conservative!).
+        let warmed = PrefixCacheState.new(16u64, 1_000_000u64)
+        warm_load_prefix_cache(impossible_db, mut warmed, 16u64, 16u64, true)
+        assert warmed.blocks_db_may_have_more
+        assert warmed.snapshots_db_may_have_more
+
+        let healthy = std.sync.Atomic.new<bool>(true)
+        let ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(8)
+
+        scope {
+            let writer = fork {
+                run_store_worker(impossible_db, true, healthy, ch)
+            }
+            assert send_store_command_nonblocking(ch, StoreCommand.Telemetry(sample_event("drop_1", false)))
+            let rch: std.sync.Channel<Vec<BlockLookupOutcome>> = std.sync.Channel.new<Vec<BlockLookupOutcome>>(1)
+            let rsink = rch.sink()
+            let keys: Vec<BlockLookupKey> = [
+                BlockLookupKey { session_id: "s", tool_use_id: "t", content_hash: "h" },
+            ]
+            assert send_store_command_nonblocking(
+                ch,
+                StoreCommand.GetBlocks { keys: move keys, reply: move rsink },
+            )
+            let got = rch.recv_timeout(500_000_000u64)
+            std.sync.Channel.release(move rch)
+            match got {
+                .Ok(outcomes) => assert outcomes.len() == 0u64,
+                _ => assert false,
+            }
+            std.sync.Channel.close(ch)
+            let _ = std.tasks.Task.join_ok(move writer)
+        }
+        std.sync.Channel.close_drain(move ch) { move cmd =>
+            release_store_command(move cmd)
+        }
+        assert !healthy.load(.Acquire)
+    }
+}
+
+test "tied-turn snapshot reversion A@2 -> B@4 -> A@4 returns A in both SnapshotLru and SQLite" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-tied-turn-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("tied.sqlite")?
+
+        let lru = SnapshotLru.new(16u64, 1_000_000u64)
+        let skey = make_snapshot_cache_key("sess_t", "src/x.blood")
+        let _ = lru.put_latest(skey, FileSnapshotEntry { session_id: "sess_t", file_path: "src/x.blood", content_hash: "ha", turn_seen: 2, content: "A" })
+        let _ = lru.put_latest(skey, FileSnapshotEntry { session_id: "sess_t", file_path: "src/x.blood", content_hash: "hb", turn_seen: 4, content: "B" })
+        let _ = lru.put_latest(skey, FileSnapshotEntry { session_id: "sess_t", file_path: "src/x.blood", content_hash: "ha", turn_seen: 4, content: "A" })
+        if snapshot_lru_get_latest(mut lru, skey) is .Some(ls) {
+            assert ls.content == "A"
+            assert ls.content_hash == "ha"
+            assert ls.turn_seen == 4
+        } else {
+            assert false
+        }
+
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            init_telemetry_schema()?
+            assert insert_file_snapshot(FileSnapshotRow { session_id: "sess_t", file_path: "src/x.blood", content_hash: "ha", turn_seen: 2, content: "A" })?
+            assert insert_file_snapshot(FileSnapshotRow { session_id: "sess_t", file_path: "src/x.blood", content_hash: "hb", turn_seen: 4, content: "B" })?
+            assert insert_file_snapshot(FileSnapshotRow { session_id: "sess_t", file_path: "src/x.blood", content_hash: "ha", turn_seen: 4, content: "A" })?
+            if lookup_latest_file_snapshot("sess_t", "src/x.blood")? is .Some(ds) {
+                assert ds.content == "A"
+                assert ds.content_hash == "ha"
+                assert ds.turn_seen == 4
+            } else {
+                assert false
+            }
+        }
+    }
+}

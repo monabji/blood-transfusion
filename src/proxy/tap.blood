@@ -1,0 +1,570 @@
+namespace transfusion
+
+priv const TAP_STEP_OUT_BYTES: u64 = 65_536
+priv const TAP_MAX_INFLATE_BYTES: u64 = 67_108_864 // 64 MiB
+priv const TAP_MAX_ZSTD_WINDOW_BYTES: u64 = 8_388_608 // 8 MiB
+priv const TAP_MAX_JSON_BUF_BYTES: u64 = 2_097_152 // 2 MiB
+
+@derive(std.Eq, std.Show, Copy)
+pub enum BodyEncoding {
+    Identity,
+    Gzip,
+    Zstd,
+    Unsupported,
+}
+
+pub fn body_encoding_name(enc: BodyEncoding) -> str {
+    match enc {
+        .Identity => "identity",
+        .Gzip => "gzip",
+        .Zstd => "zstd",
+        .Unsupported => "unsupported",
+    }
+}
+
+/// Parses an HTTP `Content-Encoding` header value into a supported streaming decoder mode.
+pub fn parse_content_encoding(val: Option<str>) -> BodyEncoding {
+    let .Some(raw) = val else { return .Identity }
+    let trimmed = std.text.trim_view(raw)
+    if trimmed.len() == 0 || ascii_eq_lower(trimmed, "identity") {
+        return .Identity
+    }
+    if ascii_eq_lower(trimmed, "gzip") || ascii_eq_lower(trimmed, "x-gzip") {
+        return .Gzip
+    }
+    if ascii_eq_lower(trimmed, "zstd") {
+        return .Zstd
+    }
+    .Unsupported
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct TapConfig {
+    pub route: RouteKind,
+    pub status: u16,
+    pub is_sse: bool,
+    pub is_json: bool,
+    pub encoding: BodyEncoding,
+    pub record_body: bool,
+    pub record_max_bytes: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TapSummary {
+    pub model: str = "",
+    pub usage: UsageTokens = UsageTokens {},
+    pub sse_events: u64 = 0,
+    pub tap_ok: bool = true,
+    pub recorded_body: str = "",
+    pub recorded_truncated: bool = false,
+}
+
+/// Pure, effect-free passive response observer.
+/// Always fed *after* raw bytes have been flushed downstream so streaming stays zero-buffer.
+pub struct ResponseTap {
+    priv cfg: TapConfig,
+    priv gzip_dec: std.compress.gzip.Decoder,
+    priv zstd_dec: std.compress.zstd.Decoder,
+    priv sse_parser: http.SseParser,
+    priv inflate_scratch: Vec<u8>,
+    priv json_buf: std.bytes.Bytes,
+    priv rec_buf: std.bytes.Bytes,
+    priv rec_truncated: bool = false,
+    priv degraded: bool = false,
+    priv had_parse_err: bool = false,
+    priv model: str = "",
+    priv usage: UsageTokens = UsageTokens {},
+    priv sse_events: u64 = 0,
+}
+
+pub fn ResponseTap.new(cfg: TapConfig) -> ResponseTap {
+    let gzip_opts = std.compress.gzip.Options { max_out: TAP_MAX_INFLATE_BYTES }
+    let zstd_opts = std.compress.zstd.DecodeOptions.strict_window(
+        TAP_MAX_INFLATE_BYTES,
+        TAP_MAX_ZSTD_WINDOW_BYTES,
+    )
+    let rec_cap: u64 = if cfg.record_body { 4096 } else { 0 }
+    let json_cap: u64 = if !cfg.is_sse && cfg.is_json { 1024 } else { 0 }
+    ResponseTap {
+        cfg,
+        gzip_dec: std.compress.gzip.Decoder.with_options(gzip_opts),
+        zstd_dec: std.compress.zstd.Decoder.with_options(zstd_opts),
+        sse_parser: http.SseParser.new(),
+        inflate_scratch: [],
+        json_buf: std.bytes.Bytes.with_capacity(json_cap),
+        rec_buf: std.bytes.Bytes.with_capacity(rec_cap),
+    }
+}
+
+pub fn ResponseTap.on_chunk(mut tap: ResponseTap, raw_chunk: [u8]) {
+    if raw_chunk.len == 0 || tap.degraded {
+        return
+    }
+    match tap.cfg.encoding {
+        .Identity => tap.feed_decoded(raw_chunk),
+        .Gzip => {
+            // Pass raw_chunk ONCE, then drain buffered output with empty slices while step hits cap.
+            let first_res: Result<u64, std.compress.gzip.Error> = try {
+                tap.inflate_scratch.clear()
+                let (_, produced) = tap.gzip_dec.push_bounded(
+                    raw_chunk,
+                    TAP_STEP_OUT_BYTES,
+                    mut tap.inflate_scratch,
+                )?
+                Result<u64, std.compress.gzip.Error>.Ok { value: produced }
+            } catch {
+                e => Result<u64, std.compress.gzip.Error>.Err { error: e }
+            }
+            match first_res {
+                .Err(_) => {
+                    tap.degraded = true
+                    return
+                },
+                .Ok(p0) => {
+                    let produced: u64 = p0
+                    if tap.inflate_scratch.len() > 0 {
+                        let snap = copy_vec_bytes(tap.inflate_scratch.view_of())
+                        tap.inflate_scratch.clear()
+                        tap.feed_decoded(snap.view_of())
+                    }
+                    while produced >= TAP_STEP_OUT_BYTES && !tap.degraded {
+                        let drain_res: Result<u64, std.compress.gzip.Error> = try {
+                            tap.inflate_scratch.clear()
+                            let (_, n) = tap.gzip_dec.push_bounded(
+                                b"",
+                                TAP_STEP_OUT_BYTES,
+                                mut tap.inflate_scratch,
+                            )?
+                            Result<u64, std.compress.gzip.Error>.Ok { value: n }
+                        } catch {
+                            e => Result<u64, std.compress.gzip.Error>.Err { error: e }
+                        }
+                        match drain_res {
+                            .Err(_) => {
+                                tap.degraded = true
+                                return
+                            },
+                            .Ok(n) => {
+                                produced = n
+                                if tap.inflate_scratch.len() > 0 {
+                                    let snap = copy_vec_bytes(tap.inflate_scratch.view_of())
+                                    tap.inflate_scratch.clear()
+                                    tap.feed_decoded(snap.view_of())
+                                }
+                                if n == 0 { break }
+                            },
+                        }
+                    }
+                },
+            }
+        },
+        .Zstd => {
+            let first_res: Result<u64, std.compress.zstd.Error> = try {
+                tap.inflate_scratch.clear()
+                let (_, produced) = tap.zstd_dec.push_bounded(
+                    raw_chunk,
+                    TAP_STEP_OUT_BYTES,
+                    mut tap.inflate_scratch,
+                )?
+                Result<u64, std.compress.zstd.Error>.Ok { value: produced }
+            } catch {
+                e => Result<u64, std.compress.zstd.Error>.Err { error: e }
+            }
+            match first_res {
+                .Err(_) => {
+                    tap.degraded = true
+                    return
+                },
+                .Ok(p0) => {
+                    let produced: u64 = p0
+                    if tap.inflate_scratch.len() > 0 {
+                        let snap = copy_vec_bytes(tap.inflate_scratch.view_of())
+                        tap.inflate_scratch.clear()
+                        tap.feed_decoded(snap.view_of())
+                    }
+                    while produced >= TAP_STEP_OUT_BYTES && !tap.degraded {
+                        let drain_res: Result<u64, std.compress.zstd.Error> = try {
+                            tap.inflate_scratch.clear()
+                            let (_, n) = tap.zstd_dec.push_bounded(
+                                b"",
+                                TAP_STEP_OUT_BYTES,
+                                mut tap.inflate_scratch,
+                            )?
+                            Result<u64, std.compress.zstd.Error>.Ok { value: n }
+                        } catch {
+                            e => Result<u64, std.compress.zstd.Error>.Err { error: e }
+                        }
+                        match drain_res {
+                            .Err(_) => {
+                                tap.degraded = true
+                                return
+                            },
+                            .Ok(n) => {
+                                produced = n
+                                if tap.inflate_scratch.len() > 0 {
+                                    let snap = copy_vec_bytes(tap.inflate_scratch.view_of())
+                                    tap.inflate_scratch.clear()
+                                    tap.feed_decoded(snap.view_of())
+                                }
+                                if n == 0 { break }
+                            },
+                        }
+                    }
+                },
+            }
+        },
+        .Unsupported => {
+            tap.degraded = true
+            if tap.cfg.record_body {
+                tap.rec_truncated = true
+            }
+        },
+    }
+}
+
+pub fn ResponseTap.finish(mut tap: ResponseTap) -> TapSummary {
+    if !tap.degraded {
+        match tap.cfg.encoding {
+            .Identity => (),
+            .Gzip => {
+                let ok: bool = try {
+                    tap.inflate_scratch.clear()
+                    let _ = tap.gzip_dec.finish(mut tap.inflate_scratch)?
+                    true
+                } catch {
+                    std.compress.gzip.Error.BadMagic
+                    | std.compress.gzip.Error.Corrupt
+                    | std.compress.gzip.Error.Truncated
+                    | std.compress.gzip.Error.ChecksumMismatch
+                    | std.compress.gzip.Error.OutputTooLarge => false
+                }
+                if tap.inflate_scratch.len() > 0 {
+                    let snap = copy_vec_bytes(tap.inflate_scratch.view_of())
+                    tap.inflate_scratch.clear()
+                    tap.feed_decoded(snap.view_of())
+                }
+                if !ok {
+                    tap.degraded = true
+                }
+            },
+            .Zstd => {
+                let ok: bool = try {
+                    tap.inflate_scratch.clear()
+                    let _ = tap.zstd_dec.finish_reuse(mut tap.inflate_scratch)?
+                    true
+                } catch {
+                    std.compress.zstd.Error.BadMagic
+                    | std.compress.zstd.Error.Corrupt
+                    | std.compress.zstd.Error.OutputTooLarge
+                    | std.compress.zstd.Error.UnsupportedDict
+                    | std.compress.zstd.Error.DictMismatch
+                    | std.compress.zstd.Error.WindowTooLarge
+                    | std.compress.zstd.Error.ChecksumMismatch
+                    | std.compress.zstd.Error.Truncated => false
+                }
+                if tap.inflate_scratch.len() > 0 {
+                    let snap = copy_vec_bytes(tap.inflate_scratch.view_of())
+                    tap.inflate_scratch.clear()
+                    tap.feed_decoded(snap.view_of())
+                }
+                if !ok {
+                    tap.degraded = true
+                }
+            },
+            .Unsupported => {
+                tap.degraded = true
+            },
+        }
+    }
+
+    if !tap.cfg.is_sse
+        && tap.cfg.is_json
+        && tap.json_buf.len() > 0
+        && tap.cfg.status >= 200
+        && tap.cfg.status < 300
+    {
+        tap.parse_json_body(tap.json_buf.view_of())
+    }
+
+    let rec_body: str = if tap.cfg.record_body && tap.rec_buf.len() > 0 {
+        std.text.from_utf8_lossy(tap.rec_buf.view_of())
+    } else {
+        ""
+    }
+
+    TapSummary {
+        model: tap.model.clone(),
+        usage: tap.usage,
+        sse_events: tap.sse_events,
+        tap_ok: !tap.degraded && !tap.had_parse_err,
+        recorded_body: rec_body,
+        recorded_truncated: tap.rec_truncated,
+    }
+}
+
+priv fn ResponseTap.feed_decoded(mut tap: ResponseTap, decoded: [u8]) {
+    if decoded.len == 0 {
+        return
+    }
+    if tap.cfg.record_body {
+        if tap.rec_buf.len() < tap.cfg.record_max_bytes {
+            let rem: u64 = tap.cfg.record_max_bytes - tap.rec_buf.len()
+            if decoded.len <= rem {
+                tap.rec_buf.push_bytes(decoded)
+            } else {
+                tap.rec_buf.push_bytes(decoded[0..rem])
+                tap.rec_truncated = true
+            }
+        } else {
+            tap.rec_truncated = true
+        }
+    }
+
+    if tap.cfg.is_sse {
+        let at: u64 = 0
+        while at < decoded.len {
+            let before_at: u64 = at
+            let ev_res: Result<Option<http.SseEvent>, http.BadReply> = try {
+                Result<Option<http.SseEvent>, http.BadReply>.Ok {
+                    value: tap.sse_parser.step(decoded, mut at)?
+                }
+            } catch {
+                e => Result<Option<http.SseEvent>, http.BadReply>.Err { error: e }
+            }
+            match move ev_res {
+                .Ok(.Some(ev)) => {
+                    tap.sse_events += 1
+                    if tap.cfg.status >= 200 && tap.cfg.status < 300 {
+                        tap.parse_sse_event(ev)
+                    }
+                },
+                .Ok(.None) => break,
+                .Err(_) => {
+                    tap.had_parse_err = true
+                    if at <= before_at {
+                        break
+                    }
+                },
+            }
+        }
+    } else if tap.cfg.is_json {
+        if tap.json_buf.len() < TAP_MAX_JSON_BUF_BYTES {
+            let rem: u64 = TAP_MAX_JSON_BUF_BYTES - tap.json_buf.len()
+            if decoded.len <= rem {
+                tap.json_buf.push_bytes(decoded)
+            } else {
+                tap.json_buf.push_bytes(decoded[0..rem])
+            }
+        }
+    }
+}
+
+priv fn ResponseTap.parse_sse_event(mut tap: ResponseTap, ev: http.SseEvent) {
+    let data = std.text.trim_view(ev.data)
+    if data.len() == 0 || data == "[DONE]" {
+        return
+    }
+    let ok: bool = try {
+        let cur = std.json.Cursor.new(data)
+        match tap.cfg.route {
+            .AnthropicMessages => parse_anthropic_sse(ev.event, cur, mut tap.model, mut tap.usage)?,
+            .AnthropicCountTokens => parse_anthropic_count_tokens(cur, mut tap.usage)?,
+            .OpenAiResponses => parse_openai_responses_sse(ev.event, cur, mut tap.model, mut tap.usage)?,
+            .OpenAiChatCompletions => parse_openai_chat_obj(cur, mut tap.model, mut tap.usage)?,
+            .Passthrough => parse_passthrough_obj(cur, mut tap.model, mut tap.usage)?,
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok {
+        tap.had_parse_err = true
+    }
+}
+
+priv fn ResponseTap.parse_json_body(mut tap: ResponseTap, body: [u8]) {
+    let ok: bool = try {
+        let cur = std.json.Cursor.new(body)
+        match tap.cfg.route {
+            .AnthropicMessages => parse_anthropic_message_obj(cur, mut tap.model, mut tap.usage)?,
+            .AnthropicCountTokens => parse_anthropic_count_tokens(cur, mut tap.usage)?,
+            .OpenAiResponses => parse_openai_responses_obj(cur, mut tap.model, mut tap.usage)?,
+            .OpenAiChatCompletions => parse_openai_chat_obj(cur, mut tap.model, mut tap.usage)?,
+            .Passthrough => parse_passthrough_obj(cur, mut tap.model, mut tap.usage)?,
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok {
+        tap.had_parse_err = true
+    }
+}
+
+priv fn copy_vec_bytes(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(src.len)
+    b.push_bytes(src)
+    b.into_vec()
+}
+
+priv fn merge_anthropic_usage(u_cur: std.json.Cursor, mut usage: UsageTokens) fails { std.json.Bad } {
+    if u_cur.opt_u64("input_tokens")? is .Some(v) {
+        usage.input = v
+    }
+    if u_cur.opt_u64("cache_creation_input_tokens")? is .Some(v) {
+        usage.cache_write = v
+    }
+    if u_cur.opt_u64("cache_read_input_tokens")? is .Some(v) {
+        usage.cache_read = v
+    }
+    if u_cur.opt_u64("output_tokens")? is .Some(v) {
+        usage.output = v
+    }
+    if u_cur.opt_field("cache_creation")? is .Some(cc) {
+        if cc.opt_u64("ephemeral_1h_input_tokens")? is .Some(v) {
+            usage.cache_write_1h = v
+        }
+    }
+}
+
+priv fn parse_anthropic_message_obj(
+    cur: std.json.Cursor,
+    mut model: str,
+    mut usage: UsageTokens,
+) fails { std.json.Bad } {
+    if cur.opt_str("model")? is .Some(m) {
+        if m.len() > 0 {
+            model = m
+        }
+    }
+    if cur.opt_field("usage")? is .Some(u) {
+        merge_anthropic_usage(u, mut usage)?
+    }
+}
+
+priv fn parse_anthropic_sse(
+    event_name: str,
+    cur: std.json.Cursor,
+    mut model: str,
+    mut usage: UsageTokens,
+) fails { std.json.Bad } {
+    let ev_type = cur.opt_str("type")? ?? event_name
+    if ev_type == "message_start" || event_name == "message_start" {
+        if cur.opt_field("message")? is .Some(msg) {
+            parse_anthropic_message_obj(msg, mut model, mut usage)?
+        }
+        return
+    }
+    if ev_type == "message_delta" || event_name == "message_delta" {
+        // Merge only explicitly present fields so message_start counts are never clobbered.
+        if cur.opt_field("usage")? is .Some(u) {
+            merge_anthropic_usage(u, mut usage)?
+        }
+    }
+}
+
+priv fn parse_anthropic_count_tokens(
+    cur: std.json.Cursor,
+    mut usage: UsageTokens,
+) fails { std.json.Bad } {
+    if cur.opt_u64("input_tokens")? is .Some(v) {
+        usage.input = v
+    }
+}
+
+priv fn parse_openai_responses_obj(
+    cur: std.json.Cursor,
+    mut model: str,
+    mut usage: UsageTokens,
+) fails { std.json.Bad } {
+    if cur.opt_str("model")? is .Some(m) {
+        if m.len() > 0 {
+            model = m
+        }
+    }
+    if cur.opt_field("usage")? is .Some(u) {
+        let total_in_opt = u.opt_u64("input_tokens")?
+        let cached: u64 = usage.cache_read
+        if u.opt_field("input_tokens_details")? is .Some(det) {
+            if det.opt_u64("cached_tokens")? is .Some(c) {
+                cached = c
+                usage.cache_read = c
+            }
+        }
+        if total_in_opt is .Some(total_in) {
+            // Normalize: OpenAI input_tokens includes cached_tokens.
+            usage.input = total_in.saturating_sub(cached)
+        }
+        if u.opt_u64("output_tokens")? is .Some(out_tok) {
+            usage.output = out_tok
+        }
+    }
+}
+
+priv fn parse_openai_responses_sse(
+    event_name: str,
+    cur: std.json.Cursor,
+    mut model: str,
+    mut usage: UsageTokens,
+) fails { std.json.Bad } {
+    let ev_type = cur.opt_str("type")? ?? event_name
+    if ev_type == "response.created"
+        || ev_type == "response.completed"
+        || ev_type == "response.incomplete"
+        || ev_type == "response.failed"
+        || event_name == "response.created"
+        || event_name == "response.completed"
+        || event_name == "response.incomplete"
+        || event_name == "response.failed"
+    {
+        if cur.opt_field("response")? is .Some(resp) {
+            parse_openai_responses_obj(resp, mut model, mut usage)?
+        }
+    }
+}
+
+priv fn parse_openai_chat_obj(
+    cur: std.json.Cursor,
+    mut model: str,
+    mut usage: UsageTokens,
+) fails { std.json.Bad } {
+    if cur.opt_str("model")? is .Some(m) {
+        if m.len() > 0 {
+            model = m
+        }
+    }
+    if cur.opt_field("usage")? is .Some(u) {
+        let prompt_opt = u.opt_u64("prompt_tokens")?
+        let cached: u64 = usage.cache_read
+        if u.opt_field("prompt_tokens_details")? is .Some(det) {
+            if det.opt_u64("cached_tokens")? is .Some(c) {
+                cached = c
+                usage.cache_read = c
+            }
+        }
+        if prompt_opt is .Some(prompt_tok) {
+            // Normalize: OpenAI prompt_tokens includes cached_tokens.
+            usage.input = prompt_tok.saturating_sub(cached)
+        }
+        if u.opt_u64("completion_tokens")? is .Some(comp_tok) {
+            usage.output = comp_tok
+        }
+    }
+}
+
+priv fn parse_passthrough_obj(
+    cur: std.json.Cursor,
+    mut model: str,
+    mut usage: UsageTokens,
+) fails { std.json.Bad } {
+    if cur.kind()? is .Object {
+        if cur.opt_str("model")? is .Some(m) {
+            if m.len() > 0 {
+                model = m
+            }
+        }
+        if cur.opt_field("usage")? is .Some(u) {
+            merge_anthropic_usage(u, mut usage)?
+        }
+    }
+}

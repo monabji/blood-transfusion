@@ -1,0 +1,471 @@
+namespace transfusion.compress
+
+priv fn make_rust_file(with_gutter: bool, with_reminder: bool) -> str {
+    let raw_lines: Vec<str> = []
+    raw_lines.push("use std::collections::HashMap;")
+    raw_lines.push("pub struct Parser<'a> { pub buf: &'a str }")
+    let f: u64 = 1u64
+    while f <= 14u64 {
+        let name: str = if f == 9u64 { "validate_sig" } else if f == 4u64 { "parse_headers" } else { "helper_fn_$f" }
+        raw_lines.push("/// Doc comment for $name")
+        raw_lines.push("pub fn $name<'a>(input: &'a str) -> usize {")
+        let k: u64 = 0u64
+        while k < 20u64 {
+            let note: str = if f == 9u64 && k == 3u64 {
+                "    let marker = r#\"{\"brace\": \"}\"}\"#;"
+            } else {
+                "    let v$k = input.len() + $k;"
+            }
+            raw_lines.push(note)
+            k += 1u64
+        }
+        raw_lines.push("    let ch = '\\n';")
+        raw_lines.push("    v0 + (ch as usize)")
+        raw_lines.push("}")
+        f += 1u64
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < raw_lines.len() {
+        let ln: u64 = i + 1u64
+        if with_gutter {
+            out.push_str("    $ln→${raw_lines[i]}\n")
+        } else {
+            out.push_str("${raw_lines[i]}\n")
+        }
+        i += 1u64
+    }
+    if with_reminder {
+        out.push_str("<system-reminder>Always verify edits.</system-reminder>\n")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn make_ts_file() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("import { Request } from 'node:http';\n")
+    out.push_str("export class AuthService {\n")
+    let m: u64 = 1u64
+    while m <= 12u64 {
+        let name: str = if m == 7u64 { "verifyToken" } else { "utilMethod$m" }
+        out.push_str("  public $name(raw: string): number {\n")
+        let k: u64 = 0u64
+        while k < 22u64 {
+            out.push_str("    const x$k = raw.length + $k;\n")
+            k += 1u64
+        }
+        out.push_str("    return x0;\n  }\n")
+        m += 1u64
+    }
+    out.push_str("}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn make_py_file() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("import os\nimport sys\n")
+    let f: u64 = 1u64
+    while f <= 12u64 {
+        let name: str = if f == 8u64 { "compute_digest" } else { "unused_step_$f" }
+        out.push_str("def $name(data):\n")
+        out.push_str("    \"\"\"doc with def fake_inside(): pass\"\"\"\n")
+        let k: u64 = 0u64
+        while k < 22u64 {
+            out.push_str("    val_$k = len(data) + $k\n")
+            k += 1u64
+        }
+        out.push_str("    return val_0\n")
+        f += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn make_go_file() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("package server\n\n")
+    let f: u64 = 1u64
+    while f <= 12u64 {
+        let name: str = if f == 6u64 { "HandleWebhook" } else { "helperGo$f" }
+        out.push_str("func (s *Srv) $name(x int) int {\n")
+        let k: u64 = 0u64
+        while k < 22u64 {
+            out.push_str("\tv$k := x + $k\n")
+            k += 1u64
+        }
+        out.push_str("\treturn v0\n}\n")
+        f += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn make_blood_file() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("namespace demo\n\n")
+    let f: u64 = 1u64
+    while f <= 12u64 {
+        let name: str = if f == 5u64 { "check_prefix" } else { "step_$f" }
+        out.push_str("pub fn $name(x: u64) -> u64 {\n")
+        let k: u64 = 0u64
+        while k < 22u64 {
+            out.push_str("    let v$k: u64 = x + $k\n")
+            k += 1u64
+        }
+        out.push_str("    v0\n}\n")
+        f += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn make_cpp_file() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("#include <string>\n\n")
+    let f: u64 = 1u64
+    while f <= 12u64 {
+        let name: str = if f == 10u64 { "decode_frame" } else { "pad_fn_$f" }
+        out.push_str("int $name(int x) {\n")
+        let k: u64 = 0u64
+        while k < 22u64 {
+            out.push_str("  int v$k = x + $k;\n")
+            k += 1u64
+        }
+        out.push_str("  return v0;\n}\n")
+        f += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "slicer keeps relevant Rust function verbatim with lifetimes, raw strings, gutters, and system-reminder" {
+    let code = make_rust_file(true, true)
+    let out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "src/parser.rs", meta_known: true, content: code.clone() },
+        CompressContext { latest_user_prompt: "Fix the bug in validate_sig" },
+    )
+    assert out.changed
+    assert out.pass_name == "slicer"
+    // Relevant function kept 100% verbatim including raw string and line gutter
+    assert out.comp_text.contains("let marker = r#\"{\"brace\": \"}\"}\"#;")
+    // Non-relevant function collapsed with exact marker and symbol name
+    assert out.comp_text.contains("omitted by transfusion: fn parse_headers")
+    assert out.comp_text.contains("omitted by transfusion: fn helper_fn_11")
+    // Trailing <system-reminder> preserved verbatim
+    assert out.comp_text.contains("<system-reminder>Always verify edits.</system-reminder>")
+    // Footer hint present
+    assert out.comp_text.contains("offset/limit")
+    // Determinism
+    let out2 = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "src/parser.rs", meta_known: true, content: code.clone() },
+        CompressContext { latest_user_prompt: "Fix the bug in validate_sig" },
+    )
+    assert out == out2
+}
+
+test "slicer supports TS, Python, Go, Blood, and C++ and skips small files or explicit ranges" {
+    let ts_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "src/auth.ts", meta_known: true, content: make_ts_file() },
+        CompressContext { latest_user_prompt: "debug verifyToken" },
+    )
+    assert ts_out.changed
+    assert ts_out.comp_text.contains("public verifyToken(raw: string): number {")
+    assert ts_out.comp_text.contains("const x15 = raw.length + 15;")
+    assert ts_out.comp_text.contains("method AuthService.utilMethod10")
+
+    let py_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "pkg/hash.py", meta_known: true, content: make_py_file() },
+        CompressContext { latest_user_prompt: "inspect compute_digest" },
+    )
+    assert py_out.changed
+    assert py_out.comp_text.contains("# ... [lines ")
+    assert py_out.comp_text.contains("def unused_step_10")
+    assert py_out.comp_text.contains("val_18 = len(data) + 18")
+
+    let go_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "srv.go", meta_known: true, content: make_go_file() },
+        CompressContext { latest_user_prompt: "update HandleWebhook" },
+    )
+    assert go_out.changed
+    assert go_out.comp_text.contains("func (s *Srv) HandleWebhook")
+    assert go_out.comp_text.contains("func helperGo10")
+
+    let bl_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "cache.blood", meta_known: true, content: make_blood_file() },
+        CompressContext { latest_user_prompt: "audit check_prefix" },
+    )
+    assert bl_out.changed
+    assert bl_out.comp_text.contains("pub fn check_prefix")
+    assert bl_out.comp_text.contains("fn step_10")
+
+    let cpp_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "frame.cpp", meta_known: true, content: make_cpp_file() },
+        CompressContext { latest_user_prompt: "check decode_frame" },
+    )
+    assert cpp_out.changed
+    assert cpp_out.comp_text.contains("int decode_frame(int x)")
+    assert cpp_out.comp_text.contains("fn pad_fn_5")
+
+    // <= 250 lines untouched
+    let small = "pub fn a() {\n  let x = 1;\n}\n"
+    let small_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "small.rs", meta_known: true, content: small },
+        CompressContext { latest_user_prompt: "a" },
+    )
+    assert !small_out.changed
+
+    // Explicit range escape hatch untouched
+    let ranged_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "src/parser.rs", meta_known: true, has_explicit_range: true, content: make_rust_file(true, false) },
+        CompressContext { latest_user_prompt: "validate_sig" },
+    )
+    assert !ranged_out.changed
+}
+
+test "slicer handles Python inline suites, Go raw strings with braces, TS semicolon-less types, and unbalanced braces" {
+    // Python one-line suite immediately before queried function
+    let py_b = std.bytes.Bytes.new()
+    py_b.push_str("import os\n")
+    let pi: u64 = 0u64
+    while pi < 10u64 {
+        py_b.push_str("def pad_py_$pi(x):\n")
+        let pk: u64 = 0u64
+        while pk < 24u64 {
+            py_b.push_str("    v$pk = x + $pk\n")
+            pk += 1u64
+        }
+        py_b.push_str("    return v0\n")
+        pi += 1u64
+    }
+    py_b.push_str("def one_liner(): return 1\n")
+    py_b.push_str("def target_py(data):\n    ans = len(data) + 7\n    return ans\n")
+    let py_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "inline.py", meta_known: true, content: std.text.from_utf8_lossy(py_b.view_of()) },
+        CompressContext { latest_user_prompt: "fix target_py" },
+    )
+    assert py_out.changed
+    assert py_out.comp_text.contains("def target_py(data):")
+    assert py_out.comp_text.contains("ans = len(data) + 7")
+
+    // Go backtick raw string containing unmatched '{' before queried function
+    let go_b = std.bytes.Bytes.new()
+    go_b.push_str("package p\n")
+    go_b.push_str("func withRaw() string {\n")
+    go_b.push_str("\treturn `{\"unmatched\": {`\n}\n")
+    let gi: u64 = 0u64
+    while gi < 12u64 {
+        go_b.push_str("func padGo$gi(x int) int {\n")
+        let gk: u64 = 0u64
+        while gk < 22u64 {
+            go_b.push_str("\tv$gk := x + $gk\n")
+            gk += 1u64
+        }
+        go_b.push_str("\treturn v0\n}\n")
+        gi += 1u64
+    }
+    go_b.push_str("func TargetGo(x int) int {\n\treturn x * 2\n}\n")
+    let go_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "raw.go", meta_known: true, content: std.text.from_utf8_lossy(go_b.view_of()) },
+        CompressContext { latest_user_prompt: "inspect TargetGo" },
+    )
+    assert go_out.changed
+    assert go_out.comp_text.contains("func TargetGo(x int) int {")
+    assert go_out.comp_text.contains("return x * 2")
+
+    // TS semicolon-less type alias before queried function
+    let ts_b = std.bytes.Bytes.new()
+    ts_b.push_str("type Config = {\n  name: string\n}\n")
+    let ti: u64 = 0u64
+    while ti < 12u64 {
+        ts_b.push_str("export function padTs$ti(x: number): number {\n")
+        let tk: u64 = 0u64
+        while tk < 22u64 {
+            ts_b.push_str("  const v$tk = x + $tk\n")
+            tk += 1u64
+        }
+        ts_b.push_str("  return v0\n}\n")
+        ti += 1u64
+    }
+    ts_b.push_str("export function targetTs(s: string): number {\n  return s.length\n}\n")
+    let ts_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "types.ts", meta_known: true, content: std.text.from_utf8_lossy(ts_b.view_of()) },
+        CompressContext { latest_user_prompt: "fix targetTs" },
+    )
+    assert ts_out.changed
+    assert ts_out.comp_text.contains("export function targetTs(s: string): number {")
+    assert ts_out.comp_text.contains("return s.length")
+
+    // Unbalanced brace fails open
+    let bad_b = std.bytes.Bytes.new()
+    bad_b.push_str("pub fn broken() {\n")
+    let bi: u64 = 0u64
+    while bi < 12u64 {
+        bad_b.push_str("pub fn pad_$bi(x: u64) -> u64 {\n")
+        let bk: u64 = 0u64
+        while bk < 22u64 {
+            bad_b.push_str("    let v$bk = x + $bk;\n")
+            bk += 1u64
+        }
+        bad_b.push_str("    v0\n}\n")
+        bi += 1u64
+    }
+    let bad_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "broken.rs", meta_known: true, content: std.text.from_utf8_lossy(bad_b.view_of()) },
+        CompressContext { latest_user_prompt: "pad_1" },
+    )
+    assert !bad_out.changed
+}
+
+test "slicer handles quoted Python triple quotes, EOF unclosed triple quote, Rust br#/cr#, C++ R\"delim(...)\", TS nested templates/regex, lookahead guards, and labels" {
+    // 1. Python DELIM = '"""' before queried function
+    let py1 = std.bytes.Bytes.new()
+    py1.push_str("DELIM = '\"\"\"'\n")
+    let pi: u64 = 0u64
+    while pi < 12u64 {
+        py1.push_str("def pad_p_$pi(x):\n")
+        let pk: u64 = 0u64
+        while pk < 22u64 {
+            py1.push_str("    v$pk = x + $pk\n")
+            pk += 1u64
+        }
+        py1.push_str("    return v0\n")
+        pi += 1u64
+    }
+    py1.push_str("def critical_handler(data):\n    res = len(data) + 99\n    return res\n")
+    let py1_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "delim.py", meta_known: true, content: std.text.from_utf8_lossy(py1.view_of()) },
+        CompressContext { latest_user_prompt: "fix critical_handler" },
+    )
+    assert py1_out.changed
+    assert py1_out.comp_text.contains("def critical_handler(data):")
+    assert py1_out.comp_text.contains("res = len(data) + 99")
+
+    // 2. Python unclosed triple quote at EOF fails open
+    let py_bad = std.bytes.Bytes.new()
+    py_bad.push_str("def a():\n    x = \"\"\"unclosed\n")
+    let pbi: u64 = 0u64
+    while pbi < 260u64 {
+        py_bad.push_str("still inside string $pbi\n")
+        pbi += 1u64
+    }
+    assert !slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "unclosed.py", meta_known: true, content: std.text.from_utf8_lossy(py_bad.view_of()) },
+        CompressContext { latest_user_prompt: "a" },
+    ).changed
+
+    // 3. Rust br#"{ unbalanced"# and cr#"} unbalanced"# + impl Display for MyStruct label
+    let rs = std.bytes.Bytes.new()
+    rs.push_str("pub fn raw_a() {\n    let x = br#\"{ unbalanced\"#;\n}\n")
+    rs.push_str("pub fn raw_b() {\n    let y = cr#\"} unbalanced\"#;\n}\n")
+    let ri: u64 = 0u64
+    while ri < 12u64 {
+        rs.push_str("pub fn pad_r_$ri(x: usize) -> usize {\n")
+        let rj: u64 = 0u64
+        while rj < 22u64 {
+            rs.push_str("    let v$rj = x + $rj;\n")
+            rj += 1u64
+        }
+        rs.push_str("    v0\n}\n")
+        ri += 1u64
+    }
+    rs.push_str("impl Display for MyStruct {\n    pub fn fmt(&self) -> usize {\n")
+    let rk: u64 = 0u64
+    while rk < 22u64 {
+        rs.push_str("        let f$rk = $rk;\n")
+        rk += 1u64
+    }
+    rs.push_str("        f0\n    }\n}\n")
+    rs.push_str("pub fn target_rs(x: usize) -> usize {\n    x + 42\n}\n")
+    let rs_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "raw_b.rs", meta_known: true, content: std.text.from_utf8_lossy(rs.view_of()) },
+        CompressContext { latest_user_prompt: "inspect target_rs" },
+    )
+    assert rs_out.changed
+    assert rs_out.comp_text.contains("pub fn target_rs(x: usize) -> usize {")
+    assert rs_out.comp_text.contains("fn MyStruct::fmt")
+
+    // 4. C++ R"delim({)delim" + macro REGISTER_HANDLER guard
+    let cpp = std.bytes.Bytes.new()
+    cpp.push_str("REGISTER_HANDLER(Foo, bar)\n")
+    cpp.push_str("static const int table[] = {1, 2, 3};\n")
+    cpp.push_str("const char* raw_a() { return R\"delim({ unbalanced)delim\"; }\n")
+    cpp.push_str("const char* raw_b() { return R\"delim(} unbalanced)delim\"; }\n")
+    let ci: u64 = 0u64
+    while ci < 12u64 {
+        cpp.push_str("int pad_c_$ci(int x) {\n")
+        let cj: u64 = 0u64
+        while cj < 22u64 {
+            cpp.push_str("  int v$cj = x + $cj;\n")
+            cj += 1u64
+        }
+        cpp.push_str("  return v0;\n}\n")
+        ci += 1u64
+    }
+    cpp.push_str("int target_cpp(int x) {\n  return x + 77;\n}\n")
+    let cpp_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "raw.cpp", meta_known: true, content: std.text.from_utf8_lossy(cpp.view_of()) },
+        CompressContext { latest_user_prompt: "fix target_cpp" },
+    )
+    assert cpp_out.changed
+    assert cpp_out.comp_text.contains("int target_cpp(int x) {")
+    assert !cpp_out.comp_text.contains("REGISTER_HANDLER") || cpp_out.comp_text.contains("REGISTER_HANDLER(Foo, bar)")
+    assert !cpp_out.comp_text.contains("fn REGISTER_HANDLER")
+
+    // 5. TS nested template `${fn(`inner`)}` + regex `/\{|\}/` + semicolon-less type before declare const + getter label
+    let ts = std.bytes.Bytes.new()
+    ts.push_str("export type UserId = string\n")
+    ts.push_str("declare const cfg = { a: 1 }\n")
+    ts.push_str("const dbl = (x: number) => x * 2\n")
+    ts.push_str(r#"export function fmt(x: string): string {
+  const re = /\{|\}/;
+  return `${re.test(x) ? `ok:${x}` : `no`}`;
+}
+"#)
+    let ti: u64 = 0u64
+    while ti < 12u64 {
+        ts.push_str("export function padTs_$ti(x: number): number {\n")
+        let tj: u64 = 0u64
+        while tj < 22u64 {
+            ts.push_str("  const v$tj = x + $tj;\n")
+            tj += 1u64
+        }
+        ts.push_str("  return v0;\n}\n")
+        ti += 1u64
+    }
+    ts.push_str("export class Box {\n  get value(): number {\n")
+    let tk0: u64 = 0u64
+    while tk0 < 18u64 {
+        ts.push_str("    const g$tk0 = $tk0;\n")
+        tk0 += 1u64
+    }
+    ts.push_str("    return g0;\n  }\n}\n")
+    ts.push_str("export function targetTsFn(s: string): number {\n  return s.length + 5;\n}\n")
+    let ts_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "nested.ts", meta_known: true, content: std.text.from_utf8_lossy(ts.view_of()) },
+        CompressContext { latest_user_prompt: "fix targetTsFn" },
+    )
+    assert ts_out.changed
+    assert ts_out.comp_text.contains("export function targetTsFn(s: string): number {")
+    assert ts_out.comp_text.contains("method Box.value")
+    assert !ts_out.comp_text.contains("method Box.get")
+
+    // 6. Go external stub `func ExternalStub()` before `var cfg = map[string]int{}` (past line 35)
+    let go = std.bytes.Bytes.new()
+    go.push_str("package p\n")
+    let gi: u64 = 0u64
+    while gi < 12u64 {
+        go.push_str("func padG_$gi(x int) int {\n")
+        let gj: u64 = 0u64
+        while gj < 22u64 {
+            go.push_str("\tv$gj := x + $gj\n")
+            gj += 1u64
+        }
+        go.push_str("\treturn v0\n}\n")
+        gi += 1u64
+    }
+    go.push_str("func ExternalStub()\nvar cfg = map[string]int{ \"a\": 1 }\n")
+    go.push_str("func TargetStubOk(x int) int {\n\treturn x + 13\n}\n")
+    let go_out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "stub.go", meta_known: true, content: std.text.from_utf8_lossy(go.view_of()) },
+        CompressContext { latest_user_prompt: "inspect TargetStubOk" },
+    )
+    assert go_out.changed
+    assert go_out.comp_text.contains("func TargetStubOk(x int) int {")
+    assert !go_out.comp_text.contains("omitted by transfusion: func ExternalStub")
+}

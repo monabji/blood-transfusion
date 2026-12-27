@@ -1,0 +1,146 @@
+namespace transfusion
+
+test "session fingerprint is deterministic and matches sha256 test vector" {
+    assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    let body = r#"{"model":"claude-sonnet-4-20250514","system":[{"type":"text","text":"You are helpful."}],"tools":[{"name":"Read","description":"Read a file"}],"messages":[{"role":"user","content":"Fix the bug"}]}"#
+    let f1 = compute_session_fingerprint(RouteKind.AnthropicMessages, body)
+    let f2 = compute_session_fingerprint(RouteKind.AnthropicMessages, body)
+    assert f1.valid
+    assert f1 == f2
+    assert f1.session_id.starts_with("sess_")
+    assert f1.session_id.len() == 29 // "sess_" + 24 hex chars
+    assert f1.system_hash.len() == 64
+    assert f1.tools_hash.len() == 64
+    assert f1.first_user_hash.len() == 64
+}
+
+test "session fingerprint stays stable across 15 growing turns and matches count_tokens" {
+    let base_fp = compute_session_fingerprint(
+        RouteKind.AnthropicMessages,
+        r#"{"model":"claude-sonnet-4-20250514","system":[{"type":"text","text":"System prompt"}],"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"Audit cache.blood"}]}"#,
+    )
+    assert base_fp.valid
+
+    let ct_fp = compute_session_fingerprint(
+        RouteKind.AnthropicCountTokens,
+        r#"{"model":"claude-sonnet-4-20250514","system":[{"type":"text","text":"System prompt"}],"tools":[{"name":"Read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"Audit cache.blood"}]}"#,
+    )
+    assert ct_fp == base_fp
+
+    let msgs = std.bytes.Bytes.new()
+    msgs.push_str(r#"{"role":"user","content":"Audit cache.blood"}"#)
+    let turn: u64 = 1
+    while turn <= 15 {
+        msgs.push_str(",{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_$turn\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/f$turn.blood\"}}]}")
+        msgs.push_str(",{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_$turn\",\"content\":\"line 1\\nline 2 turn $turn\"}]}")
+        let req = "{\"model\":\"claude-sonnet-4-20250514\",\"system\":[{\"type\":\"text\",\"text\":\"System prompt\"}],\"tools\":[{\"name\":\"Read\",\"input_schema\":{\"type\":\"object\"}}],\"messages\":[${msgs.to_str()?}]}"
+        let fp = compute_session_fingerprint(RouteKind.AnthropicMessages, req)
+        assert fp == base_fp
+        turn += 1
+    }
+}
+
+test "session fingerprint ignores cache_control changes and key reordering" {
+    let a = r#"{"system":[{"type":"text","text":"Sys","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"Read","description":"Read","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"Hello","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]}"#
+    let b = r#"{"system":[{"type":"text","text":"Sys"}],"tools":[{"name":"Read","description":"Read"}],"messages":[{"role":"user","content":[{"type":"text","text":"Hello"}]}]}"#
+    let c = r#"{"messages":[{"content":[{"cache_control":{"type":"ephemeral"},"text":"Hello","type":"text"}],"role":"user"}],"tools":[{"cache_control":{"type":"ephemeral"},"name":"Read","description":"Read"}],"system":[{"text":"Sys","type":"text"}]}"#
+
+    let fa = compute_session_fingerprint(RouteKind.AnthropicMessages, a)
+    let fb = compute_session_fingerprint(RouteKind.AnthropicMessages, b)
+    let fc = compute_session_fingerprint(RouteKind.AnthropicMessages, c)
+    assert fa.valid
+    assert fa == fb
+    assert fa == fc
+}
+
+test "session fingerprint distinguishes changes in system, tools, or first user message" {
+    let base = compute_session_fingerprint(
+        RouteKind.AnthropicMessages,
+        r#"{"system":"sys1","tools":[{"name":"Read"}],"messages":[{"role":"user","content":"task1"}]}"#,
+    )
+    let diff_sys = compute_session_fingerprint(
+        RouteKind.AnthropicMessages,
+        r#"{"system":"sys2","tools":[{"name":"Read"}],"messages":[{"role":"user","content":"task1"}]}"#,
+    )
+    let diff_tools = compute_session_fingerprint(
+        RouteKind.AnthropicMessages,
+        r#"{"system":"sys1","tools":[{"name":"Write"}],"messages":[{"role":"user","content":"task1"}]}"#,
+    )
+    let diff_user = compute_session_fingerprint(
+        RouteKind.AnthropicMessages,
+        r#"{"system":"sys1","tools":[{"name":"Read"}],"messages":[{"role":"user","content":"task2"}]}"#,
+    )
+    assert base.session_id != diff_sys.session_id
+    assert base.session_id != diff_tools.session_id
+    assert base.session_id != diff_user.session_id
+}
+
+test "session fingerprint handles OpenAI Chat and Responses formats" {
+    let chat_t1 = compute_session_fingerprint(
+        RouteKind.OpenAiChatCompletions,
+        r#"{"model":"gpt-4o","tools":[{"type":"function","function":{"name":"read"}}],"messages":[{"role":"system","content":"be terse"},{"role":"developer","content":"use tools"},{"role":"user","content":"fix bug"}]}"#,
+    )
+    let chat_t2 = compute_session_fingerprint(
+        RouteKind.OpenAiChatCompletions,
+        r#"{"model":"gpt-4o","tools":[{"type":"function","function":{"name":"read"}}],"messages":[{"role":"system","content":"be terse"},{"role":"developer","content":"use tools"},{"role":"user","content":"fix bug"},{"role":"assistant","content":"ok"},{"role":"developer","content":"mid-turn reminder"},{"role":"user","content":"next"}]}"#,
+    )
+    assert chat_t1.valid
+    assert chat_t1 == chat_t2
+
+    let resp_str = compute_session_fingerprint(
+        RouteKind.OpenAiResponses,
+        r#"{"model":"gpt-4.1","instructions":"be terse","input":"fix bug"}"#,
+    )
+    let resp_arr = compute_session_fingerprint(
+        RouteKind.OpenAiResponses,
+        r#"{"model":"gpt-4.1","instructions":"be terse","input":["fix bug",{"role":"assistant","content":"working"}]}"#,
+    )
+    assert resp_str.valid
+    assert resp_str == resp_arr
+    assert resp_str.session_id != chat_t1.session_id
+}
+
+test "session fingerprint fails open on invalid, empty, or binary inputs" {
+    assert !compute_session_fingerprint(RouteKind.AnthropicMessages, "").valid
+    assert !compute_session_fingerprint(RouteKind.AnthropicMessages, "{}").valid
+    assert !compute_session_fingerprint(RouteKind.AnthropicMessages, "{broken").valid
+    assert !compute_session_fingerprint(RouteKind.AnthropicMessages, [0u8, 255u8, 137u8, 80u8]).valid
+    assert !compute_session_fingerprint(RouteKind.Passthrough, r#"{"system":"x"}"#).valid
+}
+
+test "session fingerprint unifies string/text-block, strips billing header, canonicalizes tool keys, and isolates client_session_id" {
+    // String vs single text block equivalence for both system and first user message.
+    let form_str = r#"{"system":"Be terse.","messages":[{"role":"user","content":"Hello"}]}"#
+    let form_arr = r#"{"system":[{"type":"text","text":"Be terse.","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"Hello","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]}"#
+    let form_inp = r#"{"system":[{"type":"text","text":"Be terse."}],"messages":[{"role":"user","content":[{"type":"input_text","text":"Hello"}]}]}"#
+    let fs = compute_session_fingerprint(RouteKind.AnthropicMessages, form_str)
+    let fa = compute_session_fingerprint(RouteKind.AnthropicMessages, form_arr)
+    let fi = compute_session_fingerprint(RouteKind.AnthropicMessages, form_inp)
+    assert fs.valid
+    assert fs == fa
+    assert fs == fi
+
+    // Claude Code volatile billing header nonce must NOT fork session_id.
+    let b1 = r#"{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1; cch=fa690;"},{"type":"text","text":"Be terse."}],"messages":[{"role":"user","content":"Hello"}]}"#
+    let b2 = r#"{"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1; cch=1b2c3;"},{"type":"text","text":"Be terse."}],"messages":[{"role":"user","content":"Hello"}]}"#
+    assert compute_session_fingerprint(RouteKind.AnthropicMessages, b1) == compute_session_fingerprint(RouteKind.AnthropicMessages, b2)
+    assert compute_session_fingerprint(RouteKind.AnthropicMessages, b1) == fs
+
+    // Reversed tool definition keys and nested cache_control must NOT fork session_id.
+    let t1 = r#"{"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}],"messages":[{"role":"user","content":"hi"}]}"#
+    let t2 = r#"{"tools":[{"function":{"parameters":{"properties":{"path":{"type":"string"}},"type":"object"},"name":"read"},"type":"function","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hi"}]}"#
+    assert compute_session_fingerprint(RouteKind.OpenAiChatCompletions, t1) == compute_session_fingerprint(RouteKind.OpenAiChatCompletions, t2)
+
+    // Client session ID isolates otherwise identical sessions.
+    let s1 = scan_llm_request(RouteKind.AnthropicMessages, form_str, "client-a").fingerprint
+    let s2 = scan_llm_request(RouteKind.AnthropicMessages, form_str, "client-b").fingerprint
+    assert s1.valid && s2.valid
+    assert s1.session_id != s2.session_id
+
+    // Nested cache_control inside non-text document block must NOT fork session_id.
+    let d1 = r#"{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"text","data":"abc"},"cache_control":{"type":"ephemeral"}}]}]}"#
+    let d2 = r#"{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"text","data":"abc","cache_control":{"type":"ephemeral"}}}]}]}"#
+    assert compute_session_fingerprint(RouteKind.AnthropicMessages, d1) == compute_session_fingerprint(RouteKind.AnthropicMessages, d2)
+}

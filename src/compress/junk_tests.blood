@@ -1,0 +1,267 @@
+namespace transfusion.compress
+
+test "junk compacts lockfiles and minified bundles while preserving normal code and prose" {
+    // package-lock.json
+    let lb = std.bytes.Bytes.new()
+    lb.push_str("{\n  \"name\": \"demo\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n")
+    let i: u64 = 0u64
+    while i < 50u64 {
+        lb.push_str("    \"node_modules/pkg-$i\": { \"version\": \"1.0.$i\", \"integrity\": \"sha512-abcdef0123456789\" },\n")
+        i += 1u64
+    }
+    lb.push_str("    \"\": { \"name\": \"demo\" }\n  }\n}\n")
+    let lout = guard_junk_blob(CompressInput {
+        tool_name: "Read",
+        file_path: "frontend/package-lock.json",
+        meta_known: true,
+        content: std.text.from_utf8_lossy(lb.view_of()),
+    })
+    assert lout.changed
+    assert lout.pass_name == "junk"
+    assert lout.comp_text.contains("lockfile compacted")
+    assert lout.comp_text.contains("entries: 50")
+    assert lout.comp_text.contains("offset/limit")
+
+    // Minified JS
+    let mb = std.bytes.Bytes.new()
+    while mb.len() < 3000u64 {
+        mb.push_str("function a(x,y){return x+y;}var b={k:1,v:2};(function(){console.log(a(1,2));})();")
+    }
+    let mout = guard_junk_blob(CompressInput {
+        tool_name: "Read",
+        file_path: "dist/app.min.js",
+        meta_known: true,
+        content: std.text.from_utf8_lossy(mb.view_of()),
+    })
+    assert mout.changed
+    assert mout.comp_text.contains("minified/bundle file compacted")
+
+    // Markdown prose on one long line must NOT be flagged as minified JS
+    let prose = std.bytes.Bytes.new()
+    while prose.len() < 2600u64 {
+        prose.push_str("This is a clear plain English documentation sentence explaining how prompt caching works reliably without breaking prefixes. ")
+    }
+    let pout = guard_junk_blob(CompressInput {
+        tool_name: "Read",
+        file_path: "docs/notes.md",
+        meta_known: true,
+        content: std.text.from_utf8_lossy(prose.view_of()),
+    })
+    assert !pout.changed
+
+    // Normal package.json under 8KB untouched
+    let pj = "{\n  \"name\": \"tiny\",\n  \"dependencies\": {\n"
+    let pjb = std.bytes.Bytes.new()
+    pjb.push_str(pj)
+    let k: u64 = 0u64
+    while k < 30u64 {
+        pjb.push_str("    \"dep-$k\": \"^1.0.0\",\n")
+        k += 1u64
+    }
+    pjb.push_str("    \"last\": \"1.0.0\"\n  }\n}\n")
+    let pj_out = guard_junk_blob(CompressInput {
+        tool_name: "Read",
+        file_path: "package.json",
+        meta_known: true,
+        content: std.text.from_utf8_lossy(pjb.view_of()),
+    })
+    assert !pj_out.changed
+}
+
+test "junk compacts binary blobs, base64 data URIs, SVG path dumps, and large JSON/CSV" {
+    // Binary blob with NUL byte
+    let bin_b = std.bytes.Bytes.new()
+    bin_b.push_str("PNG_HEADER")
+    while bin_b.len() < 1600u64 {
+        bin_b.push_byte(0u8)
+        bin_b.push_str("xyz")
+    }
+    let bout = guard_junk_blob(CompressInput { content: std.text.from_utf8_lossy(bin_b.view_of()) })
+    assert bout.changed
+    assert bout.comp_text.contains("binary/non-text blob compacted")
+
+    // Inline base64 data URI
+    let uri = std.bytes.Bytes.new()
+    uri.push_str("<img src=\"data:image/png;base64,")
+    let u: u64 = 0u64
+    while u < 1400u64 {
+        uri.push_str("A")
+        u += 1u64
+    }
+    uri.push_str("\" alt=\"logo\" />")
+    let uout = guard_junk_blob(CompressInput { content: std.text.from_utf8_lossy(uri.view_of()) })
+    assert uout.changed
+    assert uout.comp_text.contains("1400 base64 bytes omitted")
+    assert uout.comp_text.contains("alt=\"logo\"")
+
+    // SVG path dump
+    let svg = std.bytes.Bytes.new()
+    svg.push_str("<svg viewBox=\"0 0 100 100\">\n<title>Icon</title>\n<path d=\"M0 0 ")
+    let sp: u64 = 0u64
+    while sp < 2400u64 {
+        svg.push_str("L1 2 ")
+        sp += 6u64
+    }
+    svg.push_str("Z\"/>\n</svg>\n")
+    let sout = guard_junk_blob(CompressInput { file_path: "icon.svg", content: std.text.from_utf8_lossy(svg.view_of()) })
+    assert sout.changed
+    assert sout.comp_text.contains("path data omitted")
+    assert sout.comp_text.contains("<title>Icon</title>")
+
+    // Large JSON array >= 8 KiB
+    let jb = std.bytes.Bytes.new()
+    jb.push_str("[")
+    let ji: u64 = 0u64
+    while ji < 120u64 {
+        if ji > 0u64 { jb.push_str(",") }
+        jb.push_str("{\"id\":$ji,\"name\":\"record_$ji\",\"payload\":\"abcdefghijklmnopqrstuvwxyz0123456789\"}")
+        ji += 1u64
+    }
+    jb.push_str("]")
+    let jout = guard_junk_blob(CompressInput { file_path: "data.json", content: std.text.from_utf8_lossy(jb.view_of()) })
+    assert jout.changed
+    assert jout.comp_text.contains("large JSON array compacted (120 elements")
+    assert jout.comp_text.contains("element[0] keys:")
+    assert jout.comp_text.contains("last[119]:")
+
+    // Large CSV >= 8 KiB and >= 80 rows
+    let cb = std.bytes.Bytes.new()
+    cb.push_str("id,name,email,status,score\n")
+    let ci: u64 = 0u64
+    while ci < 200u64 {
+        cb.push_str("$ci,user_$ci,user_$ci@example.com,active,98.50\n")
+        ci += 1u64
+    }
+    let cout = guard_junk_blob(CompressInput { file_path: "report.csv", content: std.text.from_utf8_lossy(cb.view_of()) })
+    assert cout.changed
+    assert cout.comp_text.contains("large CSV compacted (200 rows x 5 cols")
+    assert cout.comp_text.contains("rows omitted")
+    // Determinism
+    let cout2 = guard_junk_blob(CompressInput { file_path: "report.csv", content: std.text.from_utf8_lossy(cb.view_of()) })
+    assert cout == cout2
+}
+
+priv fn junk_has_utf8_fffd(s: str) -> bool {
+    let b: [u8] = s
+    if b.len < 3u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + 2u64 < b.len {
+        if b[i] == 239u8 && b[i + 1u64] == 191u8 && b[i + 2u64] == 189u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "junk keeps UTF-8 emoji preview clean, ignores ANSI-heavy logs, skips .tsx SVG, and skips Grep on lockfiles" {
+    // 1. Lockfile entry containing 4-byte emoji crossing byte 64 preview cap
+    let lb = std.bytes.Bytes.new()
+    lb.push_str("{\n  \"name\": \"emoji-demo\",\n  \"lockfileVersion\": 3,\n  \"packages\": {\n")
+    let e_pkg = std.bytes.Bytes.new()
+    e_pkg.push_str("    \"node_modules/pkg-")
+    while e_pkg.len() < 62u64 {
+        e_pkg.push_str("a")
+    }
+    e_pkg.push_str("🚀-end\": { \"version\": \"1.0.0\" },\n")
+    let li: u64 = 0u64
+    while li < 40u64 {
+        lb.push_bytes(e_pkg)
+        li += 1u64
+    }
+    lb.push_str("    \"\": { \"name\": \"emoji-demo\" }\n  }\n}\n")
+    let lout = guard_junk_blob(CompressInput {
+        tool_name: "Read",
+        file_path: "package-lock.json",
+        meta_known: true,
+        content: std.text.from_utf8_lossy(lb.view_of()),
+    })
+    assert lout.changed
+    assert !junk_has_utf8_fffd(lout.comp_text)
+
+    // 2. ANSI-heavy log (>15% ESC bytes) must NOT be classified as binary blob
+    let ab = std.bytes.Bytes.new()
+    let ai: u64 = 0u64
+    while ai < 300u64 {
+        ab.push_str("\x1b[32mok\x1b[0m ")
+        ai += 1u64
+    }
+    let aout = guard_junk_blob(CompressInput {
+        tool_name: "Bash",
+        meta_known: true,
+        content: std.text.from_utf8_lossy(ab.view_of()),
+    })
+    assert !aout.changed
+
+    // 3. Inline SVG inside a .tsx component must remain untouched
+    let tsx = std.bytes.Bytes.new()
+    tsx.push_str("export function Icon() { return (\n<svg viewBox=\"0 0 100 100\">\n<path d=\"M0 0 ")
+    let sp: u64 = 0u64
+    while sp < 2400u64 {
+        tsx.push_str("L1 2 ")
+        sp += 6u64
+    }
+    tsx.push_str("Z\"/>\n</svg>\n); }\n")
+    let tout = guard_junk_blob(CompressInput {
+        tool_name: "Read",
+        file_path: "src/Icon.tsx",
+        meta_known: true,
+        content: std.text.from_utf8_lossy(tsx.view_of()),
+    })
+    assert !tout.changed
+
+    // 4. Grep against package-lock.json must NOT be compacted as a full lockfile
+    let gout = guard_junk_blob(CompressInput {
+        tool_name: "Grep",
+        file_path: "package-lock.json",
+        meta_known: true,
+        content: std.text.from_utf8_lossy(lb.view_of()),
+    })
+    assert !gout.changed
+}
+
+test "junk places SVG omission marker before last path, skips CSV sniff on .md, and skips 2-byte ESC in binary check" {
+    // 1. SVG with >20 path elements places marker BEFORE the last <path>
+    let svg = std.bytes.Bytes.new()
+    svg.push_str("<svg viewBox=\"0 0 100 100\">\n")
+    let si: u64 = 0u64
+    while si < 30u64 {
+        svg.push_str("<path id=\"p$si\" d=\"M0 0 L$si $si C1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 Z\"/>\n")
+        si += 1u64
+    }
+    svg.push_str("</svg>\n")
+    let sout = guard_junk_blob(CompressInput { file_path: "many.svg", content: std.text.from_utf8_lossy(svg.view_of()) })
+    assert sout.changed
+    let mpos = find_subbytes(sout.comp_text, 0u64, b"SVG path elements omitted")
+    let lpos = find_subbytes(sout.comp_text, 0u64, b"id=\"p29\"")
+    if mpos is .Some(mi) {
+        if lpos is .Some(li) {
+            assert mi < li
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // 2. Comma-heavy .md doc >= 8 KiB must NOT be compacted as CSV
+    let md = std.bytes.Bytes.new()
+    md.push_str("alpha,beta,gamma,delta\n")
+    let mi2: u64 = 0u64
+    while md.len() < 9000u64 {
+        md.push_str("word$mi2,notes,context,explanation of markdown prose row\n")
+        mi2 += 1u64
+    }
+    assert !guard_junk_blob(CompressInput { tool_name: "Read", file_path: "docs/table.md", meta_known: true, content: std.text.from_utf8_lossy(md.view_of()) }).changed
+
+    // 3. Log containing 2-byte ESC sequences (ESC = / ESC M) must NOT be classified binary
+    let eb = std.bytes.Bytes.new()
+    let ei: u64 = 0u64
+    while ei < 200u64 {
+        eb.push_str("\x1b=ok\x1bM ")
+        ei += 1u64
+    }
+    assert !guard_junk_blob(CompressInput { tool_name: "Bash", meta_known: true, content: std.text.from_utf8_lossy(eb.view_of()) }).changed
+}

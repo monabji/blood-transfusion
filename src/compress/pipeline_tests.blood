@@ -1,0 +1,68 @@
+namespace transfusion.compress
+
+test "pipeline respects mode gating, pass priority, edit-safety, and explicit ranges" {
+    let rust = make_rust_file(true, false)
+    let read_inp = CompressInput {
+        tool_name: "Read",
+        file_path: "src/parser.rs",
+        meta_known: true,
+        turn_index: 1,
+        content: rust.clone(),
+        content_hash: "aaaa111122223333",
+    }
+    let ctx = CompressContext { latest_user_prompt: "Fix validate_sig" }
+
+    // Passthrough leaves everything untouched
+    let pt = run_compression_pipeline(CompressionMode.Passthrough, read_inp, Option.None, ctx)
+    assert !pt.changed
+
+    // Safe mode skips Pass 4 slicer on normal >250-line source files
+    let safe_r = run_compression_pipeline(CompressionMode.Safe, read_inp, Option.None, ctx)
+    assert !safe_r.changed
+
+    // Balanced mode runs Pass 4 slicer
+    let bal_r = run_compression_pipeline(CompressionMode.Balanced, read_inp, Option.None, ctx)
+    assert bal_r.changed
+    assert bal_r.pass_name == "slicer"
+
+    // Unchanged snapshot triggers Pass 2 dedup_unchanged even in Safe mode
+    let snap = FileSnapshotRef { content_hash: "aaaa111122223333", turn_seen: 1, content: rust.clone() }
+    let dedup_r = run_compression_pipeline(CompressionMode.Safe, read_inp, Option.Some(snap.clone()), ctx)
+    assert dedup_r.changed
+    assert dedup_r.pass_name == "dedup_unchanged"
+
+    // Modified lockfile triggers Pass 3 junk (never diffs a lockfile!)
+    let lb = std.bytes.Bytes.new()
+    lb.push_str("{\n  \"lockfileVersion\": 3,\n  \"packages\": {\n")
+    let i: u64 = 0u64
+    while i < 40u64 {
+        lb.push_str("    \"node_modules/p$i\": { \"version\": \"2.0.$i\" },\n")
+        i += 1u64
+    }
+    lb.push_str("    \"\": {}\n  }\n}\n")
+    let lock_inp = CompressInput {
+        tool_name: "Read",
+        file_path: "package-lock.json",
+        meta_known: true,
+        turn_index: 3,
+        content: std.text.from_utf8_lossy(lb.view_of()),
+        content_hash: "bbbb222233334444",
+    }
+    let old_lock = FileSnapshotRef { content_hash: "00001111", turn_seen: 1, content: "{}" }
+    let lk_out = run_compression_pipeline(CompressionMode.Safe, lock_inp, Option.Some(old_lock), ctx)
+    assert lk_out.changed
+    assert lk_out.pass_name == "junk"
+
+    // Explicit range escape hatch bypasses ALL passes
+    let ranged = CompressInput {
+        tool_name: "Read",
+        file_path: "src/parser.rs",
+        meta_known: true,
+        has_explicit_range: true,
+        content: rust,
+        content_hash: "aaaa111122223333",
+    }
+    assert !run_compression_pipeline(CompressionMode.Aggressive, ranged, Option.Some(snap), ctx).changed
+    assert parse_compression_mode("BALANCED") == Option.Some(CompressionMode.Balanced)
+    assert parse_compression_mode("invalid") is .None
+}

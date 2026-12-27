@@ -1,0 +1,231 @@
+namespace transfusion.compress
+
+test "logs strips ANSI escape sequences and standalone CR progress overwrites" {
+    let raw = "\x1b[32mBuilding\x1b[0m...\nDownloading: 10%\rDownloading: 50%\rDownloading: 100% done\n\x1b]0;build-title\x07\x1b[1;31merror:\x1b[0m missing semicolon in src/main.blood:42\n"
+    let out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: raw })
+    assert out.changed
+    assert out.pass_name == "logs"
+    assert !out.comp_text.contains("\x1b[")
+    assert !out.comp_text.contains("10%")
+    assert !out.comp_text.contains("50%")
+    assert out.comp_text.contains("Downloading: 100% done")
+    assert out.comp_text.contains("error: missing semicolon in src/main.blood:42")
+}
+
+test "logs compacts pytest passing lines while preserving failures, diffs, and summary" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("=== test session starts ===\n")
+    let i: u64 = 0u64
+    while i < 20u64 {
+        b.push_str("tests/test_app.py::test_case_$i PASSED\n")
+        i += 1u64
+    }
+    b.push_str("....s.x... [ 50%]\n")
+    b.push_str("tests/test_auth.py::test_token FAILED\n")
+    b.push_str("=== FAILURES ===\n")
+    b.push_str("___ test_token ___\n")
+    b.push_str("    assert expected == actual\n")
+    b.push_str("E   AssertionError: 401 != 200\n")
+    b.push_str("=== short test summary info ===\n")
+    b.push_str("FAILED tests/test_auth.py::test_token - AssertionError\n")
+    b.push_str("=== 1 failed, 20 passed in 1.24s ===\n")
+    let raw = std.text.from_utf8_lossy(b.view_of())
+    let out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: raw.clone() })
+    assert out.changed
+    assert out.comp_text.contains("passing/progress lines omitted")
+    assert !out.comp_text.contains("test_case_0 PASSED")
+    assert out.comp_text.contains("E   AssertionError: 401 != 200")
+    assert out.comp_text.contains("1 failed, 20 passed in 1.24s")
+    // Determinism
+    let out2 = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: raw })
+    assert out == out2
+}
+
+test "logs compacts jest, cargo, go test, js build, and git while keeping diff hunks" {
+    // Jest/Vitest
+    let jest = "PASS src/a.test.ts\nPASS src/b.test.ts\nPASS src/c.test.ts\n✓ adds numbers\n✓ subtracts numbers\nFAIL src/auth.test.ts\n  ● rejects bad sig\n    Expected: 401\n    Received: 200\nTest Suites: 1 failed, 3 passed, 4 total\n"
+    let j_out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: jest })
+    assert j_out.changed
+    assert !j_out.comp_text.contains("PASS src/a.test.ts")
+    assert j_out.comp_text.contains("FAIL src/auth.test.ts")
+    assert j_out.comp_text.contains("Expected: 401")
+
+    // Cargo / Blood
+    let cb = std.bytes.Bytes.new()
+    let ci: u64 = 0u64
+    while ci < 12u64 {
+        cb.push_str("   Compiling dep_$ci v0.1.0\n")
+        ci += 1u64
+    }
+    cb.push_str("test mod::ok_one ... ok\ntest mod::ok_two ... ok\ntest mod::bad ... FAILED\nerror[E0308]: mismatched types\n  --> src/main.rs:12:5\ntest result: FAILED. 2 passed; 1 failed;\n")
+    let c_out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: std.text.from_utf8_lossy(cb.view_of()) })
+    assert c_out.changed
+    assert !c_out.comp_text.contains("Compiling dep_0")
+    assert c_out.comp_text.contains("error[E0308]: mismatched types")
+    assert c_out.comp_text.contains("test result: FAILED.")
+
+    // Go test
+    let go = "=== RUN   TestA\n--- PASS: TestA (0.00s)\n=== RUN   TestB\n--- PASS: TestB (0.00s)\n=== RUN   TestC\n--- FAIL: TestC (0.01s)\n    c_test.go:18: want 2 got 3\nFAIL\tpkg/foo\t0.02s\n"
+    let g_out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: go })
+    assert g_out.changed
+    assert !g_out.comp_text.contains("--- PASS: TestA")
+    assert g_out.comp_text.contains("--- FAIL: TestC")
+    assert g_out.comp_text.contains("c_test.go:18: want 2 got 3")
+
+    // JS build / tsc / npm
+    let js = "npm notice New minor version available\nnpm http fetch GET 200 https://registry.npmjs.org/a\nnpm http fetch GET 200 https://registry.npmjs.org/b\nasset main.js 120 KiB [emitted]\nasset vendor.js 420 KiB [emitted]\nsrc/app.ts(12,5): error TS2322: Type 'string' is not assignable to type 'number'.\nadded 312 packages in 4s\n"
+    let js_out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: js })
+    assert js_out.changed
+    assert !js_out.comp_text.contains("npm http fetch")
+    assert js_out.comp_text.contains("error TS2322")
+
+    // Git progress stripped while diff hunk lines are untouched
+    let git = "remote: Counting objects: 100% (50/50), done.\nremote: Compressing objects: 100% (20/20), done.\nReceiving objects: 100% (50/50), 12 KiB, done.\nResolving deltas: 100% (10/10), done.\ndiff --git a/src/foo.rs b/src/foo.rs\n@@ -1,3 +1,3 @@\n-let x = 1;\n+let x = 2;\n"
+    let git_out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: git })
+    assert git_out.changed
+    assert !git_out.comp_text.contains("Receiving objects:")
+    assert git_out.comp_text.contains("-let x = 1;")
+    assert git_out.comp_text.contains("+let x = 2;")
+}
+
+test "logs collapses third-party stack frames and repeated warnings with x47 count" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("TypeError: boom\n")
+    b.push_str("    at handler (src/server.ts:42:9)\n")
+    b.push_str("    at run (node_modules/express/lib/router/layer.js:95:5)\n")
+    b.push_str("    at next (node_modules/express/lib/router/route.js:144:13)\n")
+    b.push_str("    at processTicks (node:internal/process/task_queues.js:95:5)\n")
+    b.push_str("    at main (src/index.ts:10:1)\n")
+    let i: u64 = 0u64
+    while i < 47u64 {
+        b.push_str("npm warn deprecated lodash.get@4.4.2: use optional chaining\n")
+        i += 1u64
+    }
+    let raw = std.text.from_utf8_lossy(b.view_of())
+    let out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: raw.clone() })
+    assert out.changed
+    assert out.comp_text.contains("at handler (src/server.ts:42:9)")
+    assert out.comp_text.contains("3 third-party/stdlib stack frames omitted")
+    assert out.comp_text.contains("at main (src/index.ts:10:1)")
+    assert out.comp_text.contains("×47")
+}
+
+test "logs never modifies known file-read tools or plain generic CLI output" {
+    let fake_pytest = "=== test session starts ===\ntests/a.py::t1 PASSED\ntests/a.py::t2 PASSED\ntests/a.py::t3 PASSED\n"
+    let read_out = compact_logs(CompressInput { tool_name: "Read", meta_known: true, content: fake_pytest.clone() })
+    assert !read_out.changed
+    assert read_out.comp_text == fake_pytest
+
+    let plain = "alpha.txt\nbeta.txt\ngamma.txt\ndelta.txt\nepsilon.txt\nzeta.txt\neta.txt\ntheta.txt\niota.txt\nkappa.txt\n"
+    let gen_out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: plain })
+    assert !gen_out.changed
+}
+
+priv fn has_utf8_fffd(s: str) -> bool {
+    let b: [u8] = s
+    if b.len < 3u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + 2u64 < b.len {
+        if b[i] == 239u8 && b[i + 1u64] == 191u8 && b[i + 2u64] == 189u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "logs preserves single-file git diff hunks, strips ESC(B and CRCRLF, skips guttered code, and preserves UTF-8 warnings" {
+    // 1. Single-file git diff with 14 identical '+' lines + ANSI noise so compaction runs
+    let gb = std.bytes.Bytes.new()
+    gb.push_str("\x1b[32mgit diff output\x1b[0m\n")
+    gb.push_str("diff --git a/src/dup.txt b/src/dup.txt\n")
+    gb.push_str("index 1111111..2222222 100644\n")
+    gb.push_str("--- a/src/dup.txt\n+++ b/src/dup.txt\n@@ -1,0 +1,14 @@\n")
+    let di: u64 = 0u64
+    while di < 14u64 {
+        gb.push_str("+keep_me_line\n")
+        di += 1u64
+    }
+    let g_out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: std.text.from_utf8_lossy(gb.view_of()) })
+    assert g_out.changed
+    assert !g_out.comp_text.contains("×14")
+    assert !g_out.comp_text.contains("×")
+    let count_plus: u64 = 0u64
+    let gsp = split_line_spans(g_out.comp_text)
+    let gbytes: [u8] = g_out.comp_text
+    let gi: u64 = 0u64
+    while gi < gsp.len() {
+        if gbytes[gsp[gi].start..gsp[gi].content_end] == b"+keep_me_line" {
+            count_plus += 1u64
+        }
+        gi += 1u64
+    }
+    assert count_plus == 14u64
+
+    // 2. ESC ( B leaves no stray 'B' and CRCRLF preserves line
+    let ab = std.bytes.Bytes.new()
+    ab.push_str("\x1b(Bhello_world_line\r\r\nsecond_line_preserved\n")
+    while ab.len() < 120u64 {
+        ab.push_str("padding_ok_line\n")
+    }
+    let a_out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: std.text.from_utf8_lossy(ab.view_of()) })
+    assert a_out.changed
+    assert a_out.comp_text.contains("hello_world_line")
+    assert !a_out.comp_text.contains("Bhello_world_line")
+    assert a_out.comp_text.contains("second_line_preserved")
+
+    // 3. Guttered source code untouched even when containing pytest-like strings
+    let cb = std.bytes.Bytes.new()
+    let ci: u64 = 1u64
+    while ci <= 15u64 {
+        cb.push_str("    $ci→// tests/a.py::test_$ci PASSED\n")
+        ci += 1u64
+    }
+    let c_out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: std.text.from_utf8_lossy(cb.view_of()) })
+    assert !c_out.changed
+
+    // 4. Repeated warning with 4-byte emoji crossing the 140-byte preview cap yields zero U+FFFD
+    let wb = std.bytes.Bytes.new()
+    let wline = std.bytes.Bytes.new()
+    wline.push_str("warning: ")
+    while wline.len() < 138u64 {
+        wline.push_str("x")
+    }
+    wline.push_str("🚀 tail_after_emoji")
+    let wl = std.text.from_utf8_lossy(wline.view_of())
+    let wi: u64 = 0u64
+    while wi < 4u64 {
+        wb.push_str(wl)
+        wb.push_byte(10u8)
+        wi += 1u64
+    }
+    let w_out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: std.text.from_utf8_lossy(wb.view_of()) })
+    assert w_out.changed
+    assert !has_utf8_fffd(w_out.comp_text)
+}
+
+test "logs preserves CRLF and blank lines inside git diff hunks, diff --cc, and skips search tools" {
+    // 1. CRLF + blank line inside single-file git diff preserved verbatim
+    let db = std.bytes.Bytes.new()
+    db.push_str("\x1b[32mheader\x1b[0m\n")
+    db.push_str("diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,5 @@\n+crlf_one\r\n\n+crlf_two\r\n+crlf_two\r\n+crlf_two\r\n")
+    let d_out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: std.text.from_utf8_lossy(db.view_of()) })
+    assert d_out.comp_text.contains("+crlf_one\r\n")
+    assert d_out.comp_text.contains("+crlf_two\r\n")
+    assert !d_out.comp_text.contains("×3")
+
+    // 2. diff --cc combined diff preserved verbatim
+    let cc = "\x1b[33mmerge\x1b[0m\ndiff --cc a.txt\n@@@ -1,1 -1,1 +1,3 @@@\n++dup\n++dup\n++dup\n++dup\n"
+    while cc.len() < 120u64 {
+        cc = "${cc}++dup\n"
+    }
+    let cc_out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: cc })
+    assert !cc_out.comp_text.contains("×")
+
+    // 3. Search/listing tools skipped
+    let fake = "=== test session starts ===\ntests/a.py::t1 PASSED\ntests/a.py::t2 PASSED\ntests/a.py::t3 PASSED\ntests/a.py::t4 PASSED\n"
+    assert !compact_logs(CompressInput { tool_name: "grep_search", meta_known: true, content: fake.clone() }).changed
+    assert !compact_logs(CompressInput { tool_name: "glob", meta_known: true, content: fake }).changed
+}

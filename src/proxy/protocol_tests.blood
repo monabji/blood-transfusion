@@ -1,0 +1,187 @@
+namespace transfusion
+
+test "route classification covers Anthropic, OpenAI, and ambiguous header hints" {
+    let empty = http.ClientHeaders.new()
+    let r1 = classify_route(http.Method.Post, "/v1/messages?beta=true", empty)
+    assert r1.provider == Provider.Anthropic
+    assert r1.route == RouteKind.AnthropicMessages
+    assert provider_name(r1.provider) == "anthropic"
+    assert route_name(r1.route) == "anthropic.messages"
+
+    let r2 = classify_route(http.Method.Post, "/v1/messages/count_tokens", empty)
+    assert r2.provider == Provider.Anthropic
+    assert r2.route == RouteKind.AnthropicCountTokens
+
+    let r3 = classify_route(http.Method.Post, "/v1/responses", empty)
+    assert r3.provider == Provider.OpenAi
+    assert r3.route == RouteKind.OpenAiResponses
+
+    let r4 = classify_route(http.Method.Post, "/v1/chat/completions", empty)
+    assert r4.provider == Provider.OpenAi
+    assert r4.route == RouteKind.OpenAiChatCompletions
+
+    let ant_hdrs = http.ClientHeaders.new()
+    ant_hdrs.set("x-api-key", "sk-ant-1")?
+    let r5 = classify_route(http.Method.Get, "/v1/models", ant_hdrs)
+    assert r5.provider == Provider.Anthropic
+    assert r5.route == RouteKind.Passthrough
+
+    let oai_hdrs = http.ClientHeaders.new()
+    oai_hdrs.set("authorization", "Bearer sk-oai-1")?
+    let r6 = classify_route(http.Method.Get, "/v1/models", oai_hdrs)
+    assert r6.provider == Provider.OpenAi
+    assert r6.route == RouteKind.Passthrough
+
+    let r7 = classify_route(http.Method.Get, "/v1/embeddings", empty)
+    assert r7.provider == Provider.OpenAi
+    assert r7.route == RouteKind.Passthrough
+}
+
+test "upstream URL routing preserves query string and honors force_upstream" {
+    let cfg = ProxyConfig {}
+    assert resolve_upstream_url(cfg, "/v1/messages?beta=true", Provider.Anthropic) == "https://api.anthropic.com/v1/messages?beta=true"
+    assert resolve_upstream_url(cfg, "/v1/responses", Provider.OpenAi) == "https://api.openai.com/v1/responses"
+
+    let forced = ProxyConfig { force_upstream: Option.Some("http://127.0.0.1:9999/") }
+    assert resolve_upstream_url(forced, "/v1/messages?a=1", Provider.Anthropic) == "http://127.0.0.1:9999/v1/messages?a=1"
+    assert resolve_upstream_url(forced, "/v1/responses", Provider.OpenAi) == "http://127.0.0.1:9999/v1/responses"
+}
+
+test "hop-by-hop and RFC 9110 Connection-nominated headers are stripped" {
+    let raw = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nConnection: keep-alive, X-Custom-Hop\r\nX-Custom-Hop: drop-me\r\nx-api-key: sk-ant-test-secret\r\nanthropic-version: 2023-06-01\r\nContent-Length: 2\r\n\r\n{}"
+    let scan_pos: u64 = 0
+    let head_end = http.scan_head(raw, mut scan_pos)?
+    let head = http.parse_head(raw, head_end)?
+    let fwd = copy_forward_headers(raw, head.headers)
+
+    assert fwd.get("x-api-key") == Option.Some("sk-ant-test-secret")
+    assert fwd.get("anthropic-version") == Option.Some("2023-06-01")
+    assert !fwd.contains("host")
+    assert !fwd.contains("connection")
+    assert !fwd.contains("content-length")
+    assert !fwd.contains("x-custom-hop")
+
+    let up_hdrs = http.ClientHeaders.new()
+    up_hdrs.set("content-type", "text/event-stream")?
+    up_hdrs.set("connection", "close, X-Upstream-Hop")?
+    up_hdrs.set("x-upstream-hop", "should-strip")?
+    let resp_out = std.bytes.Bytes.new()
+    build_downstream_response_head(
+        200,
+        up_hdrs,
+        ResponseFraming { mode: FramingMode.Chunked, keep_alive: true },
+        mut resp_out,
+    )
+    let resp_str = resp_out.to_str()?
+    assert resp_str.contains("content-type: text/event-stream\r\n")
+    assert !resp_str.contains("x-upstream-hop")
+    assert resp_str.contains("Transfer-Encoding: chunked\r\n")
+    assert resp_str.contains("Connection: keep-alive\r\n")
+
+    // 204 NoBody must omit Transfer-Encoding and Content-Length
+    let no_body = std.bytes.Bytes.new()
+    build_downstream_response_head(
+        204,
+        http.ClientHeaders.new(),
+        ResponseFraming { mode: FramingMode.NoBody, keep_alive: true },
+        mut no_body,
+    )
+    let nb_str = no_body.to_str()?
+    assert !nb_str.contains("Transfer-Encoding")
+    assert !nb_str.contains("Content-Length")
+}
+
+test "sensitive header sanitization and query redaction prevent secret leakage" {
+    assert is_sensitive_header("x-api-key")
+    assert is_sensitive_header("X-API-KEY")
+    assert is_sensitive_header("Authorization")
+    assert is_sensitive_header("X-Custom-Secret")
+    assert is_sensitive_header("X-OpenAI-Api-Key")
+    assert !is_sensitive_header("anthropic-ratelimit-input-tokens-remaining")
+    assert !is_sensitive_header("anthropic-beta")
+    assert !is_sensitive_header("content-type")
+
+    let hdrs = http.ClientHeaders.new()
+    hdrs.set("x-api-key", "sk-ant-super-secret")?
+    hdrs.set("authorization", "Bearer sk-oai-super-secret")?
+    hdrs.set("anthropic-beta", "prompt-caching-2024-07-31")?
+    hdrs.set("content-type", "application/json")?
+
+    assert safe_header_for_log(hdrs, "x-api-key", "none") == "<redacted>"
+    assert safe_header_for_log(hdrs, "content-type", "none") == "application/json"
+
+    let san = sanitize_headers_to_json(hdrs)
+    assert !san.contains("sk-ant-super-secret")
+    assert !san.contains("sk-oai-super-secret")
+    assert !san.contains("x-api-key")
+    assert !san.contains("authorization")
+    assert san.contains("anthropic-beta")
+    assert san.contains("prompt-caching-2024-07-31")
+
+    let q1 = sanitize_target_for_log("/v1/messages?beta=true&api_key=leak123&mode=fast")
+    assert q1 == "/v1/messages?beta=true&api_key=<redacted>&mode=fast"
+    let q2 = sanitize_target_for_log("/v1/custom?token=abc&ok=1")
+    assert q2 == "/v1/custom?token=<redacted>&ok=1"
+    let q3 = sanitize_target_for_log("/v1/messages")
+    assert q3 == "/v1/messages"
+    let q4 = sanitize_target_for_log("/v1/messages?client_secret=s1&refresh_token=r1&api-key=k1&api%5Fkey=k2&ok=1")
+    assert q4 == "/v1/messages?client_secret=<redacted>&refresh_token=<redacted>&api-key=<redacted>&api%5Fkey=<redacted>&ok=1"
+    assert sanitize_client_session_id("  abc-123_4:5.6  ") == "abc-123_4:5.6"
+    assert sanitize_client_session_id("bad session/id") == ""
+    assert sanitize_client_session_id("bad\nid") == ""
+}
+
+test "extract_request_meta extracts model/stream deterministically and fails open" {
+    let body = r#"{"model":"claude-sonnet-4-20250514","max_tokens":1024,"stream":true,"messages":[]}"#
+    let m1 = extract_request_meta(RouteKind.AnthropicMessages, body, "")
+    let m2 = extract_request_meta(RouteKind.AnthropicMessages, body, "")
+    assert m1 == m2
+    assert m1.model == "claude-sonnet-4-20250514"
+    assert m1.stream
+    assert !m1.fail_open
+    assert m1.orig_est_tokens == body.len() / 4
+
+    // Empty body
+    let empty_meta = extract_request_meta(RouteKind.AnthropicMessages, "", "")
+    assert !empty_meta.fail_open
+    assert empty_meta.model == ""
+
+    // Gzipped request body skipped without marking fail_open
+    let gz_meta = extract_request_meta(RouteKind.AnthropicMessages, [31u8, 139u8, 8u8, 0u8], "gzip")
+    assert !gz_meta.fail_open
+
+    // Malformed JSON marks fail_open
+    let bad = extract_request_meta(RouteKind.AnthropicMessages, "{broken", "")
+    assert bad.fail_open
+
+    // Binary blob on LLM route marks fail_open
+    let bin_meta = extract_request_meta(RouteKind.AnthropicMessages, [0u8, 255u8, 137u8, 80u8], "")
+    assert bin_meta.fail_open
+
+    // Non-JSON on passthrough route is normal (not fail_open)
+    let pt_meta = extract_request_meta(RouteKind.Passthrough, "plain text", "")
+    assert !pt_meta.fail_open
+}
+
+test "chunked encoder roundtrips deterministically" {
+    let payload1 = "event: message_start\ndata: {\"type\":\"message_start\"}\n\n"
+    let payload2 = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+
+    let w1 = std.bytes.Bytes.new()
+    encode_http_chunk(mut w1, payload1)
+    encode_http_chunk(mut w1, payload2)
+    w1.push_str("0\r\n\r\n")
+
+    let w2 = std.bytes.Bytes.new()
+    encode_http_chunk(mut w2, payload1)
+    encode_http_chunk(mut w2, payload2)
+    w2.push_str("0\r\n\r\n")
+
+    assert w1.view_of() == w2.view_of()
+
+    let dec = http.ChunkedDecoder.new()
+    let decoded = std.bytes.Bytes.new()
+    let _ = dec.feed(w1, mut decoded)?
+    dec.finish()?
+    assert decoded.to_str()? == "$payload1$payload2"
+}

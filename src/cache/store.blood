@@ -1,0 +1,946 @@
+namespace transfusion
+
+priv const WARM_LOAD_PAGE_SIZE: i64 = 256
+
+/// Sanitized HTTP request/response trace stored when `--record` is enabled.
+/// Credential headers (`x-api-key`, `Authorization`, cookies, etc.) must be stripped before construction.
+pub struct TraceRecord {
+    pub req_headers_json: str,
+    pub req_body: str,
+    pub req_truncated: bool,
+    pub resp_headers_json: str,
+    pub resp_body: str,
+    pub resp_truncated: bool,
+    pub resp_encoding: str,
+}
+
+/// One completed proxied request telemetry record queued asynchronously to the SQLite writer task.
+pub struct TelemetryEvent {
+    pub id: str,
+    pub ts_ms: i64,
+    pub session_id: str,
+    pub provider: str,
+    pub route: str,
+    pub method: str,
+    pub path: str,
+    pub status: u16,
+    pub model: str,
+    pub stream: bool,
+    pub req_bytes: u64,
+    pub resp_bytes: u64,
+    pub sse_events: u64,
+    pub orig_est_tokens: u64,
+    pub sent_est_tokens: u64,
+    pub api_input: u64,
+    pub api_cache_read: u64,
+    pub api_cache_write: u64,
+    pub api_output: u64,
+    pub proxy_us: u64,
+    pub ttft_ms: u64,
+    pub total_ms: u64,
+    pub cost_usd: f64,
+    pub saved_usd: f64,
+    pub tap_ok: bool,
+    pub fail_open: bool,
+    pub trace: Option<TraceRecord>,
+}
+
+/// Typed row mapping for `requests` queries.
+@derive(sql.Row, std.Eq, std.Show)
+pub struct RequestRow {
+    pub id: str,
+    pub ts: i64,
+    pub session_id: str,
+    pub provider: str,
+    pub route: str,
+    pub method: str,
+    pub path: str,
+    pub status: i64,
+    pub model: str,
+    pub stream: i64,
+    pub req_bytes: i64,
+    pub resp_bytes: i64,
+    pub sse_events: i64,
+    pub orig_est_tokens: i64,
+    pub sent_est_tokens: i64,
+    pub api_input: i64,
+    pub api_cache_read: i64,
+    pub api_cache_write: i64,
+    pub api_output: i64,
+    pub proxy_us: i64,
+    pub ttft_ms: i64,
+    pub total_ms: i64,
+    pub cost_usd: f64,
+    pub saved_usd: f64,
+    pub tap_ok: i64,
+    pub fail_open: i64,
+}
+
+/// Typed row mapping for `traces` queries.
+@derive(sql.Row, std.Eq, std.Show)
+pub struct TraceRow {
+    pub request_id: str,
+    pub ts: i64,
+    pub provider: str,
+    pub route: str,
+    pub method: str,
+    pub path: str,
+    pub status: i64,
+    pub req_headers_json: str,
+    pub req_body: str,
+    pub req_truncated: i64,
+    pub resp_headers_json: str,
+    pub resp_body: str,
+    pub resp_truncated: i64,
+    pub resp_encoding: str,
+}
+
+/// Typed row mapping for `compressed_blocks` (prefix-stable memoization store).
+/// When `unchanged != 0`, `comp_text` is intentionally stored empty (`""`) so raw tool outputs
+/// (which may contain credentials) are never persisted in plaintext.
+@derive(sql.Row, std.Eq, std.Show)
+pub struct CompressedBlockRow {
+    pub session_id: str,
+    pub tool_use_id: str,
+    pub content_hash: str,
+    pub pass_ver: i64,
+    pub orig_bytes: i64,
+    pub comp_bytes: i64,
+    pub comp_text: str,
+    pub pass_name: str,
+    pub unchanged: i64 = 0,
+}
+
+/// Typed row mapping for `file_snapshots` (re-read deduplication / diff base).
+@derive(sql.Row, std.Eq, std.Show)
+pub struct FileSnapshotRow {
+    pub session_id: str,
+    pub file_path: str,
+    pub content_hash: str,
+    pub turn_seen: i64,
+    pub content: str,
+}
+
+/// Key for batched linearizable `GetBlocks` read-through queries.
+pub struct BlockLookupKey {
+    pub session_id: str,
+    pub tool_use_id: str,
+    pub content_hash: str,
+}
+
+/// Key for batched linearizable `GetLatestSnapshots` read-through queries.
+pub struct SnapshotLookupKey {
+    pub session_id: str,
+    pub file_path: str,
+}
+
+/// Three-state snapshot read-through outcome so DB errors/timeouts never masquerade as misses.
+pub enum SnapshotLookupOutcome {
+    Found(FileSnapshotRow),
+    Absent,
+    Unavailable,
+}
+
+/// Three-state read-through outcome so DB errors/timeouts never masquerade as cache misses.
+pub enum BlockLookupOutcome {
+    Found(CompressedBlockRow),
+    Absent,
+    Unavailable,
+}
+
+@derive(sql.Row, Copy)
+priv struct StoreCountRow {
+    pub n: i64,
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let pb: [u8] = path
+    let last_slash: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < pb.len {
+        if pb[i] == 47u8 { // '/'
+            last_slash = i
+            found = true
+        }
+        i += 1u64
+    }
+    if !found || last_slash == 0u64 {
+        return ""
+    }
+    std.text.from_utf8_lossy(pb[0..last_slash])
+}
+
+/// Best-effort creates the DB parent directory with mode `0700` and pre-creates the SQLite
+/// database, `-wal`, and `-shm` files with mode `0600` (masked by umask) so other local users
+/// cannot read cached content. Failures leave error reporting to `sql.sqlite.Open`.
+priv fn prepare_private_db_path(db_path: str) needs { std.sys.Fs } {
+    if db_path.len() == 0u64 {
+        return
+    }
+    let parent = parent_dir_of(db_path)
+    if parent.len() > 0u64 {
+        let gp = parent_dir_of(parent)
+        if gp.len() > 0u64 {
+            let _ = try { std.sys.Fs.make_dir_all(gp)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let _ = try { std.sys.Fs.create_dir_mode(parent, 448u32)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let targets: [str; 3] = [db_path.clone(), "$db_path-wal", "$db_path-shm"]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let p = targets[i]
+        let _ = try {
+            let fd = std.sys.Fs.open_mode_os(
+                std.path.OsPath.from_str(p),
+                std.sys.OpenHow.ReadWriteCreateNoFollow,
+                384u32, // 0o600
+            )?
+            std.sys.Fs.close_quiet(move fd)
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        i += 1u64
+    }
+}
+
+/// Creates the Phase 1/2 `requests`, `traces`, `compressed_blocks`, and `file_snapshots` tables idempotently.
+pub fn init_telemetry_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+        CREATE TABLE IF NOT EXISTS requests (
+            id TEXT PRIMARY KEY,
+            ts INTEGER NOT NULL,
+            session_id TEXT NOT NULL DEFAULT '',
+            provider TEXT NOT NULL,
+            route TEXT NOT NULL,
+            method TEXT NOT NULL,
+            path TEXT NOT NULL,
+            status INTEGER NOT NULL,
+            model TEXT NOT NULL DEFAULT '',
+            stream INTEGER NOT NULL DEFAULT 0,
+            req_bytes INTEGER NOT NULL DEFAULT 0,
+            resp_bytes INTEGER NOT NULL DEFAULT 0,
+            sse_events INTEGER NOT NULL DEFAULT 0,
+            orig_est_tokens INTEGER NOT NULL DEFAULT 0,
+            sent_est_tokens INTEGER NOT NULL DEFAULT 0,
+            api_input INTEGER NOT NULL DEFAULT 0,
+            api_cache_read INTEGER NOT NULL DEFAULT 0,
+            api_cache_write INTEGER NOT NULL DEFAULT 0,
+            api_output INTEGER NOT NULL DEFAULT 0,
+            proxy_us INTEGER NOT NULL DEFAULT 0,
+            ttft_ms INTEGER NOT NULL DEFAULT 0,
+            total_ms INTEGER NOT NULL DEFAULT 0,
+            cost_usd REAL NOT NULL DEFAULT 0.0,
+            saved_usd REAL NOT NULL DEFAULT 0.0,
+            tap_ok INTEGER NOT NULL DEFAULT 1,
+            fail_open INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);
+        CREATE INDEX IF NOT EXISTS idx_requests_provider_model ON requests(provider, model);
+        CREATE INDEX IF NOT EXISTS idx_requests_session ON requests(session_id);
+
+        CREATE TABLE IF NOT EXISTS traces (
+            request_id TEXT PRIMARY KEY,
+            ts INTEGER NOT NULL,
+            provider TEXT NOT NULL,
+            route TEXT NOT NULL,
+            method TEXT NOT NULL,
+            path TEXT NOT NULL,
+            status INTEGER NOT NULL,
+            req_headers_json TEXT NOT NULL,
+            req_body TEXT NOT NULL,
+            req_truncated INTEGER NOT NULL DEFAULT 0,
+            resp_headers_json TEXT NOT NULL,
+            resp_body TEXT NOT NULL,
+            resp_truncated INTEGER NOT NULL DEFAULT 0,
+            resp_encoding TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_traces_ts ON traces(ts);
+
+        CREATE TABLE IF NOT EXISTS compressed_blocks (
+            session_id TEXT NOT NULL,
+            tool_use_id TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            pass_ver INTEGER NOT NULL,
+            orig_bytes INTEGER NOT NULL,
+            comp_bytes INTEGER NOT NULL,
+            comp_text TEXT NOT NULL,
+            pass_name TEXT NOT NULL,
+            unchanged INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (session_id, tool_use_id, content_hash)
+        );
+        CREATE INDEX IF NOT EXISTS idx_compressed_blocks_session ON compressed_blocks(session_id);
+
+        CREATE TABLE IF NOT EXISTS file_snapshots (
+            session_id TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            turn_seen INTEGER NOT NULL,
+            content TEXT NOT NULL,
+            PRIMARY KEY (session_id, file_path, content_hash)
+        );
+        CREATE INDEX IF NOT EXISTS idx_file_snapshots_session_path ON file_snapshots(session_id, file_path, turn_seen);
+    """)?
+
+    // Idempotent migration for pre-existing Phase 2 DBs missing `unchanged`.
+    let _ = try {
+        let _ = sql.exec(
+            "ALTER TABLE compressed_blocks ADD COLUMN unchanged INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?
+        true
+    } catch {
+        sql.Error.Syntax { .. }
+        | sql.Error.Constraint
+        | sql.Error.Usage
+        | sql.Error.Internal
+        | sql.Error.Busy
+        | sql.Error.Timeout
+        | sql.Error.Connection
+        | sql.Error.UniqueViolation
+        | sql.Error.ForeignKeyViolation
+        | sql.Error.NotFound
+        | sql.Error.Decode
+        | sql.Error.Transaction
+        | sql.Error.MigrationMismatch { .. } => false
+    }
+}
+
+priv fn u64_to_i64_clamped(v: u64) -> i64 {
+    if v > 9_223_372_036_854_775_807u64 {
+        9_223_372_036_854_775_807i64
+    } else {
+        v.to_i64()
+    }
+}
+
+/// Inserts a telemetry row (and optional sanitized trace row) into the active `sql.Db`.
+pub fn insert_telemetry_event(ev: TelemetryEvent) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT OR REPLACE INTO requests(id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.text(ev.id),
+            sql.int(ev.ts_ms),
+            sql.text(ev.session_id),
+            sql.text(ev.provider),
+            sql.text(ev.route),
+            sql.text(ev.method),
+            sql.text(ev.path),
+            sql.int(ev.status.to_i64()),
+            sql.text(ev.model),
+            sql.int(if ev.stream { 1 } else { 0 }),
+            sql.int(u64_to_i64_clamped(ev.req_bytes)),
+            sql.int(u64_to_i64_clamped(ev.resp_bytes)),
+            sql.int(u64_to_i64_clamped(ev.sse_events)),
+            sql.int(u64_to_i64_clamped(ev.orig_est_tokens)),
+            sql.int(u64_to_i64_clamped(ev.sent_est_tokens)),
+            sql.int(u64_to_i64_clamped(ev.api_input)),
+            sql.int(u64_to_i64_clamped(ev.api_cache_read)),
+            sql.int(u64_to_i64_clamped(ev.api_cache_write)),
+            sql.int(u64_to_i64_clamped(ev.api_output)),
+            sql.int(u64_to_i64_clamped(ev.proxy_us)),
+            sql.int(u64_to_i64_clamped(ev.ttft_ms)),
+            sql.int(u64_to_i64_clamped(ev.total_ms)),
+            sql.real(ev.cost_usd),
+            sql.real(ev.saved_usd),
+            sql.int(if ev.tap_ok { 1 } else { 0 }),
+            sql.int(if ev.fail_open { 1 } else { 0 }),
+        ],
+    )?
+
+    if ev.trace is .Some(tr) {
+        let _ = sql.exec(
+            "INSERT OR REPLACE INTO traces(request_id, ts, provider, route, method, path, status, req_headers_json, req_body, req_truncated, resp_headers_json, resp_body, resp_truncated, resp_encoding) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(ev.id),
+                sql.int(ev.ts_ms),
+                sql.text(ev.provider),
+                sql.text(ev.route),
+                sql.text(ev.method),
+                sql.text(ev.path),
+                sql.int(ev.status.to_i64()),
+                sql.text(tr.req_headers_json),
+                sql.text(tr.req_body),
+                sql.int(if tr.req_truncated { 1 } else { 0 }),
+                sql.text(tr.resp_headers_json),
+                sql.text(tr.resp_body),
+                sql.int(if tr.resp_truncated { 1 } else { 0 }),
+                sql.text(tr.resp_encoding),
+            ],
+        )?
+    }
+}
+
+/// First-writer-wins insert into `compressed_blocks` (`INSERT OR IGNORE`).
+/// Returns `true` if a new row was inserted, `false` if the key already existed.
+pub fn insert_compressed_block(row: CompressedBlockRow) -> bool needs { sql.Db } fails { sql.Error } {
+    let persisted_text: str = if row.unchanged != 0 { "" } else { row.comp_text }
+    let affected: i64 = sql.exec(
+        "INSERT OR IGNORE INTO compressed_blocks(session_id, tool_use_id, content_hash, pass_ver, orig_bytes, comp_bytes, comp_text, pass_name, unchanged) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.text(row.session_id),
+            sql.text(row.tool_use_id),
+            sql.text(row.content_hash),
+            sql.int(row.pass_ver),
+            sql.int(row.orig_bytes),
+            sql.int(row.comp_bytes),
+            sql.text(persisted_text),
+            sql.text(row.pass_name),
+            sql.int(if row.unchanged != 0 { 1 } else { 0 }),
+        ],
+    )?
+    affected > 0
+}
+
+/// Looks up one memoized compressed block by exact composite primary key.
+pub fn lookup_compressed_block(
+    session_id: str,
+    tool_use_id: str,
+    content_hash: str,
+) -> Option<CompressedBlockRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<CompressedBlockRow>(
+        "SELECT session_id, tool_use_id, content_hash, pass_ver, orig_bytes, comp_bytes, comp_text, pass_name, unchanged FROM compressed_blocks WHERE session_id = ? AND tool_use_id = ? AND content_hash = ?",
+        [sql.text(session_id), sql.text(tool_use_id), sql.text(content_hash)],
+    )?
+}
+
+/// Loads one newest-first page of `compressed_blocks`.
+pub fn load_recent_compressed_blocks_page(limit: i64, offset: i64) -> Vec<CompressedBlockRow> needs { sql.Db } fails { sql.Error } {
+    if limit <= 0 {
+        return []
+    }
+    sql.query_as<CompressedBlockRow>(
+        "SELECT session_id, tool_use_id, content_hash, pass_ver, orig_bytes, comp_bytes, comp_text, pass_name, unchanged FROM compressed_blocks ORDER BY rowid DESC LIMIT ? OFFSET ?",
+        [sql.int(limit), sql.int(if offset > 0 { offset } else { 0 })],
+    )?
+}
+
+pub fn count_compressed_blocks() -> i64 needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_one<StoreCountRow>(
+        "SELECT COUNT(*) AS n FROM compressed_blocks",
+        [],
+    )?
+    row.n
+}
+
+@derive(sql.Row, Copy)
+priv struct SnapTurnRow {
+    pub turn_seen: i64,
+}
+
+/// Inserts a file snapshot or replaces an existing identical-hash row when `turn_seen >= existing.turn_seen`
+/// so tied-turn reversions (`A@2 -> B@4 -> A@4`) receive a strictly newer SQLite `rowid` matching `SnapshotLru`.
+pub fn insert_file_snapshot(row: FileSnapshotRow) -> bool needs { sql.Db } fails { sql.Error } {
+    let existing = sql.query_opt<SnapTurnRow>(
+        "SELECT turn_seen FROM file_snapshots WHERE session_id = ? AND file_path = ? AND content_hash = ?",
+        [sql.text(row.session_id), sql.text(row.file_path), sql.text(row.content_hash)],
+    )?
+    if existing is .Some(er) {
+        if row.turn_seen < er.turn_seen {
+            return false
+        }
+        let _ = sql.exec(
+            "DELETE FROM file_snapshots WHERE session_id = ? AND file_path = ? AND content_hash = ?",
+            [sql.text(row.session_id), sql.text(row.file_path), sql.text(row.content_hash)],
+        )?
+    }
+    let affected: i64 = sql.exec(
+        "INSERT INTO file_snapshots(session_id, file_path, content_hash, turn_seen, content) VALUES(?, ?, ?, ?, ?)",
+        [
+            sql.text(row.session_id),
+            sql.text(row.file_path),
+            sql.text(row.content_hash),
+            sql.int(row.turn_seen),
+            sql.text(row.content),
+        ],
+    )?
+    affected > 0
+}
+
+/// Returns the most recently seen snapshot for `(session_id, file_path)`.
+pub fn lookup_latest_file_snapshot(
+    session_id: str,
+    file_path: str,
+) -> Option<FileSnapshotRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<FileSnapshotRow>(
+        "SELECT session_id, file_path, content_hash, turn_seen, content FROM file_snapshots WHERE session_id = ? AND file_path = ? ORDER BY turn_seen DESC, rowid DESC LIMIT 1",
+        [sql.text(session_id), sql.text(file_path)],
+    )?
+}
+
+/// Loads one newest-first page of `file_snapshots`.
+pub fn load_recent_file_snapshots_page(limit: i64, offset: i64) -> Vec<FileSnapshotRow> needs { sql.Db } fails { sql.Error } {
+    if limit <= 0 {
+        return []
+    }
+    sql.query_as<FileSnapshotRow>(
+        "SELECT session_id, file_path, content_hash, turn_seen, content FROM file_snapshots ORDER BY turn_seen DESC, rowid DESC LIMIT ? OFFSET ?",
+        [sql.int(limit), sql.int(if offset > 0 { offset } else { 0 })],
+    )?
+}
+
+pub fn count_file_snapshots() -> i64 needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_one<StoreCountRow>(
+        "SELECT COUNT(*) AS n FROM file_snapshots",
+        [],
+    )?
+    row.n
+}
+
+priv fn hydrate_block_entry(row: CompressedBlockRow) -> BlockCacheEntry {
+    let unchanged: bool =
+        row.unchanged != 0
+        || (row.comp_text.len() == 0u64 && row.orig_bytes > 0)
+        || sha256_hex(row.comp_text) == row.content_hash
+    let orig_b: u64 = if row.orig_bytes > 0 { row.orig_bytes.to_u64() } else { 0u64 }
+    let comp_b: u64 = if row.comp_bytes > 0 { row.comp_bytes.to_u64() } else { 0u64 }
+    BlockCacheEntry {
+        pass_ver: row.pass_ver,
+        orig_bytes: orig_b,
+        comp_bytes: comp_b,
+        comp_text: if unchanged { "" } else { row.comp_text.clone() },
+        pass_name: row.pass_name.clone(),
+        unchanged,
+    }
+}
+
+/// Warm-loads recent `compressed_blocks` and `file_snapshots` in byte-bounded pages before the
+/// proxy accepts traffic. Strictly conservative: leaves `*_db_may_have_more = true` whenever any
+/// error occurs, rows remain unloaded, or LRU eviction occurred.
+pub fn warm_load_prefix_cache(
+    db_path: str,
+    mut state: PrefixCacheState,
+    max_blocks: u64,
+    max_snaps: u64,
+    quiet: bool,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    // Conservative default: never assume completeness until full load succeeds.
+    state.blocks_db_may_have_more = true
+    state.snapshots_db_may_have_more = true
+    prepare_private_db_path(db_path)
+
+    let _ = try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            init_telemetry_schema()?
+
+            // Independent blocks warm-load in byte-bounded pages.
+            let blocks_ok: bool = try {
+                let total_blocks: i64 = count_compressed_blocks()?
+                let collected_keys: Vec<str> = []
+                let collected_entries: Vec<BlockCacheEntry> = []
+                let budget: u64 = state.blocks.max_bytes()
+                let est_bytes: u64 = 0u64
+                let offset: i64 = 0
+                let hit_budget: bool = false
+
+                while collected_entries.len() < max_blocks && !hit_budget {
+                    let rem_u64: u64 = max_blocks - collected_entries.len()
+                    let page_lim: i64 = if rem_u64 < WARM_LOAD_PAGE_SIZE.to_u64() {
+                        rem_u64.to_i64()
+                    } else {
+                        WARM_LOAD_PAGE_SIZE
+                    }
+                    let page = load_recent_compressed_blocks_page(page_lim, offset)?
+                    let plen: u64 = page.len()
+                    if plen == 0u64 {
+                        break
+                    }
+                    let pi: u64 = 0u64
+                    while pi < plen && collected_entries.len() < max_blocks {
+                        let row = page[pi]
+                        let entry = hydrate_block_entry(row)
+                        let key = make_block_cache_key(row.session_id, row.tool_use_id, row.content_hash)
+                        let entry_mem: u64 = key.len() + entry.comp_text.len() + entry.pass_name.len() + 64u64
+                        if est_bytes + entry_mem > budget && collected_entries.len() > 0u64 {
+                            hit_budget = true
+                            break
+                        }
+                        est_bytes += entry_mem
+                        collected_keys.push(key)
+                        collected_entries.push(move entry)
+                        pi += 1u64
+                    }
+                    if plen.to_i64() < page_lim {
+                        break
+                    }
+                    offset += page_lim
+                }
+
+                let ev_before: u64 = state.blocks.evictions()
+                let bi: u64 = collected_entries.len()
+                while bi > 0u64 {
+                    bi -= 1u64
+                    let (_, _) = state.blocks.put_if_absent(collected_keys[bi], collected_entries[bi].clone())
+                }
+                let loaded_all: bool = u64_to_i64_clamped(collected_entries.len()) >= total_blocks
+                if loaded_all && !hit_budget && state.blocks.evictions() == ev_before {
+                    state.blocks_db_may_have_more = false
+                }
+                true
+            } catch {
+                e => {
+                    state.blocks_db_may_have_more = true
+                    if !quiet {
+                        std.sys.Stdio.eprintln("[transfusion] block cache warm-load skipped: $e")
+                    }
+                    false
+                }
+            }
+            let _ = blocks_ok
+
+            // Independent snapshots warm-load in byte-bounded pages.
+            let snaps_ok: bool = try {
+                let total_snaps: i64 = count_file_snapshots()?
+                let s_keys: Vec<str> = []
+                let s_entries: Vec<FileSnapshotEntry> = []
+                let s_budget: u64 = state.snapshots.max_bytes()
+                let s_bytes: u64 = 0u64
+                let s_offset: i64 = 0
+                let s_hit_budget: bool = false
+
+                while s_entries.len() < max_snaps && !s_hit_budget {
+                    let rem_u64: u64 = max_snaps - s_entries.len()
+                    let page_lim: i64 = if rem_u64 < WARM_LOAD_PAGE_SIZE.to_u64() {
+                        rem_u64.to_i64()
+                    } else {
+                        WARM_LOAD_PAGE_SIZE
+                    }
+                    let page = load_recent_file_snapshots_page(page_lim, s_offset)?
+                    let plen: u64 = page.len()
+                    if plen == 0u64 {
+                        break
+                    }
+                    let pi: u64 = 0u64
+                    while pi < plen && s_entries.len() < max_snaps {
+                        let srow = page[pi]
+                        let skey = make_snapshot_cache_key(srow.session_id, srow.file_path)
+                        let smem: u64 =
+                            skey.len()
+                            + srow.session_id.len()
+                            + srow.file_path.len()
+                            + srow.content_hash.len()
+                            + srow.content.len()
+                            + 64u64
+                        if s_bytes + smem > s_budget && s_entries.len() > 0u64 {
+                            s_hit_budget = true
+                            break
+                        }
+                        s_bytes += smem
+                        s_keys.push(skey)
+                        s_entries.push(FileSnapshotEntry {
+                            session_id: srow.session_id.clone(),
+                            file_path: srow.file_path.clone(),
+                            content_hash: srow.content_hash.clone(),
+                            turn_seen: srow.turn_seen,
+                            content: srow.content.clone(),
+                        })
+                        pi += 1u64
+                    }
+                    if plen.to_i64() < page_lim {
+                        break
+                    }
+                    s_offset += page_lim
+                }
+
+                let sev_before: u64 = state.snapshots.evictions()
+                let si: u64 = s_entries.len()
+                while si > 0u64 {
+                    si -= 1u64
+                    let _ = state.snapshots.put_latest(s_keys[si], s_entries[si].clone())
+                }
+                let s_loaded_all: bool = u64_to_i64_clamped(s_entries.len()) >= total_snaps
+                if s_loaded_all && !s_hit_budget && state.snapshots.evictions() == sev_before {
+                    state.snapshots_db_may_have_more = false
+                }
+                true
+            } catch {
+                e => {
+                    state.snapshots_db_may_have_more = true
+                    if !quiet {
+                        std.sys.Stdio.eprintln("[transfusion] snapshot cache warm-load skipped: $e")
+                    }
+                    false
+                }
+            }
+            let _ = snaps_ok
+        }
+        true
+    } catch {
+        e => {
+            state.blocks_db_may_have_more = true
+            state.snapshots_db_may_have_more = true
+            if !quiet {
+                std.sys.Stdio.eprintln("[transfusion] prefix cache warm-load skipped ($db_path): $e")
+            }
+            false
+        }
+    }
+}
+
+/// Resolves the default SQLite path: `TRANSFUSION_DB`, then `$HOME/.transfusion/transfusion.sqlite`,
+/// else `./transfusion.sqlite`.
+pub fn default_db_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TRANSFUSION_DB") is .Some(p) {
+        if p.len() > 0 {
+            return p
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if home.len() > 0 {
+            return "$home/.transfusion/transfusion.sqlite"
+        }
+    }
+    "./transfusion.sqlite"
+}
+
+/// Linearizable command sent to the single-writer SQLite store actor.
+/// Processing writes and batched read-through queries in FIFO order guarantees read-your-writes.
+pub linear enum StoreCommand {
+    Telemetry(TelemetryEvent),
+    PutBlock(CompressedBlockRow),
+    PutSnapshot(FileSnapshotRow),
+    PutBatch {
+        blocks: Vec<CompressedBlockRow>,
+        snapshots: Vec<FileSnapshotRow>,
+    },
+    GetBlocks {
+        keys: Vec<BlockLookupKey>,
+        reply: std.sync.Sink<Vec<BlockLookupOutcome>>,
+    },
+    GetLatestSnapshot {
+        session_id: str,
+        file_path: str,
+        reply: std.sync.Sink<Option<FileSnapshotRow>>,
+    },
+    GetLatestSnapshots {
+        keys: Vec<SnapshotLookupKey>,
+        reply: std.sync.Sink<Vec<SnapshotLookupOutcome>>,
+    },
+}
+
+/// Safely disposes a `StoreCommand`, waking any waiting read-through caller with an empty/None reply.
+pub fn release_store_command(move cmd: StoreCommand) {
+    match move cmd {
+        .Telemetry(_) | .PutBlock(_) | .PutSnapshot(_) | .PutBatch { blocks: _, snapshots: _ } => (),
+        .GetBlocks { keys: _, reply } => {
+            let empty: Vec<BlockLookupOutcome> = []
+            let _ = reply.try_send(move empty)
+            std.sync.Sink.release(move reply)
+        },
+        .GetLatestSnapshot { session_id: _, file_path: _, reply } => {
+            let _ = reply.try_send(Option.None)
+            std.sync.Sink.release(move reply)
+        },
+        .GetLatestSnapshots { keys: _, reply } => {
+            let empty: Vec<SnapshotLookupOutcome> = []
+            let _ = reply.try_send(move empty)
+            std.sync.Sink.release(move reply)
+        },
+    }
+}
+
+/// Non-blocking enqueue helper that always releases any linear reply `Sink` on queue full/closed.
+pub fn send_store_command_nonblocking(
+    ch: std.sync.Channel<StoreCommand>,
+    move cmd: StoreCommand,
+) -> bool {
+    match ch.try_send(move cmd) {
+        .Ok(()) => true,
+        .Err(.Full { item }) => {
+            release_store_command(move item)
+            false
+        },
+        .Err(.Closed { item }) => {
+            release_store_command(move item)
+            false
+        },
+    }
+}
+
+priv fn drain_store_channel_on_db_error(ch: std.sync.Channel<StoreCommand>) {
+    while true {
+        let cmd_opt: Option<StoreCommand> = try {
+            Option.Some(ch.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => Option.None
+        }
+        match move cmd_opt {
+            .None => break,
+            .Some(cmd) => release_store_command(move cmd),
+        }
+    }
+}
+
+/// Background single-writer SQLite store actor handling telemetry, prefix blocks, snapshots,
+/// and FIFO batched read-through queries. Sets `store_healthy` false if the DB fails to open.
+pub fn run_store_worker(
+    db_path: str,
+    quiet: bool,
+    store_healthy: std.sync.Atomic<bool>,
+    ch: std.sync.Channel<StoreCommand>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    prepare_private_db_path(db_path)
+    let opened_ok: bool = try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            init_telemetry_schema()?
+            store_healthy.store(true, .Release)
+            while true {
+                let cmd_opt: Option<StoreCommand> = try {
+                    Option.Some(ch.recv()?)
+                } catch {
+                    std.sync.ChannelClosed {} => Option.None
+                }
+                let .Some(cmd) = move cmd_opt else { break }
+                match move cmd {
+                    .Telemetry(ev) => {
+                        let ok: bool = try {
+                            insert_telemetry_event(ev)?
+                            true
+                        } catch {
+                            e => {
+                                if !quiet {
+                                    std.sys.Stdio.eprintln("[transfusion] telemetry write failed: $e")
+                                }
+                                false
+                            }
+                        }
+                        if !ok { continue }
+                    },
+                    .PutBlock(row) => {
+                        let ok: bool = try {
+                            let _ = insert_compressed_block(row)?
+                            true
+                        } catch {
+                            e => {
+                                store_healthy.store(false, .Release)
+                                if !quiet {
+                                    std.sys.Stdio.eprintln("[transfusion] block write failed (store disabled): $e")
+                                }
+                                false
+                            }
+                        }
+                        if !ok { continue }
+                    },
+                    .PutSnapshot(row) => {
+                        let ok: bool = try {
+                            let _ = insert_file_snapshot(row)?
+                            true
+                        } catch {
+                            e => {
+                                store_healthy.store(false, .Release)
+                                if !quiet {
+                                    std.sys.Stdio.eprintln("[transfusion] snapshot write failed (store disabled): $e")
+                                }
+                                false
+                            }
+                        }
+                        if !ok { continue }
+                    },
+                    .PutBatch { blocks, snapshots } => {
+                        let ok: bool = try {
+                            sql.tx_write { mut tx =>
+                                provide { sql.InTx(tx.id()) } {
+                                    let bi: u64 = 0u64
+                                    while bi < blocks.len() {
+                                        let _ = insert_compressed_block(blocks[bi])?
+                                        bi += 1u64
+                                    }
+                                    let si: u64 = 0u64
+                                    while si < snapshots.len() {
+                                        let _ = insert_file_snapshot(snapshots[si])?
+                                        si += 1u64
+                                    }
+                                }
+                            }?
+                            true
+                        } catch {
+                            e => {
+                                store_healthy.store(false, .Release)
+                                if !quiet {
+                                    std.sys.Stdio.eprintln("[transfusion] batch write failed (store disabled): $e")
+                                }
+                                false
+                            }
+                        }
+                        if !ok { continue }
+                    },
+                    .GetBlocks { keys, reply } => {
+                        let outcomes: Vec<BlockLookupOutcome> = Vec.with_capacity<BlockLookupOutcome>(keys.len())
+                        let ki: u64 = 0u64
+                        while ki < keys.len() {
+                            let k = keys[ki]
+                            let out_item: BlockLookupOutcome = try {
+                                match lookup_compressed_block(k.session_id, k.tool_use_id, k.content_hash)? {
+                                    .Some(row) => BlockLookupOutcome.Found(row),
+                                    .None => BlockLookupOutcome.Absent,
+                                }
+                            } catch {
+                                e => {
+                                    if !quiet {
+                                        std.sys.Stdio.eprintln("[transfusion] block read failed: $e")
+                                    }
+                                    BlockLookupOutcome.Unavailable
+                                }
+                            }
+                            outcomes.push(move out_item)
+                            ki += 1u64
+                        }
+                        let _ = reply.try_send(move outcomes)
+                        std.sync.Sink.release(move reply)
+                    },
+                    .GetLatestSnapshot { session_id, file_path, reply } => {
+                        let found: Option<FileSnapshotRow> = try {
+                            lookup_latest_file_snapshot(session_id, file_path)?
+                        } catch {
+                            e => {
+                                if !quiet {
+                                    std.sys.Stdio.eprintln("[transfusion] snapshot read failed: $e")
+                                }
+                                Option.None
+                            }
+                        }
+                        let _ = reply.try_send(move found)
+                        std.sync.Sink.release(move reply)
+                    },
+                    .GetLatestSnapshots { keys, reply } => {
+                        let outcomes: Vec<SnapshotLookupOutcome> = Vec.with_capacity<SnapshotLookupOutcome>(keys.len())
+                        let ki: u64 = 0u64
+                        while ki < keys.len() {
+                            let k = keys[ki]
+                            let out_item: SnapshotLookupOutcome = try {
+                                match lookup_latest_file_snapshot(k.session_id, k.file_path)? {
+                                    .Some(row) => SnapshotLookupOutcome.Found(row),
+                                    .None => SnapshotLookupOutcome.Absent,
+                                }
+                            } catch {
+                                e => {
+                                    if !quiet {
+                                        std.sys.Stdio.eprintln("[transfusion] snapshot batch read failed: $e")
+                                    }
+                                    SnapshotLookupOutcome.Unavailable
+                                }
+                            }
+                            outcomes.push(move out_item)
+                            ki += 1u64
+                        }
+                        let _ = reply.try_send(move outcomes)
+                        std.sync.Sink.release(move reply)
+                    },
+                }
+            }
+        }
+        true
+    } catch {
+        e => {
+            store_healthy.store(false, .Release)
+            if !quiet {
+                std.sys.Stdio.eprintln("[transfusion] store DB disabled ($db_path): $e")
+            }
+            false
+        }
+    }
+    if !opened_ok {
+        drain_store_channel_on_db_error(ch)
+    }
+}

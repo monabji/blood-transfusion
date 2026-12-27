@@ -1,0 +1,611 @@
+namespace transfusion
+
+/// Deterministic session fingerprint derived from `(provider, client_session_id, system, tools, first_user_message)`.
+/// Always excludes `cache_control` fields (including nested ones) and volatile Claude Code billing headers
+/// so moving prompt-cache breakpoints never forks `session_id`.
+@derive(std.Eq, std.Show)
+pub struct SessionFingerprint {
+    pub session_id: str = "",
+    pub system_hash: str = "",
+    pub tools_hash: str = "",
+    pub first_user_hash: str = "",
+    pub has_first_user: bool = false,
+    pub valid: bool = false,
+}
+
+priv const MAX_CANON_JSON_DEPTH: u64 = 64u64
+priv const BILLING_HEADER_PREFIX: [u8] = b"x-anthropic-billing-header:"
+
+/// Encodes raw bytes as lowercase hexadecimal.
+pub fn bytes_to_hex_lower(bytes: [u8]) -> str {
+    let digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2u64)
+    let i: u64 = 0
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        out.push_byte(digits[(b >> 4).to_u64()])
+        out.push_byte(digits[(b & 15u8).to_u64()])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Computes lowercase SHA-256 hex digest (64 characters).
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(data)
+    bytes_to_hex_lower(digest)
+}
+
+priv fn u64_le_bytes(v: u64) -> [u8; 8] {
+    [
+        (v & 255u64).to_u8(),
+        ((v >> 8) & 255u64).to_u8(),
+        ((v >> 16) & 255u64).to_u8(),
+        ((v >> 24) & 255u64).to_u8(),
+        ((v >> 32) & 255u64).to_u8(),
+        ((v >> 40) & 255u64).to_u8(),
+        ((v >> 48) & 255u64).to_u8(),
+        ((v >> 56) & 255u64).to_u8(),
+    ]
+}
+
+priv fn update_framed(mut h: std.crypto.Sha256, tag: str, data: [u8]) {
+    let tag_bytes: [u8] = tag
+    let tag_len_le: [u8; 8] = u64_le_bytes(tag_bytes.len)
+    let data_len_le: [u8; 8] = u64_le_bytes(data.len)
+    h.update(tag_len_le)
+    h.update(tag_bytes)
+    h.update(data_len_le)
+    h.update(data)
+}
+
+priv fn starts_with_bytes(haystack: [u8], prefix: [u8]) -> bool {
+    if prefix.len > haystack.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len {
+        if haystack[i] != prefix[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_volatile_billing_header(text_bytes: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < text_bytes.len && (text_bytes[i] == 32u8 || text_bytes[i] == 9u8 || text_bytes[i] == 10u8 || text_bytes[i] == 13u8) {
+        i += 1u64
+    }
+    starts_with_bytes(text_bytes[i..text_bytes.len], BILLING_HEADER_PREFIX)
+}
+
+priv fn skip_ws_bytes(bytes: [u8], start: u64) -> u64 {
+    let i: u64 = start
+    while i < bytes.len {
+        let c: u8 = bytes[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn str_lt_bytes(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len: u64 = if ab.len < bb.len { ab.len } else { bb.len }
+    let i: u64 = 0u64
+    while i < min_len {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+        i += 1u64
+    }
+    ab.len < bb.len
+}
+
+priv struct CanonFieldSpan {
+    key: str,
+    val_start: u64,
+    val_end: u64,
+}
+
+/// Recursively hashes a JSON value in canonical key-sorted order, stripping `"cache_control"`
+/// at every nesting level so semantically identical tool schemas and blocks share one hash.
+priv fn hash_canonical_json(
+    raw: [u8],
+    mut h: std.crypto.Sha256,
+    mut scratch: std.bytes.Bytes,
+    depth: u64,
+) fails { std.json.Bad } {
+    if depth > MAX_CANON_JSON_DEPTH {
+        fail std.json.Bad { at: 0, expected: "nesting <= 64", found: .Other }
+    }
+    let p = std.json.Pull.with_surrogates(raw, std.json.Surrogates.Reject)
+    let kind = p.peek_kind()?
+    match kind {
+        .Object => {
+            p.enter_object()?
+            let fields: Vec<CanonFieldSpan> = []
+            while true {
+                let k_opt = p.next_field_key()?
+                let .Some(k) = k_opt else { break }
+                if std.json.key_eq(k, "cache_control") {
+                    p.skip_value()?
+                } else {
+                    let key_str = std.json.key_str(k)?
+                    let vs = skip_ws_bytes(raw, p.offset())
+                    p.skip_value()?
+                    let ve = p.offset()
+                    fields.push(CanonFieldSpan { key: key_str, val_start: vs, val_end: ve })
+                }
+            }
+            // Deterministic bottom-up mergesort O(K log K) by UTF-8 key bytes (no quadratic worst case).
+            let flen: u64 = fields.len()
+            if flen > 1u64 {
+                let scratch_f: Vec<CanonFieldSpan> = Vec.with_capacity<CanonFieldSpan>(flen)
+                let si_init: u64 = 0u64
+                while si_init < flen {
+                    scratch_f.push(CanonFieldSpan { key: "", val_start: 0u64, val_end: 0u64 })
+                    si_init += 1u64
+                }
+                let width: u64 = 1u64
+                while width < flen {
+                    let left: u64 = 0u64
+                    while left < flen {
+                        let mid: u64 = if left + width < flen { left + width } else { flen }
+                        let right: u64 = if left + width * 2u64 < flen { left + width * 2u64 } else { flen }
+                        let a: u64 = left
+                        let b: u64 = mid
+                        let out_i: u64 = left
+                        while a < mid && b < right {
+                            if !str_lt_bytes(fields[b].key, fields[a].key) {
+                                scratch_f[out_i] = CanonFieldSpan {
+                                    key: fields[a].key.clone(),
+                                    val_start: fields[a].val_start,
+                                    val_end: fields[a].val_end,
+                                }
+                                a += 1u64
+                            } else {
+                                scratch_f[out_i] = CanonFieldSpan {
+                                    key: fields[b].key.clone(),
+                                    val_start: fields[b].val_start,
+                                    val_end: fields[b].val_end,
+                                }
+                                b += 1u64
+                            }
+                            out_i += 1u64
+                        }
+                        while a < mid {
+                            scratch_f[out_i] = CanonFieldSpan {
+                                key: fields[a].key.clone(),
+                                val_start: fields[a].val_start,
+                                val_end: fields[a].val_end,
+                            }
+                            a += 1u64
+                            out_i += 1u64
+                        }
+                        while b < right {
+                            scratch_f[out_i] = CanonFieldSpan {
+                                key: fields[b].key.clone(),
+                                val_start: fields[b].val_start,
+                                val_end: fields[b].val_end,
+                            }
+                            b += 1u64
+                            out_i += 1u64
+                        }
+                        left += width * 2u64
+                    }
+                    let ci: u64 = 0u64
+                    while ci < flen {
+                        fields[ci] = CanonFieldSpan {
+                            key: scratch_f[ci].key.clone(),
+                            val_start: scratch_f[ci].val_start,
+                            val_end: scratch_f[ci].val_end,
+                        }
+                        ci += 1u64
+                    }
+                    width *= 2u64
+                }
+            }
+            update_framed(mut h, "obj", u64_le_bytes(fields.len()))
+            let fi: u64 = 0u64
+            while fi < fields.len() {
+                let f = fields[fi]
+                update_framed(mut h, "ok", f.key)
+                if f.val_end >= f.val_start && f.val_end <= raw.len {
+                    hash_canonical_json(raw[f.val_start..f.val_end], mut h, mut scratch, depth + 1u64)?
+                }
+                fi += 1u64
+            }
+        },
+        .Array => {
+            p.enter_array()?
+            let elems_start: Vec<u64> = []
+            let elems_end: Vec<u64> = []
+            while true {
+                let ek_opt = p.next_elem_kind()?
+                let .Some(_) = ek_opt else { break }
+                let es = skip_ws_bytes(raw, p.offset())
+                p.skip_value()?
+                let ee = p.offset()
+                elems_start.push(es)
+                elems_end.push(ee)
+            }
+            update_framed(mut h, "arr", u64_le_bytes(elems_start.len()))
+            let ei: u64 = 0u64
+            while ei < elems_start.len() {
+                let es = elems_start[ei]
+                let ee = elems_end[ei]
+                if ee >= es && ee <= raw.len {
+                    hash_canonical_json(raw[es..ee], mut h, mut scratch, depth + 1u64)?
+                }
+                ei += 1u64
+            }
+        },
+        .Str => {
+            let decoded = p.read_str_bytes(mut scratch)?
+            update_framed(mut h, "str", decoded)
+        },
+        .Number => {
+            let raw_num = p.read_raw()?
+            update_framed(mut h, "num", raw_num)
+        },
+        .Bool => {
+            let bv = p.read_bool()?
+            update_framed(mut h, "bool", if bv { b"1" } else { b"0" })
+        },
+        .Null => {
+            p.read_null()?
+            update_framed(mut h, "null", b"")
+        },
+    }
+}
+
+priv fn fingerprint_provider_tag(route: RouteKind) -> str {
+    match route {
+        .AnthropicMessages | .AnthropicCountTokens => "anthropic",
+        .OpenAiChatCompletions => "openai_chat",
+        .OpenAiResponses => "openai_responses",
+        .Passthrough => "",
+    }
+}
+
+/// Shared streaming SHA-256 accumulator used by `scan_llm_request` so session identity logic
+/// has a single source of truth across fingerprinting and prefix scanning.
+pub struct FingerprintAccumulator {
+    priv sys_h: std.crypto.Sha256,
+    priv tools_h: std.crypto.Sha256,
+    priv user_h: std.crypto.Sha256,
+    priv has_sys: bool = false,
+    priv has_tools: bool = false,
+    priv has_user: bool = false,
+}
+
+pub fn FingerprintAccumulator.new() -> FingerprintAccumulator {
+    FingerprintAccumulator {
+        sys_h: std.crypto.Sha256.new(),
+        tools_h: std.crypto.Sha256.new(),
+        user_h: std.crypto.Sha256.new(),
+    }
+}
+
+pub fn FingerprintAccumulator.has_user(acc: FingerprintAccumulator) -> bool {
+    acc.has_user
+}
+
+/// Hashes a single canonical content block object (`system[]` or user `content[]`),
+/// ignoring `"cache_control"` fields at every level and unifying `"text"`/`"input_text"`
+/// with plain string content. Returns `false` if the block was skipped (e.g. billing header).
+priv fn hash_content_block_obj(
+    raw_obj: [u8],
+    mut h: std.crypto.Sha256,
+    text_tag: str,
+    block_tag: str,
+    skip_billing: bool,
+    mut scratch: std.bytes.Bytes,
+) -> bool fails { std.json.Bad } {
+    let p_check = std.json.Pull.with_surrogates(raw_obj, std.json.Surrogates.Reject)
+    p_check.enter_object()?
+    let is_text_type: bool = false
+    let has_text_field: bool = false
+    let has_other_field: bool = false
+    let text_bytes = std.bytes.Bytes.new()
+
+    while true {
+        let k_opt = p_check.next_field_key()?
+        let .Some(k) = k_opt else { break }
+        if std.json.key_eq(k, "cache_control") {
+            p_check.skip_value()?
+        } else if std.json.key_eq(k, "type") {
+            if p_check.peek_kind()? is .Str {
+                let tv = p_check.read_str_bytes(mut scratch)?
+                if tv == b"text" || tv == b"input_text" {
+                    is_text_type = true
+                } else {
+                    has_other_field = true
+                }
+            } else {
+                p_check.skip_value()?
+                has_other_field = true
+            }
+        } else if std.json.key_eq(k, "text") {
+            if p_check.peek_kind()? is .Str {
+                let tb = p_check.read_str_bytes(mut scratch)?
+                text_bytes.clear()
+                text_bytes.push_bytes(tb)
+                has_text_field = true
+            } else {
+                p_check.skip_value()?
+                has_other_field = true
+            }
+        } else {
+            p_check.skip_value()?
+            has_other_field = true
+        }
+    }
+
+    if is_text_type && has_text_field && !has_other_field {
+        if skip_billing && is_volatile_billing_header(text_bytes.view_of()) {
+            return false
+        }
+        update_framed(mut h, text_tag, text_bytes.view_of())
+        return true
+    }
+
+    update_framed(mut h, block_tag, b"start")
+    hash_canonical_json(raw_obj, mut h, mut scratch, 0u64)?
+    update_framed(mut h, block_tag, b"end")
+    true
+}
+
+priv fn hash_system_content_pull(
+    mut p: std.json.Pull,
+    mut h: std.crypto.Sha256,
+    mut scratch: std.bytes.Bytes,
+) -> bool fails { std.json.Bad } {
+    let kind = p.peek_kind()?
+    match kind {
+        .Str => {
+            let decoded = p.read_str_bytes(mut scratch)?
+            if is_volatile_billing_header(decoded) {
+                return false
+            }
+            // Unified tag with single {"type":"text","text":...} block.
+            update_framed(mut h, "sys_t", decoded)
+            true
+        },
+        .Array => {
+            p.enter_array()?
+            let count: u64 = 0
+            while true {
+                let ek_opt = p.next_elem_kind()?
+                let .Some(ek) = ek_opt else { break }
+                match ek {
+                    .Object => {
+                        let raw_obj = p.read_raw()?
+                        if hash_content_block_obj(raw_obj, mut h, "sys_t", "sys_b", true, mut scratch)? {
+                            count += 1
+                        }
+                    },
+                    .Str => {
+                        let decoded = p.read_str_bytes(mut scratch)?
+                        if !is_volatile_billing_header(decoded) {
+                            update_framed(mut h, "sys_t", decoded)
+                            count += 1
+                        }
+                    },
+                    _ => {
+                        let raw_elem = p.read_raw()?
+                        hash_canonical_json(raw_elem, mut h, mut scratch, 0u64)?
+                        count += 1
+                    },
+                }
+            }
+            count > 0
+        },
+        .Null => {
+            p.skip_value()?
+            false
+        },
+        _ => {
+            let raw_val = p.read_raw()?
+            hash_canonical_json(raw_val, mut h, mut scratch, 0u64)?
+            true
+        },
+    }
+}
+
+priv fn hash_user_content_pull(
+    mut p: std.json.Pull,
+    mut h: std.crypto.Sha256,
+    mut scratch: std.bytes.Bytes,
+) -> bool fails { std.json.Bad } {
+    let kind = p.peek_kind()?
+    match kind {
+        .Str => {
+            let decoded = p.read_str_bytes(mut scratch)?
+            // Unified tag with {"type":"text"|"input_text","text":...} block.
+            update_framed(mut h, "usr_t", decoded)
+            true
+        },
+        .Array => {
+            p.enter_array()?
+            let count: u64 = 0
+            while true {
+                let ek_opt = p.next_elem_kind()?
+                let .Some(ek) = ek_opt else { break }
+                match ek {
+                    .Object => {
+                        let raw_obj = p.read_raw()?
+                        if hash_content_block_obj(raw_obj, mut h, "usr_t", "usr_b", false, mut scratch)? {
+                            count += 1
+                        }
+                    },
+                    .Str => {
+                        let decoded = p.read_str_bytes(mut scratch)?
+                        update_framed(mut h, "usr_t", decoded)
+                        count += 1
+                    },
+                    _ => {
+                        let raw_elem = p.read_raw()?
+                        hash_canonical_json(raw_elem, mut h, mut scratch, 0u64)?
+                        count += 1
+                    },
+                }
+            }
+            count > 0
+        },
+        .Null => {
+            p.skip_value()?
+            false
+        },
+        _ => {
+            let raw_val = p.read_raw()?
+            hash_canonical_json(raw_val, mut h, mut scratch, 0u64)?
+            true
+        },
+    }
+}
+
+/// Feeds a top-level `system` or `instructions` JSON value at `p`'s current position.
+pub fn FingerprintAccumulator.feed_system_pull(
+    mut acc: FingerprintAccumulator,
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+) fails { std.json.Bad } {
+    if hash_system_content_pull(mut p, mut acc.sys_h, mut scratch)? {
+        acc.has_sys = true
+    }
+}
+
+/// Feeds a raw JSON slice representing a leading `system` / `developer` message `content`.
+pub fn FingerprintAccumulator.feed_system_content_raw(
+    mut acc: FingerprintAccumulator,
+    raw_content: [u8],
+    mut scratch: std.bytes.Bytes,
+) fails { std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(raw_content, std.json.Surrogates.Reject)
+    if hash_system_content_pull(mut p, mut acc.sys_h, mut scratch)? {
+        acc.has_sys = true
+    }
+}
+
+/// Feeds a top-level `tools` or `functions` JSON array at `p`'s current position using
+/// recursive key-sorted canonical hashing (stripping `"cache_control"` at every depth).
+pub fn FingerprintAccumulator.feed_tools_pull(
+    mut acc: FingerprintAccumulator,
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+) fails { std.json.Bad } {
+    let kind = p.peek_kind()?
+    if !(kind is .Array) {
+        p.skip_value()?
+        return
+    }
+    p.enter_array()?
+    let count: u64 = 0
+    while true {
+        let ek_opt = p.next_elem_kind()?
+        let .Some(_) = ek_opt else { break }
+        let elem_raw = p.read_raw()?
+        update_framed(mut acc.tools_h, "tool_start", b"")
+        hash_canonical_json(elem_raw, mut acc.tools_h, mut scratch, 0u64)?
+        update_framed(mut acc.tools_h, "tool_end", b"")
+        count += 1
+    }
+    if count > 0 {
+        acc.has_tools = true
+    }
+}
+
+/// Feeds a raw JSON slice representing the first `user` message `content`.
+pub fn FingerprintAccumulator.feed_user_content_raw(
+    mut acc: FingerprintAccumulator,
+    raw_content: [u8],
+    mut scratch: std.bytes.Bytes,
+) fails { std.json.Bad } {
+    if acc.has_user {
+        return
+    }
+    let p = std.json.Pull.with_surrogates(raw_content, std.json.Surrogates.Reject)
+    if hash_user_content_pull(mut p, mut acc.user_h, mut scratch)? {
+        acc.has_user = true
+    }
+}
+
+/// Feeds a plain UTF-8 string as the first user prompt (e.g. OpenAI Responses string `input`).
+pub fn FingerprintAccumulator.feed_user_str(
+    mut acc: FingerprintAccumulator,
+    text: [u8],
+) {
+    if acc.has_user {
+        return
+    }
+    update_framed(mut acc.user_h, "usr_t", text)
+    acc.has_user = true
+}
+
+/// Finalizes the session fingerprint using framed domain separation across provider,
+/// optional validated `client_session_id`, and canonicalized request parts.
+pub fn FingerprintAccumulator.finish(
+    mut acc: FingerprintAccumulator,
+    route: RouteKind,
+    client_session_id: str,
+) -> SessionFingerprint {
+    let ptag = fingerprint_provider_tag(route)
+    if ptag.len() == 0 || (!acc.has_sys && !acc.has_tools && !acc.has_user) {
+        return SessionFingerprint {}
+    }
+
+    let sys_hex: str = if acc.has_sys {
+        let d: [u8; 32] = acc.sys_h.finish()
+        bytes_to_hex_lower(d)
+    } else {
+        ""
+    }
+    let tools_hex: str = if acc.has_tools {
+        let d: [u8; 32] = acc.tools_h.finish()
+        bytes_to_hex_lower(d)
+    } else {
+        ""
+    }
+    let user_hex: str = if acc.has_user {
+        let d: [u8; 32] = acc.user_h.finish()
+        bytes_to_hex_lower(d)
+    } else {
+        ""
+    }
+
+    let final_h = std.crypto.Sha256.new()
+    update_framed(mut final_h, "domain", b"transfusion:session:v1")
+    update_framed(mut final_h, "provider", ptag)
+    if client_session_id.len() > 0u64 {
+        update_framed(mut final_h, "client_session", client_session_id)
+    }
+    update_framed(mut final_h, "system", sys_hex)
+    update_framed(mut final_h, "tools", tools_hex)
+    update_framed(mut final_h, "first_user", user_hex)
+    let digest: [u8; 32] = final_h.finish()
+    let full_hex = bytes_to_hex_lower(digest)
+    let hb: [u8] = full_hex
+    let short_hex = std.text.from_utf8_lossy(hb[0..24])
+
+    SessionFingerprint {
+        session_id: "sess_$short_hex",
+        system_hash: sys_hex,
+        tools_hash: tools_hex,
+        first_user_hash: user_hex,
+        has_first_user: acc.has_user,
+        valid: true,
+    }
+}
+
+/// Computes a deterministic `SessionFingerprint` via the single production `scan_llm_request` path.
+priv fn compute_session_fingerprint(route: RouteKind, body: [u8]) -> SessionFingerprint {
+    scan_llm_request(route, body, "").fingerprint
+}

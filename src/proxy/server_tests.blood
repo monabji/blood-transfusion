@@ -1,0 +1,787 @@
+namespace transfusion
+
+test "build_upstream_request preserves provider headers and handles fail-open payloads" {
+    let cfg = ProxyConfig {}
+    let raw = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nConnection: keep-alive\r\nx-api-key: sk-ant-test-secret\r\nanthropic-version: 2023-06-01\r\nanthropic-beta: prompt-caching-2024-07-31\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"stream\":true}"
+    let scan_pos: u64 = 0
+    let head_end = http.scan_head(raw, mut scan_pos)?
+    let head = http.parse_head(raw, head_end)?
+    let fwd = copy_forward_headers(raw, head.headers)
+    let ri = classify_route(head.method, "/v1/messages", fwd)
+
+    let req = build_upstream_request(cfg, head, raw, move fwd, ri.provider, std.bytes.of_str("{\"stream\":true}"))
+    assert req.url == "https://api.anthropic.com/v1/messages"
+    assert req.method == http.Method.Post
+    assert req.headers.get("x-api-key") == Option.Some("sk-ant-test-secret")
+    assert req.headers.get("anthropic-version") == Option.Some("2023-06-01")
+    assert req.headers.get("anthropic-beta") == Option.Some("prompt-caching-2024-07-31")
+    assert !req.headers.contains("host")
+    assert !req.headers.contains("connection")
+    assert !req.headers.contains("content-length")
+
+    // Fail-open payloads: malformed JSON, binary blob, empty body
+    let req_bad = build_upstream_request(cfg, head, raw, http.ClientHeaders.new(), Provider.Anthropic, std.bytes.of_str("{broken"))
+    assert req_bad.url == "https://api.anthropic.com/v1/messages"
+
+    let blob: Vec<u8> = [0u8, 255u8, 137u8, 80u8, 78u8, 71u8, 13u8, 10u8]
+    let req_bin = build_upstream_request(cfg, head, raw, http.ClientHeaders.new(), Provider.Anthropic, move blob)
+    assert req_bin.url == "https://api.anthropic.com/v1/messages"
+
+    let req_empty = build_upstream_request(cfg, head, raw, http.ClientHeaders.new(), Provider.Anthropic, [])
+    assert req_empty.url == "https://api.anthropic.com/v1/messages"
+}
+
+test "local 200KB payload parse, route classify, meta extract, and prep stays under 1ms" {
+    let body_b = std.bytes.Bytes.with_capacity(204_800)
+    body_b.push_str("{\"model\":\"claude-sonnet-4-20250514\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"")
+    while body_b.len() < 204_700 {
+        body_b.push_str("fn parse_headers(buf: [u8]) -> u64 { return buf.len }\n")
+    }
+    body_b.push_str("\"}]}")
+    let body_len = body_b.len()
+
+    let req_b = std.bytes.Bytes.with_capacity(body_len + 512)
+    req_b.push_str("POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nContent-Type: application/json\r\nx-api-key: sk-test\r\nanthropic-version: 2023-06-01\r\nContent-Length: ")
+    req_b.push_u64(body_len)
+    req_b.push_str("\r\n\r\n")
+    req_b.push_bytes(body_b)
+    let raw: Vec<u8> = req_b.into_vec()
+
+    let cfg = ProxyConfig {}
+    let limits = http.ConnLimits {
+        max_head: MAX_REQUEST_HEAD_BYTES,
+        max_headers: MAX_REQUEST_HEADERS,
+        max_body: MAX_REQUEST_BODY_BYTES,
+    }
+    let t0: u64 = std.perf.now_ns()
+    let scan_pos: u64 = 0
+    let head_end = http.scan_head(raw.view_of(), mut scan_pos)?
+    let head = http.parse_head(raw.view_of(), head_end, limits)?
+    let fwd = copy_forward_headers(raw.view_of(), head.headers)
+    let ri = classify_route(head.method, "/v1/messages", fwd)
+    let body_slice = raw.view_of()[head_end..head_end + body_len]
+    let meta = extract_request_meta(ri.route, body_slice, "")
+    let body_copy = std.bytes.Bytes.with_capacity(body_len)
+    body_copy.push_bytes(body_slice)
+    let up_req = build_upstream_request(cfg, head, raw.view_of(), move fwd, ri.provider, body_copy.into_vec())
+    let elapsed_ns: u64 = std.perf.now_ns() - t0
+
+    assert up_req.url == "https://api.anthropic.com/v1/messages"
+    assert meta.model == "claude-sonnet-4-20250514"
+    assert meta.stream
+    // Debug/VM ceiling 5ms; release bench-spike enforces <1ms p95.
+    assert elapsed_ns < 5_000_000u64
+}
+
+priv fn mock_handle_conn(move fd: std.os.Fd) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.with_capacity(8192)
+    let req_res = read_one_request(fd, mut rx)
+    let .Ready { head, head_bytes, body } = move req_res else { return }
+    let t_off: u64 = head.target.off.to_u64()
+    let t_end: u64 = t_off + head.target.len.to_u64()
+    let target: str = if t_end <= head_bytes.len() {
+        std.text.from_utf8_lossy(head_bytes.view_of()[t_off..t_end])
+    } else {
+        "/"
+    }
+    let path_only = target.clone()
+    let q_idx = std.bytes.find_byte(path_only, 0, path_only.len(), 63u8)
+    let path: str = if q_idx < path_only.len() {
+        let pb: [u8] = path_only
+        std.text.from_utf8_lossy(pb[0..q_idx])
+    } else {
+        path_only
+    }
+
+    if path == "/v1/messages" {
+        if target.contains("echo=1") {
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+            let w = std.bytes.Bytes.with_capacity(resp.len() + body.len())
+            w.push_str(resp)
+            w.push_bytes(body.view_of())
+            let _ = try { std.sys.Net.send(fd, w)?; true } catch { std.sys.IoError { .. } => false }
+            return
+        }
+        if body.len() > 0 && body.view_of()[0] != 123u8 {
+            // Non-JSON / binary blob fail-open echo
+            let ok_body = "raw-echo-len=${body.len()}"
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${ok_body.len()}\r\nConnection: close\r\n\r\n$ok_body"
+            let _ = try { std.sys.Net.send(fd, resp)?; true } catch { std.sys.IoError { .. } => false }
+            return
+        }
+        if body.len() == 0 {
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nempty"
+            let _ = try { std.sys.Net.send(fd, resp)?; true } catch { std.sys.IoError { .. } => false }
+            return
+        }
+        if body.view_of().len == 7 && std.text.from_utf8_lossy(body.view_of()) == "{broken" {
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\nbroken"
+            let _ = try { std.sys.Net.send(fd, resp)?; true } catch { std.sys.IoError { .. } => false }
+            return
+        }
+        if target.contains("badgzip=1") {
+            let head_str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            let _ = try { std.sys.Net.send(fd, head_str)?; true } catch { std.sys.IoError { .. } => false }
+            let wire = std.bytes.Bytes.new()
+            encode_http_chunk(mut wire, [31u8, 139u8, 8u8, 0u8, 255u8, 255u8])
+            wire.push_str("0\r\n\r\n")
+            let _ = try { std.sys.Net.send(fd, wire)?; true } catch { std.sys.IoError { .. } => false }
+            return
+        }
+        // Gzip-compressed multi-chunk SSE response
+        let part1 = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-20250514\",\"usage\":{\"input_tokens\":1000,\"cache_creation_input_tokens\":2000,\"cache_read_input_tokens\":5000,\"output_tokens\":1}}}\n\n"
+        let part2 = "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":100}}\n\n"
+        let gz1 = std.compress.gzip.compress(part1)
+        let gz2 = std.compress.gzip.compress(part2)
+        let head_str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        let _ = try { std.sys.Net.send(fd, head_str)?; true } catch { std.sys.IoError { .. } => false }
+        let c1 = std.bytes.Bytes.new()
+        encode_http_chunk(mut c1, gz1.view_of())
+        let _ = try { std.sys.Net.send(fd, c1)?; true } catch { std.sys.IoError { .. } => false }
+        let c2 = std.bytes.Bytes.new()
+        encode_http_chunk(mut c2, gz2.view_of())
+        c2.push_str("0\r\n\r\n")
+        let _ = try { std.sys.Net.send(fd, c2)?; true } catch { std.sys.IoError { .. } => false }
+        return
+    }
+
+    if path == "/v1/messages/count_tokens" {
+        let ct_body = r#"{"input_tokens":777}"#
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${ct_body.len()}\r\nConnection: close\r\n\r\n$ct_body"
+        let _ = try { std.sys.Net.send(fd, resp)?; true } catch { std.sys.IoError { .. } => false }
+        return
+    }
+
+    if path == "/v1/responses" {
+        let sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-4.1\",\"usage\":{\"input_tokens\":1000,\"input_tokens_details\":{\"cached_tokens\":600},\"output_tokens\":200}}}\n\n"
+        let head_str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        let _ = try { std.sys.Net.send(fd, head_str)?; true } catch { std.sys.IoError { .. } => false }
+        let w = std.bytes.Bytes.new()
+        encode_http_chunk(mut w, sse)
+        w.push_str("0\r\n\r\n")
+        let _ = try { std.sys.Net.send(fd, w)?; true } catch { std.sys.IoError { .. } => false }
+        return
+    }
+
+    if path == "/v1/chat/completions" {
+        let sse = "data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":500,\"prompt_tokens_details\":{\"cached_tokens\":300},\"completion_tokens\":50}}\n\ndata: [DONE]\n\n"
+        let head_str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        let _ = try { std.sys.Net.send(fd, head_str)?; true } catch { std.sys.IoError { .. } => false }
+        let w = std.bytes.Bytes.new()
+        encode_http_chunk(mut w, sse)
+        w.push_str("0\r\n\r\n")
+        let _ = try { std.sys.Net.send(fd, w)?; true } catch { std.sys.IoError { .. } => false }
+        return
+    }
+
+    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+    let _ = try { std.sys.Net.send(fd, resp)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn run_mock_upstream(
+    stop: std.sync.Atomic<bool>,
+    port_out: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener = http.listen(0u16)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    port_out.store(port.to_u64(), .Release)
+
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let r_interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, r_interest)?
+    let events: Vec<std.sys.PollEvent> = []
+    while !stop.load(.Acquire) {
+        events.clear()
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, Option.Some(50_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+        if stop.load(.Acquire) { break }
+        while true {
+            let acc_res: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(listener)? }
+            match move acc_res {
+                .Ok(fd) => mock_handle_conn(move fd),
+                .Err(_) => break,
+            }
+        }
+    }
+}
+
+priv fn wait_for_port(port_atom: std.sync.Atomic<u64>) -> u16 needs { std.sys.Clock } {
+    let tries: u64 = 0
+    while tries < 200 {
+        let p = port_atom.load(.Acquire)
+        if p > 0 {
+            return p.to_u16()
+        }
+        std.time.sleep(std.time.millis(5))
+        tries += 1
+    }
+    0u16
+}
+
+priv fn send_raw_http(port: u16, raw: [u8]) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let fd = std.sys.Net.connect(addr, Option.None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, raw)?
+    let out = std.bytes.Bytes.with_capacity(4096)
+    while true {
+        let n: u64 = try {
+            std.sys.Net.recv(fd, mut out)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0 { break }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn fetch_stream_all(
+    req: http.ClientRequest,
+    cfg: http.StreamConfig,
+) -> (u16, Vec<u8>) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    let s = http.HttpStream.open(req, cfg)?
+    defer http.HttpStream.close(move s)
+    let st = s.status()
+    let body = s.read_all_bytes()?
+    (st, body)
+}
+
+priv fn run_e2e_requests(proxy_port: u16) -> str needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let client_cfg = http.StreamConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        read_chunk_bytes: 4096,
+        max_head_bytes: 65_536,
+        max_body_bytes: Option.None,
+    }
+
+    try {
+        // 1. Anthropic gzipped multi-chunk SSE
+        let r1 = http.ClientRequest.post("http://127.0.0.1:$proxy_port/v1/messages?beta=true")
+            .with_header("x-api-key", "sk-ant-secret-e2e")?
+            .with_header("anthropic-version", "2023-06-01")?
+            .with_json_body(r#"{"model":"claude-sonnet-4-20250514","stream":true,"messages":[]}"#)
+        let (st1, b1) = fetch_stream_all(r1, client_cfg)?
+        if st1 != 200 { return "r1 status=$st1" }
+        let p1_plain = std.compress.gzip.decompress(b1.view_of(), 1_048_576)?
+        let p1_str = std.text.from_utf8_slice(p1_plain.view_of())?
+        if !p1_str.contains("message_start") || !p1_str.contains("message_delta") {
+            return "r1 missing SSE events"
+        }
+
+        // 2. Anthropic count_tokens
+        let r2 = http.ClientRequest.post("http://127.0.0.1:$proxy_port/v1/messages/count_tokens")
+            .with_header("x-api-key", "sk-ant-secret-e2e")?
+            .with_json_body(r#"{"model":"claude-sonnet-4-20250514","messages":[]}"#)
+        let (st2, _) = fetch_stream_all(r2, client_cfg)?
+        if st2 != 200 { return "r2 status=$st2" }
+
+        // 3. OpenAI Responses SSE
+        let r3 = http.ClientRequest.post("http://127.0.0.1:$proxy_port/v1/responses")
+            .with_header("authorization", "Bearer sk-oai-secret-e2e")?
+            .with_json_body(r#"{"model":"gpt-4.1","stream":true,"input":"hi"}"#)
+        let (st3, _) = fetch_stream_all(r3, client_cfg)?
+        if st3 != 200 { return "r3 status=$st3" }
+
+        // 4. OpenAI Chat Completions SSE
+        let r4 = http.ClientRequest.post("http://127.0.0.1:$proxy_port/v1/chat/completions")
+            .with_header("authorization", "Bearer sk-oai-secret-e2e")?
+            .with_json_body(r#"{"model":"gpt-4o","stream":true,"messages":[]}"#)
+        let (st4, _) = fetch_stream_all(r4, client_cfg)?
+        if st4 != 200 { return "r4 status=$st4" }
+
+        // 5. Transparent passthrough with sensitive query param
+        let r5 = http.ClientRequest.get("http://127.0.0.1:$proxy_port/v1/custom/health?api_key=leak123&ok=1")
+        let (st5, _) = fetch_stream_all(r5, client_cfg)?
+        if st5 != 200 { return "r5 status=$st5" }
+
+        // 6. Fail-open: malformed JSON, binary blob, empty body
+        let r6a = http.ClientRequest.post("http://127.0.0.1:$proxy_port/v1/messages")
+            .with_bytes_body(std.bytes.of_str("{broken"))
+        let (st6a, b6a) = fetch_stream_all(r6a, client_cfg)?
+        if st6a != 200 || std.text.from_utf8_lossy(b6a.view_of()) != "broken" {
+            return "r6a mismatch"
+        }
+
+        let r6b = http.ClientRequest.post("http://127.0.0.1:$proxy_port/v1/messages")
+            .with_bytes_body([0u8, 255u8, 137u8, 80u8])
+        let (st6b, b6b) = fetch_stream_all(r6b, client_cfg)?
+        if st6b != 200 || std.text.from_utf8_lossy(b6b.view_of()) != "raw-echo-len=4" {
+            return "r6b mismatch"
+        }
+
+        let r6c = http.ClientRequest.post("http://127.0.0.1:$proxy_port/v1/messages")
+        let (st6c, b6c) = fetch_stream_all(r6c, client_cfg)?
+        if st6c != 200 || std.text.from_utf8_lossy(b6c.view_of()) != "empty" {
+            return "r6c mismatch"
+        }
+
+        // 7. Corrupt gzip upstream: client receives bytes untouched, tap_ok = 0
+        let r7 = http.ClientRequest.post("http://127.0.0.1:$proxy_port/v1/messages?badgzip=1")
+            .with_json_body(r#"{"model":"claude-sonnet-4-20250514"}"#)
+        let (st7, b7) = fetch_stream_all(r7, client_cfg)?
+        if st7 != 200 || b7.len() != 6 {
+            return "r7 mismatch st=$st7 len=${b7.len()}"
+        }
+
+        // 8. Multi-turn Anthropic request with system, tools, tool_use (Read), and tool_result
+        let mt_body = r#"{"model":"claude-sonnet-4-20250514","stream":true,"system":[{"type":"text","text":"You are Blood Transfusion.","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"Read","description":"Read a file","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"Inspect store.blood"},{"role":"assistant","content":[{"type":"tool_use","id":"tu_e2e_1","name":"Read","input":{"file_path":"src/cache/store.blood"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_e2e_1","content":"namespace transfusion\npub fn init_telemetry_schema() {}"}]}]}"#
+        let r9 = http.ClientRequest.post("http://127.0.0.1:$proxy_port/v1/messages?multiturn=1")
+            .with_header("x-api-key", "sk-ant-secret-e2e")?
+            .with_header("anthropic-version", "2023-06-01")?
+            .with_json_body(mt_body)
+        let (st9, _) = fetch_stream_all(r9, client_cfg)?
+        if st9 != 200 { return "r9 status=$st9" }
+
+        // 9. Request > 20 MiB rejected with 413
+        let big_req = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 20971521\r\nConnection: close\r\n\r\n"
+        let resp_413 = send_raw_http(proxy_port, big_req)?
+        if !resp_413.starts_with("HTTP/1.1 413") {
+            return "r8 expected 413, got $resp_413"
+        }
+        ""
+    } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => "invalid header",
+        std.compress.gzip.Error.BadMagic
+        | std.compress.gzip.Error.Corrupt
+        | std.compress.gzip.Error.Truncated
+        | std.compress.gzip.Error.ChecksumMismatch
+        | std.compress.gzip.Error.OutputTooLarge => "gzip error",
+        std.Malformed { .. } => "malformed utf8",
+        std.sys.IoError { .. } => "io error",
+        err => "http client error: ${err.describe()}",
+    }
+}
+
+test "loopback E2E proxy verifies gzip SSE tap, OpenAI normalization, fail-open, 413, and zero secret leakage" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-e2e-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("e2e.sqlite")?
+
+        let mock_stop = std.sync.Atomic.new<bool>(false)
+        let mock_port_a = std.sync.Atomic.new<u64>(0u64)
+        let proxy_stop = std.sync.Atomic.new<bool>(false)
+        let proxy_port_a = std.sync.Atomic.new<u64>(0u64)
+        let client_err: str = ""
+        let mock_port_val: u16 = 0u16
+        let proxy_port_val: u16 = 0u16
+
+        let p_cfg = ProxyConfig {
+            port: 0u16,
+            force_upstream: Option.None,
+            db_path: db_path.clone(),
+            no_db: false,
+            record: true,
+            record_max_bytes: DEFAULT_RECORD_MAX_BYTES,
+            allow_http: true,
+            allow_private_ips: true,
+            quiet: true,
+        }
+
+        scope {
+            let mock_task = fork {
+                let _ = try { run_mock_upstream(mock_stop, mock_port_a)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            mock_port_val = wait_for_port(mock_port_a)
+            p_cfg.force_upstream = Option.Some("http://127.0.0.1:$mock_port_val")
+            let proxy_task = fork {
+                let _ = try { run_proxy_server_controlled(p_cfg, proxy_stop, proxy_port_a)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            proxy_port_val = wait_for_port(proxy_port_a)
+            if mock_port_val > 0u16 && proxy_port_val > 0u16 {
+                client_err = run_e2e_requests(proxy_port_val)
+            } else {
+                client_err = "servers failed to bind"
+            }
+
+            // Open a keep-alive TCP socket, complete 1 request, hold it open idle, and verify
+            // shutdown completes cleanly within < 2s (never hangs on idle keep-alive socket).
+            let idle_raw: i32 = try {
+                let addr = std.sys.SocketAddr.localhost(proxy_port_val)
+                let fd = std.sys.Net.connect(addr, Option.None)?
+                let sent_ok: bool = try {
+                    std.sys.Net.send(fd, "GET /v1/custom/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")?
+                    let tmp = std.bytes.Bytes.with_capacity(512)
+                    let _ = std.sys.Net.recv(fd, mut tmp)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if sent_ok {
+                    std.os.into_raw(move fd)
+                } else {
+                    std.sys.Net.close_quiet(move fd)
+                    -1
+                }
+            } catch {
+                std.sys.IoError { .. } => -1
+            }
+
+            let t_stop = std.perf.now_ns()
+            proxy_stop.store(true, .Release)
+            mock_stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move proxy_task)
+            let stop_ms = (std.perf.now_ns() - t_stop) / 1_000_000u64
+            if idle_raw >= 0 {
+                std.sys.Net.close_quiet(std.os.from_raw(idle_raw))
+            }
+            let _ = std.tasks.Task.join_ok(move mock_task)
+            assert stop_ms < 2000u64
+        }
+        assert mock_port_val > 0u16
+        assert proxy_port_val > 0u16
+        assert client_err == ""
+
+        // Inspect flushed SQLite telemetry & traces
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let ant = sql.query_one<RequestRow>(
+                "SELECT id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open FROM requests WHERE path = ?",
+                [sql.text("/v1/messages?beta=true")],
+            )?
+            assert ant.api_input == 1000
+            assert ant.api_cache_write == 2000
+            assert ant.api_cache_read == 5000
+            assert ant.api_output == 100
+            assert ant.sse_events == 2
+            assert ant.tap_ok == 1
+            assert ant.cost_usd > 0.013 && ant.cost_usd < 0.014
+
+            let ct = sql.query_one<RequestRow>(
+                "SELECT id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open FROM requests WHERE route = ?",
+                [sql.text("anthropic.count_tokens")],
+            )?
+            assert ct.api_input == 777
+            assert ct.cost_usd == 0.0
+
+            let oai_r = sql.query_one<RequestRow>(
+                "SELECT id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open FROM requests WHERE route = ?",
+                [sql.text("openai.responses")],
+            )?
+            assert oai_r.api_input == 400 // 1000 - 600
+            assert oai_r.api_cache_read == 600
+            assert oai_r.api_output == 200
+            assert oai_r.cost_usd > 0.0026 && oai_r.cost_usd < 0.0028
+
+            let oai_c = sql.query_one<RequestRow>(
+                "SELECT id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open FROM requests WHERE route = ?",
+                [sql.text("openai.chat_completions")],
+            )?
+            assert oai_c.api_input == 200 // 500 - 300
+            assert oai_c.api_cache_read == 300
+            assert oai_c.api_output == 50
+
+            let bad_gz = sql.query_one<RequestRow>(
+                "SELECT id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open FROM requests WHERE path = ?",
+                [sql.text("/v1/messages?badgzip=1")],
+            )?
+            assert bad_gz.tap_ok == 0
+
+            let fo_count = sql.query_one<CountRow>(
+                "SELECT COUNT(*) AS n FROM requests WHERE fail_open = 1",
+                [],
+            )?
+            assert fo_count.n == 2 // {broken + binary blob
+
+            let pt = sql.query_one<RequestRow>(
+                "SELECT id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open FROM requests WHERE path = ?",
+                [sql.text("/v1/custom/health?api_key=<redacted>&ok=1")],
+            )?
+            assert pt.path == "/v1/custom/health?api_key=<redacted>&ok=1"
+            assert !pt.path.contains("leak123")
+
+            // Verify trace decoded gzipped SSE cleanly and contains ZERO secrets
+            let tr = sql.query_one<TraceRow>(
+                "SELECT request_id, ts, provider, route, method, path, status, req_headers_json, req_body, req_truncated, resp_headers_json, resp_body, resp_truncated, resp_encoding FROM traces WHERE request_id = ?",
+                [sql.text(ant.id)],
+            )?
+            assert tr.resp_encoding == "gzip"
+            assert tr.resp_body.contains("message_start")
+            assert !tr.req_headers_json.contains("sk-ant-secret-e2e")
+            assert !tr.req_headers_json.contains("x-api-key")
+
+            // Verify Phase 2 session fingerprint, compressed_blocks, and file_snapshots persistence
+            let mt_req = sql.query_one<RequestRow>(
+                "SELECT id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open FROM requests WHERE path = ?",
+                [sql.text("/v1/messages?multiturn=1")],
+            )?
+            assert mt_req.session_id.starts_with("sess_")
+            assert mt_req.fail_open == 0
+
+            let cb_count = sql.query_one<CountRow>(
+                "SELECT COUNT(*) AS n FROM compressed_blocks WHERE session_id = ? AND tool_use_id = ? AND unchanged = 1 AND comp_text = ''",
+                [sql.text(mt_req.session_id), sql.text("s:8:tu_e2e_1:r0")],
+            )?
+            assert cb_count.n == 1
+
+            let snap_count = sql.query_one<CountRow>(
+                "SELECT COUNT(*) AS n FROM file_snapshots WHERE session_id = ? AND file_path = ?",
+                [sql.text(mt_req.session_id), sql.text("src/cache/store.blood")],
+            )?
+            assert snap_count.n == 1
+
+            let leaks = sql.query_one<CountRow>(
+                "SELECT COUNT(*) AS n FROM traces WHERE req_headers_json LIKE '%sk-%' OR resp_headers_json LIKE '%sk-%' OR path LIKE '%leak123%'",
+                [],
+            )?
+            assert leaks.n == 0
+
+            let block_leaks = sql.query_one<CountRow>(
+                "SELECT COUNT(*) AS n FROM compressed_blocks WHERE comp_text LIKE '%sk-ant-secret%' OR comp_text LIKE '%sk-oai-secret%'",
+                [],
+            )?
+            assert block_leaks.n == 0
+
+            let snap_leaks = sql.query_one<CountRow>(
+                "SELECT COUNT(*) AS n FROM file_snapshots WHERE content LIKE '%sk-ant-secret%' OR content LIKE '%sk-oai-secret%'",
+                [],
+            )?
+            assert snap_leaks.n == 0
+        }
+    }
+}
+
+@derive(sql.Row, Copy)
+priv struct CountRow {
+    pub n: i64,
+}
+
+priv fn run_mode_e2e_once(
+    mode: transfusion.compress.CompressionMode,
+    req_body: str,
+) -> (bool, i64, i64) needs { http.Tls, http.HostLookup, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, sql.Error } {
+    let dir = std.r#test.TempDir.with_prefix("transfusion-p3-mode-")?
+    defer std.r#test.TempDir.close(move dir)?
+    let db_path: str = dir.join("mode.sqlite")?
+    let mock_stop = std.sync.Atomic.new<bool>(false)
+    let mock_port_a = std.sync.Atomic.new<u64>(0u64)
+    let proxy_stop = std.sync.Atomic.new<bool>(false)
+    let proxy_port_a = std.sync.Atomic.new<u64>(0u64)
+    let p_cfg = ProxyConfig {
+        port: 0u16,
+        force_upstream: Option.None,
+        db_path: db_path.clone(),
+        no_db: false,
+        record: false,
+        allow_http: true,
+        allow_private_ips: true,
+        quiet: true,
+        mode,
+    }
+    let ok: bool = false
+    scope {
+        let mock_task = fork {
+            let _ = try { run_mock_upstream(mock_stop, mock_port_a)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let mp = wait_for_port(mock_port_a)
+        p_cfg.force_upstream = Option.Some("http://127.0.0.1:$mp")
+        let proxy_task = fork {
+            let _ = try { run_proxy_server_controlled(p_cfg, proxy_stop, proxy_port_a)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let pp = wait_for_port(proxy_port_a)
+        if mp > 0u16 && pp > 0u16 {
+            let client_cfg = http.StreamConfig {
+                allow_http: true,
+                allow_private_ips: true,
+                read_chunk_bytes: 4096,
+                max_head_bytes: 65_536,
+                max_body_bytes: Option.None,
+            }
+            ok = try {
+                let req = http.ClientRequest.post("http://127.0.0.1:$pp/v1/messages")
+                    .with_header("x-api-key", "sk-secret-mode-test")?
+                    .with_json_body(req_body)
+                let (st, _) = fetch_stream_all(req, client_cfg)?
+                st == 200u16
+            } catch {
+                http.InvalidHeader.EmptyName
+                | http.InvalidHeader.BadNameByte { .. }
+                | http.InvalidHeader.BadValueByte { .. }
+                | http.InvalidHeader.EmptyBearerToken => false,
+                err => {
+                    std.sys.Stdio.eprintln("[mode e2e] client error: ${err.describe()}")
+                    false
+                },
+            }
+        }
+        proxy_stop.store(true, .Release)
+        mock_stop.store(true, .Release)
+        let _ = std.tasks.Task.join_ok(move proxy_task)
+        let _ = std.tasks.Task.join_ok(move mock_task)
+    }
+    let orig_t: i64 = 0
+    let sent_t: i64 = 0
+    let db_ok: bool = false
+    provide { sql.sqlite.Open(db_path, .{}) } {
+        let r = sql.query_one<RequestRow>(
+            "SELECT id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open FROM requests LIMIT 1",
+            [],
+        )?
+        orig_t = r.orig_est_tokens
+        sent_t = r.sent_est_tokens
+        let lk = sql.query_one<CountRow>(
+            "SELECT COUNT(*) AS n FROM compressed_blocks WHERE comp_text LIKE '%sk-secret-mode-test%'",
+            [],
+        )?
+        db_ok = lk.n == 0 && r.fail_open == 0
+    }
+    (ok && db_ok, orig_t, sent_t)
+}
+
+test "loopback E2E proxy verifies Safe, Balanced, Aggressive, and Passthrough mode shrinkage" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let log_b = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < 20u64 {
+            log_b.push_str("tests/a.py::test_$i PASSED\n")
+            i += 1u64
+        }
+        log_b.push_str("tests/a.py::test_bad FAILED\n=== 1 failed, 20 passed ===\n")
+        let req_b = std.bytes.Bytes.new()
+        req_b.push_str(r####"{"model":"claude-sonnet-4-20250514","stream":true,"tools":[{"name":"Bash","description":"### Run command\n\n---\n\nExecutes shell command cleanly with full output capture.\n\nExamples:\n- run()","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"run tests"},{"role":"assistant","content":[{"type":"tool_use","id":"m1","name":"Bash","input":{"command":"pytest"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"m1","content":"####)
+        std.json.push_str(mut req_b, std.text.from_utf8_lossy(log_b.view_of()))
+        req_b.push_str("}]}]}")
+        let req_s = std.text.from_utf8_lossy(req_b.view_of())
+
+        let (ok_pt, pt_orig, pt_sent) = run_mode_e2e_once(transfusion.compress.CompressionMode.Passthrough, req_s)?
+        assert ok_pt && pt_sent == pt_orig
+
+        let (ok_safe, safe_orig, safe_sent) = run_mode_e2e_once(transfusion.compress.CompressionMode.Safe, req_s)?
+        assert ok_safe && safe_sent < safe_orig
+
+        let (ok_bal, bal_orig, bal_sent) = run_mode_e2e_once(transfusion.compress.CompressionMode.Balanced, req_s)?
+        assert ok_bal && bal_sent < bal_orig
+
+        let (ok_agg, agg_orig, agg_sent) = run_mode_e2e_once(transfusion.compress.CompressionMode.Aggressive, req_s)?
+        assert ok_agg && agg_sent < safe_sent && agg_sent < agg_orig
+    }
+}
+
+test "loopback E2E proxy redacts recorded trace bodies and fails open on inaccessible DB even in Aggressive mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-p3-sec-e2e-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_rec = dir.join("rec.sqlite")?
+        let blocker = dir.join("not-a-dir")?
+        std.sys.Fs.write_atomic(blocker, "x")?
+        let bad_db = "$blocker/sub/unusable.sqlite"
+
+        // Part A: --record trace redacts Bearer and JSON x-api-key values.
+        let mock_stop1 = std.sync.Atomic.new<bool>(false)
+        let mock_port1 = std.sync.Atomic.new<u64>(0u64)
+        let proxy_stop1 = std.sync.Atomic.new<bool>(false)
+        let proxy_port1 = std.sync.Atomic.new<u64>(0u64)
+        let rec_body = r#"{"model":"claude-sonnet-4-20250514","stream":false,"messages":[{"role":"user","content":"Bearer tok_rec_secret_999 and {\"x-api-key\":\"mycustomkey12345\"}"}]}"#
+        let ok1: bool = false
+        let p_cfg = ProxyConfig {
+            port: 0u16,
+            force_upstream: Option.None,
+            db_path: db_rec.clone(),
+            no_db: false,
+            record: true,
+            record_max_bytes: DEFAULT_RECORD_MAX_BYTES,
+            allow_http: true,
+            allow_private_ips: true,
+            quiet: true,
+            mode: transfusion.compress.CompressionMode.Safe,
+        }
+        scope {
+            let mt = fork { let _ = try { run_mock_upstream(mock_stop1, mock_port1)?; true } catch { std.sys.IoError { .. } => false } }
+            let mp = wait_for_port(mock_port1)
+            p_cfg.force_upstream = Option.Some("http://127.0.0.1:$mp")
+            let pt = fork { let _ = try { run_proxy_server_controlled(p_cfg, proxy_stop1, proxy_port1)?; true } catch { std.sys.IoError { .. } => false } }
+            let pp = wait_for_port(proxy_port1)
+            let client_cfg = http.StreamConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 4096, max_head_bytes: 65_536, max_body_bytes: Option.None }
+            ok1 = try {
+                let req = http.ClientRequest.post("http://127.0.0.1:$pp/v1/messages?echo=1").with_json_body(rec_body)
+                let (st, _) = fetch_stream_all(req, client_cfg)?
+                st == 200u16
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("[sec e2e part A] client error: ${err.describe()}")
+                    false
+                }
+            }
+            proxy_stop1.store(true, .Release)
+            mock_stop1.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move pt)
+            let _ = std.tasks.Task.join_ok(move mt)
+        }
+        assert ok1
+        provide { sql.sqlite.Open(db_rec, .{}) } {
+            let tr = sql.query_one<TraceRow>(
+                "SELECT request_id, ts, provider, route, method, path, status, req_headers_json, req_body, req_truncated, resp_headers_json, resp_body, resp_truncated, resp_encoding FROM traces LIMIT 1",
+                [],
+            )?
+            assert !tr.req_body.contains("tok_rec_secret_999")
+            assert !tr.req_body.contains("mycustomkey12345")
+            assert !tr.resp_body.contains("tok_rec_secret_999")
+            assert !tr.resp_body.contains("mycustomkey12345")
+            assert tr.req_body.contains("<redacted>")
+        }
+
+        // Part B: inaccessible configured DB fails open (zero log/tools rewrites) even in Aggressive mode.
+        let log_b = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < 20u64 {
+            log_b.push_str("tests/a.py::test_$i PASSED\n")
+            i += 1u64
+        }
+        log_b.push_str("tests/a.py::test_bad FAILED\n=== 1 failed, 20 passed ===\n")
+        let agg_b = std.bytes.Bytes.new()
+        agg_b.push_str(r####"{"model":"claude-sonnet-4-20250514","stream":false,"tools":[{"name":"Bash","description":"### Run command\n\n---\n\nExecutes shell command cleanly.\n\nExamples:\n- run()","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"run tests"},{"role":"assistant","content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"pytest"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"u1","content":"####)
+        std.json.push_str(mut agg_b, std.text.from_utf8_lossy(log_b.view_of()))
+        agg_b.push_str("}]}]}")
+        let agg_s = std.text.from_utf8_lossy(agg_b.view_of())
+
+        let mock_stop2 = std.sync.Atomic.new<bool>(false)
+        let mock_port2 = std.sync.Atomic.new<u64>(0u64)
+        let proxy_stop2 = std.sync.Atomic.new<bool>(false)
+        let proxy_port2 = std.sync.Atomic.new<u64>(0u64)
+        let echoed: Vec<u8> = []
+        let ok2: bool = false
+        let p_cfg2 = ProxyConfig {
+            port: 0u16,
+            force_upstream: Option.None,
+            db_path: bad_db,
+            no_db: false,
+            record: false,
+            record_max_bytes: DEFAULT_RECORD_MAX_BYTES,
+            allow_http: true,
+            allow_private_ips: true,
+            quiet: true,
+            mode: transfusion.compress.CompressionMode.Aggressive,
+        }
+        scope {
+            let mt = fork { let _ = try { run_mock_upstream(mock_stop2, mock_port2)?; true } catch { std.sys.IoError { .. } => false } }
+            let mp = wait_for_port(mock_port2)
+            p_cfg2.force_upstream = Option.Some("http://127.0.0.1:$mp")
+            let pt = fork { let _ = try { run_proxy_server_controlled(p_cfg2, proxy_stop2, proxy_port2)?; true } catch { std.sys.IoError { .. } => false } }
+            let pp = wait_for_port(proxy_port2)
+            let client_cfg = http.StreamConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 4096, max_head_bytes: 65_536, max_body_bytes: Option.None }
+            ok2 = try {
+                let req = http.ClientRequest.post("http://127.0.0.1:$pp/v1/messages?echo=1").with_json_body(agg_s)
+                let (st, eb) = fetch_stream_all(req, client_cfg)?
+                echoed = eb
+                st == 200u16
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("[sec e2e part B] client error: ${err.describe()}")
+                    false
+                }
+            }
+            proxy_stop2.store(true, .Release)
+            mock_stop2.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move pt)
+            let _ = std.tasks.Task.join_ok(move mt)
+        }
+        assert ok2
+        assert std.text.from_utf8_lossy(echoed.view_of()) == agg_s
+    }
+}

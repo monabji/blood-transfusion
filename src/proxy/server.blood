@@ -1,0 +1,1027 @@
+namespace transfusion
+
+priv const WORKER_COUNT: u64 = 16
+priv const TELEMETRY_QUEUE_CAP: u64 = 1024
+priv const READ_POLL_SLICE_NS: u64 = 100_000_000u64 // 100 ms cancellation slice
+priv const IDLE_KEEPALIVE_TIMEOUT_NS: u64 = 60_000_000_000u64 // 60 s idle socket timeout
+
+priv fn response_has_body(method: http.Method, status: u16) -> bool {
+    if method == http.Method.Head { return false }
+    if status < 200 || status == 204 || status == 304 { return false }
+    true
+}
+
+priv fn send_error_response(fd: std.os.Fd, status: u16, message: str) -> bool needs { std.sys.Net } {
+    let body: str = "{\"error\":{\"type\":\"transfusion_proxy_error\",\"message\":\"$message\"}}"
+    let out = std.bytes.Bytes.with_capacity(256 + body.len())
+    let line: str = http.status_line(status)
+    if line.len() > 0 {
+        out.push_str(line)
+    } else {
+        out.push_str("HTTP/1.1 ")
+        out.push_u64(status.to_u64())
+        out.push_str(" Error\r\n")
+    }
+    out.push_str("Content-Type: application/json\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    out.push_str(body)
+    try {
+        std.sys.Net.send(fd, out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv enum ReadReqResult {
+    Eof,
+    Error { status: u16, msg: str },
+    Ready {
+        head: http.RequestHead,
+        head_bytes: Vec<u8>,
+        body: Vec<u8>,
+    },
+}
+
+priv fn recv_cancellable(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    stop_flag: std.sync.Atomic<bool>,
+    idle_cap_ns: u64,
+    mut into: std.bytes.Bytes,
+) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    let waited_ns: u64 = 0u64
+    while true {
+        if stop_flag.load(.Acquire) {
+            return .None
+        }
+        events.clear()
+        let _ = try {
+            std.sys.Poll.wait(mut poller, mut events, Option.Some(READ_POLL_SLICE_NS))?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if stop_flag.load(.Acquire) {
+            return .None
+        }
+        if events.len() > 0u64 {
+            let n: u64 = try {
+                std.sys.Net.recv(fd, mut into)?
+            } catch {
+                std.sys.IoError { .. } => return .None
+            }
+            return .Some(n)
+        }
+        waited_ns += READ_POLL_SLICE_NS
+        if idle_cap_ns > 0u64 && waited_ns >= idle_cap_ns {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Reads one complete HTTP/1.1 request (head + body, supporting Content-Length up to 20 MiB,
+/// chunked transfer encoding up to 20 MiB, and Expect: 100-continue) from `fd` with bounded,
+/// shutdown-cancellable reads.
+priv fn read_one_request_poll(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    stop_flag: std.sync.Atomic<bool>,
+    mut rx: std.bytes.Bytes,
+) -> ReadReqResult needs { std.sys.Net, std.sys.Poll } {
+    let scan_pos: u64 = 0
+    let head_end: u64 = 0
+    while true {
+        let found: bool = try {
+            head_end = http.scan_head(rx, mut scan_pos)?
+            true
+        } catch {
+            std.NotFound {} => false
+        }
+        if found { break }
+        if rx.len() > MAX_REQUEST_HEAD_BYTES {
+            return .Error { status: 431, msg: "request headers too large" }
+        }
+        let idle_cap: u64 = if rx.len() == 0u64 { IDLE_KEEPALIVE_TIMEOUT_NS } else { 15_000_000_000u64 }
+        let .Some(n) = recv_cancellable(fd, mut poller, mut events, stop_flag, idle_cap, mut rx) else {
+            return .Eof
+        }
+        if n == 0 {
+            if rx.len() == 0 {
+                return .Eof
+            }
+            return .Error { status: 400, msg: "truncated request headers" }
+        }
+    }
+
+    let limits = http.ConnLimits {
+        max_head: MAX_REQUEST_HEAD_BYTES,
+        max_headers: MAX_REQUEST_HEADERS,
+        max_body: MAX_REQUEST_BODY_BYTES,
+    }
+    let head_res: Result<http.RequestHead, http.Rejected> = try {
+        http.parse_head(rx, head_end, limits)?
+    }
+    let head: http.RequestHead = match head_res {
+        .Ok(h) => h,
+        .Err(rej) => return .Error { status: rej.status, msg: "invalid HTTP request head" },
+    }
+
+    let head_buf = std.bytes.Bytes.with_capacity(head_end)
+    head_buf.push_bytes(rx.view_range(0, head_end))
+    let head_bytes: Vec<u8> = head_buf.into_vec()
+    rx.consume(head_end)
+
+    if head.expect_continue {
+        try {
+            std.sys.Net.send(fd, "HTTP/1.1 100 Continue\r\n\r\n")?
+        } catch {
+            std.sys.IoError { .. } => return .Eof
+        }
+    }
+
+    if head.chunked {
+        let dec = http.ChunkedDecoder.new()
+        let body_out = std.bytes.Bytes.with_capacity(4096)
+        while !dec.is_done() {
+            if rx.len() > 0 {
+                let consumed: u64 = try {
+                    dec.feed_bounded(rx, mut body_out, MAX_REQUEST_BODY_BYTES)?
+                } catch {
+                    http.BadReply { .. } => return .Error { status: 400, msg: "malformed chunked request body" },
+                    http.BodyTooLarge { .. } => return .Error { status: 413, msg: "request body exceeds 20 MiB limit" },
+                }
+                if consumed > 0 {
+                    rx.consume(consumed)
+                }
+                if dec.is_done() { break }
+            }
+            let .Some(n) = recv_cancellable(fd, mut poller, mut events, stop_flag, 30_000_000_000u64, mut rx) else {
+                return .Error { status: 400, msg: "connection closed during chunked body" }
+            }
+            if n == 0 {
+                return .Error { status: 400, msg: "unexpected EOF in chunked body" }
+            }
+        }
+        return .Ready { head, head_bytes, body: body_out.into_vec() }
+    }
+
+    if head.content_length > MAX_REQUEST_BODY_BYTES {
+        return .Error { status: 413, msg: "request body exceeds 20 MiB limit" }
+    }
+
+    let need: u64 = head.content_length
+    while rx.len() < need {
+        let .Some(n) = recv_cancellable(fd, mut poller, mut events, stop_flag, 30_000_000_000u64, mut rx) else {
+            return .Error { status: 400, msg: "connection closed during request body" }
+        }
+        if n == 0 {
+            return .Error { status: 400, msg: "unexpected EOF in request body" }
+        }
+    }
+
+    let body_out = std.bytes.Bytes.with_capacity(need)
+    if need > 0 {
+        body_out.push_bytes(rx.view_range(0, need))
+        rx.consume(need)
+    }
+    .Ready { head, head_bytes, body: body_out.into_vec() }
+}
+
+/// Blocking reader retained for simple loopback mock servers in tests.
+priv fn read_one_request(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> ReadReqResult needs { std.sys.Net } {
+    let scan_pos: u64 = 0
+    let head_end: u64 = 0
+    while true {
+        let found: bool = try {
+            head_end = http.scan_head(rx, mut scan_pos)?
+            true
+        } catch {
+            std.NotFound {} => false
+        }
+        if found { break }
+        if rx.len() > MAX_REQUEST_HEAD_BYTES {
+            return .Error { status: 431, msg: "request headers too large" }
+        }
+        let n: u64 = try {
+            std.sys.Net.recv(fd, mut rx)?
+        } catch {
+            std.sys.IoError { .. } => return .Eof
+        }
+        if n == 0 {
+            if rx.len() == 0 {
+                return .Eof
+            }
+            return .Error { status: 400, msg: "truncated request headers" }
+        }
+    }
+
+    let limits = http.ConnLimits {
+        max_head: MAX_REQUEST_HEAD_BYTES,
+        max_headers: MAX_REQUEST_HEADERS,
+        max_body: MAX_REQUEST_BODY_BYTES,
+    }
+    let head_res: Result<http.RequestHead, http.Rejected> = try {
+        http.parse_head(rx, head_end, limits)?
+    }
+    let head: http.RequestHead = match head_res {
+        .Ok(h) => h,
+        .Err(rej) => return .Error { status: rej.status, msg: "invalid HTTP request head" },
+    }
+
+    let head_buf = std.bytes.Bytes.with_capacity(head_end)
+    head_buf.push_bytes(rx.view_range(0, head_end))
+    let head_bytes: Vec<u8> = head_buf.into_vec()
+    rx.consume(head_end)
+
+    if head.expect_continue {
+        try {
+            std.sys.Net.send(fd, "HTTP/1.1 100 Continue\r\n\r\n")?
+        } catch {
+            std.sys.IoError { .. } => return .Eof
+        }
+    }
+
+    if head.chunked {
+        let dec = http.ChunkedDecoder.new()
+        let body_out = std.bytes.Bytes.with_capacity(4096)
+        while !dec.is_done() {
+            if rx.len() > 0 {
+                let consumed: u64 = try {
+                    dec.feed_bounded(rx, mut body_out, MAX_REQUEST_BODY_BYTES)?
+                } catch {
+                    http.BadReply { .. } => return .Error { status: 400, msg: "malformed chunked request body" },
+                    http.BodyTooLarge { .. } => return .Error { status: 413, msg: "request body exceeds 20 MiB limit" },
+                }
+                if consumed > 0 {
+                    rx.consume(consumed)
+                }
+                if dec.is_done() { break }
+            }
+            let n: u64 = try {
+                std.sys.Net.recv(fd, mut rx)?
+            } catch {
+                std.sys.IoError { .. } => return .Error { status: 400, msg: "connection closed during chunked body" }
+            }
+            if n == 0 {
+                return .Error { status: 400, msg: "unexpected EOF in chunked body" }
+            }
+        }
+        return .Ready { head, head_bytes, body: body_out.into_vec() }
+    }
+
+    if head.content_length > MAX_REQUEST_BODY_BYTES {
+        return .Error { status: 413, msg: "request body exceeds 20 MiB limit" }
+    }
+
+    let need: u64 = head.content_length
+    while rx.len() < need {
+        let n: u64 = try {
+            std.sys.Net.recv(fd, mut rx)?
+        } catch {
+            std.sys.IoError { .. } => return .Error { status: 400, msg: "connection closed during request body" }
+        }
+        if n == 0 {
+            return .Error { status: 400, msg: "unexpected EOF in request body" }
+        }
+    }
+
+    let body_out = std.bytes.Bytes.with_capacity(need)
+    if need > 0 {
+        body_out.push_bytes(rx.view_range(0, need))
+        rx.consume(need)
+    }
+    .Ready { head, head_bytes, body: body_out.into_vec() }
+}
+
+priv fn make_req_id(boot_nonce: u64, seq: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(40)
+    b.push_str("req_")
+    push_hex_u64(mut b, boot_nonce)
+    b.push_byte(95u8) // '_'
+    b.push_u64(seq)
+    b.to_str() ?? "req_0"
+}
+
+priv fn snapshot_req_body_for_record(
+    body: [u8],
+    encoding: BodyEncoding,
+    max_bytes: u64,
+) -> (str, bool) {
+    if body.len == 0 || max_bytes == 0 {
+        return ("", body.len > 0)
+    }
+    if encoding == BodyEncoding.Gzip {
+        let dec_res: Result<Vec<u8>, std.compress.gzip.Error> = try {
+            Result<Vec<u8>, std.compress.gzip.Error>.Ok {
+                value: std.compress.gzip.decompress(body, max_bytes)?
+            }
+        } catch {
+            e => Result<Vec<u8>, std.compress.gzip.Error>.Err { error: e }
+        }
+        if dec_res is .Ok(plain) {
+            return (std.text.from_utf8_lossy(plain.view_of()), false)
+        }
+        // Fail-open on corrupt/oversized gzip request trace: store truncated placeholder.
+        return ("", true)
+    }
+    if body.len <= max_bytes {
+        (std.text.from_utf8_lossy(body), false)
+    } else {
+        (std.text.from_utf8_lossy(body[0..max_bytes]), true)
+    }
+}
+
+/// Handles one local TCP client connection with HTTP/1.1 keep-alive, zero-buffer SSE streaming,
+/// passive gzip/zstd/identity usage tapping, fail-open forwarding, and non-blocking telemetry emit.
+pub fn handle_client_connection(
+    cfg: ProxyConfig,
+    move client_fd: std.os.Fd,
+    boot_nonce: u64,
+    req_seq: std.sync.Atomic<u64>,
+    stop_flag: std.sync.Atomic<bool>,
+    store_healthy: std.sync.Atomic<bool>,
+    cache_mu: view std.sync.Mutex<PrefixCacheState>,
+    store_ch: std.sync.Channel<StoreCommand>,
+) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    defer std.sys.Net.close_quiet(move client_fd)
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result<std.sys.Poller, std.sys.IoError>.Ok { value: std.sys.Poll.open()? }
+    } catch {
+        e => Result<std.sys.Poller, std.sys.IoError>.Err { error: e }
+    }
+    let .Ok(poller) = move poller_res else { return }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let reg_ok: bool = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            client_fd.borrow(),
+            std.sys.Token { raw: 1 },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !reg_ok { return }
+
+    let poll_events: Vec<std.sys.PollEvent> = []
+    let rx = std.bytes.Bytes.with_capacity(8192)
+    let head_out = std.bytes.Bytes.with_capacity(2048)
+    let chunk_out = std.bytes.Bytes.with_capacity(16_384)
+    let record_resp_max: u64 = if cfg.record_max_bytes < DEFAULT_RECORD_RESP_MAX_BYTES {
+        cfg.record_max_bytes
+    } else {
+        DEFAULT_RECORD_RESP_MAX_BYTES
+    }
+
+    while true {
+        if stop_flag.load(.Acquire) {
+            return
+        }
+        let req_res = read_one_request_poll(client_fd, mut poller, mut poll_events, stop_flag, mut rx)
+        match move req_res {
+            .Eof => return,
+            .Error { status, msg } => {
+                let _ = send_error_response(client_fd, status, msg)
+                return
+            },
+            .Ready { head, head_bytes, body } => {
+                let t_start: u64 = std.perf.now_ns()
+                let ts_ms: i64 = std.time.wall_ns() / 1_000_000i64
+                let seq: u64 = req_seq.fetch_add(1u64, .Relaxed) + 1u64
+                let req_id = make_req_id(boot_nonce, seq)
+                let req_len: u64 = body.len()
+                let t_off: u64 = head.target.off.to_u64()
+                let t_end: u64 = t_off + head.target.len.to_u64()
+                let target_path: str = if t_end <= head_bytes.len() {
+                    std.text.from_utf8_lossy(head_bytes.view_of()[t_off..t_end])
+                } else {
+                    "/"
+                }
+                let safe_path = sanitize_target_for_log(target_path)
+                let method_str: str = http.method_name(head.method)
+                let is_http_10: bool = head.minor == 0u8
+                let keep_alive: bool = if is_http_10 { false } else { head.keep_alive }
+
+                let fwd_headers = copy_forward_headers(head_bytes.view_of(), head.headers)
+                let req_session_id: str = sanitize_client_session_id(fwd_headers.get("x-claude-code-session-id") ?? "")
+                let route_info = classify_route(head.method, target_path, fwd_headers)
+                let req_enc_str = fwd_headers.get("content-encoding") ?? ""
+                let req_enc = parse_content_encoding(fwd_headers.get("content-encoding"))
+                let db_configured: bool = !cfg.no_db && cfg.db_path.len() > 0
+                let db_enabled: bool = db_configured && store_healthy.load(.Acquire)
+                let store_policy: StorePolicy = if !db_configured {
+                    StorePolicy.MemoryOnly
+                } else if db_enabled {
+                    StorePolicy.Persistent
+                } else {
+                    StorePolicy.Unavailable
+                }
+
+                let rec_req_headers: str = if cfg.record {
+                    sanitize_headers_to_json(fwd_headers)
+                } else {
+                    ""
+                }
+                let (rec_req_body, rec_req_trunc): (str, bool) = if cfg.record {
+                    let (raw_rec, trc) = snapshot_req_body_for_record(body.view_of(), req_enc, cfg.record_max_bytes)
+                    (transfusion.compress.redact_credentials_in_text(raw_rec), trc)
+                } else {
+                    ("", false)
+                }
+
+                let meta_model: str = ""
+                let meta_stream: bool = false
+                let meta_fail_open: bool = false
+                let orig_est_tokens: u64 = req_len / 4u64
+                let sent_est_tokens: u64 = orig_est_tokens
+                let derived_session_id: str = req_session_id.clone()
+                let final_body: Vec<u8> = if route_info.route != RouteKind.Passthrough
+                    && req_enc == BodyEncoding.Identity
+                    && req_len > 0u64
+                {
+                    let store_opt: Option<view std.sync.Channel<StoreCommand>> = if db_enabled {
+                        Option.Some(store_ch)
+                    } else {
+                        Option.None
+                    }
+                    let pres = process_request_prefix_mode_with_policy(
+                        route_info.route,
+                        body.view_of(),
+                        req_enc_str,
+                        req_session_id,
+                        cfg.mode,
+                        store_policy,
+                        cache_mu,
+                        store_opt,
+                    )
+                    meta_model = pres.model
+                    meta_stream = pres.stream
+                    meta_fail_open = pres.fail_open
+                    if pres.session_id.len() > 0 {
+                        derived_session_id = pres.session_id
+                    }
+                    match move pres.rewritten {
+                        .Some(nb) => {
+                            sent_est_tokens = nb.len() / 4u64
+                            nb
+                        },
+                        .None => body,
+                    }
+                } else {
+                    let meta = extract_request_meta(route_info.route, body.view_of(), req_enc_str)
+                    meta_model = meta.model
+                    meta_stream = meta.stream
+                    meta_fail_open = meta.fail_open
+                    orig_est_tokens = meta.orig_est_tokens
+                    sent_est_tokens = meta.orig_est_tokens
+                    body
+                }
+
+                let up_req = build_upstream_request(
+                    cfg,
+                    head,
+                    head_bytes.view_of(),
+                    move fwd_headers,
+                    route_info.provider,
+                    move final_body,
+                )
+                let parse_prep_ns: u64 = std.perf.now_ns() - t_start
+
+                let stream_cfg = http.StreamConfig {
+                    allow_http: cfg.allow_http,
+                    allow_private_ips: cfg.allow_private_ips,
+                    read_chunk_bytes: 16_384,
+                    max_head_bytes: 65_536,
+                    max_body_bytes: Option.None,
+                }
+
+                let open_res: Result<http.HttpStream, http.ClientError> = try {
+                    http.HttpStream.open(up_req, stream_cfg)?
+                }
+                let stream: http.HttpStream = match move open_res {
+                    .Ok(s) => s,
+                    .Err(err) => {
+                        let total_ms: u64 = (std.perf.now_ns() - t_start) / 1_000_000u64
+                        let proxy_us: u64 = parse_prep_ns / 1000u64
+                        if !cfg.quiet {
+                            let desc: str = err.describe()
+                            std.sys.Stdio.eprintln("[transfusion] upstream error $method_str $safe_path: $desc")
+                        }
+                        if db_enabled {
+                            let trace_opt: Option<TraceRecord> = if cfg.record {
+                                Option.Some(TraceRecord {
+                                    req_headers_json: rec_req_headers,
+                                    req_body: rec_req_body,
+                                    req_truncated: rec_req_trunc,
+                                    resp_headers_json: "{}",
+                                    resp_body: "",
+                                    resp_truncated: false,
+                                    resp_encoding: "identity",
+                                })
+                            } else {
+                                Option.None
+                            }
+                            let sent_tel = send_store_command_nonblocking(
+                                store_ch,
+                                StoreCommand.Telemetry(TelemetryEvent {
+                                    id: req_id,
+                                    ts_ms,
+                                    session_id: derived_session_id.clone(),
+                                    provider: provider_name(route_info.provider),
+                                    route: route_name(route_info.route),
+                                    method: method_str,
+                                    path: safe_path,
+                                    status: 502,
+                                    model: meta_model,
+                                    stream: meta_stream,
+                                    req_bytes: req_len,
+                                    resp_bytes: 0,
+                                    sse_events: 0,
+                                    orig_est_tokens,
+                                    sent_est_tokens,
+                                    api_input: 0,
+                                    api_cache_read: 0,
+                                    api_cache_write: 0,
+                                    api_output: 0,
+                                    proxy_us,
+                                    ttft_ms: 0,
+                                    total_ms,
+                                    cost_usd: 0.0,
+                                    saved_usd: 0.0,
+                                    tap_ok: false,
+                                    fail_open: meta_fail_open,
+                                    trace: trace_opt,
+                                }),
+                            )
+                            if !sent_tel && !cfg.quiet {
+                                std.sys.Stdio.eprintln("[transfusion] store queue full; dropped telemetry record")
+                            }
+                        }
+                        let _ = send_error_response(client_fd, 502, "upstream request failed")
+                        return
+                    },
+                }
+                defer http.HttpStream.close(move stream)
+
+                let t_head_local_start: u64 = std.perf.now_ns()
+                let up_status: u16 = stream.status()
+                let up_headers = stream.headers()
+                let has_body: bool = response_has_body(head.method, up_status)
+                let ct_val = up_headers.get("content-type")
+                let is_sse: bool = match ct_val {
+                    .Some(ct) => ascii_contains_lower(ct, "text/event-stream"),
+                    .None => false,
+                }
+                let is_json: bool = match ct_val {
+                    .Some(ct) => ascii_contains_lower(ct, "application/json") || ascii_contains_lower(ct, "+json"),
+                    .None => false,
+                }
+                let resp_enc = parse_content_encoding(up_headers.get("content-encoding"))
+                let enc_name: str = body_encoding_name(resp_enc)
+                let resp_headers_json: str = if cfg.record {
+                    sanitize_headers_to_json(up_headers)
+                } else {
+                    ""
+                }
+                let log_ct: str = safe_header_for_log(up_headers, "content-type", "none")
+
+                let framing_mode: FramingMode = if !has_body {
+                    FramingMode.NoBody
+                } else if is_http_10 {
+                    FramingMode.RawClose
+                } else {
+                    FramingMode.Chunked
+                }
+
+                if stop_flag.load(.Acquire) {
+                    keep_alive = false
+                }
+                head_out.clear()
+                build_downstream_response_head(
+                    up_status,
+                    up_headers,
+                    ResponseFraming { mode: framing_mode, keep_alive },
+                    mut head_out,
+                )
+                let head_local_ns: u64 = std.perf.now_ns() - t_head_local_start
+
+                let sent_head: bool = try {
+                    std.sys.Net.send(client_fd, head_out)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !sent_head { return }
+
+                let tap = ResponseTap.new(TapConfig {
+                    route: route_info.route,
+                    status: up_status,
+                    is_sse,
+                    is_json,
+                    encoding: resp_enc,
+                    record_body: cfg.record,
+                    record_max_bytes: record_resp_max,
+                })
+
+                let resp_bytes: u64 = 0
+                let stream_local_ns: u64 = head_local_ns
+                let ttft_ns: u64 = 0
+                let stream_ok: bool = true
+
+                if has_body {
+                    while true {
+                        let chunk_res: Result<Option<Vec<u8>>, http.ClientError> = try {
+                            stream.next_chunk()?
+                        }
+                        match move chunk_res {
+                            .Err(err) => {
+                                if !cfg.quiet {
+                                    let desc: str = err.describe()
+                                    std.sys.Stdio.eprintln("[transfusion] stream error $method_str $safe_path: $desc")
+                                }
+                                stream_ok = false
+                                break
+                            },
+                            .Ok(.None) => break,
+                            .Ok(.Some(chunk)) => {
+                                let clen: u64 = chunk.len()
+                                if clen > 0 {
+                                    let t_c0: u64 = std.perf.now_ns()
+                                    if ttft_ns == 0 {
+                                        ttft_ns = t_c0 - t_start
+                                    }
+                                    resp_bytes += clen
+
+                                    // 1. Flush raw bytes downstream IMMEDIATELY (zero-buffer SSE pass-through).
+                                    let wrote: bool = if framing_mode == FramingMode.Chunked {
+                                        chunk_out.clear()
+                                        encode_http_chunk(mut chunk_out, chunk.view_of())
+                                        stream_local_ns += (std.perf.now_ns() - t_c0)
+                                        try {
+                                            std.sys.Net.send(client_fd, chunk_out)?
+                                            true
+                                        } catch {
+                                            std.sys.IoError { .. } => false
+                                        }
+                                    } else {
+                                        stream_local_ns += (std.perf.now_ns() - t_c0)
+                                        try {
+                                            std.sys.Net.send(client_fd, chunk.view_of())?
+                                            true
+                                        } catch {
+                                            std.sys.IoError { .. } => false
+                                        }
+                                    }
+
+                                    // 2. Feed passive usage tap AFTER client write succeeds.
+                                    let t_p0: u64 = std.perf.now_ns()
+                                    tap.on_chunk(chunk.view_of())
+                                    stream_local_ns += (std.perf.now_ns() - t_p0)
+
+                                    if !wrote {
+                                        stream_ok = false
+                                        break
+                                    }
+                                }
+                            },
+                        }
+                    }
+
+                    if stream_ok && framing_mode == FramingMode.Chunked {
+                        let sent_end: bool = try {
+                            std.sys.Net.send(client_fd, "0\r\n\r\n")?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        if !sent_end {
+                            stream_ok = false
+                        }
+                    }
+                }
+
+                let t_fin0: u64 = std.perf.now_ns()
+                let summary = tap.finish()
+                stream_local_ns += (std.perf.now_ns() - t_fin0)
+
+                let final_model: str = if summary.model.len() > 0 {
+                    summary.model
+                } else {
+                    meta_model
+                }
+                let final_stream: bool = is_sse || meta_stream
+                let cost_usd: f64 = compute_cost_usd(
+                    route_info.route,
+                    up_status,
+                    final_model,
+                    summary.usage,
+                )
+                let total_ns: u64 = std.perf.now_ns() - t_start
+                let local_us: u64 = (parse_prep_ns + stream_local_ns) / 1000u64
+                let ttft_ms: u64 = ttft_ns / 1_000_000u64
+                let total_ms: u64 = total_ns / 1_000_000u64
+                let tap_ok_final: bool = summary.tap_ok && stream_ok
+
+                if !cfg.quiet {
+                    let cost_str = format_usd(cost_usd)
+                    let m_disp: str = if final_model.len() > 0 { final_model.clone() } else { "-" }
+                    std.sys.Stdio.eprintln(
+                        "[transfusion] $method_str $safe_path -> $up_status | $m_disp | ct=$log_ct enc=$enc_name | tok=${summary.usage.input}/${summary.usage.cache_read}/${summary.usage.cache_write}/${summary.usage.output} | $cost_str | local=${local_us}us ttft=${ttft_ms}ms total=${total_ms}ms"
+                    )
+                }
+
+                if db_enabled {
+                    let trace_opt: Option<TraceRecord> = if cfg.record {
+                        Option.Some(TraceRecord {
+                            req_headers_json: rec_req_headers,
+                            req_body: rec_req_body,
+                            req_truncated: rec_req_trunc,
+                            resp_headers_json,
+                            resp_body: transfusion.compress.redact_credentials_in_text(summary.recorded_body),
+                            resp_truncated: summary.recorded_truncated,
+                            resp_encoding: enc_name,
+                        })
+                    } else {
+                        Option.None
+                    }
+                    let sent_tel = send_store_command_nonblocking(
+                        store_ch,
+                        StoreCommand.Telemetry(TelemetryEvent {
+                            id: req_id,
+                            ts_ms,
+                            session_id: derived_session_id.clone(),
+                            provider: provider_name(route_info.provider),
+                            route: route_name(route_info.route),
+                            method: method_str,
+                            path: safe_path,
+                            status: up_status,
+                            model: final_model,
+                            stream: final_stream,
+                            req_bytes: req_len,
+                            resp_bytes,
+                            sse_events: summary.sse_events,
+                            orig_est_tokens,
+                            sent_est_tokens,
+                            api_input: summary.usage.input,
+                            api_cache_read: summary.usage.cache_read,
+                            api_cache_write: summary.usage.cache_write,
+                            api_output: summary.usage.output,
+                            proxy_us: local_us,
+                            ttft_ms,
+                            total_ms,
+                            cost_usd,
+                            saved_usd: 0.0,
+                            tap_ok: tap_ok_final,
+                            fail_open: meta_fail_open,
+                            trace: trace_opt,
+                        }),
+                    )
+                    if !sent_tel && !cfg.quiet {
+                        std.sys.Stdio.eprintln("[transfusion] store queue full; dropped telemetry record")
+                    }
+                }
+
+                if !keep_alive || !stream_ok {
+                    return
+                }
+            },
+        }
+    }
+}
+
+/// Runs the local HTTP/1.1 -> HTTPS/TLS 1.3 streaming proxy bound strictly to `127.0.0.1:<port>`,
+/// exposing `stop_flag` and `bound_port_out` for clean programmatic lifecycle control in tests.
+pub fn run_proxy_server_controlled(
+    cfg: ProxyConfig,
+    stop_flag: std.sync.Atomic<bool>,
+    bound_port_out: std.sync.Atomic<u64>,
+) needs {
+    http.Tls,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let listener = http.listen(cfg.port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let bound_port: u16 = std.sys.Net.local_port(listener)?
+    bound_port_out.store(bound_port.to_u64(), .Release)
+
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let listener_tok = std.sys.Token { raw: 1 }
+    let signal_tok = std.sys.Token { raw: 2 }
+    let r_interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), listener_tok, r_interest)?
+    if std.sys.Signals.poll_fd(signals) is .Some(sig_fd) {
+        std.sys.Poll.register_fd(mut poller, sig_fd, signal_tok, r_interest)?
+    }
+
+    if !cfg.quiet {
+        let db_disp: str = if cfg.no_db || cfg.db_path.len() == 0 { "disabled" } else { cfg.db_path }
+        let rec_disp: str = if cfg.record { "on" } else { "off" }
+        let mode_disp: str = transfusion.compress.compression_mode_name(cfg.mode)
+        std.sys.Stdio.eprintln("transfusion proxy listening on http://127.0.0.1:$bound_port")
+        std.sys.Stdio.eprintln("  anthropic upstream -> ${cfg.anthropic_upstream}")
+        std.sys.Stdio.eprintln("  openai upstream    -> ${cfg.openai_upstream}")
+        std.sys.Stdio.eprintln("  mode=$mode_disp db=$db_disp record=$rec_disp")
+        std.sys.Stdio.eprintln("  export ANTHROPIC_BASE_URL=http://127.0.0.1:$bound_port")
+        std.sys.Stdio.eprintln("  export OPENAI_BASE_URL=http://127.0.0.1:$bound_port")
+    }
+
+    let boot_nonce: u64 = std.time.wall_ns().to_u64() ^ std.perf.now_ns()
+    let req_seq: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let store_healthy: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(!cfg.no_db && cfg.db_path.len() > 0)
+    let fd_ch: std.sync.Channel<i32> = std.sync.Channel.new<i32>(64)
+    let store_ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(TELEMETRY_QUEUE_CAP)
+
+    let cache_state = PrefixCacheState.new(cfg.cache_max_entries, cfg.cache_max_bytes)
+    if !cfg.no_db && cfg.db_path.len() > 0 {
+        warm_load_prefix_cache(
+            cfg.db_path,
+            mut cache_state,
+            cfg.warm_load_limit,
+            DEFAULT_SNAPSHOT_LRU_MAX_ENTRIES,
+            cfg.quiet,
+        )
+    }
+    if !cfg.quiet {
+        std.sys.Stdio.eprintln(
+            "  cache warmed: blocks=${cache_state.blocks.len()} (${cache_state.blocks.cur_bytes()}B) snaps=${cache_state.snapshots.len()}"
+        )
+    }
+    let cache_mu = std.sync.Mutex.new(move cache_state)
+
+    scope {
+        let db_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if !cfg.no_db && cfg.db_path.len() > 0 {
+            let dbt = fork {
+                run_store_worker(cfg.db_path, cfg.quiet, store_healthy, store_ch)
+            }
+            db_tasks.push_linear(move dbt)
+        }
+
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let w: u64 = 0
+        while w < WORKER_COUNT {
+            let t = fork {
+                while true {
+                    let fd_opt: Option<i32> = try {
+                        Option.Some(fd_ch.recv()?)
+                    } catch {
+                        std.sync.ChannelClosed {} => Option.None
+                    }
+                    let .Some(raw_fd) = fd_opt else { break }
+                    let client_fd = std.os.from_raw(raw_fd)
+                    handle_client_connection(
+                        cfg,
+                        move client_fd,
+                        boot_nonce,
+                        req_seq,
+                        stop_flag,
+                        store_healthy,
+                        cache_mu,
+                        store_ch,
+                    )
+                }
+            }
+            workers.push_linear(move t)
+            w += 1
+        }
+
+        let events: Vec<std.sys.PollEvent> = []
+        let running: bool = true
+        while running {
+            if stop_flag.load(.Acquire) {
+                running = false
+                break
+            }
+            events.clear()
+            let _ = try {
+                std.sys.Poll.wait(mut poller, mut events, Option.Some(100_000_000u64))?
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            if stop_flag.load(.Acquire) {
+                running = false
+                break
+            }
+
+            let sig_opt: Option<std.sys.Signal> = try {
+                std.sys.Signals.try_recv(signals)?
+            } catch {
+                std.sys.IoError { .. } => Option.None
+            }
+            if sig_opt is .Some(_) {
+                running = false
+                break
+            }
+
+            let ei: u64 = 0
+            while ei < events.len() {
+                let ev = events[ei]
+                if ev.token.raw == 2 {
+                    stop_flag.store(true, .Release)
+                    running = false
+                    break
+                }
+                if ev.token.raw == 1 {
+                    while true {
+                        let acc_res: Result<std.os.Fd, std.sys.IoError> = try {
+                            std.sys.Net.accept(listener)?
+                        }
+                        match move acc_res {
+                            .Ok(client_fd) => {
+                                let raw_fd: i32 = std.os.into_raw(move client_fd)
+                                let sent = fd_ch.try_send(raw_fd)
+                                if sent is .Err(_) {
+                                    std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+                                }
+                            },
+                            .Err(_) => break,
+                        }
+                    }
+                }
+                ei += 1
+            }
+        }
+
+        // Shutdown order: stop workers first, then close & drain store DB worker.
+        std.sync.Channel.close(fd_ch)
+        workers.drain_with { move task =>
+            let _ = std.tasks.Task.join_ok(move task)
+        }
+        std.sync.Channel.close(store_ch)
+        db_tasks.drain_with { move task =>
+            let _ = std.tasks.Task.join_ok(move task)
+        }
+    }
+    std.sync.Channel.release(move fd_ch)
+    std.sync.Channel.close_drain(move store_ch) { move cmd =>
+        release_store_command(move cmd)
+    }
+    let final_cache = std.sync.Mutex.into_inner(move cache_mu)
+
+    if !cfg.quiet {
+        std.sys.Stdio.eprintln(
+            "[transfusion] cache stats: blocks=${final_cache.blocks.len()} (${final_cache.blocks.cur_bytes()}B) hits=${final_cache.blocks.hits()} misses=${final_cache.blocks.misses()} evictions=${final_cache.blocks.evictions()} snaps=${final_cache.snapshots.len()} snap_evictions=${final_cache.snapshots.evictions()}"
+        )
+        std.sys.Stdio.eprintln("[transfusion] shutdown complete")
+    }
+}
+
+/// Runs the local streaming proxy until SIGINT or SIGTERM.
+pub fn run_proxy_server(
+    cfg: ProxyConfig,
+) needs {
+    http.Tls,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let stop_flag = std.sync.Atomic.new<bool>(false)
+    let bound_port_out = std.sync.Atomic.new<u64>(0u64)
+    run_proxy_server_controlled(cfg, stop_flag, bound_port_out)?
+}
+
+/// Probes live TLS 1.3 + SNI + HTTP/1.1 connectivity to an HTTPS endpoint using `http.HttpStream`.
+pub fn probe_upstream(
+    label: str,
+    url: str,
+    body_json: str,
+) -> u16 needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { http.ClientError } {
+    let t0: u64 = std.perf.now_ns()
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body_json)
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 15_000, total_ms: 20_000, idle_ms: 10_000 })
+    let cfg = http.StreamConfig.default()
+    let stream = http.HttpStream.open(req, cfg)?
+    defer http.HttpStream.close(move stream)
+    let status: u16 = stream.status()
+    let tls_used: bool = stream.is_tls()
+    let ttft_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+    let body = stream.read_all_bytes()?
+    let total_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+    std.sys.Stdio.eprintln(
+        "[probe] $label -> status=$status tls=$tls_used bytes=${body.len()} ttft=${ttft_ms}ms total=${total_ms}ms"
+    )
+    status
+}

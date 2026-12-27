@@ -1,0 +1,131 @@
+namespace transfusion.compress
+
+test "tools minifier trims whitespace and verbose descriptions while preserving schema keywords and cache_control" {
+    let raw = r####"[
+  {
+    "name": "Read",
+    "description": "### Reads a file from the local filesystem.\n\n---\n\nAlways use this tool when reading source files. This description has extra verbose guidance repeated several times so it exceeds two hundred and forty bytes easily.\n\nExamples:\n- Read(\"src/main.blood\")\n- Read(\"README.md\")",
+    "input_schema": {
+      "type": "object",
+      "required": ["file_path"],
+      "additionalProperties": false,
+      "properties": {
+        "file_path": {
+          "type": "string",
+          "pattern": "^[^\\0]+$",
+          "description": "The absolute path to the file to read from disk.   Make sure it is exact and normalized and not a relative path from another directory inside the workspace."
+        },
+        "limit": {
+          "type": "integer",
+          "default": 200,
+          "enum": [50, 100, 200]
+        }
+      }
+    },
+    "cache_control": { "type": "ephemeral", "ttl": "1h" }
+  }
+]"####
+    let .Some(min1) = minify_tools_json(raw) else {
+        assert false
+        return
+    }
+    let .Some(min2) = minify_tools_json(raw) else {
+        assert false
+        return
+    }
+    // Determinism: identical across calls
+    assert min1 == min2
+    assert min1.len() < raw.len()
+
+    let s = std.text.from_utf8_lossy(min1.view_of())
+    assert s.contains("\"name\":\"Read\"")
+    assert s.contains("\"required\":[\"file_path\"]")
+    assert s.contains("\"additionalProperties\":false")
+    assert s.contains("\"pattern\":\"^[^\\\\0]+$\"")
+    assert s.contains("\"default\":200")
+    assert s.contains("\"enum\":[50,100,200]")
+    assert s.contains("\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}")
+    assert !s.contains("Examples:")
+    assert !s.contains("### ")
+
+    // Valid JSON end-to-end
+    let parsed_ok: bool = try {
+        let p = std.json.Pull.with_surrogates(min1.view_of(), std.json.Surrogates.Reject)
+        p.skip_value()?
+        p.at_end()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    assert parsed_ok
+}
+
+test "tools minifier fails open on malformed JSON, lone surrogates, non-arrays, and already-compact input" {
+    assert minify_tools_json("{bad") is .None
+    assert minify_tools_json("{\"name\":\"not_array\"}") is .None
+    assert minify_tools_json("[{\"description\":\"\\uD800\"}]") is .None
+    let compact = r#"[{"name":"A","description":"ok","input_schema":{"type":"object"}}]"#
+    assert minify_tools_json(compact) is .None
+}
+
+test "tools minifier preserves literal schema subtrees and fails open on duplicate keys" {
+    let raw = r####"[
+  {
+    "name": "SchemaLiteral",
+    "description": "### Tool\n\nValidates   objects   with   literal   schema   fields. This description includes detailed extra guidance about schema validation semantics, exact literal preservation rules, and deterministic compaction behavior so it exceeds two hundred and forty bytes before the examples section.\n\nExamples:\n- demo()",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "const": {"description": "a  b"},
+          "enum": [{"description": "a  b"}, "other"],
+          "default": {"description": "a  b"}
+        }
+      }
+    }
+  }
+]"####
+    let .Some(min) = minify_tools_json(raw) else {
+        assert false
+        return
+    }
+    let s = std.text.from_utf8_lossy(min.view_of())
+    assert s.contains("Validates objects with literal schema fields.")
+    assert s.contains(r#""const":{"description":"a  b"}"#)
+    assert s.contains(r#""enum":[{"description":"a  b"},"other"]"#)
+    assert s.contains(r#""default":{"description":"a  b"}"#)
+    assert !s.contains("Examples:")
+
+    let dup = r#"[{"name":"A","name":"B","description":"duplicate key must fail open with extra padding text"}]"#
+    assert minify_tools_json(dup) is .None
+}
+
+test "tools minifier evaluates $defs key properly and trims nested $defs property description" {
+    let raw = r####"[
+  {
+    "name": "DefsTool",
+    "description": "Uses $defs sub-schema cleanly.",
+    "input_schema": {
+      "type": "object",
+      "$defs": {
+        "Item": {
+          "type": "object",
+          "properties": {
+            "label": {
+              "type": "string",
+              "description": "Human   readable   label   for   this   item   with   extra   verbose   guidance   and   additional   descriptive   details   that   comfortably   exceed   one   hundred   and   forty   bytes   before   examples.\n\nExamples:\n- demo"
+            }
+          }
+        }
+      }
+    }
+  }
+]"####
+    let .Some(min) = minify_tools_json(raw) else {
+        assert false
+        return
+    }
+    let s = std.text.from_utf8_lossy(min.view_of())
+    assert s.contains(r#""$defs""#)
+    assert s.contains("Human readable label for this item")
+    assert !s.contains("Examples:")
+}

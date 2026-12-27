@@ -1,0 +1,902 @@
+namespace transfusion.compress
+
+pub const PIPELINE_PASS_VER: i64 = 1
+
+/// Compression preset controlling which pure passes run on `tool_result` blocks and `tools[]`.
+@derive(std.Eq, std.Show, Copy)
+pub enum CompressionMode {
+    Passthrough,
+    Safe,
+    Balanced,
+    Aggressive,
+}
+
+/// Returns the canonical lowercase CLI/log name for a `CompressionMode`.
+pub fn compression_mode_name(mode: CompressionMode) -> str {
+    match mode {
+        .Passthrough => "passthrough",
+        .Safe => "safe",
+        .Balanced => "balanced",
+        .Aggressive => "aggressive",
+    }
+}
+
+/// Parses a CLI or environment mode string (`passthrough`/`off`, `safe`, `balanced`, `aggressive`).
+pub fn parse_compression_mode(s: str) -> Option<CompressionMode> {
+    let lower = ascii_lower_str(std.text.from_utf8_lossy(std.text.trim_view(s)))
+    if lower == "passthrough" || lower == "off" || lower == "none" {
+        return .Some(CompressionMode.Passthrough)
+    }
+    if lower == "safe" {
+        return .Some(CompressionMode.Safe)
+    }
+    if lower == "balanced" {
+        return .Some(CompressionMode.Balanced)
+    }
+    if lower == "aggressive" {
+        return .Some(CompressionMode.Aggressive)
+    }
+    .None
+}
+
+/// Immutable snapshot of a previously seen file read passed to Pass 2 (`dedup`).
+pub struct FileSnapshotRef {
+    pub content_hash: str,
+    pub turn_seen: i64,
+    pub content: str,
+}
+
+/// Immutable query context extracted from the current request for Pass 4 (`slicer`).
+pub struct CompressContext {
+    pub latest_user_prompt: str = "",
+    pub recent_error_text: str = "",
+    pub recent_tool_args: str = "",
+}
+
+/// Pure immutable input for one `tool_result` block.
+pub struct CompressInput {
+    pub tool_use_id: str = "",
+    pub tool_name: str = "",
+    pub file_path: str = "",
+    pub meta_known: bool = false,
+    pub has_explicit_range: bool = false,
+    pub is_error: bool = false,
+    pub is_multi_part: bool = false,
+    pub turn_index: u64 = 0,
+    pub content: str = "",
+    pub content_hash: str = "",
+}
+
+/// Output produced by any pure compression pass or the pipeline orchestrator.
+@derive(std.Eq, std.Show)
+pub struct CompressOutcome {
+    pub comp_text: str,
+    pub pass_name: str,
+    pub pass_ver: i64,
+    pub changed: bool,
+}
+
+/// Returns an unmodified pass-through outcome for `content`.
+pub fn unchanged_outcome(content: str) -> CompressOutcome {
+    CompressOutcome {
+        comp_text: content.clone(),
+        pass_name: "unchanged",
+        pass_ver: PIPELINE_PASS_VER,
+        changed: false,
+    }
+}
+
+/// Byte offsets of one line in a buffer: `end` includes trailing `\r`/`\n`, `content_end` excludes them.
+@derive(Copy)
+priv struct LineSpan {
+    start: u64,
+    end: u64,
+    content_end: u64,
+}
+
+/// Walks `max_bytes` backward to the nearest valid UTF-8 codepoint boundary.
+pub fn utf8_floor_boundary(bytes: [u8], max_bytes: u64) -> u64 {
+    let e: u64 = if max_bytes < bytes.len { max_bytes } else { bytes.len }
+    if e == bytes.len {
+        return e
+    }
+    while e > 0u64 && (bytes[e] & 192u8) == 128u8 {
+        e -= 1u64
+    }
+    e
+}
+
+/// Summary of whether a file-read output carries a consistent sequential line-number gutter.
+/// Allows up to 2 leading wrapper lines (e.g. OpenCode `<file>`) before `first_code_idx` and
+/// excludes trailing non-gutter lines (e.g. `<system-reminder>`) after `code_end_idx`.
+@derive(Copy)
+priv struct GutterInfo {
+    has_gutter: bool,
+    start_line: u64,
+    first_code_idx: u64,
+    code_end_idx: u64,
+    code_line_count: u64,
+}
+
+/// Single linear O(n) pass splitting `bytes` into `LineSpan` entries without copying bytes.
+priv fn split_line_spans(bytes: [u8]) -> Vec<LineSpan> {
+    let spans: Vec<LineSpan> = []
+    if bytes.len == 0u64 {
+        return spans
+    }
+    let pos: u64 = 0u64
+    while pos < bytes.len {
+        let nl: u64 = std.bytes.find_byte(bytes, pos, bytes.len, 10u8) // '\n'
+        let has_nl: bool = nl < bytes.len
+        let end: u64 = if has_nl { nl + 1u64 } else { bytes.len }
+        let content_end: u64 = if has_nl {
+            if nl > pos && bytes[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        } else {
+            if bytes.len > pos && bytes[bytes.len - 1u64] == 13u8 { bytes.len - 1u64 } else { bytes.len }
+        }
+        spans.push(LineSpan { start: pos, end, content_end })
+        pos = end
+    }
+    spans
+}
+
+/// Checks whether a single line (without trailing `\r`/`\n`) starts with a recognized line-number gutter:
+/// - Claude Code: `<spaces><digits>→...` (UTF-8 `0xE2 0x86 0x92`)
+/// - `cat -n` / tab: `<spaces><digits>\t...`
+/// - OpenCode: `<digits>| ...`
+/// Returns `(Some(line_number), byte_offset_after_gutter)` or `(None, 0)`.
+priv fn strip_line_gutter(line: [u8]) -> (Option<u64>, u64) {
+    let i: u64 = 0u64
+    while i < line.len && line[i] == 32u8 {
+        i += 1u64
+    }
+    let digit_start: u64 = i
+    let num: u64 = 0u64
+    while i < line.len && line[i] >= 48u8 && line[i] <= 57u8 {
+        if i - digit_start >= 10u64 {
+            return (Option.None, 0u64)
+        }
+        num = num * 10u64 + (line[i] - 48u8).to_u64()
+        i += 1u64
+    }
+    if i == digit_start || num == 0u64 {
+        return (Option.None, 0u64)
+    }
+    // UTF-8 rightwards arrow "→" = 0xE2 0x86 0x92
+    if i + 3u64 <= line.len && line[i] == 226u8 && line[i + 1u64] == 134u8 && line[i + 2u64] == 146u8 {
+        return (Option.Some(num), i + 3u64)
+    }
+    // Tab delimiter: `<spaces><digits>\t`
+    if i < line.len && line[i] == 9u8 {
+        return (Option.Some(num), i + 1u64)
+    }
+    // Pipe-space delimiter: `<digits>| ` or trimmed blank line `<digits>|` (OpenCode style)
+    if i < line.len && line[i] == 124u8 {
+        if i + 1u64 < line.len && line[i + 1u64] == 32u8 {
+            return (Option.Some(num), i + 2u64)
+        }
+        if i + 1u64 == line.len {
+            return (Option.Some(num), i + 1u64)
+        }
+    }
+    (Option.None, 0u64)
+}
+
+/// Detects whether the leading lines (allowing up to 2 wrapper lines such as `<file>`) of `bytes`
+/// carry a consistent sequential line-number gutter. Stops `code_end_idx` before trailing non-gutter
+/// metadata (such as `<system-reminder>` blocks).
+priv fn detect_gutter(bytes: [u8], spans: [LineSpan]) -> GutterInfo {
+    if spans.len == 0u64 {
+        return GutterInfo { has_gutter: false, start_line: 1u64, first_code_idx: 0u64, code_end_idx: 0u64, code_line_count: 0u64 }
+    }
+    let first_num: u64 = 0u64
+    let prev_num: u64 = 0u64
+    let first_code_idx: u64 = 0u64
+    let gutter_lines: u64 = 0u64
+    let seq_ok: u64 = 0u64
+    let non_empty_before: u64 = 0u64
+    let trailing_non_empty: u64 = 0u64
+    let trailing_is_meta: bool = false
+    let code_end_idx: u64 = 0u64
+    let in_gutter_prefix: bool = true
+
+    let i: u64 = 0u64
+    while i < spans.len {
+        let sp = spans[i]
+        let line: [u8] = bytes[sp.start..sp.content_end]
+        if line.len == 0u64 {
+            i += 1u64
+            continue
+        }
+        if !in_gutter_prefix {
+            trailing_non_empty += 1u64
+            i += 1u64
+            continue
+        }
+        let (ln_opt, _) = strip_line_gutter(line)
+        match ln_opt {
+            .Some(ln) => {
+                if gutter_lines == 0u64 {
+                    first_num = ln
+                    first_code_idx = i
+                    seq_ok = 1u64
+                } else if ln == prev_num + 1u64 {
+                    seq_ok += 1u64
+                }
+                prev_num = ln
+                gutter_lines += 1u64
+                code_end_idx = i + 1u64
+            },
+            .None => {
+                if gutter_lines >= 2u64 {
+                    in_gutter_prefix = false
+                    trailing_non_empty = 1u64
+                    let tr_line = trim_ascii_slice(line)
+                    trailing_is_meta = tr_line.len > 0u64 && (tr_line[0] == 60u8 || tr_line[0] == 40u8)
+                } else {
+                    non_empty_before += 1u64
+                    // Allow up to 2 leading wrapper lines (e.g. OpenCode `<file>`).
+                    if non_empty_before > 2u64 {
+                        return GutterInfo { has_gutter: false, start_line: 1u64, first_code_idx: 0u64, code_end_idx: spans.len, code_line_count: spans.len }
+                    }
+                }
+            },
+        }
+        i += 1u64
+    }
+
+    let trailing_ok: bool =
+        trailing_non_empty == 0u64
+        || (trailing_non_empty <= 25u64 && trailing_non_empty * 4u64 <= gutter_lines)
+        || (trailing_is_meta && trailing_non_empty <= 25u64)
+    if gutter_lines >= 2u64 && seq_ok * 10u64 >= gutter_lines * 9u64 && code_end_idx > first_code_idx && trailing_ok {
+        GutterInfo {
+            has_gutter: true,
+            start_line: first_num,
+            first_code_idx,
+            code_end_idx,
+            code_line_count: code_end_idx - first_code_idx,
+        }
+    } else {
+        GutterInfo { has_gutter: false, start_line: 1u64, first_code_idx: 0u64, code_end_idx: spans.len, code_line_count: spans.len }
+    }
+}
+
+/// Computes 64-bit FNV-1a hash of `bytes` using wrapping arithmetic.
+@overflow(wrap)
+priv fn fnv1a_64(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < bytes.len {
+        h = h ^ bytes[i].to_u64()
+        h = h * 1099511628211u64
+        i += 1u64
+    }
+    h
+}
+
+/// Converts ASCII uppercase bytes in `s` to lowercase.
+priv fn ascii_lower_str(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        out.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Returns true if `hay` begins with `prefix`.
+priv fn bytes_starts_with(hay: [u8], prefix: [u8]) -> bool {
+    if prefix.len > hay.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len {
+        if hay[i] != prefix[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Exact byte-slice substring search starting at offset 0.
+priv fn bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len == 0u64 {
+        return true
+    }
+    if needle.len > hay.len {
+        return false
+    }
+    let limit: u64 = hay.len - needle.len
+    let first: u8 = needle[0]
+    let i: u64 = 0u64
+    while i <= limit {
+        let pos: u64 = std.bytes.find_byte(hay, i, limit + 1u64, first)
+        if pos > limit {
+            return false
+        }
+        let j: u64 = 1u64
+        let matched: bool = true
+        while j < needle.len {
+            if hay[pos + j] != needle[j] {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return true
+        }
+        i = pos + 1u64
+    }
+    false
+}
+
+/// ASCII case-insensitive substring search against an already-lowercase `lower_needle`.
+priv fn bytes_contains_ci(hay: [u8], lower_needle: [u8]) -> bool {
+    if lower_needle.len == 0u64 {
+        return true
+    }
+    if lower_needle.len > hay.len {
+        return false
+    }
+    let limit: u64 = hay.len - lower_needle.len
+    let first: u8 = lower_needle[0]
+    let non_alpha_first: bool = first < 97u8 || first > 122u8
+    let i: u64 = 0u64
+    while i <= limit {
+        if non_alpha_first {
+            let pos: u64 = std.bytes.find_byte(hay, i, limit + 1u64, first)
+            if pos > limit {
+                return false
+            }
+            i = pos
+        }
+        let j: u64 = 0u64
+        let matched: bool = true
+        while j < lower_needle.len {
+            let c: u8 = hay[i + j]
+            let f: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+            if f != lower_needle[j] {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns lowercase ASCII basename of `path`, supporting `/` and `\`.
+priv fn path_basename_lower(path: str) -> str {
+    let b: [u8] = path
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == 47u8 || b[i] == 92u8 {
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    ascii_lower_str(std.text.from_utf8_lossy(b[start..b.len]))
+}
+
+/// Returns lowercase file extension (including leading `.`) of `path`, or `""` if none.
+priv fn path_ext_lower(path: str) -> str {
+    let base = path_basename_lower(path)
+    let b: [u8] = base
+    let dot_idx: u64 = 0u64
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == 46u8 {
+            dot_idx = i
+            found = true
+        }
+        i += 1u64
+    }
+    if !found || dot_idx == 0u64 || dot_idx + 1u64 >= b.len {
+        return ""
+    }
+    std.text.from_utf8_lossy(b[dot_idx..b.len])
+}
+
+/// Pure file-read tool whitelist mirroring `src/cache/prefix.blood` (kept isolated per module boundary).
+priv fn is_file_read_tool_name(tool_name: str) -> bool {
+    let lower = ascii_lower_str(tool_name)
+    lower == "read"
+        || lower == "read_file"
+        || lower == "view_file"
+        || lower == "readfile"
+        || lower == "viewfile"
+        || lower == "file_read"
+        || lower == "open_file"
+        || lower == "cat"
+        || lower == "str_replace_based_edit_tool"
+        || lower == "str_replace_editor"
+        || lower == "text_editor"
+        || lower == "view"
+}
+
+priv fn is_cred_token_byte(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8)
+        || (c >= 97u8 && c <= 122u8)
+        || (c >= 48u8 && c <= 57u8)
+        || c == 45u8 // '-'
+        || c == 95u8 // '_'
+        || c == 46u8 // '.'
+        || c == 43u8 // '+'
+        || c == 47u8 // '/'
+        || c == 61u8 // '='
+}
+
+priv fn match_ci_at(bytes: [u8], pos: u64, lower_needle: [u8]) -> bool {
+    if pos + lower_needle.len > bytes.len {
+        return false
+    }
+    let j: u64 = 0u64
+    while j < lower_needle.len {
+        let c: u8 = bytes[pos + j]
+        let f: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if f != lower_needle[j] {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn match_exact_at(bytes: [u8], pos: u64, needle: [u8]) -> bool {
+    if pos + needle.len > bytes.len {
+        return false
+    }
+    let j: u64 = 0u64
+    while j < needle.len {
+        if bytes[pos + j] != needle[j] {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn is_non_placeholder_secret(val: [u8]) -> bool {
+    if val.len < 6u64 {
+        return false
+    }
+    if val == b"<redacted>" || val == b"redacted" || val == b"REDACTED" || val == b"..." {
+        return false
+    }
+    true
+}
+
+priv fn cred_token_span_end(bytes: [u8], start: u64) -> u64 {
+    let i: u64 = start
+    while i < bytes.len && is_cred_token_byte(bytes[i]) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn cred_kv_value_end(bytes: [u8], start: u64) -> u64 {
+    let i: u64 = start
+    while i < bytes.len {
+        let c: u8 = bytes[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 34u8 || c == 39u8 || c == 44u8 || c == 38u8 || c == 59u8 || c == 125u8 || c == 93u8 {
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn is_word_boundary_before(bytes: [u8], pos: u64) -> bool {
+    if pos == 0u64 {
+        return true
+    }
+    let p: u8 = bytes[pos - 1u64]
+    !((p >= 65u8 && p <= 90u8) || (p >= 97u8 && p <= 122u8) || (p >= 48u8 && p <= 57u8) || p == 95u8)
+}
+
+priv fn match_secret_prefix_at(bytes: [u8], pos: u64) -> Option<u64> {
+    if !is_word_boundary_before(bytes, pos) {
+        return .None
+    }
+    let prefixes: [[u8]; 12] = [
+        b"sk-ant-",
+        b"sk-proj-",
+        b"sk-live-",
+        b"sk-test-",
+        b"sk-oai-",
+        b"sk-secret-",
+        b"ghp_",
+        b"gho_",
+        b"ghs_",
+        b"ghu_",
+        b"github_pat_",
+        b"glpat-",
+    ]
+    let pi: u64 = 0u64
+    while pi < 12u64 {
+        let pfx = prefixes[pi]
+        if match_exact_at(bytes, pos, pfx) {
+            let end_i = cred_token_span_end(bytes, pos + pfx.len)
+            if end_i - (pos + pfx.len) >= 6u64 {
+                return .Some(end_i)
+            }
+        }
+        pi += 1u64
+    }
+    if match_exact_at(bytes, pos, b"sk-") {
+        let end_i = cred_token_span_end(bytes, pos + 3u64)
+        if end_i - (pos + 3u64) >= 20u64 {
+            return .Some(end_i)
+        }
+    }
+    if match_exact_at(bytes, pos, b"xoxb-") || match_exact_at(bytes, pos, b"xoxp-") {
+        let end_i = cred_token_span_end(bytes, pos + 5u64)
+        if end_i - (pos + 5u64) >= 8u64 {
+            return .Some(end_i)
+        }
+    }
+    if match_exact_at(bytes, pos, b"AKIA") || match_exact_at(bytes, pos, b"ASIA") {
+        let end_i = cred_token_span_end(bytes, pos + 4u64)
+        if end_i - (pos + 4u64) >= 16u64 {
+            return .Some(end_i)
+        }
+    }
+    .None
+}
+
+priv fn match_secret_header_or_kv_at(bytes: [u8], pos: u64) -> Option<(u64, u64)> {
+    // Scheme prefixes: Bearer / Basic
+    if is_word_boundary_before(bytes, pos) && (match_ci_at(bytes, pos, b"bearer ") || match_ci_at(bytes, pos, b"basic ")) {
+        let vstart: u64 = pos + (if match_ci_at(bytes, pos, b"bearer ") { 7u64 } else { 6u64 })
+        while vstart < bytes.len && (bytes[vstart] == 32u8 || bytes[vstart] == 9u8) {
+            vstart += 1u64
+        }
+        let vend: u64 = cred_token_span_end(bytes, vstart)
+        if is_non_placeholder_secret(bytes[vstart..vend]) {
+            return .Some((vstart, vend))
+        }
+    }
+    // Header keys (supports plain `x-api-key: val`, JSON `"x-api-key": "val"`, multi-escaped `\\\"x-api-key\\\"`, and space before `:`)
+    if is_word_boundary_before(bytes, pos) {
+        let hkeys: [[u8]; 2] = [b"x-api-key", b"authorization"]
+        let hi: u64 = 0u64
+        while hi < 2u64 {
+            let hk = hkeys[hi]
+            if match_ci_at(bytes, pos, hk) {
+                let p_cur: u64 = pos + hk.len
+                while p_cur < bytes.len && bytes[p_cur] == 92u8 {
+                    p_cur += 1u64
+                }
+                if p_cur < bytes.len && (bytes[p_cur] == 34u8 || bytes[p_cur] == 39u8) {
+                    p_cur += 1u64
+                }
+                while p_cur < bytes.len && (bytes[p_cur] == 32u8 || bytes[p_cur] == 9u8) {
+                    p_cur += 1u64
+                }
+                if p_cur < bytes.len && bytes[p_cur] == 58u8 {
+                    let vstart: u64 = p_cur + 1u64
+                    while vstart < bytes.len && (bytes[vstart] == 32u8 || bytes[vstart] == 9u8) {
+                        vstart += 1u64
+                    }
+                    while vstart < bytes.len && bytes[vstart] == 92u8 {
+                        vstart += 1u64
+                    }
+                    if vstart < bytes.len && (bytes[vstart] == 34u8 || bytes[vstart] == 39u8) {
+                        vstart += 1u64
+                    }
+                    let vend: u64 = cred_kv_value_end(bytes, vstart)
+                    while vend > vstart && bytes[vend - 1u64] == 92u8 {
+                        vend -= 1u64
+                    }
+                    if match_ci_at(bytes, vstart, b"bearer ") || match_ci_at(bytes, vstart, b"basic ") {
+                        let s2: u64 = vstart + (if match_ci_at(bytes, vstart, b"bearer ") { 7u64 } else { 6u64 })
+                        while s2 < bytes.len && (bytes[s2] == 32u8 || bytes[s2] == 9u8) {
+                            s2 += 1u64
+                        }
+                        vend = cred_token_span_end(bytes, s2)
+                        vstart = s2
+                    }
+                    if is_non_placeholder_secret(bytes[vstart..vend]) {
+                        return .Some((vstart, vend))
+                    }
+                }
+            }
+            hi += 1u64
+        }
+    }
+    // Key-value secrets
+    if is_word_boundary_before(bytes, pos) {
+        let kvs: [[u8]; 10] = [
+            b"api_key=",
+            b"api-key=",
+            b"apikey=",
+            b"secret=",
+            b"password=",
+            b"passwd=",
+            b"access_token=",
+            b"refresh_token=",
+            b"client_secret=",
+            b"aws_secret_access_key=",
+        ]
+        let ki: u64 = 0u64
+        while ki < 10u64 {
+            let kv = kvs[ki]
+            if match_ci_at(bytes, pos, kv) {
+                let vstart: u64 = pos + kv.len
+                if vstart < bytes.len && (bytes[vstart] == 34u8 || bytes[vstart] == 39u8) {
+                    vstart += 1u64
+                }
+                let vend: u64 = cred_kv_value_end(bytes, vstart)
+                if is_non_placeholder_secret(bytes[vstart..vend]) {
+                    return .Some((vstart, vend))
+                }
+            }
+            ki += 1u64
+        }
+    }
+    .None
+}
+
+priv fn is_cred_word_byte(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+}
+
+priv fn cred_prefix_prefilter(bytes: [u8], i: u64, c: u8) -> bool {
+    if i + 6u64 > bytes.len {
+        return false
+    }
+    let c2: u8 = bytes[i + 1u64]
+    let c3: u8 = bytes[i + 2u64]
+    (c == 115u8 && c2 == 107u8 && c3 == 45u8)
+        || (c == 103u8 && (c2 == 104u8 || c2 == 105u8 || c2 == 108u8))
+        || (c == 120u8 && c2 == 111u8 && c3 == 120u8)
+        || (c == 65u8 && (c2 == 75u8 || c2 == 83u8) && c3 == 73u8)
+}
+
+priv fn cred_kv_prefilter(bytes: [u8], i: u64, c: u8) -> bool {
+    if i + 6u64 > bytes.len {
+        return false
+    }
+    let c2: u8 = bytes[i + 1u64]
+    let lo1: u8 = c | 32u8
+    let lo2: u8 = c2 | 32u8
+    (lo1 == 98u8 && (lo2 == 101u8 || lo2 == 97u8))
+        || (lo1 == 120u8 && c2 == 45u8)
+        || (lo1 == 97u8 && (lo2 == 117u8 || lo2 == 112u8 || lo2 == 99u8 || lo2 == 119u8))
+        || (lo1 == 115u8 && lo2 == 101u8)
+        || (lo1 == 112u8 && lo2 == 97u8)
+        || (lo1 == 114u8 && lo2 == 101u8)
+        || (lo1 == 99u8 && lo2 == 108u8)
+}
+
+/// Pure single-pass O(n) credential detector used before every persistence boundary.
+pub fn contains_credential_pattern(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len
+    if n < 10u64 {
+        return false
+    }
+    let prev_word: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = bytes[i]
+        let is_w: bool = is_cred_word_byte(c)
+        if prev_word {
+            if is_w {
+                i += 1u64
+                continue
+            }
+            prev_word = false
+        }
+        // PEM private key block check (bounded to header `-----`, safe inside single-line JSON strings)
+        if c == 45u8 && i + 11u64 <= n && bytes[i + 1u64] == 45u8 && bytes[i + 2u64] == 45u8 && match_exact_at(bytes, i, b"-----BEGIN ") {
+            let hdr_lim: u64 = if i + 96u64 < n { i + 96u64 } else { n }
+            if find_subbytes(bytes[0..hdr_lim], i + 11u64, b"-----") is .Some(hdr_end) {
+                if bytes_contains(bytes[i..hdr_end], b"PRIVATE KEY") {
+                    return true
+                }
+            }
+        } else if is_w && i + 6u64 <= n {
+            if cred_prefix_prefilter(bytes, i, c) {
+                if match_secret_prefix_at(bytes, i) is .Some(_) {
+                    return true
+                }
+            }
+            if cred_kv_prefilter(bytes, i, c) {
+                if match_secret_header_or_kv_at(bytes, i) is .Some(_) {
+                    return true
+                }
+            }
+        }
+        prev_word = is_w
+        i += 1u64
+    }
+    false
+}
+
+/// Pure single-pass O(n) credential redactor for `--record` trace bodies.
+/// Fast-paths zero-allocation clone when `contains_credential_pattern` returns false.
+pub fn redact_credentials_in_text(text: str) -> str {
+    let bytes: [u8] = text
+    if !contains_credential_pattern(bytes) {
+        return text.clone()
+    }
+    let n: u64 = bytes.len
+    let out = std.bytes.Bytes.with_capacity(n)
+    let prev_word: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = bytes[i]
+        let is_w: bool = is_cred_word_byte(c)
+        if prev_word {
+            if is_w {
+                out.push_byte(c)
+                i += 1u64
+                continue
+            }
+            prev_word = false
+        }
+        if c == 45u8 && i + 11u64 <= n && bytes[i + 1u64] == 45u8 && bytes[i + 2u64] == 45u8 && match_exact_at(bytes, i, b"-----BEGIN ") {
+            let hdr_lim: u64 = if i + 96u64 < n { i + 96u64 } else { n }
+            if find_subbytes(bytes[0..hdr_lim], i + 11u64, b"-----") is .Some(hdr_end) {
+                if bytes_contains(bytes[i..hdr_end], b"PRIVATE KEY") {
+                    out.push_str("<redacted-private-key>")
+                    let after_hdr: u64 = hdr_end + 5u64
+                    if find_subbytes(bytes, after_hdr, b"-----END ") is .Some(end_pos) {
+                        let end_lim: u64 = if end_pos + 96u64 < n { end_pos + 96u64 } else { n }
+                        if find_subbytes(bytes[0..end_lim], end_pos + 9u64, b"-----") is .Some(close_pos) {
+                            i = close_pos + 5u64
+                        } else {
+                            let end_nl = std.bytes.find_byte(bytes, end_pos, n, 10u8)
+                            i = end_nl
+                        }
+                    } else {
+                        // No closing END marker: stop at next newline or quote to preserve surrounding JSON.
+                        let stop_i: u64 = after_hdr
+                        while stop_i < n && bytes[stop_i] != 10u8 && !(bytes[stop_i] == 34u8 && bytes[stop_i - 1u64] != 92u8) {
+                            stop_i += 1u64
+                        }
+                        i = stop_i
+                    }
+                    prev_word = false
+                    continue
+                }
+            }
+        } else if is_w && i + 6u64 <= n {
+            if cred_prefix_prefilter(bytes, i, c) {
+                if match_secret_prefix_at(bytes, i) is .Some(end_i) {
+                    out.push_str("<redacted>")
+                    i = end_i
+                    prev_word = false
+                    continue
+                }
+            }
+            if cred_kv_prefilter(bytes, i, c) {
+                if match_secret_header_or_kv_at(bytes, i) is .Some((vstart, vend)) {
+                    out.push_bytes(bytes[i..vstart])
+                    out.push_str("<redacted>")
+                    i = vend
+                    prev_word = false
+                    continue
+                }
+            }
+        }
+        out.push_byte(c)
+        prev_word = is_w
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Returns up to the first 8 hex characters of `hex`.
+priv fn short_hash8(hex: str) -> str {
+    let b: [u8] = hex
+    if b.len <= 8u64 {
+        return hex.clone()
+    }
+    std.text.from_utf8_lossy(b[0..8u64])
+}
+
+/// Computes a pure lowercase FNV-1a 64-bit hex digest (16 chars) for inline blob summaries when
+/// no precomputed SHA-256 hash is available for a sub-slice.
+priv fn fnv1a_hex16(bytes: [u8]) -> str {
+    let h: u64 = fnv1a_64(bytes)
+    let digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out.push_byte(digits[((h >> shift) & 15u64)])
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Computes lowercase SHA-256 first-8-hex tag from pure stdlib `std.crypto.sha256`.
+priv fn sha256_short8(bytes: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(bytes)
+    let digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let v: u8 = digest[i]
+        out.push_byte(digits[(v >> 4).to_u64()])
+        out.push_byte(digits[(v & 15u8).to_u64()])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// True when `s` is empty or contains only ASCII whitespace (` `, `\t`, `\r`, `\n`).
+priv fn is_ws_only_str(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        let c: u8 = b[i]
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Finds the first occurrence of `needle` in `hay` starting at `from`.
+priv fn find_subbytes(hay: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    if needle.len == 0u64 {
+        return .Some(from)
+    }
+    if from >= hay.len || needle.len > hay.len - from {
+        return .None
+    }
+    let limit: u64 = hay.len - needle.len
+    let first: u8 = needle[0]
+    let i: u64 = from
+    while i <= limit {
+        let pos: u64 = std.bytes.find_byte(hay, i, limit + 1u64, first)
+        if pos > limit {
+            return .None
+        }
+        let j: u64 = 1u64
+        let matched: bool = true
+        while j < needle.len {
+            if hay[pos + j] != needle[j] {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return .Some(pos)
+        }
+        i = pos + 1u64
+    }
+    .None
+}
+
+/// Returns a trimmed slice view (stripping leading/trailing ASCII spaces, tabs, `\r`, `\n`).
+priv fn trim_ascii_slice(bytes: [u8]) -> [u8] {
+    let s: u64 = 0u64
+    while s < bytes.len && (bytes[s] == 32u8 || bytes[s] == 9u8 || bytes[s] == 13u8 || bytes[s] == 10u8) {
+        s += 1u64
+    }
+    let e: u64 = bytes.len
+    while e > s && (bytes[e - 1u64] == 32u8 || bytes[e - 1u64] == 9u8 || bytes[e - 1u64] == 13u8 || bytes[e - 1u64] == 10u8) {
+        e -= 1u64
+    }
+    bytes[s..e]
+}

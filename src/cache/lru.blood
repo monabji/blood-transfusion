@@ -1,0 +1,485 @@
+namespace transfusion
+
+pub const DEFAULT_LRU_MAX_ENTRIES: u64 = 8192
+pub const DEFAULT_LRU_MAX_BYTES: u64 = 67_108_864 // 64 MiB
+pub const DEFAULT_SNAPSHOT_LRU_MAX_ENTRIES: u64 = 2048
+pub const DEFAULT_SNAPSHOT_LRU_MAX_BYTES: u64 = 33_554_432 // 32 MiB
+
+priv const LRU_NONE: u64 = 18_446_744_073_709_551_615u64
+priv const LRU_ENTRY_OVERHEAD_BYTES: u64 = 64u64
+
+/// Builds an injective length-prefixed key for `(session_id, tool_use_id, content_hash)`.
+pub fn make_block_cache_key(session_id: str, tool_use_id: str, content_hash: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(
+        session_id.len() + tool_use_id.len() + content_hash.len() + 24u64
+    )
+    out.push_u64(session_id.len())
+    out.push_byte(58u8) // ':'
+    out.push_str(session_id)
+    out.push_byte(58u8)
+    out.push_u64(tool_use_id.len())
+    out.push_byte(58u8)
+    out.push_str(tool_use_id)
+    out.push_byte(58u8)
+    out.push_str(content_hash)
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "$session_id:$tool_use_id:$content_hash"
+    }
+}
+
+/// Builds an injective length-prefixed key for `(session_id, file_path)`.
+pub fn make_snapshot_cache_key(session_id: str, file_path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(session_id.len() + file_path.len() + 16u64)
+    out.push_u64(session_id.len())
+    out.push_byte(58u8) // ':'
+    out.push_str(session_id)
+    out.push_byte(58u8)
+    out.push_str(file_path)
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "$session_id:$file_path"
+    }
+}
+
+/// Memoized compression entry for one `(session_id, tool_use_id, content_hash)` block.
+/// When `unchanged` is true, `comp_text` is kept empty (`""`) to avoid duplicating raw bytes in RAM.
+@derive(std.Eq, std.Show)
+pub struct BlockCacheEntry {
+    pub pass_ver: i64 = 0,
+    pub orig_bytes: u64 = 0,
+    pub comp_bytes: u64 = 0,
+    pub comp_text: str = "",
+    pub pass_name: str = "",
+    pub unchanged: bool = true,
+}
+
+priv struct BlockLruNode {
+    key: str = "",
+    entry: BlockCacheEntry = BlockCacheEntry {},
+    mem_bytes: u64 = 0,
+    prev: u64 = LRU_NONE,
+    next: u64 = LRU_NONE,
+    alive: bool = false,
+}
+
+/// O(1) bounded LRU cache for prefix-stable `compressed_blocks` entries.
+/// Strictly first-writer-wins: `put_if_absent` never overwrites an existing entry.
+pub struct BlockLru {
+    priv max_entries: u64,
+    priv max_bytes: u64,
+    priv cur_bytes: u64 = 0,
+    priv len: u64 = 0,
+    priv head: u64 = LRU_NONE,
+    priv tail: u64 = LRU_NONE,
+    priv hits: u64 = 0,
+    priv misses: u64 = 0,
+    priv evictions: u64 = 0,
+    priv nodes: Vec<BlockLruNode> = [],
+    priv free_slots: Vec<u64> = [],
+    priv index: std.Map<str, u64>,
+}
+
+pub fn BlockLru.new(max_entries: u64, max_bytes: u64) -> BlockLru {
+    BlockLru {
+        max_entries,
+        max_bytes,
+        index: std.Map.new<str, u64>(),
+    }
+}
+
+pub fn BlockLru.len(lru: BlockLru) -> u64 { lru.len }
+pub fn BlockLru.max_bytes(lru: BlockLru) -> u64 { lru.max_bytes }
+pub fn BlockLru.cur_bytes(lru: BlockLru) -> u64 { lru.cur_bytes }
+pub fn BlockLru.evictions(lru: BlockLru) -> u64 { lru.evictions }
+pub fn BlockLru.hits(lru: BlockLru) -> u64 { lru.hits }
+pub fn BlockLru.misses(lru: BlockLru) -> u64 { lru.misses }
+
+priv fn BlockLru.unlink(mut lru: BlockLru, idx: u64) {
+    let p: u64 = lru.nodes[idx].prev
+    let n: u64 = lru.nodes[idx].next
+    if p != LRU_NONE {
+        lru.nodes[p].next = n
+    } else {
+        lru.head = n
+    }
+    if n != LRU_NONE {
+        lru.nodes[n].prev = p
+    } else {
+        lru.tail = p
+    }
+    lru.nodes[idx].prev = LRU_NONE
+    lru.nodes[idx].next = LRU_NONE
+}
+
+priv fn BlockLru.push_head(mut lru: BlockLru, idx: u64) {
+    lru.nodes[idx].prev = LRU_NONE
+    lru.nodes[idx].next = lru.head
+    if lru.head != LRU_NONE {
+        lru.nodes[lru.head].prev = idx
+    } else {
+        lru.tail = idx
+    }
+    lru.head = idx
+}
+
+priv fn BlockLru.move_to_head(mut lru: BlockLru, idx: u64) {
+    if lru.head == idx {
+        return
+    }
+    lru.unlink(idx)
+    lru.push_head(idx)
+}
+
+priv fn BlockLru.evict_tail(mut lru: BlockLru) -> bool {
+    if lru.tail == LRU_NONE {
+        return false
+    }
+    let idx: u64 = lru.tail
+    lru.unlink(idx)
+    let dead_key: str = lru.nodes[idx].key.clone()
+    let _ = lru.index.remove(dead_key)
+    lru.cur_bytes = lru.cur_bytes.saturating_sub(lru.nodes[idx].mem_bytes)
+    lru.len = lru.len.saturating_sub(1u64)
+    lru.evictions += 1u64
+    lru.nodes[idx].alive = false
+    lru.nodes[idx].key = ""
+    lru.nodes[idx].entry = BlockCacheEntry {}
+    lru.nodes[idx].mem_bytes = 0u64
+    lru.free_slots.push(idx)
+    true
+}
+
+/// Removes `key` from the LRU if present (used to roll back an entry whose persistence enqueue failed).
+pub fn BlockLru.remove(mut lru: BlockLru, key: str) -> bool {
+    let .Some(idx) = lru.index.get_cloned_str(key) else {
+        return false
+    }
+    lru.unlink(idx)
+    let dead_key: str = lru.nodes[idx].key.clone()
+    let _ = lru.index.remove(dead_key)
+    lru.cur_bytes = lru.cur_bytes.saturating_sub(lru.nodes[idx].mem_bytes)
+    lru.len = lru.len.saturating_sub(1u64)
+    lru.nodes[idx].alive = false
+    lru.nodes[idx].key = ""
+    lru.nodes[idx].entry = BlockCacheEntry {}
+    lru.nodes[idx].mem_bytes = 0u64
+    lru.free_slots.push(idx)
+    true
+}
+
+/// Looks up `key`, promoting it to MRU head on hit.
+pub fn BlockLru.get(mut lru: BlockLru, key: str) -> Option<BlockCacheEntry> {
+    if lru.index.get_cloned_str(key) is .Some(idx) {
+        lru.move_to_head(idx)
+        lru.hits += 1u64
+        return .Some(lru.nodes[idx].entry.clone())
+    }
+    lru.misses += 1u64
+    .None
+}
+
+/// First-writer-wins insert: if `key` is already cached, promotes it and returns `(existing, false)`
+/// without overwriting. Otherwise inserts (evicting LRU entries as needed) and returns `(entry, true)`.
+pub fn BlockLru.put_if_absent(
+    mut lru: BlockLru,
+    key: str,
+    move entry: BlockCacheEntry,
+) -> (BlockCacheEntry, bool) {
+    if lru.index.get_cloned_str(key) is .Some(idx) {
+        lru.move_to_head(idx)
+        return (lru.nodes[idx].entry.clone(), false)
+    }
+
+    let mem_bytes: u64 = key.len() + entry.comp_text.len() + entry.pass_name.len() + LRU_ENTRY_OVERHEAD_BYTES
+    if lru.max_entries == 0u64 || mem_bytes > lru.max_bytes {
+        lru.evictions += 1u64
+        return (entry, true)
+    }
+
+    while lru.len >= lru.max_entries || (lru.cur_bytes + mem_bytes > lru.max_bytes && lru.len > 0u64) {
+        if !lru.evict_tail() {
+            break
+        }
+    }
+
+    let ret = entry.clone()
+    let reused_opt: Option<u64> = if lru.free_slots.len() > 0u64 {
+        try {
+            Option.Some(lru.free_slots.pop()?)
+        } catch {
+            std.NotFound {} => Option.None
+        }
+    } else {
+        Option.None
+    }
+    let slot: u64 = match reused_opt {
+        .Some(reused) => {
+            lru.nodes[reused] = BlockLruNode {
+                key: key.clone(),
+                entry: move entry,
+                mem_bytes,
+                prev: LRU_NONE,
+                next: LRU_NONE,
+                alive: true,
+            }
+            reused
+        },
+        .None => {
+            let new_idx = lru.nodes.len()
+            lru.nodes.push(BlockLruNode {
+                key: key.clone(),
+                entry: move entry,
+                mem_bytes,
+                prev: LRU_NONE,
+                next: LRU_NONE,
+                alive: true,
+            })
+            new_idx
+        },
+    }
+    lru.push_head(slot)
+    lru.index.insert(key.clone(), slot)
+    lru.len += 1u64
+    lru.cur_bytes += mem_bytes
+    (ret, true)
+}
+
+/// Cached snapshot of the most recently seen read of a file in a session.
+@derive(std.Eq, std.Show)
+pub struct FileSnapshotEntry {
+    pub session_id: str = "",
+    pub file_path: str = "",
+    pub content_hash: str = "",
+    pub turn_seen: i64 = 0,
+    pub content: str = "",
+}
+
+priv struct SnapshotLruNode {
+    key: str = "",
+    entry: FileSnapshotEntry = FileSnapshotEntry {},
+    mem_bytes: u64 = 0,
+    prev: u64 = LRU_NONE,
+    next: u64 = LRU_NONE,
+    alive: bool = false,
+}
+
+/// O(1) bounded LRU cache for latest `file_snapshots` per `(session_id, file_path)`.
+pub struct SnapshotLru {
+    priv max_entries: u64,
+    priv max_bytes: u64,
+    priv cur_bytes: u64 = 0,
+    priv len: u64 = 0,
+    priv head: u64 = LRU_NONE,
+    priv tail: u64 = LRU_NONE,
+    priv evictions: u64 = 0,
+    priv nodes: Vec<SnapshotLruNode> = [],
+    priv free_slots: Vec<u64> = [],
+    priv index: std.Map<str, u64>,
+}
+
+pub fn SnapshotLru.new(max_entries: u64, max_bytes: u64) -> SnapshotLru {
+    SnapshotLru {
+        max_entries,
+        max_bytes,
+        index: std.Map.new<str, u64>(),
+    }
+}
+
+pub fn SnapshotLru.len(lru: SnapshotLru) -> u64 { lru.len }
+pub fn SnapshotLru.max_bytes(lru: SnapshotLru) -> u64 { lru.max_bytes }
+pub fn SnapshotLru.cur_bytes(lru: SnapshotLru) -> u64 { lru.cur_bytes }
+pub fn SnapshotLru.evictions(lru: SnapshotLru) -> u64 { lru.evictions }
+
+priv fn SnapshotLru.unlink(mut lru: SnapshotLru, idx: u64) {
+    let p: u64 = lru.nodes[idx].prev
+    let n: u64 = lru.nodes[idx].next
+    if p != LRU_NONE {
+        lru.nodes[p].next = n
+    } else {
+        lru.head = n
+    }
+    if n != LRU_NONE {
+        lru.nodes[n].prev = p
+    } else {
+        lru.tail = p
+    }
+    lru.nodes[idx].prev = LRU_NONE
+    lru.nodes[idx].next = LRU_NONE
+}
+
+priv fn SnapshotLru.push_head(mut lru: SnapshotLru, idx: u64) {
+    lru.nodes[idx].prev = LRU_NONE
+    lru.nodes[idx].next = lru.head
+    if lru.head != LRU_NONE {
+        lru.nodes[lru.head].prev = idx
+    } else {
+        lru.tail = idx
+    }
+    lru.head = idx
+}
+
+priv fn SnapshotLru.move_to_head(mut lru: SnapshotLru, idx: u64) {
+    if lru.head == idx {
+        return
+    }
+    lru.unlink(idx)
+    lru.push_head(idx)
+}
+
+priv fn SnapshotLru.evict_tail(mut lru: SnapshotLru) -> bool {
+    if lru.tail == LRU_NONE {
+        return false
+    }
+    let idx: u64 = lru.tail
+    lru.unlink(idx)
+    let dead_key: str = lru.nodes[idx].key.clone()
+    let _ = lru.index.remove(dead_key)
+    lru.cur_bytes = lru.cur_bytes.saturating_sub(lru.nodes[idx].mem_bytes)
+    lru.len = lru.len.saturating_sub(1u64)
+    lru.evictions += 1u64
+    lru.nodes[idx].alive = false
+    lru.nodes[idx].key = ""
+    lru.nodes[idx].entry = FileSnapshotEntry {}
+    lru.nodes[idx].mem_bytes = 0u64
+    lru.free_slots.push(idx)
+    true
+}
+
+priv fn SnapshotLru.remove_slot(mut lru: SnapshotLru, idx: u64) {
+    lru.unlink(idx)
+    let dead_key: str = lru.nodes[idx].key.clone()
+    let _ = lru.index.remove(dead_key)
+    lru.cur_bytes = lru.cur_bytes.saturating_sub(lru.nodes[idx].mem_bytes)
+    lru.len = lru.len.saturating_sub(1u64)
+    lru.evictions += 1u64
+    lru.nodes[idx].alive = false
+    lru.nodes[idx].key = ""
+    lru.nodes[idx].entry = FileSnapshotEntry {}
+    lru.nodes[idx].mem_bytes = 0u64
+    lru.free_slots.push(idx)
+}
+
+/// Looks up the latest snapshot for `key`, promoting it to MRU head on hit.
+priv fn snapshot_lru_get_latest(mut lru: SnapshotLru, key: str) -> Option<FileSnapshotEntry> {
+    if lru.index.get_cloned_str(key) is .Some(idx) {
+        lru.move_to_head(idx)
+        return .Some(lru.nodes[idx].entry.clone())
+    }
+    .None
+}
+
+/// Inserts or updates a file snapshot when `turn_seen >= existing.turn_seen` and hash differs.
+/// Returns `true` when the cache state changed (new or newer content), `false` otherwise.
+pub fn SnapshotLru.put_latest(
+    mut lru: SnapshotLru,
+    key: str,
+    move entry: FileSnapshotEntry,
+) -> bool {
+    let mem_bytes: u64 =
+        key.len()
+        + entry.session_id.len()
+        + entry.file_path.len()
+        + entry.content_hash.len()
+        + entry.content.len()
+        + LRU_ENTRY_OVERHEAD_BYTES
+
+    if lru.index.get_cloned_str(key) is .Some(idx) {
+        let same_hash: bool = lru.nodes[idx].entry.content_hash == entry.content_hash
+        let strictly_newer: bool = entry.turn_seen > lru.nodes[idx].entry.turn_seen
+        let newer_or_eq: bool = entry.turn_seen >= lru.nodes[idx].entry.turn_seen
+        lru.move_to_head(idx)
+        if same_hash {
+            if strictly_newer {
+                lru.nodes[idx].entry.turn_seen = entry.turn_seen
+                return true
+            }
+            return false
+        }
+        if !newer_or_eq {
+            return false
+        }
+        if lru.max_entries == 0u64 || mem_bytes > lru.max_bytes {
+            lru.remove_slot(idx)
+            return true
+        }
+        let old_bytes: u64 = lru.nodes[idx].mem_bytes
+        lru.nodes[idx].entry = move entry
+        lru.nodes[idx].mem_bytes = mem_bytes
+        lru.cur_bytes = lru.cur_bytes.saturating_sub(old_bytes) + mem_bytes
+        while lru.cur_bytes > lru.max_bytes && lru.len > 1u64 {
+            if !lru.evict_tail() {
+                break
+            }
+        }
+        return true
+    }
+
+    if lru.max_entries == 0u64 || mem_bytes > lru.max_bytes {
+        lru.evictions += 1u64
+        return true
+    }
+
+    while lru.len >= lru.max_entries || (lru.cur_bytes + mem_bytes > lru.max_bytes && lru.len > 0u64) {
+        if !lru.evict_tail() {
+            break
+        }
+    }
+
+    let reused_opt: Option<u64> = if lru.free_slots.len() > 0u64 {
+        try {
+            Option.Some(lru.free_slots.pop()?)
+        } catch {
+            std.NotFound {} => Option.None
+        }
+    } else {
+        Option.None
+    }
+    let slot: u64 = match reused_opt {
+        .Some(reused) => {
+            lru.nodes[reused] = SnapshotLruNode {
+                key: key.clone(),
+                entry: move entry,
+                mem_bytes,
+                prev: LRU_NONE,
+                next: LRU_NONE,
+                alive: true,
+            }
+            reused
+        },
+        .None => {
+            let new_idx = lru.nodes.len()
+            lru.nodes.push(SnapshotLruNode {
+                key: key.clone(),
+                entry: move entry,
+                mem_bytes,
+                prev: LRU_NONE,
+                next: LRU_NONE,
+                alive: true,
+            })
+            new_idx
+        },
+    }
+    lru.push_head(slot)
+    lru.index.insert(key.clone(), slot)
+    lru.len += 1u64
+    lru.cur_bytes += mem_bytes
+    true
+}
+
+/// Combined in-memory prefix-cache state protected by a single `std.sync.Mutex`.
+pub struct PrefixCacheState {
+    pub blocks: BlockLru,
+    pub snapshots: SnapshotLru,
+    pub blocks_db_may_have_more: bool = false,
+    pub snapshots_db_may_have_more: bool = false,
+}
+
+pub fn PrefixCacheState.new(max_entries: u64, max_bytes: u64) -> PrefixCacheState {
+    PrefixCacheState {
+        blocks: BlockLru.new(max_entries, max_bytes),
+        snapshots: SnapshotLru.new(DEFAULT_SNAPSHOT_LRU_MAX_ENTRIES, DEFAULT_SNAPSHOT_LRU_MAX_BYTES),
+    }
+}

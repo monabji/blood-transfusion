@@ -1,0 +1,252 @@
+namespace transfusion.compress
+
+priv fn make_numbered_file(lines: u64, insert_at: u64, insert_line: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(lines * 40u64)
+    let out_ln: u64 = 1u64
+    let i: u64 = 1u64
+    while i <= lines {
+        if i == insert_at && insert_line.len() > 0u64 {
+            b.push_str("    $out_ln→$insert_line\n")
+            out_ln += 1u64
+        }
+        b.push_str("    $out_ln→fn line_$i() { return $i; }\n")
+        out_ln += 1u64
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+test "dedup emits exact 1-line pointer on unchanged re-read" {
+    let body = make_numbered_file(100u64, 0u64, "")
+    let h = "9a3f11223344556677889900aabbccddeeff0011223344556677889900aabbcc"
+    let snap = FileSnapshotRef { content_hash: h.clone(), turn_seen: 3, content: body.clone() }
+    let inp = CompressInput {
+        tool_name: "Read",
+        file_path: "src/foo.ts",
+        meta_known: true,
+        turn_index: 7,
+        content: body,
+        content_hash: h,
+    }
+    let out = dedup_file_read(inp, snap)
+    assert out.changed
+    assert out.pass_name == "dedup_unchanged"
+    assert out.comp_text == "[transfusion: unchanged since turn 3 of src/foo.ts (lines 1-100, sha256:9a3f1122) — refer to earlier read]"
+}
+
+test "dedup handles cat -n line-number shift on insertion without false-diffing lines 11-120" {
+    let old_body = make_numbered_file(120u64, 0u64, "")
+    let new_body = make_numbered_file(120u64, 10u64, "const inserted = 42;")
+    let snap = FileSnapshotRef { content_hash: "11111111aaaaaaaa", turn_seen: 2, content: old_body }
+    let inp = CompressInput {
+        tool_name: "Read",
+        file_path: "src/shift.ts",
+        meta_known: true,
+        turn_index: 6,
+        content: new_body,
+        content_hash: "22222222bbbbbbbb",
+    }
+    let out = dedup_file_read(inp, snap)
+    assert out.changed
+    assert out.pass_name == "dedup_diff"
+    assert out.comp_text.contains("+const inserted = 42;")
+    assert out.comp_text.contains("+1 -0 lines")
+    assert !out.comp_text.contains("line_50")
+    assert !out.comp_text.contains("line_120")
+    // Determinism
+    let out2 = dedup_file_read(inp, snap)
+    assert out == out2
+}
+
+test "dedup emits multiple hunks for distant edits and bails out above 65pct or MAX_D" {
+    let b1 = std.bytes.Bytes.new()
+    let b2 = std.bytes.Bytes.new()
+    let i: u64 = 1u64
+    while i <= 100u64 {
+        b1.push_str("let v$i = $i;\n")
+        if i == 10u64 {
+            b2.push_str("let v10 = 999;\n")
+        } else if i == 80u64 {
+            b2.push_str("let v80 = 888;\n")
+        } else {
+            b2.push_str("let v$i = $i;\n")
+        }
+        i += 1u64
+    }
+    let old_s = std.text.from_utf8_lossy(b1.view_of())
+    let new_s = std.text.from_utf8_lossy(b2.view_of())
+    let out = dedup_file_read(
+        CompressInput { tool_name: "Read", file_path: "src/m.ts", meta_known: true, turn_index: 5, content: new_s, content_hash: "bbbbbbbb22222222" },
+        FileSnapshotRef { content_hash: "aaaaaaaa11111111", turn_seen: 1, content: old_s },
+    )
+    assert out.changed
+    assert out.pass_name == "dedup_diff"
+    assert out.comp_text.contains("-let v10 = 10;")
+    assert out.comp_text.contains("+let v10 = 999;")
+    assert out.comp_text.contains("-let v80 = 80;")
+    assert out.comp_text.contains("+let v80 = 888;")
+    assert !out.comp_text.contains("let v45 = 45;")
+
+    // >256 changed lines bails out cleanly (bounded Myers MAX_D = 256)
+    let big1 = std.bytes.Bytes.new()
+    let big2 = std.bytes.Bytes.new()
+    let j: u64 = 0u64
+    while j < 400u64 {
+        big1.push_str("old line content $j padding xyz\n")
+        if j < 300u64 {
+            big2.push_str("new line content $j padding abc\n")
+        } else {
+            big2.push_str("old line content $j padding xyz\n")
+        }
+        j += 1u64
+    }
+    let big_out = dedup_file_read(
+        CompressInput { tool_name: "Read", file_path: "src/big.ts", meta_known: true, turn_index: 2, content: std.text.from_utf8_lossy(big2.view_of()), content_hash: "dddddddd" },
+        FileSnapshotRef { content_hash: "cccccccc", turn_seen: 1, content: std.text.from_utf8_lossy(big1.view_of()) },
+    )
+    assert !big_out.changed
+}
+
+test "dedup preserves CRLF and trailing newline changes, guards shifted gutter +0 -0, and aligns OpenCode <file> wrapper" {
+    // CRLF vs LF must NOT be reported unchanged
+    let lf = "alpha\nbeta\ngamma\n"
+    let crlf = "alpha\r\nbeta\r\ngamma\r\n"
+    let crlf_out = dedup_file_read(
+        CompressInput { tool_name: "Read", file_path: "src/nl.txt", meta_known: true, turn_index: 4, content: crlf, content_hash: "22222222" },
+        FileSnapshotRef { content_hash: "11111111", turn_seen: 1, content: lf },
+    )
+    assert crlf_out.pass_name != "dedup_unchanged"
+
+    // Missing final newline must NOT be reported unchanged
+    let with_nl = "alpha\nbeta\n"
+    let no_nl = "alpha\nbeta"
+    let nl_out = dedup_file_read(
+        CompressInput { tool_name: "Read", file_path: "src/eof.txt", meta_known: true, turn_index: 4, content: no_nl, content_hash: "22222222" },
+        FileSnapshotRef { content_hash: "11111111", turn_seen: 1, content: with_nl },
+    )
+    assert nl_out.pass_name != "dedup_unchanged"
+
+    // Identical content with shifted gutter start line must NOT emit +0 -0 diff
+    let gb1 = std.bytes.Bytes.new()
+    let gb2 = std.bytes.Bytes.new()
+    let gi: u64 = 1u64
+    while gi <= 30u64 {
+        gb1.push_str("    $gi→let v$gi = $gi;\n")
+        let shifted = gi + 40u64
+        gb2.push_str("    $shifted→let v$gi = $gi;\n")
+        gi += 1u64
+    }
+    let shift_out = dedup_file_read(
+        CompressInput { tool_name: "Read", file_path: "src/shift_only.rs", meta_known: true, turn_index: 5, content: std.text.from_utf8_lossy(gb2.view_of()), content_hash: "bbbbbbbb" },
+        FileSnapshotRef { content_hash: "aaaaaaaa", turn_seen: 1, content: std.text.from_utf8_lossy(gb1.view_of()) },
+    )
+    assert !shift_out.comp_text.contains("+0 -0")
+
+    // OpenCode <file> wrapper must produce exact 1-based hunk line numbers (not offset by header line)
+    let oc1 = std.bytes.Bytes.new()
+    let oc2 = std.bytes.Bytes.new()
+    oc1.push_str("<file>\n")
+    oc2.push_str("<file>\n")
+    let oi: u64 = 1u64
+    while oi <= 50u64 {
+        let ln_s: str = if oi < 10u64 { "0000$oi" } else { "000$oi" }
+        oc1.push_str("$ln_s| let x$oi = $oi;\n")
+        if oi == 25u64 {
+            oc2.push_str("$ln_s| let x25 = 999;\n")
+        } else {
+            oc2.push_str("$ln_s| let x$oi = $oi;\n")
+        }
+        oi += 1u64
+    }
+    oc1.push_str("</file>\n")
+    oc2.push_str("</file>\n")
+    let oc_out = dedup_file_read(
+        CompressInput { tool_name: "Read", file_path: "src/oc.rs", meta_known: true, turn_index: 6, content: std.text.from_utf8_lossy(oc2.view_of()), content_hash: "dddddddd" },
+        FileSnapshotRef { content_hash: "cccccccc", turn_seen: 2, content: std.text.from_utf8_lossy(oc1.view_of()) },
+    )
+    assert oc_out.changed
+    assert oc_out.pass_name == "dedup_diff"
+    // With 3 lines of context before line 25, hunk must start at line 22 (not 23).
+    assert oc_out.comp_text.contains("@@ -22,")
+    assert oc_out.comp_text.contains("-let x25 = 25;")
+    assert oc_out.comp_text.contains("+let x25 = 999;")
+}
+
+test "dedup preserves CRLF and EOF newline markers, handles trimmed OpenCode blank line, rejects 2-line fake gutter, and fails open on wrapper change" {
+    // 1. CRLF diff preserves \r\n bytes visibly in emitted hunk
+    let b_lf = std.bytes.Bytes.new()
+    let b_crlf = std.bytes.Bytes.new()
+    let i: u64 = 1u64
+    while i <= 80u64 {
+        b_lf.push_str("let row_$i = $i;\n")
+        if i == 80u64 {
+            b_crlf.push_str("let row_$i = $i;\r\n")
+        } else {
+            b_crlf.push_str("let row_$i = $i;\n")
+        }
+        i += 1u64
+    }
+    let crlf_out = dedup_file_read(
+        CompressInput { tool_name: "Read", file_path: "src/crlf.rs", meta_known: true, turn_index: 3, content: std.text.from_utf8_lossy(b_crlf.view_of()), content_hash: "2222" },
+        FileSnapshotRef { content_hash: "1111", turn_seen: 1, content: std.text.from_utf8_lossy(b_lf.view_of()) },
+    )
+    assert crlf_out.changed && crlf_out.pass_name == "dedup_diff"
+    assert crlf_out.comp_text.contains("+let row_80 = 80;\r\n")
+
+    // 2. Removed EOF newline emits "\ No newline at end of file"
+    let b_nl = std.bytes.Bytes.new()
+    let b_nonl = std.bytes.Bytes.new()
+    let k: u64 = 1u64
+    while k <= 80u64 {
+        b_nl.push_str("let item_$k = $k;\n")
+        if k == 80u64 {
+            b_nonl.push_str("let item_$k = $k;")
+        } else {
+            b_nonl.push_str("let item_$k = $k;\n")
+        }
+        k += 1u64
+    }
+    let eof_out = dedup_file_read(
+        CompressInput { tool_name: "Read", file_path: "src/eof.rs", meta_known: true, turn_index: 4, content: std.text.from_utf8_lossy(b_nonl.view_of()), content_hash: "2222" },
+        FileSnapshotRef { content_hash: "1111", turn_seen: 1, content: std.text.from_utf8_lossy(b_nl.view_of()) },
+    )
+    assert eof_out.changed && eof_out.pass_name == "dedup_diff"
+    assert eof_out.comp_text.contains("\\ No newline at end of file")
+
+    // 3. OpenCode trimmed blank line `00003|` must keep full code_line_count
+    let tb = std.bytes.Bytes.new()
+    tb.push_str("00001| fn a() {}\n00002| fn b() {}\n00003|\n")
+    let ti: u64 = 4u64
+    while ti <= 100u64 {
+        let pfx: str = if ti < 10u64 { "0000$ti" } else if ti < 100u64 { "000$ti" } else { "00$ti" }
+        tb.push_str("$pfx| let x$ti = $ti;\n")
+        ti += 1u64
+    }
+    let ts = std.text.from_utf8_lossy(tb.view_of())
+    let t_out = dedup_file_read(
+        CompressInput { tool_name: "Read", file_path: "src/oc_blank.rs", meta_known: true, turn_index: 5, content: ts.clone(), content_hash: "abc12345" },
+        FileSnapshotRef { content_hash: "abc12345", turn_seen: 2, content: ts },
+    )
+    assert t_out.changed && t_out.comp_text.contains("(lines 1-100,")
+
+    // 4. Un-guttered 300-line file starting with 2 tab-numbered lines must NOT report has_gutter: true
+    let fb = std.bytes.Bytes.new()
+    fb.push_str("1\tfirst\n2\tsecond\n")
+    let fi: u64 = 3u64
+    while fi <= 300u64 {
+        fb.push_str("plain line content $fi\n")
+        fi += 1u64
+    }
+    let f_str = std.text.from_utf8_lossy(fb.view_of())
+    let f_spans = split_line_spans(f_str)
+    assert !detect_gutter(f_str, f_spans.view_of()).has_gutter
+
+    // 5. Changed wrapper metadata fails open cleanly (never clamps/fabricates line numbers)
+    let w1 = "<file>\n00001| let a = 1;\n00002| let b = 2;\n</file>\n"
+    let w2 = "<file v2>\n00001| let a = 1;\n00002| let b = 2;\n</file>\n"
+    let w_out = dedup_file_read(
+        CompressInput { tool_name: "Read", file_path: "src/wrap.rs", meta_known: true, turn_index: 5, content: w2, content_hash: "2222" },
+        FileSnapshotRef { content_hash: "1111", turn_seen: 1, content: w1 },
+    )
+    assert !w_out.changed
+}
