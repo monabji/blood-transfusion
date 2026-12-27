@@ -691,6 +691,7 @@ pub fn handle_client_connection(
                 let stream_local_ns: u64 = head_local_ns
                 let ttft_ns: u64 = 0
                 let stream_ok: bool = true
+                let upstream_eof: bool = !has_body
 
                 if has_body {
                     while true {
@@ -706,7 +707,10 @@ pub fn handle_client_connection(
                                 stream_ok = false
                                 break
                             },
-                            .Ok(.None) => break,
+                            .Ok(.None) => {
+                                upstream_eof = true
+                                break
+                            },
                             .Ok(.Some(chunk)) => {
                                 let clen: u64 = chunk.len()
                                 if clen > 0 {
@@ -786,7 +790,10 @@ pub fn handle_client_connection(
                 let total_ms: u64 = total_ns / 1_000_000u64
                 let saved_usd = compute_saved_usd(route_info.route, up_status, final_model, summary.usage,
                     new_stripped_bytes, replayed_stripped_bytes)
-                let tap_ok_final: bool = summary.tap_ok && stream_ok
+                // Keep `stream_ok` controlling socket reuse, while `tap_ok` tracks whether
+                // the upstream stream reached EOF and the passive usage tap parsed cleanly
+                // (clients like OpenCode may RST right after `data: [DONE]` before `0\r\n\r\n`).
+                let tap_ok_final: bool = summary.tap_ok && upstream_eof
 
                 if !cfg.quiet {
                     let cost_str = format_usd(cost_usd)
