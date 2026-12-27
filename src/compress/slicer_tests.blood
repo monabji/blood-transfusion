@@ -1156,3 +1156,24 @@ test "slicer ignores bare tool paths but honors symbols from searches and user t
     assert actual.comp_text.contains("pub fn validate_sig")
     assert !slice_code_query_aware(inp, CompressContext { latest_user_prompt: "check helper" }).changed
 }
+
+test "slicer retains a named constant use and line hints without matching every namesake method" {
+    let src = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < 40u64 {
+        src.push_str("fn helper_$i() {\n")
+        if i == 15u64 { src.push_str("    consume(DEFAULT_HELPER_COUNT)\n") }
+        else { src.push_str("    consume($i)\n") }
+        src.push_str("    a()\n    b()\n    c()\n    d()\n    e()\n}\n")
+        i += 1u64
+    }
+    let inp = CompressInput { tool_name: "Read", file_path: "helper.rs", content: src.to_str() ?? "" }
+    let out = slice_code_query_aware(inp, CompressContext { latest_user_prompt: "DEFAULT_HELPER_COUNT helper.rs:202" })
+    assert out.changed
+    assert out.comp_text.contains("    consume(DEFAULT_HELPER_COUNT)\n")
+    assert out.comp_text.contains("    consume(25)\n")
+    assert !out.comp_text.contains("    consume(20)\n")
+    let single = slice_code_query_aware(inp, CompressContext { latest_user_prompt: "DEFAULT_HELPER_COUNT" })
+    assert single.changed
+    assert single.comp_text.contains("    consume(DEFAULT_HELPER_COUNT)\n")
+}

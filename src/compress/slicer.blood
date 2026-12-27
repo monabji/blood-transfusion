@@ -26,6 +26,7 @@ priv struct SymbolBlock {
 priv struct QueryInfo {
     terms: Vec<str>,
     term_set: std.Map<str, bool>,
+    constants: std.Map<str, bool>,
     term_hashes: std.Map<u64, u64>,
     min_term_len: u64,
     max_term_len: u64,
@@ -278,6 +279,16 @@ priv fn push_split_ident_terms(mut q: QueryInfo, ident: [u8]) {
         return
     }
     add_query_term(mut q, std.text.from_utf8_lossy(ident))
+    // A named constant is a precise body reference. Its pieces (e.g. MAX,
+    // DEFAULT) alone say little about which functions use it.
+    if ident[0] >= 65u8 && ident[0] <= 90u8 && std.bytes.find_byte(ident, 0u64, ident.len, 95u8) < ident.len {
+        let j = 1u64
+        while j < ident.len && !(ident[j] >= 97u8 && ident[j] <= 122u8) { j += 1u64 }
+        if j == ident.len {
+            q.constants.insert(ascii_lower_str(std.text.from_utf8_lossy(ident)), true)
+            return
+        }
+    }
     // Split on '_' and camelCase transitions.
     let seg_start: u64 = 0u64
     let i: u64 = 0u64
@@ -351,6 +362,7 @@ priv fn build_query_info(ctx: CompressContext, file_path: str) -> QueryInfo {
     let q = QueryInfo {
         terms: [],
         term_set: std.Map.new<str, bool>(),
+        constants: std.Map.new<str, bool>(),
         term_hashes: std.Map.new<u64, u64>(),
         min_term_len: 999_999u64,
         max_term_len: 0u64,
@@ -360,6 +372,8 @@ priv fn build_query_info(ctx: CompressContext, file_path: str) -> QueryInfo {
     }
     let sources: [str; 3] = [ctx.latest_user_prompt.clone(), ctx.recent_error_text.clone(), ctx.recent_tool_args.clone()]
     let basename = path_basename_lower(file_path)
+    let base: [u8] = basename
+    let named_file = path_ext_lower(basename).len() > 0u64
     let si: u64 = 0u64
     while si < 3u64 {
         let src = sources[si]
@@ -377,6 +391,14 @@ priv fn build_query_info(ctx: CompressContext, file_path: str) -> QueryInfo {
                     i = end + 1u64
                     continue
                 }
+            }
+            // A mention of the current filename alone should not vote for
+            // every method in its namesake class. Line hints are read below.
+            if named_file && i + base.len <= sb.len && sb[i] == base[0]
+                && sb[i..i + base.len] == base
+                && (i + base.len == sb.len || !is_ident_byte(sb[i + base.len])) {
+                i += base.len
+                continue
             }
             if is_ident_start_byte(sb[i]) {
                 let st: u64 = i
@@ -1866,9 +1888,8 @@ priv fn score_symbol(
         ri += 1u64
     }
 
-    // Each distinct body hit contributes at most 15. If even all terms
-    // together cannot change the keep decision, leave the body untouched.
-    if score < RELEVANT_SCORE && score + q.terms.len() * 15u64 >= RELEVANT_SCORE && sym.body_end > sym.body_start {
+    // Ordinary body hits contribute 15 each. One explicit constant suffices.
+    if score < RELEVANT_SCORE && (q.constants.len() > 0u64 || score + q.terms.len() * 15u64 >= RELEVANT_SCORE) && sym.body_end > sym.body_start {
         let start = spans[sym.body_start].start
         let end = spans[sym.body_end].content_end
         score += score_body(bytes[start..end], q, mut hit_stamp, stamp_id, RELEVANT_SCORE - score)
@@ -1904,6 +1925,7 @@ priv fn score_body(body: [u8], q: QueryInfo, mut hits: Vec<u64>, stamp: u64, nee
             let tok = body[st..end]
             if q.term_hashes.get_cloned(fnv1a_64_ascii_lower(tok)) is .Some(idx) {
                 if hits[idx] != stamp && term_slice_matches_idx(tok, q.terms[idx]) {
+                    if q.constants.contains_str(q.terms[idx]) { return RELEVANT_SCORE }
                     hits[idx] = stamp
                     score += 15u64
                     if score >= needed { return score }

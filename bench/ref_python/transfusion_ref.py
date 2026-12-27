@@ -1274,13 +1274,22 @@ def slice_code(s, path, context):
     if len(symbols) < 3:
         return
     terms = set()
+    constants = set()
     refs = []
+    base = os.path.basename(path).lower()
     for index, src in enumerate(context):
         text = src if index != 2 else "\n".join(
             line for line in src.split("\n") if " " in line or not language(line, "")
         )
+        if os.path.splitext(base)[1]:
+            text = re.sub(r"(?<![a-zA-Z_])" + re.escape(base) + r"(?![a-zA-Z_0-9])", " ", text)
         for token in IDENT.findall(text):
-            for t in [token, *SPLIT.split(token)]:
+            if "_" in token and token[0].isupper() and token.isupper() and len(token) >= 3:
+                constants.add(token.lower())
+                parts = [token]
+            else:
+                parts = [token, *SPLIT.split(token)]
+            for t in parts:
                 if len(terms) < 128 and len(t) >= 3 and t.lower() not in STOP:
                     terms.add(t.lower())
             if len(terms) >= 128:
@@ -1325,7 +1334,8 @@ def slice_code(s, path, context):
             score += 120
         tokens = IDENT.findall("".join(rows[first + j : first + k + 1]))
         if score < 35 and k > j:
-            score += 15 * len({t.lower() for t in tokens} & terms)
+            hits = {t.lower() for t in tokens} & terms
+            score += 35 if hits & constants else 15 * len(hits)
         if score >= 35:
             relevant.add(i)
             calls.update(map(callee, tokens))

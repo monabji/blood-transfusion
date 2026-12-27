@@ -2572,6 +2572,7 @@ function splitIdentSubtokens(name) {
 }
 
 function buildQueryInfo(ctx, filePath) {
+  const constants = new Set();
   const termSet = new Set();
   const terms = [];
   const refLines = [];
@@ -2590,13 +2591,17 @@ function buildQueryInfo(ctx, filePath) {
     const text = index === 2 ? src.split("\n").filter(line =>
       line.includes(" ") || detectSliceLang(line, Buffer.alloc(0)) === SliceLang.Unsupported
     ).join("\n") : src;
-    const idents = text.match(/[A-Za-z_][A-Za-z0-9_]*/g);
+    const clean = pathExtLower(basename) ? text.replaceAll(basename, (name, at) =>
+      /[A-Za-z_]/.test(text[at - 1] || "") || /[A-Za-z0-9_]/.test(text[at + name.length] || "")
+        ? name : " ") : text;
+    const idents = clean.match(/[A-Za-z_][A-Za-z0-9_]*/g);
     if (idents) {
       for (const id of idents) {
         if (terms.length >= 128) break;
         if (id.length >= 3) {
           addTerm(id);
-          for (const sub of splitIdentSubtokens(id)) addTerm(sub);
+          if (id.includes("_") && /^[A-Z][A-Z_0-9]*$/.test(id)) constants.add(asciiLowerStr(id));
+          else for (const sub of splitIdentSubtokens(id)) addTerm(sub);
         }
       }
     }
@@ -2629,7 +2634,7 @@ function buildQueryInfo(ctx, filePath) {
       lpos = idx + 5;
     }
   }
-  return { terms, termSet, refLines };
+  return { terms, termSet, constants, refLines };
 }
 
 function isTsRegexPrev(b) {
@@ -3486,7 +3491,7 @@ function scoreSymbol(sym, buf, spans, lineNums, q) {
         const tok = asciiLowerStr(buf.subarray(st, i).toString("ascii"));
         if (q.termSet.has(tok) && !seen.has(tok)) {
           seen.add(tok);
-          bodyScore += 15;
+          bodyScore += q.constants.has(tok) ? RELEVANT_SCORE : 15;
         }
       } else {
         i++;
