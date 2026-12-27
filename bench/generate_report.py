@@ -175,7 +175,7 @@ def _render_live_audit_section(
     title: str,
     part_b: Dict[str, Any],
     turns_csv: Optional[List[Dict[str, str]]] = None,
-    cost_col_header: str = "Actual Billed USD",
+    cost_col_header: str = "Usage-priced USD",
     cost_note: Optional[str] = None,
 ) -> List[str]:
     out: List[str] = [f"### {title}", ""]
@@ -360,7 +360,7 @@ def build_report(
             if val is None:
                 bkt_summary_bits.append(f"`{lbl}`: n/a")
             else:
-                tag = "exceeds 1 ms" if val > 1000.0 else "< 1 ms"
+                tag = "≥ 1 ms" if val >= 1000.0 else "< 1 ms"
                 bkt_summary_bits.append(f"`{lbl}`: **{fmt_us(val)}** ({tag})")
         lines.append(
             f"| Blood `< 1 ms` p95 bucket check (`balanced`) | {' · '.join(bkt_summary_bits)} | Benchmark 1 |"
@@ -410,7 +410,7 @@ def build_report(
                     extra_a += f" · **{anth_cw_delta_pct:+.1f}%** cache writes"
                 if c_pt > 0:
                     anth_cost_delta_pct = ((c_bl - c_pt) / c_pt) * 100.0
-                    extra_a += f" · **{anth_cost_delta_pct:+.1f}%** billed USD (`${c_pt:.4f}` → `${c_bl:.4f}`)"
+                    extra_a += f" · **{anth_cost_delta_pct:+.1f}%** usage-priced USD (`${c_pt:.4f}` → `${c_bl:.4f}`)"
             lines.append(
                 f"| Live Anthropic prompt-cache (`balanced`, `{md_cell(anth_pb.get('driver', 'claude'))}`) | "
                 f"**{fmt_pct(safe_float(ap_bl.get('api_cache_read'), 0.0) or 0.0, den_a)}** hit rate{extra_a} | Benchmark 2C |"
@@ -433,10 +433,13 @@ def build_report(
                 f"**{safe_float(bl.get('pass_at_1_pct'), 0.0):.1f}%** ({safe_int(bl.get('tasks_passed'))}/{safe_int(bl.get('tasks_total'))}) | Benchmark 3 |"
             )
             if b3_is_proxy_priced:
-                cost_val = f"**${safe_float(bl.get('actual_billed_usd'), 0.0):.4f}** billed · **${safe_float(bl.get('equiv_sonnet4_usd'), 0.0):.4f}** Sonnet 4 equiv."
+                base = safe_float(pt.get("total_attempt_actual_billed_usd", pt.get("actual_billed_usd")), 0.0)
+                cost = safe_float(bl.get("total_attempt_actual_billed_usd", bl.get("actual_billed_usd")), 0.0)
+                change = f" ({(cost / base - 1) * 100:+.1f}%)" if base > 0 else ""
+                cost_val = f"`${base:.4f}` → **${cost:.4f}**{change} across all recorded attempts"
             else:
                 cost_val = f"unpriced / free-tier (not billed) · **${safe_float(bl.get('equiv_sonnet4_usd'), 0.0):.4f}** Sonnet 4 equiv."
-            lines.append(f"| Cost (`balanced`) | {cost_val} | Benchmark 3 |")
+            lines.append(f"| Usage-priced cost (`passthrough` → `balanced`) | {cost_val} | Benchmark 3 |")
 
     lines.extend([
         "",
@@ -511,15 +514,15 @@ def build_report(
                     )
         lines.append("")
 
-        exceeding = [b for b in TARGET_1MS_BUCKETS if bucket_1ms_status.get(b) is not None and (bucket_1ms_status[b] or 0.0) > 1000.0]
+        exceeding = [b for b in TARGET_1MS_BUCKETS if bucket_1ms_status.get(b) is not None and (bucket_1ms_status[b] or 0.0) >= 1000.0]
         if exceeding:
             parts = []
             for b in TARGET_1MS_BUCKETS:
                 val = bucket_1ms_status.get(b)
                 if val is None:
                     parts.append(f"`{b}`: n/a")
-                elif val > 1000.0:
-                    parts.append(f"`{b}`: **{fmt_us(val)}** (exceeds 1 ms)")
+                elif val >= 1000.0:
+                    parts.append(f"`{b}`: **{fmt_us(val)}** (≥ 1 ms)")
                 else:
                     parts.append(f"`{b}`: **{fmt_us(val)}** (< 1 ms)")
             sp_bits = []
@@ -632,7 +635,7 @@ def build_report(
                 meta_notes.append(f"**Planned Pass@1:** `{pp:.1f}%`")
         lines.extend(["> " + " · ".join(meta_notes), ""])
 
-        cost_col_hdr = "Actual Billed USD" if b3_is_proxy_priced else "Billing Status"
+        cost_col_hdr = "Usage-priced USD" if b3_is_proxy_priced else "Billing Status"
         lines.extend([
             "### Per-Mode Summary",
             "",
@@ -666,26 +669,11 @@ def build_report(
                 and pt_cost is not None
                 and bl_cost is not None
             ):
-                anth_turns_val: Optional[int] = None
-                if isinstance(anth_pb.get("balanced"), dict) and isinstance(anth_pb["balanced"].get("turns"), list):
-                    anth_turns_val = len(anth_pb["balanced"]["turns"]) or None
-                elif isinstance(anthropic_audit, dict) and isinstance(anthropic_audit.get("part_a"), dict):
-                    apa_bal = anthropic_audit["part_a"].get("balanced")
-                    if isinstance(apa_bal, dict):
-                        anth_turns_val = safe_int(apa_bal.get("turns"), 0) or None
-                anth_turns_phrase = f"{anth_turns_val}-turn " if anth_turns_val else ""
-                contrast = ""
-                if anth_cw_delta_pct is not None and anth_cost_delta_pct is not None:
-                    contrast = (
-                        f" Contrast with the longer {anth_turns_phrase}live Anthropic session in Benchmark 2C, where `balanced` achieved "
-                        f"**{anth_cw_delta_pct:+.1f}%** cache writes and **{anth_cost_delta_pct:+.1f}%** billed USD."
-                    )
                 lines.extend([
-                    f"> **Why short-task total billed USD is nearly flat:** On short ~{pt_turns:.0f}-turn tasks, "
-                    f"the fixed system prompt dominates total billed tokens, and slightly higher average turns "
-                    f"(`{pt_turns:.2f}` → `{bl_turns:.2f}` in `balanced`) "
-                    f"offset small `tool_result` savings (`${pt_cost:.4f}` → "
-                    f"`${bl_cost:.4f}`).{contrast}",
+                    f"> Average requests per task changed from {pt_turns:.2f} to {bl_turns:.2f}. "
+                    f"Final attempts cost `${pt_cost:.4f}` in passthrough and `${bl_cost:.4f}` in balanced. "
+                    "The proxy applies its local price table to input, cache reads, cache writes and output. "
+                    "Provider invoices may differ. TTFT measures the first upstream body chunk, which can precede generated text.",
                     "",
                 ])
 
@@ -700,14 +688,15 @@ def build_report(
                 diffs = []
                 for tid in sorted(by_task.keys()):
                     pt_r = by_task[tid].get("passthrough")
-                    if not pt_r or pt_r.get("transport_error") or not pt_r.get("passed"):
+                    if not pt_r or pt_r.get("transport_error"):
                         continue
                     for m in b3_modes:
                         if m == "passthrough":
                             continue
                         mr = by_task[tid].get(m)
-                        if mr and not mr.get("transport_error") and not mr.get("passed"):
-                            diffs.append(f"`{md_cell(tid)}` (passed in `passthrough`, failed in `{md_cell(m)}`)")
+                        if mr and not mr.get("transport_error") and mr.get("passed") != pt_r.get("passed"):
+                            winner, loser = ("passthrough", m) if pt_r.get("passed") else (m, "passthrough")
+                            diffs.append(f"`{md_cell(tid)}` (passed in `{md_cell(winner)}`, failed in `{md_cell(loser)}`)")
                 if diffs:
                     lines.extend([
                         f"> **Task-level accuracy delta:** {', '.join(diffs)}.",
@@ -799,20 +788,20 @@ def build_report(
         "**Microbenchmark power-state metadata:** `bench1_microbench.json` records OS/kernel/CPU/RAM and binary sizes; if `power_profile` / `cpu_governor` / frequency fields are absent from `metadata`, absolute µs numbers should not be assumed to reflect peak boosted AC clocks.",
     ]
 
-    exceeding_lims = [b for b in TARGET_1MS_BUCKETS if bucket_1ms_status.get(b) is not None and (bucket_1ms_status[b] or 0.0) > 1000.0]
+    exceeding_lims = [b for b in TARGET_1MS_BUCKETS if bucket_1ms_status.get(b) is not None and (bucket_1ms_status[b] or 0.0) >= 1000.0]
     if exceeding_lims:
         lim_bits = [f"`{b}` = **{fmt_us(bucket_1ms_status[b])}**" for b in exceeding_lims]
         limitations.append(
-            f"**`< 1 ms` p95 bucket caveat:** In `balanced` mode (`session_replay`), {', '.join(lim_bits)} exceeds the 1 ms headline target."
+            f"**`< 1 ms` p95 bucket caveat:** In `balanced` mode (`session_replay`), {', '.join(lim_bits)} misses the strict sub-millisecond target."
         )
 
     if b3_is_proxy_priced:
         limitations.append(
-            "**Actual billed vs. list-rate equivalent USD:** Benchmark 3 uses `cost_provenance = proxy_priced`. Synthetic `equiv_sonnet4_usd` and `equiv_gpt41_usd` values are computed solely from published list rates to allow apples-to-apples comparison across token shapes."
+            "**Proxy pricing and alternative models:** Benchmark 3 uses `cost_provenance = proxy_priced`. Synthetic `equiv_sonnet4_usd` and `equiv_gpt41_usd` values are computed solely from published list rates to allow apples-to-apples comparison across token shapes."
         )
     else:
         limitations.append(
-            "**Actual billed vs. list-rate equivalent USD:** When `cost_provenance` is missing or `unpriced_or_free_tier`, runs are **unpriced / free-tier (not billed)** rather than verified zero-cost invoices. Synthetic `equiv_sonnet4_usd` and `equiv_gpt41_usd` values are computed solely from published list rates to allow apples-to-apples comparison across token shapes."
+            "**Proxy pricing and alternative models:** When `cost_provenance` is missing or `unpriced_or_free_tier`, runs are **unpriced / free-tier (not billed)** rather than verified zero-cost invoices. Synthetic `equiv_sonnet4_usd` and `equiv_gpt41_usd` values are computed solely from published list rates to allow apples-to-apples comparison across token shapes."
         )
 
     if part_a_all:
@@ -868,12 +857,12 @@ def build_report(
         "python3 bench/run_cache_audit.py --skip-live",
         "python3 bench/run_cache_audit.py --driver opencode-nvidia",
         "# Live Anthropic audit (isolated dir so bench2_cache_audit.json is not overwritten):",
-        "python3 bench/run_cache_audit.py --driver anthropic-http --results-dir /tmp/tf_anthropic_audit",
+        "python3 bench/run_cache_audit.py --driver claude --results-dir /tmp/tf_anthropic_audit",
         "cp /tmp/tf_anthropic_audit/bench2_cache_audit.json bench/results/bench2_cache_audit_anthropic.json",
         "",
+        "cp /tmp/tf_anthropic_audit/bench2_cache_turns.csv bench/results/bench2_cache_turns_anthropic.csv",
         "# 4. Benchmark 3 — A/B coding agent eval",
-        "python3 bench/run_agent_eval.py --driver opencode-nvidia --concurrency 2 --resume",
-        "python3 bench/run_agent_eval.py --driver claude --concurrency 2 --resume",
+        "python3 bench/run_agent_eval.py --driver claude --concurrency 3",
         "",
         "# 5. Regenerate SVG charts & this Markdown report",
         "python3 bench/render_charts.py --results-dir bench/results --out-dir bench/charts",

@@ -1076,7 +1076,7 @@ def aggregate_results(
         "pass_denominator_note": _PASS_DENOMINATOR_NOTE,
         "latency_agg_note": _LATENCY_AGG_NOTE,
         "pricing_note": (
-            "actual_billed_usd is summed directly from provider-reported cost_usd in SQLite "
+            "actual_billed_usd is summed from provider usage priced by the proxy in SQLite "
             "(cost_provenance='proxy_priced' when any row > 0, else 'unpriced_or_free_tier'). "
             "equiv_sonnet4_usd and equiv_gpt41_usd are synthetic reference estimates at published list rates."
         ),
