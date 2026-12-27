@@ -1495,3 +1495,32 @@ pub fn load_baseline_totals(db_path: str, today_start_ms: i64) -> BaselineTotals
         | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => BaselineTotals {}
     }
 }
+
+/// Fetch only complete request bodies, never trace headers or responses.
+pub fn read_recorded_request_bodies_ro(db_path: str) -> Vec<BenchPayload> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(db_path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT r.id, r.route, r.session_id, t.req_body FROM traces t JOIN requests r ON r.id = t.request_id WHERE t.req_truncated = 0 ORDER BY r.ts, r.rowid")?
+    let out: Vec<BenchPayload> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        let route = bench_route(ro_val_str(rows, i, 1))
+        if route != RouteKind.Passthrough {
+            let body = ro_val_str(rows, i, 3)
+            let valid = try {
+                let p = std.json.Pull.new(body)
+                let object = p.peek_kind()? is .Object
+                p.skip_value()?
+                object && p.at_end()
+            } catch { std.json.Bad { .. } => false }
+            if valid {
+                out.push(BenchPayload {
+                    id: ro_val_str(rows, i, 0), route, session_id: ro_val_str(rows, i, 2),
+                    category: "recorded", size_bucket: bench_bucket(body.len()), body,
+                })
+            }
+        }
+        i += 1
+    }
+    out
+}

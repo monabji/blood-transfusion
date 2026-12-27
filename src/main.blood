@@ -410,6 +410,8 @@ priv fn usage_text() -> str {
   transfusion stats [--days N] [--project NAME] [--json] [--width W]
   transfusion receipt [--markdown|--md] [--since today|7d|30d|all] [--session last] [--copy]
   transfusion probe                  Check Anthropic and OpenAI connectivity
+  transfusion bench replay (--corpus PATH | --from-db PATH) [--mode MODE] [--iters N] [--warmup N] [--out PATH]
+  transfusion bench cache-check --trajectory PATH [--mode MODE] [--restart-turn N] [--out PATH]
   transfusion bench-spike            Run local latency benchmarks
   transfusion --version              Print the version
   transfusion -h, --help             Show this help
@@ -517,6 +519,8 @@ pub fn main() -> u8 {
                 run_stats_command(stats.db_path, stats.project, opts)
             },
             .Receipt(receipt) => receipt_command(receipt),
+            .BenchReplay(r) => bench_replay(r),
+            .BenchCacheCheck(c) => bench_cache_check(c),
             .BenchSpike => try {
                 run_bench_spike()?
                 0u8

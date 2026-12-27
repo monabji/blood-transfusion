@@ -1,0 +1,288 @@
+namespace transfusion
+
+pub struct BenchPayload {
+    pub id: str = "",
+    pub category: str = "",
+    pub size_bucket: str = "",
+    pub route: RouteKind = .Passthrough,
+    pub session_id: str = "",
+    pub turn: u64 = 0,
+    pub body: str = "",
+}
+
+pub fn bench_route(name: str) -> RouteKind {
+    match name {
+        "anthropic.messages" => .AnthropicMessages,
+        "openai.chat_completions" => .OpenAiChatCompletions,
+        "openai.responses" => .OpenAiResponses,
+        _ => .Passthrough,
+    }
+}
+
+pub fn bench_bucket(n: u64) -> str {
+    if n < 10_240 { return "<10kb" }
+    if n < 25_600 { return "10kb-25kb" }
+    if n < 51_200 { return "25kb-50kb" }
+    if n < 102_400 { return "50kb-100kb" }
+    if n < 204_800 { return "100kb-200kb" }
+    "200kb+"
+}
+
+priv fn bench_line(line: str) -> Option<BenchPayload> fails { std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(line, .Reject)
+    let row = BenchPayload {}
+    p.enter_object()?
+    while true {
+        let .Some(k) = p.next_field_key()? else { break }
+        if std.json.key_eq(k, "body") {
+            if !(p.peek_kind()? is .Object) || row.body != "" { return .None }
+            row.body = std.text.from_utf8_lossy(p.read_raw()?)
+        } else if std.json.key_eq(k, "id") { row.id = p.read_str()? }
+        else if std.json.key_eq(k, "category") { row.category = p.read_str()? }
+        else if std.json.key_eq(k, "size_bucket") { row.size_bucket = p.read_str()? }
+        else if std.json.key_eq(k, "turn") { row.turn = p.read_u64()? }
+        else if std.json.key_eq(k, "route") { row.route = bench_route(p.read_str()?) }
+        else if std.json.key_eq(k, "session_id") || std.json.key_eq(k, "client_session_id") { row.session_id = p.read_str()? }
+        else { p.skip_value()? }
+    }
+    if !p.at_end() || row.body == "" || row.route == RouteKind.Passthrough { return .None }
+    if row.size_bucket == "" { row.size_bucket = bench_bucket(row.body.len()) }
+    .Some(row)
+}
+
+pub fn bench_read(path: str) -> Option<Vec<BenchPayload>> needs { std.sys.Fs } {
+    try {
+        let data = std.sys.Fs.read_text(path)?
+        let rows: Vec<BenchPayload> = []
+        for line in std.text.lines(data).view_of() {
+            if std.text.trim_view(line).len == 0 { continue }
+            let .Some(row) = bench_line(line)? else { return .None }
+            rows.push(row)
+        }
+        Option.Some(rows)
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None }
+}
+
+pub fn bench_cache() -> std.sync.Mutex<PrefixCacheState> {
+    std.sync.Mutex.new(PrefixCacheState.new(DEFAULT_LRU_MAX_ENTRIES, DEFAULT_LRU_MAX_BYTES))
+}
+
+pub fn bench_write(out: str, json: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        if out == "" { let _ = std.sys.Stdio.write_out_or_broken_pipe(json)? }
+        else { std.sys.Fs.write_atomic(out, json)? }
+        0u8
+    } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("transfusion bench: cannot write report")
+        1u8
+    } }
+}
+
+pub fn bench_pass_bytes(mut w: std.json.Writer, p: PassSavingsBytes) {
+    w.key("pass_bytes")
+    w.begin_object()
+    w.field_u64("logs", p.logs)
+    w.field_u64("dedup", p.dedup)
+    w.field_u64("junk", p.junk)
+    w.field_u64("slicer", p.slicer)
+    w.field_u64("tools", p.tools)
+    w.end_object()
+}
+
+priv fn bench_passes(mut w: std.json.Writer, res: PrefixProcessResult) {
+    let p = res.pass_savings
+    for block in res.inspections.view_of() {
+        if block.orig_bytes <= block.comp_bytes { continue }
+        match block.pass_name {
+            "logs" => p.logs = 1,
+            "dedup" | "dedup_unchanged" | "dedup_diff" => p.dedup = 1,
+            "junk" => p.junk = 1,
+            "slicer" => p.slicer = 1,
+            "tools" | "tools_minified_v1" => p.tools = 1,
+            _ => (),
+        }
+    }
+    w.key("passes")
+    w.begin_array()
+    if p.logs > 0 { w.str("logs") }
+    if p.dedup > 0 { w.str("dedup") }
+    if p.junk > 0 { w.str("junk") }
+    if p.slicer > 0 { w.str("slicer") }
+    if p.tools > 0 { w.str("tools") }
+    w.end_array()
+}
+
+priv fn bench_rss() -> u64 needs { std.sys.Fs } {
+    try {
+        let status = std.sys.Fs.read_text("/proc/self/status")?
+        for line in std.text.lines_views(status).view_of() {
+            if line.starts_with("VmHWM:") {
+                let pair = std.text.split_once(line, ":")?
+                let kib = std.text.split_once(pair.after, "kB")?
+                return std.num.parse_u64(std.text.from_utf8_lossy(std.text.trim_view(kib.before)))?
+            }
+        }
+        0u64
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.Overflow { .. } | std.NotFound { .. } => 0u64 }
+}
+
+priv struct BenchGroup {
+    name: str,
+    samples: Vec<u64> = [],
+}
+
+priv fn bench_group(mut groups: Vec<BenchGroup>, name: str, ns: u64) {
+    let i: u64 = 0
+    while i < groups.len() {
+        if groups[i].name == name { groups[i].samples.push(ns); return }
+        i += 1
+    }
+    groups.push(BenchGroup { name: name.clone(), samples: [ns] })
+}
+
+priv fn bench_stats(mut w: std.json.Writer, mut samples: Vec<u64>, count_key: str) {
+    samples.sort()
+    let n = samples.len()
+    let sum: u64 = 0
+    for ns in samples.view_of() { sum += ns }
+    w.field_u64(count_key, n)
+    w.field_u64("p50_us", samples[(n * 50 - 1) / 100] / 1000)
+    w.field_u64("p95_us", samples[(n * 95 - 1) / 100] / 1000)
+    w.field_u64("p99_us", samples[(n * 99 - 1) / 100] / 1000)
+    w.field_f64("mean_us", sum.to_f64() / n.to_f64() / 1000.0)
+    if count_key == "samples" { w.field_u64("max_us", samples[n - 1] / 1000) }
+}
+
+priv fn bench_groups(mut w: std.json.Writer, name: str, mut groups: Vec<BenchGroup>) {
+    w.key(name)
+    w.begin_object()
+    let i: u64 = 0
+    while i < groups.len() {
+        w.key(groups[i].name)
+        w.begin_object()
+        bench_stats(mut w, mut groups[i].samples, "count")
+        w.end_object()
+        i += 1
+    }
+    w.end_object()
+}
+
+priv fn bench_timings(mut w: std.json.Writer, key: str, rows: [BenchPayload], mut samples: Vec<u64>) {
+    let buckets: Vec<BenchGroup> = []
+    let categories: Vec<BenchGroup> = []
+    let i: u64 = 0
+    for ns in samples.view_of() {
+        let row = rows[i % rows.len]
+        bench_group(mut buckets, row.size_bucket, ns)
+        if key == "session_replay" { bench_group(mut categories, row.category, ns) }
+        i += 1
+    }
+    w.key(key)
+    w.begin_object()
+    bench_stats(mut w, mut samples, "samples")
+    bench_groups(mut w, "by_bucket", mut buckets)
+    if key == "session_replay" { bench_groups(mut w, "by_category", mut categories) }
+    w.end_object()
+}
+
+pub fn bench_replay(args: BenchReplayArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let input = if args.from_db == "" { bench_read(args.corpus) } else {
+        try { Option.Some(read_recorded_request_bodies_ro(args.from_db)?) }
+        catch { _ => { std.sys.Stdio.eprintln("transfusion bench: cannot read recorded requests"); return 1 } }
+    }
+    let .Some(rows) = move input else {
+        std.sys.Stdio.eprintln("transfusion bench: cannot read corpus or invalid JSONL")
+        return 1
+    }
+    if rows.len() == 0 {
+        std.sys.Stdio.eprintln("transfusion bench: no usable requests")
+        return 1
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("engine", "blood")
+    w.field_str("mode", transfusion.compress.compression_mode_name(args.mode))
+    w.field_u64("corpus_count", rows.len())
+    w.field_u64("warmup", args.warmup)
+    w.field_u64("iters", args.iters)
+    w.key("per_payload")
+    w.begin_array()
+    let samples: Vec<u64> = []
+    let cold: Vec<u64> = []
+    let hashes: Vec<str> = []
+    let mismatches: u64 = 0
+    let failures: u64 = 0
+    let orig: u64 = 0
+    let sent: u64 = 0
+    let fresh: u64 = 0
+    let replayed: u64 = 0
+    let passes = PassSavingsBytes {}
+    let iter: u64 = 0
+    // For --iters 1 use a second untimed session solely to verify determinism.
+    while iter < args.warmup + args.iters || iter < args.warmup + 2 {
+        let cache = bench_cache()
+        let i: u64 = 0
+        for row in rows.view_of() {
+            let timed = iter >= args.warmup && iter < args.warmup + args.iters
+            let start = if timed { std.perf.now_ns() } else { 0u64 }
+            let res = process_request_prefix_mode_with_policy(row.route, row.body, "", row.session_id, args.mode, .MemoryOnly, cache, .None)
+            if timed { samples.push(std.perf.now_ns() - start) }
+            if iter == args.warmup || iter == args.warmup + 1 {
+                let hash = match res.rewritten {
+                    .Some(bytes) => sha256_hex(bytes.view_of()),
+                    .None => sha256_hex(row.body),
+                }
+                if iter == args.warmup {
+                    hashes.push(hash.clone())
+                    if res.fail_open { failures += 1 }
+                    orig += res.orig_bytes
+                    sent += res.sent_bytes
+                    fresh += res.new_stripped_bytes
+                    replayed += res.replayed_stripped_bytes
+                    passes = passes.add(res.pass_savings)
+                    w.begin_object()
+                    w.field_str("id", row.id)
+                    w.field_str("category", row.category)
+                    w.field_str("size_bucket", row.size_bucket)
+                    w.field_u64("orig_bytes", res.orig_bytes)
+                    w.field_u64("sent_bytes", res.sent_bytes)
+                    w.field_bool("fail_open", res.fail_open)
+                    bench_passes(mut w, res)
+                    w.field_str("sha256", hash)
+                    w.end_object()
+                } else if hashes[i] != hash { mismatches += 1 }
+            }
+            i += 1
+        }
+        let _ = std.sync.Mutex.into_inner(move cache)
+        iter += 1
+    }
+    w.end_array()
+    for row in rows.view_of() {
+        let cache = bench_cache()
+        let start = std.perf.now_ns()
+        let _ = process_request_prefix_mode_with_policy(row.route, row.body, "", row.session_id, args.mode, .MemoryOnly, cache, .None)
+        cold.push(std.perf.now_ns() - start)
+        let _ = std.sync.Mutex.into_inner(move cache)
+    }
+    w.field_bool("deterministic", mismatches == 0)
+    w.field_u64("determinism_mismatches", mismatches)
+    w.field_u64("fail_open_count", failures)
+    bench_timings(mut w, "session_replay", rows.view_of(), mut samples)
+    bench_timings(mut w, "cold_isolated", rows.view_of(), mut cold)
+    w.key("savings")
+    w.begin_object()
+    w.field_u64("orig_bytes", orig)
+    w.field_u64("sent_bytes", sent)
+    w.field_u64("new_stripped_bytes", fresh)
+    w.field_u64("replayed_stripped_bytes", replayed)
+    bench_pass_bytes(mut w, passes)
+    w.end_object()
+    let size = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/proc/self/exe"))?.len }
+        catch { std.sys.IoError { .. } => 0u64 }
+    w.field_u64("binary_size_bytes", size)
+    w.field_u64("peak_rss_kib", bench_rss())
+    w.end_object()
+    w.newline()
+    bench_write(args.out, w.finish())
+}

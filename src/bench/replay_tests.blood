@@ -1,0 +1,63 @@
+namespace transfusion
+
+priv fn bench_fixture_body() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(r#"{"model": "claude-sonnet-4-20250514","tools":[{"name":"Bash","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}],"system":[{"text":"system","type":"text","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"run tests"},{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"Bash","input":{"command":"pytest"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","cache_control":{"type":"ephemeral"},"content":"#)
+    let log = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 30 {
+        log.push_str("tests/test_suite.py::test_ok_$i PASSED\n")
+        i += 1
+    }
+    log.push_str("=== 30 passed ===\n")
+    std.json.push_str(mut b, std.text.from_utf8_lossy(log.view_of()))
+    b.push_str("}]}]}")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+test "bench replay preserves raw JSON and reports one pass of savings across timed sessions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bench-replay-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("in.jsonl")?
+        let out = dir.join("out.json")?
+        let body = bench_fixture_body()
+        let line = "{\"id\":\"p\",\"category\":\"logs\",\"route\":\"anthropic.messages\",\"size_bucket\":\"small\",\"session_id\":\"s\",\"turn\":1,\"body\":$body}\n"
+        std.sys.Fs.write_atomic(path, "$line$line")?
+        let .Some(rows) = bench_read(path) else { assert false; return }
+        assert rows.len() == 2 && rows[0].body == body
+        assert bench_replay(BenchReplayArgs { corpus: path, iters: 2, out: out.clone() }) == 0
+        let json = std.sys.Fs.read_text(out)?
+        let c = std.json.Cursor.new(json)
+        assert c.field("deterministic")?.as_bool()?
+        assert c.field("session_replay")?.field("samples")?.as_u64()? == 4
+        assert c.field("cold_isolated")?.field("samples")?.as_u64()? == 2
+        assert c.field("savings")?.field("orig_bytes")?.as_u64()? == 2 * body.len()
+        assert c.field("savings")?.field("pass_bytes")?.field("logs")?.as_u64()? > 0
+        assert json.contains("\"passes\":[\"logs\"]")
+        assert c.field("savings")?.field("replayed_stripped_bytes")?.as_u64()? > 0
+    }
+}
+
+test "bench replay from DB skips invalid, truncated and non-LLM records" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bench-db-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("in.sqlite")?
+        let out = dir.join("report.json")?
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("""
+                CREATE TABLE requests(id TEXT PRIMARY KEY, ts INTEGER, route TEXT, session_id TEXT);
+                CREATE TABLE traces(request_id TEXT PRIMARY KEY, req_body TEXT, req_truncated INTEGER);
+                INSERT INTO requests VALUES ('ok',1,'openai.responses','s'),('bad',2,'openai.responses','s'),('cut',3,'openai.responses','s'),('skip',4,'passthrough','s');
+                INSERT INTO traces VALUES ('ok','{"model":"gpt-4.1","input":"hello"}',0),('bad','garbage',0),('cut','{}',1),('skip','{}',0);
+            """)?
+        }
+        let rows = read_recorded_request_bodies_ro(path)?
+        assert rows.len() == 1 && rows[0].id == "ok" && rows[0].session_id == "s"
+        assert bench_replay(BenchReplayArgs { from_db: path, iters: 1, warmup: 0, out: out.clone() }) == 0
+        assert std.sys.Fs.read_text(out)?.contains("\"corpus_count\":1")
+    }
+}

@@ -283,3 +283,17 @@ test "CLI inspect, stats, and receipt read chmod 444 legacy DB without creating 
         assert !std.sys.Fs.exists("$db_path-shm")?
     }
 }
+
+test "bench CLI validates exclusive inputs, modes and counts" {
+    let .Ok(.BenchReplay(r)) = parse_cli_args(["bench","replay","--corpus","c"]) else { assert false; return }
+    assert r.iters == 3 && r.warmup == 1 && r.mode == transfusion.compress.CompressionMode.Safe
+    let .Ok(.BenchReplay(d)) = parse_cli_args(["bench","replay","--from-db=d","--warmup","0","--iters","2","--mode","balanced","--out","o"]) else { assert false; return }
+    assert d.from_db == "d" && d.warmup == 0 && d.iters == 2 && d.out == "o"
+    let .Ok(.BenchCacheCheck(c)) = parse_cli_args(["bench","cache-check","--trajectory","t"]) else { assert false; return }
+    assert c.restart_turn == 8 && c.mode == transfusion.compress.CompressionMode.Safe
+    assert parse_cli_args(["bench","cache-check"]) is .Err(_)
+    assert parse_cli_args(["bench","replay"]) is .Err(_)
+    assert parse_cli_args(["bench","replay","--corpus","a","--from-db","b"]) is .Err(_)
+    assert parse_cli_args(["bench","replay","--corpus","a","--iters","0"]) is .Err(_)
+    assert parse_cli_args(["bench","cache-check","--trajectory","a","--mode","bad"]) is .Err(_)
+}

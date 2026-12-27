@@ -1,0 +1,45 @@
+namespace transfusion
+
+test "bench cache-check reopens SQLite and validates every previous breakpoint in all modes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bench-check-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("trajectory.jsonl")?
+        let out = dir.join("report.json")?
+        let body = bench_fixture_body()
+        let fields = "\"route\":\"anthropic.messages\",\"client_session_id\":\"s\",\"body\":$body"
+        std.sys.Fs.write_atomic(path, "{\"turn\":1,$fields}\n{\"turn\":2,$fields}\n{\"turn\":3,$fields}\n")?
+        let modes: [transfusion.compress.CompressionMode; 4] = [.Passthrough, .Safe, .Balanced, .Aggressive]
+        for mode in modes {
+            assert bench_cache_check(BenchCacheCheckArgs { trajectory: path.clone(), restart_turn: 2, mode, out: out.clone() }) == 0
+            let json = std.sys.Fs.read_text(out)?
+            let c = std.json.Cursor.new(json)
+            assert c.field("restarted")?.as_bool()?
+            assert c.field("breakpoints_checked")?.as_u64()? == 6
+            assert c.field("prefix_breaks")?.as_u64()? == 0
+            if mode != transfusion.compress.CompressionMode.Passthrough {
+                assert c.field("cache_hits")?.as_u64()? >= 2
+            }
+        }
+    }
+}
+
+test "bench cache-check detects historical OpenAI changes and allows appends" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bench-break-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("trajectory.jsonl")?
+        let out = dir.join("report.json")?
+        std.sys.Fs.write_atomic(path, """
+            {"turn":1,"route":"openai.chat_completions","body":{"model":"gpt-4.1","messages":[{"role":"user","content":"hi"}]}}
+            {"turn":2,"route":"openai.chat_completions","body":{"model":"gpt-4.1","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"}]}}
+            {"turn":3,"route":"openai.chat_completions","body":{"model":"gpt-4.1","messages":[{"role":"user","content":"ho"},{"role":"assistant","content":"ok"}]}}
+        """)?
+        assert bench_cache_check(BenchCacheCheckArgs { trajectory: path, out: out.clone() }) == 1
+        let json = std.sys.Fs.read_text(out)?
+        let c = std.json.Cursor.new(json)
+        assert c.field("prefix_breaks")?.as_u64()? == 1
+        assert c.field("naive_prefix_breaks")?.as_u64()? == 1
+        assert c.field("breakpoints_checked")?.as_u64()? == 2
+    }
+}

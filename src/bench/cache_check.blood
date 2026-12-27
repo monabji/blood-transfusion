@@ -1,0 +1,196 @@
+namespace transfusion
+
+priv struct BenchPoint {
+    end: u64,
+    hash: str,
+}
+
+priv struct BenchCheck {
+    previous: Vec<BenchPoint> = [],
+    naive_previous: Vec<BenchPoint> = [],
+    checked: u64 = 0,
+    breaks: u64 = 0,
+    naive: u64 = 0,
+    failures: u64 = 0,
+    orig: u64 = 0,
+    sent: u64 = 0,
+    hits: u64 = 0,
+    misses: u64 = 0,
+    passes: PassSavingsBytes = PassSavingsBytes {},
+}
+
+// Track the end of the enclosing block, including fields following cache_control.
+// Pull distinguishes object keys from literal text and handles nested tool results.
+priv fn bench_offsets(mut p: std.json.Pull, mut ends: Vec<u64>) fails { std.json.Bad } {
+    match p.peek_kind()? {
+        .Object => {
+            p.enter_object()?
+            let marked = false
+            while true {
+                let .Some(k) = p.next_field_key()? else { break }
+                if std.json.key_eq(k, "cache_control") { marked = true }
+                bench_offsets(mut p, mut ends)?
+            }
+            if marked { ends.push(p.offset()) }
+        },
+        .Array => {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) { bench_offsets(mut p, mut ends)? }
+        },
+        _ => p.skip_value()?,
+    }
+}
+
+priv fn bench_compare(body: [u8], route: RouteKind, mut previous: Vec<BenchPoint>) -> u64 fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let prefix = std.bytes.Bytes.new()
+    let ends: Vec<u64> = []
+    let fallback: u64 = 0
+    // Provider prompt order is independent of the request envelope's field order.
+    let fields: [str; 5] = ["tools", "system", "instructions", "messages", "input"]
+    for name in fields {
+        let .Some(value) = root.opt_field(name)? else { continue }
+        let raw = value.raw()?
+        prefix.push_str(name)
+        prefix.push_str(":")
+        let base = prefix.len()
+        let local: Vec<u64> = []
+        let p = std.json.Pull.new(raw)
+        if (name == "messages" || name == "input") && (p.peek_kind()? is .Array) {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                bench_offsets(mut p, mut local)?
+                fallback = base + p.offset()
+            }
+        } else {
+            bench_offsets(mut p, mut local)?
+            if name == "input" { fallback = base + p.offset() }
+        }
+        prefix.push_bytes(raw)
+        for end in local.view_of() { ends.push(base + end) }
+    }
+    if ends.len() == 0 && route != RouteKind.AnthropicMessages && fallback > 0 { ends.push(fallback) }
+    let broken: u64 = 0
+    let bytes = prefix.view_of()
+    for point in previous.view_of() {
+        if point.end > bytes.len || sha256_hex(bytes[0..point.end]) != point.hash { broken += 1 }
+    }
+    previous.clear()
+    for end in ends.view_of() {
+        previous.push(BenchPoint { end, hash: sha256_hex(bytes[0..end]) })
+    }
+    broken
+}
+
+priv fn bench_compare_result(row: BenchPayload, res: PrefixProcessResult, mut previous: Vec<BenchPoint>) -> Option<u64> {
+    try {
+        let n = match res.rewritten {
+            .Some(bytes) => bench_compare(bytes.view_of(), row.route, mut previous)?,
+            .None => bench_compare(row.body, row.route, mut previous)?,
+        }
+        Option.Some(n)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn bench_segment(path: str, rows: [BenchPayload], args: BenchCacheCheckArgs, mut totals: BenchCheck, mut w: std.json.Writer) -> bool needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks,
+} {
+    let state = PrefixCacheState.new(DEFAULT_LRU_MAX_ENTRIES, DEFAULT_LRU_MAX_BYTES)
+    warm_load_prefix_cache(path, mut state, DEFAULT_LRU_MAX_ENTRIES, DEFAULT_SNAPSHOT_LRU_MAX_ENTRIES, true)
+    let cache = std.sync.Mutex.new(move state)
+    let healthy = std.sync.Atomic.new<bool>(true)
+    let ch = std.sync.Channel.new<StoreCommand>(256)
+    scope {
+        let worker = fork { run_store_worker(path, true, healthy, ch) }
+        for row in rows {
+            let res = process_request_prefix_mode_with_policy(row.route, row.body, "", row.session_id, args.mode, .Persistent, cache, .Some(ch))
+            let isolated = bench_cache()
+            let naive = process_request_prefix_mode_with_policy(row.route, row.body, "", row.session_id, args.mode, .MemoryOnly, isolated, .None)
+            let _ = std.sync.Mutex.into_inner(move isolated)
+            totals.checked += totals.previous.len()
+            let actual = bench_compare_result(row, res, mut totals.previous)
+            let baseline = bench_compare_result(row, naive, mut totals.naive_previous)
+            let failed = res.fail_open || (actual is .None) || (baseline is .None)
+            let breaks = actual ?? 0u64
+            let naive_breaks = baseline ?? 0u64
+            totals.breaks += breaks
+            totals.naive += naive_breaks
+            if failed { totals.failures += 1 }
+            totals.orig += res.orig_bytes
+            totals.sent += res.sent_bytes
+            totals.hits += res.cache_hits
+            totals.misses += res.cache_misses
+            totals.passes = totals.passes.add(res.pass_savings)
+            w.begin_object()
+            w.field_u64("turn", row.turn)
+            w.field_u64("orig_bytes", res.orig_bytes)
+            w.field_u64("sent_bytes", res.sent_bytes)
+            w.field_u64("cache_hits", res.cache_hits)
+            w.field_u64("cache_misses", res.cache_misses)
+            w.field_u64("prefix_breaks", breaks)
+            w.field_u64("naive_breaks", naive_breaks)
+            w.field_bool("restarted_here", row.turn > 1 && row.turn == args.restart_turn)
+            w.field_bool("fail_open", failed)
+            w.end_object()
+        }
+        std.sync.Channel.close(ch)
+        let _ = std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.Channel.close_drain(move ch) { move c => release_store_command(move c) }
+    let _ = std.sync.Mutex.into_inner(move cache)
+    healthy.load(.Acquire)
+}
+
+pub fn bench_cache_check(args: BenchCacheCheckArgs) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks,
+} {
+    let .Some(rows) = bench_read(args.trajectory) else {
+        std.sys.Stdio.eprintln("transfusion bench: cannot read trajectory or invalid JSONL")
+        return 1
+    }
+    let n = rows.len()
+    let i: u64 = 0
+    while i < n {
+        if rows[i].turn != i + 1 {
+            std.sys.Stdio.eprintln("transfusion bench: expected consecutive turns starting at 1")
+            return 1
+        }
+        i += 1
+    }
+    if n == 0 { std.sys.Stdio.eprintln("transfusion bench: empty trajectory"); return 1 }
+    let restart = args.restart_turn > 1 && args.restart_turn <= n
+    let split = if restart { args.restart_turn - 1 } else { n }
+    let w = std.json.Writer.new()
+    let totals = BenchCheck {}
+    w.begin_object()
+    w.key("per_turn")
+    w.begin_array()
+    let ok = try {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-bench-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("prefix.sqlite")?
+        bench_segment(path, rows.view_of()[0..split], args, mut totals, mut w)
+            && (!restart || bench_segment(path, rows.view_of()[split..n], args, mut totals, mut w))
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { std.sys.Stdio.eprintln("transfusion bench: temporary store failed"); return 1 }
+    w.end_array()
+    w.field_str("engine", "blood")
+    w.field_str("mode", transfusion.compress.compression_mode_name(args.mode))
+    w.field_u64("turns", n)
+    w.field_u64("restart_turn", args.restart_turn)
+    w.field_bool("restarted", restart)
+    w.field_u64("breakpoints_checked", totals.checked)
+    w.field_u64("prefix_breaks", totals.breaks)
+    w.field_u64("naive_prefix_breaks", totals.naive)
+    w.field_u64("fail_open_count", totals.failures)
+    w.field_u64("orig_bytes", totals.orig)
+    w.field_u64("sent_bytes", totals.sent)
+    w.field_u64("cache_hits", totals.hits)
+    w.field_u64("cache_misses", totals.misses)
+    bench_pass_bytes(mut w, totals.passes)
+    w.end_object()
+    w.newline()
+    let code = bench_write(args.out, w.finish())
+    if totals.breaks > 0 || totals.failures > 0 { return 1 }
+    code
+}
