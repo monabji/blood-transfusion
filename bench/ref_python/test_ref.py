@@ -329,12 +329,49 @@ class ReplayTests(unittest.TestCase):
     def test_unmodified_wire_spans(self):
         body = corpus.envelope(ROUTE, [corpus.logs(0, 80)])
         body["system"] = "preserve ✓"
+        body["temperature"] = 1.0
         raw = json.dumps(body, indent=4).encode()
         original = body["messages"][-1]["content"][0]["content"]
         expected = raw.replace(
             json.dumps(original).encode(), ref.wire(ref.logs(original)).encode()
         )
         self.assertEqual(ref.Replay().process(raw, ROUTE, "s", "safe")[0], expected)
+
+    def test_benchmark_preserves_body_wire_bytes(self):
+        body = corpus.envelope(ROUTE, [corpus.logs(0, 80)])
+        body.update(system="preserve ✓", temperature=1.0)
+        raw = json.dumps(body)
+        original = body["messages"][-1]["content"][0]["content"]
+        expected = raw.replace(json.dumps(original), ref.wire(ref.logs(original)))
+        self.assertNotEqual(raw, expected)
+        metadata = dict(id="p", category="logs", size_bucket="small", route=ROUTE,
+                        session_id="s", nested={"body": {}})
+        line = ref.wire(metadata)[:-1] + ', "body" : ' + raw + ', "turn": 1}'
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "wire.jsonl"
+            path.write_text(line + "\n")
+            report = ref.benchmark(path, "safe", 1, 0)
+        payload, = report["per_payload"]
+        self.assertEqual(payload["orig_bytes"], ref.size(raw))
+        self.assertEqual(payload["sha256"], ref.sha(expected))
+        self.assertEqual(payload["passes"], ["logs"])
+
+    def test_credential_like_tools_recomputed_without_retaining_text(self):
+        tools = [dict(name="Read", description="Use api_key=sk-ant-REDACTED here",
+                      input_schema={"type": "object"})]
+        raw = json.dumps(corpus.envelope(ROUTE, [], tools))
+        expected = raw.replace(json.dumps(tools), ref.wire(tools))
+        delta = ref.size(raw) - ref.size(expected)
+        self.assertGreater(delta, 0)
+        cache = ref.Replay()
+        for turn, mode in enumerate(("aggressive", "safe", "aggressive")):
+            sent, credit, reused, failed = cache.process(raw, ROUTE, "s", mode)
+            self.assertFalse(failed)
+            self.assertEqual(sent, expected)
+            self.assertEqual(credit["tools"], 0 if turn else delta)
+            self.assertEqual(reused, delta if turn else 0)
+            self.assertFalse(cache.prompt_memo)
+            self.assertNotIn("sk-ant-REDACTED", repr(cache.cache))
 
     def test_fail_open(self):
         for raw in ("{", b"\xff\x00", '{"messages":[],"messages":[]}', ""):

@@ -1749,12 +1749,17 @@ class Replay:
                     known = True
                 else:
                     known = False
-                    if SECRET.search(literal):
+                    if value is not tools and SECRET.search(literal):
                         return
                     result = wire(minify(value)) if value is tools else minify_addition(value)
-                    if not result or size(result) >= size(literal) or SECRET.search(result):
+                    if not result or size(result) >= size(literal):
                         return
-                    memo[key] = result
+                    # Blood recomputes credential-bearing tools[] on every turn.
+                    # Inline additions instead stay verbatim when screened.
+                    if not SECRET.search(result):
+                        memo[key] = result
+                    elif value is not tools:
+                        return
                 delta = size(literal) - size(result)
                 if not known and (policy in staged or is_new):
                     credits["tools"] += delta
@@ -1822,12 +1827,31 @@ def peak_rss():
     return 0
 
 
+def corpus_row(line):
+    """Keep the original body token, including escapes and numeric spellings."""
+    row = json.loads(line, object_pairs_hook=unique, parse_constant=reject_constant)
+    if not isinstance(row, dict) or not isinstance(row.get("body"), dict):
+        raise ValueError("expected a request object")
+    # The validated object's insertion order matches the fields on the wire.
+    decoder = json.JSONDecoder()
+    pos = line.index("{") + 1
+    for key in row:
+        _, end = decoder.raw_decode(line, line.index('"', pos))
+        start = line.index(":", end) + 1
+        while line[start].isspace():
+            start += 1
+        _, pos = decoder.raw_decode(line, start)
+        if key == "body":
+            row.pop("body")
+            return row, line[start:pos]
+
+
 def benchmark(path, mode, iters, warmup):
     corpus = []
     with open(path, encoding="utf-8") as f:
         for line in f:
-            row = json.loads(line, object_pairs_hook=unique)
-            corpus.append((row, wire(row.pop("body"))))
+            if line.strip():
+                corpus.append(corpus_row(line))
     if not corpus:
         raise ValueError("empty corpus")
     timings = []
