@@ -63,6 +63,15 @@ priv struct BlockLruNode {
     prev: u64 = LRU_NONE,
     next: u64 = LRU_NONE,
     alive: bool = false,
+    // Bumped whenever the slot is vacated, so a `BlockHandle` never matches a later occupant.
+    gen: u64 = 0,
+}
+
+/// O(1) reference to one cached entry. It goes stale for good once that entry leaves the cache.
+@derive(Copy, std.Eq)
+pub struct BlockHandle {
+    priv slot: u64,
+    priv gen: u64,
 }
 
 /// O(1) bounded LRU cache for prefix-stable `compressed_blocks` entries.
@@ -151,6 +160,7 @@ priv fn BlockLru.evict_tail(mut lru: BlockLru) -> bool {
     lru.nodes[idx].key = ""
     lru.nodes[idx].entry = BlockCacheEntry {}
     lru.nodes[idx].mem_bytes = 0u64
+    lru.nodes[idx].gen += 1u64
     lru.free_slots.push(idx)
     true
 }
@@ -169,6 +179,7 @@ pub fn BlockLru.remove(mut lru: BlockLru, key: str) -> bool {
     lru.nodes[idx].key = ""
     lru.nodes[idx].entry = BlockCacheEntry {}
     lru.nodes[idx].mem_bytes = 0u64
+    lru.nodes[idx].gen += 1u64
     lru.free_slots.push(idx)
     true
 }
@@ -220,6 +231,7 @@ pub fn BlockLru.put_if_absent(
     }
     let slot: u64 = match reused_opt {
         .Some(reused) => {
+            let gen = lru.nodes[reused].gen
             lru.nodes[reused] = BlockLruNode {
                 key: key.clone(),
                 entry: move entry,
@@ -227,6 +239,7 @@ pub fn BlockLru.put_if_absent(
                 prev: LRU_NONE,
                 next: LRU_NONE,
                 alive: true,
+                gen,
             }
             reused
         },
@@ -285,6 +298,25 @@ pub fn BlockLru.peek(lru: BlockLru, key: str) -> Option<BlockCacheEntry> {
         return .None
     }
     .Some(lru.nodes[idx].entry.clone())
+}
+
+/// Handle of the entry currently cached under `key`, without promoting it.
+pub fn BlockLru.handle(lru: BlockLru, key: str) -> Option<BlockHandle> {
+    let .Some(slot) = lru.index.get_cloned_str(key) else {
+        return .None
+    }
+    .Some(BlockHandle { slot, gen: lru.nodes[slot].gen })
+}
+
+/// True while the entry `h` was taken from is still cached.
+pub fn BlockLru.holds(lru: BlockLru, h: BlockHandle) -> bool {
+    h.slot < lru.nodes.len() && lru.nodes[h.slot].alive && lru.nodes[h.slot].gen == h.gen
+}
+
+/// `get` for an entry `holds` just confirmed: same promotion and hit count, no key hashing and no clone.
+pub fn BlockLru.touch(mut lru: BlockLru, h: BlockHandle) {
+    lru.move_to_head(h.slot)
+    lru.hits += 1u64
 }
 
 /// Cached snapshot of the most recently seen read of a file in a session.

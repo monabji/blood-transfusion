@@ -151,3 +151,25 @@ test "snapshot LRU tracks latest turn and respects eviction" {
     assert lru.evictions() == 1u64
     assert snapshot_lru_get_latest(mut lru, make_snapshot_cache_key("sess_1", "src/a.blood")) is .None
 }
+
+test "block handles survive promotion but never outlive their entry or match a reused slot" {
+    let lru = BlockLru.new(2u64, 1_000u64)
+    let _ = lru.put_if_absent("a", BlockCacheEntry { comp_text: "A", unchanged: false })
+    let _ = lru.put_if_absent("b", BlockCacheEntry { comp_text: "B", unchanged: false })
+    assert lru.handle("missing") is .None
+    let .Some(a) = lru.handle("a") else { assert false; return }
+    let .Some(b) = lru.handle("b") else { assert false; return }
+    assert a != b && lru.holds(a) && lru.holds(b)
+    // Touching `a` promotes it, so `b` is evicted next and its slot goes to `c`.
+    lru.touch(a)
+    assert lru.hits() == 1u64
+    let _ = lru.put_if_absent("c", BlockCacheEntry { comp_text: "C", unchanged: false })
+    assert lru.holds(a) && !lru.holds(b)
+    let .Some(c) = lru.handle("c") else { assert false; return }
+    assert c != b && lru.holds(c)
+    // Removing and re-adding the same key is a different entry.
+    assert lru.remove("a")
+    assert !lru.holds(a)
+    let _ = lru.put_if_absent("a", BlockCacheEntry { comp_text: "A", unchanged: false })
+    assert !lru.holds(a) && lru.holds(c)
+}
