@@ -2,7 +2,7 @@
 
 # Blood Transfusion
 
-A local, sub-millisecond (`< 1ms` p95), prompt-cache-aware LLM proxy written in **Blood** (`anomalyco/blood`) that sits between AI coding agents (`claude`, `opencode`, `codex`) and Anthropic/OpenAI APIs to cut token waste and billed cost without hurting coding accuracy or breaking prompt caching.
+A local, prompt-cache-aware LLM proxy with sub-millisecond compression (`< 1ms` p95 on payloads up to 250 KiB), written in **Blood** (`anomalyco/blood`) that sits between AI coding agents (`claude`, `opencode`, `codex`) and Anthropic/OpenAI APIs to cut token waste without hurting coding accuracy or breaking prompt caching. Lower billed cost is the goal, but `safe` and `balanced` have not shown it yet (see below).
 
 ## Quick Start
 
@@ -64,15 +64,20 @@ Full methodology, raw JSON/CSV data, and charts live in [`bench/RESULTS.md`](./b
 
 | Benchmark | Key Result |
 | :--- | :--- |
-| **Bench 1 — Microbench** (`500` payloads, `balanced`, `session_replay`) | **73.5%** reduction (`safe`: **64.2%**); Blood p50 **918 µs** / p95 **9,165 µs** / **277.8 MiB** RSS (`6.1×` faster p95 than Node.js `v26.12.0`, `15.8×` faster than Python `3.14.8`); `10–25 KiB` p95 **271 µs**, `25–100 KiB` **898 µs**, `100–250 KiB` **2,413 µs** |
-| **Bench 2A — Deterministic 15-turn prefix audit** (`balanced`, restart @ T8) | **0** prefix breaks across 37 `cache_control` breakpoints vs. **9** for naive stateless (**67.2%** byte reduction) |
-| **Bench 2B — Live KV cache** (`opencode-nvidia`) | `passthrough` **92.8%** · `safe` **91.9%** · `balanced` **94.4%** hit rate (unpriced/free-tier `$0.0000`, `0` fail-open) |
-| **Bench 2C — Live Anthropic 15-turn audit** (`claude`) | `balanced` **99.0%** hit rate · **-22.3%** cache writes (`35,408` → `27,511`) · **-6.2%** billed USD (`$0.038147` → `$0.035789`) |
-| **Bench 3 — 24-task Agent A/B** (`proxy_priced`) | Pass@1: `passthrough` **95.8%** (23/24, `$0.2448`) · `safe` **95.8%** (23/24, `$0.2453`) · `balanced` **91.7%** (22/24, `$0.2459`), `0` failed edits in all 3 modes |
+| **Bench 1 — Microbench** (`500` payloads, `balanced`, `session_replay`) | **81.7%** size reduction (`safe`: **64.2%**); Blood p50 **181 µs** / p95 **1,584 µs** / **172.6 MiB** RSS (`19.2×` faster p95 than Node.js `v26.12.0`, `44.9×` faster than Python `3.14.8`); `10–25 KiB` p95 **66 µs**, `25–100 KiB` **208 µs**, `100–250 KiB` **517 µs** |
+| **Bench 2A — Deterministic 15-turn prefix audit** (`balanced`, restart @ T8) | **0** prefix breaks across 37 `cache_control` breakpoints vs. **9** for naive stateless (**74.0%** byte reduction) |
+| **Bench 2C — Live Anthropic 15-turn audit** (`claude`) | Hit rate: `passthrough` **98.8%** · `safe` **99.0%** · `balanced` **99.0%** · `aggressive` **96.6%**. Cost vs. `passthrough` (`$0.0372`): `safe` **+2.6%** · `balanced` **+0.3%** · `aggressive` **-11.2%** (colder start) |
+| **Bench 3 — 24-task Agent A/B** (`proxy_priced`) | Pass@1 and cost: `passthrough` **22/24**, `$0.2458` · `safe` **23/24**, `$0.2475` · `balanced` **23/24**, `$0.2477` · `aggressive` **22/24**, `$0.2369`; `0` failed edits in all 4 modes |
+
+**Targets missed:**
+- **Cost:** the 25–45% reduction target was missed in every mode. `safe` and `balanced` cost slightly more than `passthrough` in both live benchmarks.
+- **Speed:** no mode finished faster than `passthrough`, and agent-eval median TTFT was slower in all three compression modes (`612`–`686 ms` vs. `572 ms`).
+- **Latency:** compression p95 is above `1 ms` for payloads over 250 KiB, reaching **4.10 ms** at `1–2 MiB`.
 
 **Honest caveats:**
-- Bench 1 ran on battery `power-saver` / `powersave` governor (not recorded in `bench1_microbench.json` metadata); `100–250 KiB` `balanced` p95 (`2.41 ms`) exceeds `1 ms`. Python footprint (`71.9 KiB`) counts only the `python3` stub + reference script (excludes `libpython`/stdlib).
-- Bench 3 uses prompted multi-file bugfix tasks with generated contextual helper functions; actual billed USD is nearly flat on short ~5-turn runs (`$0.2448` / `$0.2453` / `$0.2459`, distinct from synthetic Sonnet 4 / GPT-4.1 list-rate equivs `$5.3991`–`$5.4733` / `$2.4554`–`$2.6143`) because Claude Code's fixed system prompt dominates. `js_07_template_engine` passed in `passthrough`/`safe` and failed hidden tests in `balanced`; `js_01_event_emitter` failed in all 3 modes.
+- The live results are one run per mode (or per task and mode) on build `2e2204d`, so small differences may be noise. `aggressive` started Bench 2C with a colder provider cache (`42,517` vs. about `154,675` first-turn cache-read tokens), so its lower cost is not a like-for-like comparison.
+- Bench 1 used the `performance` governor on a shared machine (1-minute load average 4.3 to 5.9 on 32 logical cores). The Python footprint (`79.9 KiB`) counts only the `python3` stub and reference script, not `libpython` or the stdlib.
+- Bench 3 uses prompted multi-file bugfix tasks with generated contextual helper functions. There is no current NVIDIA result (Bench 2B).
 
 ```bash
 ./transfusion bench replay --from-db ~/.transfusion/transfusion.sqlite --mode balanced
