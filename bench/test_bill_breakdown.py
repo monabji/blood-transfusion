@@ -84,6 +84,26 @@ class BreakdownTest(unittest.TestCase):
         self.assertAlmostEqual(sum(mode["usd"].values()), 0.24477413)
         self.assertEqual(mode["attempt_total"], 0.30)
 
+    def test_retry_and_wall_columns_are_optional(self):
+        old = bb.summarize_turns([turn(0.81)], self.rates)
+        self.assertIsNone(old["safe"]["wall_ms"])
+        rows = [turn(0.81, wall_ms="1500"), turn(0.81, turn="2", wall_ms="2500")]
+        new = bb.summarize_turns(rows, self.rates)
+        self.assertEqual(new["safe"]["wall_ms"], 4000)
+        rows[0]["wall_ms"] = ""  # partly recorded must not become a partial sum
+        self.assertIsNone(bb.summarize_turns(rows, self.rates)["safe"]["wall_ms"])
+
+        blank = self.eval_row(retries="", total_attempt_wall_s="")
+        full = self.eval_row(mode="safe", retries="2", total_attempt_wall_s="61.5")
+        evals = bb.summarize_eval([blank, full], self.rates)
+        self.assertIsNone(evals["passthrough"]["retries"])
+        text = bb.render(new, evals, self.rates)
+        self.assertIn("| 4.0 s | 0 |", text)
+        self.assertIn("| n/a | n/a | 0 |", text)
+        self.assertIn("| 2 | 61.5 s | 0 |", text)
+        with self.assertRaises(bb.BreakdownError):
+            bb.summarize_eval([self.eval_row(retries="-1")], self.rates)
+
     def test_recorded_results_reconcile_deterministically(self):
         for modes in (bb.summarize_turns(bb.read_rows(TURNS), self.rates),
                       bb.summarize_eval(bb.read_rows(EVAL), self.rates)):

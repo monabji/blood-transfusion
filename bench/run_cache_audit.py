@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from contextlib import closing
 from pathlib import Path
@@ -34,6 +35,7 @@ FIELDS = [
     "tap_ok",
     "fail_open",
     "http_errors",
+    "wall_ms",
 ]
 LEAK = re.compile(
     rb"sk-ant-[A-Za-z0-9_-]{6,}"
@@ -301,6 +303,7 @@ def live_mode(binary, driver, mode, rows, base, root):
                 job["body"] = body
             else:
                 job["prompt"] = prompt_for(workspace, row, salt)
+            started = time.monotonic()
             proc = subprocess.run(
                 cmd,
                 input=json.dumps(job).encode(),
@@ -308,6 +311,7 @@ def live_mode(binary, driver, mode, rows, base, root):
                 cwd=workspace,
                 check=False,
             )
+            wall_ms = round((time.monotonic() - started) * 1000)
             if proc.returncode:
                 raise RuntimeError(
                     f"{driver} failed for {mode} turn {turn}, exit {proc.returncode}. Agent output suppressed for privacy."
@@ -315,6 +319,7 @@ def live_mode(binary, driver, mode, rows, base, root):
             if driver == "opencode-nvidia" and turn == 1:
                 sid = session_id(proc.stdout)
             cursor, record = read_turn(db, cursor, driver, mode, turn)
+            record["wall_ms"] = wall_ms
             results.append(record)
     finally:
         audit_db(db)
@@ -328,10 +333,13 @@ def main():
     p.add_argument("--results-dir", type=Path, default=ROOT / "bench/results")
     p.add_argument("--skip-live", action="store_true")
     p.add_argument("--driver", choices=DRIVERS)
+    p.add_argument("--include-aggressive", action="store_true",
+                   help="Also run the opt-in aggressive mode on the live driver")
     args = p.parse_args()
     if not args.skip_live and not args.driver:
         p.error("select --skip-live or an explicit --driver")
     binary = args.binary.resolve()
+    live_modes = () if args.skip_live else MODES if args.include_aggressive else MODES[:3]
     turns = []
     with tempfile.TemporaryDirectory(prefix="tf-audit-") as tmp:
         root = Path(tmp).resolve()
@@ -341,7 +349,7 @@ def main():
             "part_b": {
                 "skipped": args.skip_live,
                 "driver": args.driver,
-                "skipped_live_modes": ["aggressive"],
+                "skipped_live_modes": [m for m in MODES if m not in live_modes],
             },
         }
         if not args.skip_live:
@@ -354,7 +362,7 @@ def main():
                 p.error("expected 15 ordered turns")
             base = root / "project"
             prepare(base, rows)
-            for mode in MODES[:3]:
+            for mode in live_modes:
                 captured = live_mode(binary, args.driver, mode, rows, base, root)
                 turns.extend(captured)
                 report["part_b"][mode] = {
@@ -363,7 +371,7 @@ def main():
                     "secret_leaks": 0,
                     "totals": {
                         k: sum(t[k] for t in captured)
-                        for k in METRICS + ["requests", "fail_open", "http_errors"]
+                        for k in METRICS + ["requests", "fail_open", "http_errors", "wall_ms"]
                     },
                 }
     args.results_dir.mkdir(parents=True, exist_ok=True)

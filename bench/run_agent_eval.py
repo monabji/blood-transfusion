@@ -706,7 +706,9 @@ def run_single(
     max_attempts = 3  # 1 initial + up to 2 transient-transport retries
     last_record: Dict[str, Any] = {}
     attempts_used = 0
+    task_start = time.monotonic()
     total_attempt_api_input = 0
+    total_attempt_api_cache_write = 0
     total_attempt_api_cache_read = 0
     total_attempt_api_output = 0
     total_attempt_actual_billed_usd = 0.0
@@ -747,6 +749,7 @@ def run_single(
 
             metrics, saw_transient_http = extract_db_telemetry(db_path)
             total_attempt_api_input += int(metrics.get("api_input", 0))
+            total_attempt_api_cache_write += int(metrics.get("api_cache_write", 0))
             total_attempt_api_cache_read += int(metrics.get("api_cache_read", 0))
             total_attempt_api_output += int(metrics.get("api_output", 0))
             total_attempt_actual_billed_usd += float(metrics.get("actual_billed_usd", 0.0))
@@ -833,6 +836,9 @@ def run_single(
             _cleanup_db(db_path)
             shutil.rmtree(tmp_root, ignore_errors=True)
 
+        # Includes workspace setup, verification, cleanup and transport backoff.
+        last_record["total_attempt_wall_s"] = round(time.monotonic() - task_start, 3)
+        last_record["total_attempt_api_cache_write"] = total_attempt_api_cache_write
         if not last_record.get("transport_error", False):
             return last_record
         if attempt < max_attempts:
@@ -1033,6 +1039,18 @@ def aggregate_results(
             "avg_api_output": round(total_out / n, 2) if n else 0.0,
             "total_attempt_api_input": total_attempt_in,
             "total_attempt_api_cache_read": total_attempt_cr,
+            "total_attempt_api_cache_write": (
+                sum(r["total_attempt_api_cache_write"] for r in all_mode_rows)
+                if all("total_attempt_api_cache_write" in r for r in all_mode_rows) else None
+            ),
+            "total_attempt_wall_s": (
+                round(sum(r["total_attempt_wall_s"] for r in all_mode_rows), 3)
+                if all("total_attempt_wall_s" in r for r in all_mode_rows) else None
+            ),
+            "retries": (
+                sum(max(0, r["attempts"] - 1) for r in all_mode_rows)
+                if all("attempts" in r for r in all_mode_rows) else None
+            ),
             "total_attempt_api_output": total_attempt_out,
             "total_attempt_actual_billed_usd": total_attempt_usd,
             "cache_hit_pct": round((total_cr / cache_denom) * 100.0, 2) if cache_denom else 0.0,

@@ -67,6 +67,11 @@ def num(row, key):
     return value
 
 
+def optional_num(row, key):
+    """None when an older CSV lacks the column or the runner left it blank."""
+    return num(row, key) if row.get(key) not in (None, "") else None
+
+
 def split_cost(tokens, total, rates, tolerance, label):
     """Return USD by kind; `total` is the recorded cost being explained."""
     if total <= 0:
@@ -100,7 +105,7 @@ def summarize_turns(rows, rates):
         mode = modes.setdefault(row["mode"], {
             "tokens": dict.fromkeys(KINDS, 0.0), "usd": dict.fromkeys(KINDS, 0.0),
             "total": 0.0, "turns": 0, "requests": 0.0, "ttft_ms": 0.0,
-            "total_ms": 0.0, "http_errors": 0.0})
+            "total_ms": 0.0, "http_errors": 0.0, "wall_ms": 0.0})
         for kind in KINDS:
             mode["tokens"][kind] += tokens[kind]
             mode["usd"][kind] += usd[kind]
@@ -108,6 +113,8 @@ def summarize_turns(rows, rates):
         mode["turns"] += 1
         for key in ("requests", "ttft_ms", "total_ms", "http_errors"):
             mode[key] += num(row, key)
+        wall = optional_num(row, "wall_ms")
+        mode["wall_ms"] = None if None in (wall, mode["wall_ms"]) else mode["wall_ms"] + wall
     return modes
 
 
@@ -133,7 +140,7 @@ def summarize_eval(rows, rates):
         attempt_total = num(row, "total_attempt_actual_billed_usd")
         attempts = {k: num(row, f"total_attempt_api_{c}") for k, c in (
             ("input", "input"), ("read", "cache_read"), ("output", "output"))}
-        # Attempt cache writes are not recorded; evaluated writes are their floor.
+        # Older CSVs lack attempt cache writes; evaluated writes are their floor.
         floor = sum(attempts[k] * rates[k] for k in attempts) / 1e6 + usd["write"]
         if attempt_total < floor - 2 * tolerance or any(
                 attempts[k] < tokens[k] for k in attempts):
@@ -144,6 +151,8 @@ def summarize_eval(rows, rates):
             **{k: num(row, k) for k in (
                 "tasks_total", "tasks_evaluated", "transport_excluded", "tasks_passed",
                 "avg_turns", "avg_wall_time_s", "median_ttft_ms")},
+            "retries": optional_num(row, "retries"),
+            "attempt_wall_s": optional_num(row, "total_attempt_wall_s"),
         }
     return modes
 
@@ -169,23 +178,28 @@ def render(turns, evals, rates):
            "USD per MTok (src/metrics/pricing.blood): "
            + ", ".join(f"{k} {v:g}" for k, v in rates.items()), "",
            "## Cache audit (all requests)", "", *cost_table(turns, rates), "",
-           "| Mode | Turns | Requests | Mean TTFT/request | Summed request time | HTTP errors |",
-           "|:--|" + "--:|" * 5]
+           "| Mode | Turns | Requests | Mean TTFT/request | Summed request time "
+           "| Summed command wall | HTTP errors |",
+           "|:--|" + "--:|" * 6]
     for name, m in turns.items():
         ttft = f"{m['ttft_ms'] / m['requests']:.0f} ms" if m["requests"] else "n/a"
+        wall = "n/a" if m["wall_ms"] is None else f"{m['wall_ms'] / 1000:.1f} s"
         out.append(f"| {name} | {m['turns']} | {m['requests']:.0f} | {ttft} | "
-                   f"{m['total_ms'] / 1000:.1f} s | {m['http_errors']:.0f} |")
+                   f"{m['total_ms'] / 1000:.1f} s | {wall} | {m['http_errors']:.0f} |")
     out += ["", "## Agent eval (final attempt of evaluated tasks)", "",
             *cost_table(evals, rates), "",
             "| Mode | Passed | Avg turns | Avg wall | Median TTFT | All-attempt USD "
-            "| Extra attempt USD | Transport-excluded |", "|:--|" + "--:|" * 7]
+            "| Extra attempt USD | Retries | All-attempt wall | Transport-excluded |",
+            "|:--|" + "--:|" * 9]
     for name, m in evals.items():
         extra = m["attempt_total"] - m["total"]
+        retries = "n/a" if m["retries"] is None else f"{m['retries']:.0f}"
+        wall = "n/a" if m["attempt_wall_s"] is None else f"{m['attempt_wall_s']:.1f} s"
         out.append(
             f"| {name} | {m['tasks_passed']:.0f}/{m['tasks_evaluated']:.0f} | "
             f"{m['avg_turns']:.2f} | {m['avg_wall_time_s']:.2f} s | "
             f"{m['median_ttft_ms']:.0f} ms | {m['attempt_total']:.6f} | "
-            f"{extra:.6f} | {m['transport_excluded']:.0f} |")
+            f"{extra:.6f} | {retries} | {wall} | {m['transport_excluded']:.0f} |")
     out += ["", "## Caveats", "",
             "- Costs are proxy-priced from API usage at list rates, not taken from an invoice.",
             "- Write cost is the recorded total minus the other categories, so categories sum "
@@ -193,13 +207,16 @@ def render(turns, evals, rates):
             "within the 5m-to-1h price range (each turn; each eval mode).",
             "- The CSVs name no model. The rate check rejects totals that do not fit "
             f"{MODEL} rates, but cannot prove which model ran.",
-            "- All-attempt cost adds discarded transport retries and excluded tasks. The CSV "
-            "has no attempt count or attempt cache writes, so $0 extra does not prove zero "
-            "retries and the extra cost is not split by category.",
+            "- All-attempt cost adds discarded transport retries and excluded tasks "
+            "and is not split by category here. $0 extra does not prove zero retries; use "
+            "the Retries column.",
+            "- n/a means the CSV does not record that value (older runner versions), not zero.",
             "- Extra agent turns are normal billed requests, not transport retries.",
-            "- Eval wall time covers the final attempt only, without earlier attempts or "
-            "backoff. Median TTFT is the median of per-run medians.",
-            "- Cache-audit request time sums proxy requests; it is not session wall time.",
+            "- Avg wall covers the final attempt's agent command only. All-attempt wall sums "
+            "every task, including excluded ones, with setup, verification, cleanup, retries "
+            "and backoff; tasks may run concurrently, so it is not elapsed suite time. Median TTFT is the median of per-run medians.",
+            "- Cache-audit request time sums proxy requests. Command wall sums each "
+            "turn's full command, including proxy and agent startup.",
             "- Agent paths and server cache state vary, so small differences between modes "
             "are not evidence of savings or speedup."]
     return "\n".join(out)
