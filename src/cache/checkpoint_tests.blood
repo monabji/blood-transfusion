@@ -629,3 +629,53 @@ test "garbage right after a reused message fails open like the full path" {
         cpt_close(move t)
     }
 }
+
+/// A session whose latest prompt and re-read of one file are set by the caller.
+priv fn cpt_race_script(query: str, reread: str) -> CptScript {
+    let s = cpt_script(77u64)
+    s.items.push(CptItem { kind: CptItemKind.User, text: "Look at this" })
+    s.items.push(CptItem { kind: CptItemKind.Call, id: "tu_1", tool: "Read", input: "{\"file_path\":\"src/f.rs\"}" })
+    s.items.push(CptItem { kind: CptItemKind.Result, id: "tu_1", text: make_p3_rust_file(0u64) })
+    s.items.push(CptItem { kind: CptItemKind.User, text: query.clone() })
+    if reread.len() > 0u64 {
+        s.items.push(CptItem { kind: CptItemKind.Call, id: "tu_2", tool: "Read", input: "{\"file_path\":\"src/f.rs\"}" })
+        s.items.push(CptItem { kind: CptItemKind.Result, id: "tu_2", text: reread.clone() })
+    }
+    s
+}
+
+test "losing a publish race never leaves the loser's pass state in a checkpoint" {
+    provide { std.tasks.PoolTasks } {
+        let round: u64 = 0u64
+        while round < 60u64 {
+            let mu = std.sync.Mutex.new(cpt_state(true, 4096u64))
+            // Safe keeps the whole file, Balanced slices it. Both race to pin the same block.
+            let race = cpt_render(RouteKind.AnthropicMessages, cpt_race_script("Fix validate_sig", "").items, CptShape { breakpoint: false })
+            scope {
+                let a = fork { memcap_send(.AnthropicMessages, race, .Safe, mu).0 }
+                let b = fork { memcap_send(.AnthropicMessages, race, .Balanced, mu).0 }
+                let _ = std.tasks.Task.join_ok(move a)
+                let _ = std.tasks.Task.join_ok(move b)
+            }
+            for mode in [transfusion.compress.CompressionMode.Safe, transfusion.compress.CompressionMode.Balanced] {
+                let next = cpt_render(RouteKind.AnthropicMessages, cpt_race_script("Fix validate_sig", make_p3_rust_file(1u64)).items, CptShape { breakpoint: false })
+                // `count_tokens` never uses checkpoints and plans exactly what a full pass would send.
+                let want = memcap_send(.AnthropicCountTokens, next, mode, mu).0
+                let got = memcap_send(.AnthropicMessages, next, mode, mu).0
+                assert got.len() > 0u64 && got == want
+                // The second mode must resolve the re-read by itself again.
+                mu.with { mut st => cpt_forget_call(mut st, "tu_2") }
+            }
+            let _ = std.sync.Mutex.into_inner(move mu)
+            round += 1u64
+        }
+    }
+}
+
+priv fn cpt_forget_call(mut st: PrefixCacheState, id: str) {
+    let dead: Vec<str> = []
+    for n in st.blocks.nodes.view_of() {
+        if n.alive && n.key.contains(id) { dead.push(n.key.clone()) }
+    }
+    for k in dead.view_of() { let _ = st.blocks.remove(k) }
+}

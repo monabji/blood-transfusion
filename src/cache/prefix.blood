@@ -3966,7 +3966,9 @@ priv fn resolve_scanned_request(
             let lost = wi < winners.len() && winners[wi].0 == bi
             let win = if lost { winners[wi].1.clone() } else { sb.entry.clone() }
             if lost { wi += 1u64 }
-            if sb.policy_slot is .None {
+            // A lost race stays unsettled: `became_live` describes our output, not the winner's, so the next
+            // turn has to resolve this target (and everything after it) from the winning entry.
+            if !lost && sb.policy_slot is .None {
                 let slot: u64 = sb.target_idx - n_settled
                 fresh[slot].kind = SettledKind.Cached
                 fresh[slot].handle = handles[bi]
