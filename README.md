@@ -23,6 +23,8 @@ Starts Transfusion on an ephemeral loopback port, injects `ANTHROPIC_BASE_URL` a
 ./transfusion run --mode=aggressive -- codex
 ```
 
+For continuous Claude Code jobs, try `./transfusion run --short-cache -- claude -p "…"`. This sets [Claude Code’s conversation cache lifetime](https://code.claude.com/docs/en/env-vars) to five minutes in the child process. It can lower write costs when the client would otherwise use one hour. Keep the default for interactive sessions with longer pauses, where rewriting expired context can cost more. This flag does not change the model, tools, subagent cache setting or prompt text.
+
 ### 2. Run standalone with the Live ANSI HUD
 
 ```bash

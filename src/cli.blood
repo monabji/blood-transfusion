@@ -6,6 +6,7 @@ pub struct ServeArgs {
 }
 
 pub struct RunArgs {
+    pub short_cache: bool = false,
     pub cfg: ProxyConfig,
     pub cmd: Vec<str>,
     pub copy_export: bool = false,
@@ -105,6 +106,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
     let io = InspectOptions { width: 0 }
     let so = StatsOptions { width: 0 }
     let ro = ReceiptOptions {}
+    let short_cache = false
     let copy = false
     let i: u64 = if run || !proxy { 1 } else { 0 }
     while i < args.len {
@@ -123,6 +125,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         if arg == "-h" || arg == "--help" { return .Ok(.Help) }
         if arg == "--no-color" { cfg.color_choice = .Never; continue }
         if (proxy || receipt) && arg == "--copy" { copy = true; continue }
+        if run && arg == "--short-cache" { short_cache = true; continue }
         if proxy {
             match arg {
                 "--passthrough" => { cfg.mode = .Passthrough; continue },
@@ -235,7 +238,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         if i == args.len || args[i].len() == 0 { return .Err("run requires a command, e.g. transfusion run -- claude") }
         let cmd: Vec<str> = []
         while i < args.len { cmd.push(args[i].clone()); i += 1 }
-        return .Ok(.Run(RunArgs { cfg: move cfg, cmd: move cmd, copy_export: copy }))
+        return .Ok(.Run(RunArgs { short_cache, cfg: move cfg, cmd: move cmd, copy_export: copy }))
     }
     .Ok(.Serve(ServeArgs { cfg: move cfg, copy_export: copy }))
 }
@@ -320,19 +323,26 @@ pub fn build_export_line(vars: [(str, str)], port: u16, cfg: ProxyConfig) -> str
 }
 
 pub fn build_child_env(vars: [(str, str)], port: u16, cfg: ProxyConfig) -> Vec<str> {
-    let entries: Vec<str> = Vec.with_capacity(vars.len + 4)
+    child_env_with_cache(vars, port, cfg, false)
+}
+
+// Select the lifetime in the client before turn one. The proxy never rewrites cache breakpoints.
+priv fn child_env_with_cache(vars: [(str, str)], port: u16, cfg: ProxyConfig, short_cache: bool) -> Vec<str> {
+    let entries: Vec<str> = Vec.with_capacity(vars.len + 5)
     for pair in vars {
         let (key, value) = pair
         if key.len() == 0 || key.contains("=") || key.contains("\x00") || value.contains("\x00")
             || key == "ANTHROPIC_BASE_URL" || key == "OPENAI_BASE_URL" || key == "TRANSFUSION_PROXY_URL" {
             continue
         }
+        if short_cache && key == "CLAUDE_CODE_PROMPT_CACHE_TTL" { continue }
         entries.push("$key=$value")
     }
     entries.push("ANTHROPIC_BASE_URL=http://127.0.0.1:$port")
     entries.push("OPENAI_BASE_URL=http://127.0.0.1:$port")
     entries.push("TRANSFUSION_PROXY_URL=http://127.0.0.1:$port")
     if needs_tool_search_default(vars, cfg) { entries.push("ENABLE_TOOL_SEARCH=true") }
+    if short_cache { entries.push("CLAUDE_CODE_PROMPT_CACHE_TTL=5m") }
     entries
 }
 
@@ -351,7 +361,11 @@ priv fn run_child(
     }
     let cmd = std.sys.argv_command(args.cmd)
     let vars = std.sys.Env.vars()
-    cmd.env = .Some(build_child_env(vars.view_of(), port, args.cfg))
+    cmd.env = if args.short_cache {
+        .Some(child_env_with_cache(vars.view_of(), port, args.cfg, true))
+    } else {
+        .Some(build_child_env(vars.view_of(), port, args.cfg))
+    }
     let child = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions {
             stdin: .Inherit, stdout: .Inherit, stderr: .Inherit,
