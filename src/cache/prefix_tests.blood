@@ -2325,3 +2325,17 @@ test "MemoryOnly count_tokens equals the next inference at every admission bound
     }
     assert raw_seen && partial_seen && hits_at_decline
 }
+
+test "A cold scan hands escaped tool results to the resolver without retaining them in a checkpoint" {
+    let a = w4b_repeat("alpha\n", 500u64)
+    let b = w4b_repeat("bravo\t", 500u64)
+    let plain = w4b_repeat("p", a.len())
+    let body = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"},{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":${w4b_json_str(a)}},{\"role\":\"tool\",\"tool_call_id\":\"b\",\"content\":\"$plain\"},{\"role\":\"tool\",\"tool_call_id\":\"c\",\"content\":${w4b_json_str(b)}},{\"role\":\"tool\",\"tool_call_id\":\"d\",\"content\":\"done\"}]}"
+    let state = new_scan_state()
+    assert scan_whole_body(.OpenAiChatCompletions, body, Option.None, mut state)
+    let scan = finish_scan(.OpenAiChatCompletions, "", mut state)
+    assert scan.decoded.len() == 2u64
+    assert scan.decoded[0].idx == 0u64 && scan.decoded[0].buf.view_of() == std.bytes.of_str(a).view_of()
+    assert scan.decoded[1].idx == 2u64 && scan.decoded[1].buf.view_of() == std.bytes.of_str(b).view_of()
+    assert state.ctx.decoded.len() == 0u64 && state.ctx.decoded_capacity == 0u64
+}

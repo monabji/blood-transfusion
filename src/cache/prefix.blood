@@ -87,6 +87,7 @@ pub struct ScannedRequest {
     pub latest_user_spans: Vec<(u64, u64)> = [],
     pub recent_error_spans: Vec<(u64, u64)> = [],
     pub recent_tool_arg_spans: Vec<(u64, u64)> = [],
+    priv decoded: Vec<DecodedTarget> = [],
     pub last_decoded_tidx: Option<u64> = Option.None,
     pub last_decoded_span_start: u64 = 0,
     pub last_decoded_span_end: u64 = 0,
@@ -108,9 +109,30 @@ priv struct ScanContextMeta {
     last_assistant_end: u64 = 0,
     error_spans: Vec<(u64, u64)> = [],
     tool_arg_spans: Vec<(u64, u64)> = [],
+    decoded: Vec<DecodedTarget> = [],
+    decoded_capacity: u64 = 0,
     last_decoded_tidx: Option<u64> = Option.None,
     last_decoded_span_start: u64 = 0,
     last_decoded_span_end: u64 = 0,
+}
+
+// Request-local only. Move escaped literals out of the scanner before the
+// next decode overwrites them. Plain strings borrow the wire and leave stale
+// bytes in scratch, so length alone cannot identify a reusable buffer.
+priv struct DecodedTarget {
+    idx: u64,
+    buf: std.bytes.Bytes,
+}
+
+priv fn save_previous_decode(mut ctx: ScanContextMeta, targets: Vec<ToolResultTarget>, mut scratch: std.bytes.Bytes) {
+    let .Some(idx) = ctx.last_decoded_tidx else { return }
+    ctx.last_decoded_tidx = Option.None
+    if scratch.len() < 1024u64 || ctx.decoded.len() >= 256u64 || ctx.decoded_capacity + scratch.cap() > 2_097_152u64 { return }
+    let t = targets[idx]
+    if t.span_start != ctx.last_decoded_span_start || t.span_end != ctx.last_decoded_span_end
+        || t.span_end - t.span_start == t.orig_bytes + 2u64 || scratch.len() != t.orig_bytes { return }
+    ctx.decoded_capacity += scratch.cap()
+    ctx.decoded.push(DecodedTarget { idx, buf: std.mem.replace(mut scratch, std.bytes.Bytes.new()) })
 }
 
 /// Most recent `is_error` results and tool-call arguments offered to the slicer as query context.
@@ -885,7 +907,7 @@ priv fn scan_tool_result_array_content(
                 } else if std.json.key_eq(fk, "text") {
                     text_count += 1u64
                     if ep.peek_kind()? is .Str && text_count == 1u64 {
-                        ctx_meta.last_decoded_tidx = Option.None
+                        save_previous_decode(mut ctx_meta, targets, mut target_scratch)
                         let ls = skip_json_ws(el_raw, ep.offset())
                         let decoded = ep.read_str_bytes(mut target_scratch)?
                         let hash = sha256_hex(decoded)
@@ -1061,7 +1083,7 @@ priv fn scan_anthropic_user_block_pull(
             content_count += 1u64
             let ck = p.peek_kind()?
             if content_count == 1u64 && (ck is .Str) && (type_count == 0u64 || btype == "tool_result") {
-                ctx_meta.last_decoded_tidx = Option.None
+                save_previous_decode(mut ctx_meta, targets, mut target_scratch)
                 let ls = skip_json_ws(buf, p.offset())
                 let decoded = p.read_str_bytes(mut target_scratch)?
                 let hash = sha256_hex(decoded)
@@ -1454,7 +1476,7 @@ priv fn scan_openai_chat_message(
             content_count += 1u64
             let ck = p.peek_kind()?
             if content_count == 1u64 && (ck is .Str) {
-                ctx_meta.last_decoded_tidx = Option.None
+                save_previous_decode(mut ctx_meta, targets, mut target_scratch)
                 let ls = skip_json_ws(body, p.offset())
                 let decoded = p.read_str_bytes(mut target_scratch)?
                 let hash = sha256_hex(decoded)
@@ -1640,7 +1662,7 @@ priv fn scan_openai_responses_item(
             output_count += 1u64
             let ok = p.peek_kind()?
             if output_count == 1u64 && (ok is .Str) {
-                ctx_meta.last_decoded_tidx = Option.None
+                save_previous_decode(mut ctx_meta, targets, mut target_scratch)
                 let ls = skip_json_ws(body, p.offset())
                 let decoded = p.read_str_bytes(mut target_scratch)?
                 let hash = sha256_hex(decoded)
@@ -2080,6 +2102,9 @@ priv fn finish_scan(route: RouteKind, client_session_id: str, mut st: ScanState)
     out.latest_user_spans = spans_from(st.ctx.user_spans, st.ctx.latest_user_from)
     out.recent_error_spans = spans_from(st.ctx.error_spans, st.ctx.error_spans.len().saturating_sub(RECENT_ERROR_SPANS))
     out.recent_tool_arg_spans = spans_from(st.ctx.tool_arg_spans, st.ctx.tool_arg_spans.len().saturating_sub(RECENT_TOOL_ARG_SPANS))
+    // Never keep decoded buffers in the checkpoint across requests.
+    out.decoded = std.mem.replace(mut st.ctx.decoded, [])
+    st.ctx.decoded_capacity = 0u64
     out.last_decoded_tidx = st.ctx.last_decoded_tidx
     out.last_decoded_span_start = st.ctx.last_decoded_span_start
     out.last_decoded_span_end = st.ctx.last_decoded_span_end
@@ -3611,6 +3636,8 @@ priv fn resolve_scanned_request(
     }
 
     // Move zero-copy last-decoded target buffer out AFTER extract_compress_context borrows `scan`.
+    let pending = std.mem.replace(mut scan.decoded, [])
+    let next_decode = 0u64
     let last_dec_tidx: Option<u64> = scan.last_decoded_tidx
     let last_dec_s: u64 = scan.last_decoded_span_start
     let last_dec_e: u64 = scan.last_decoded_span_end
@@ -3680,7 +3707,16 @@ priv fn resolve_scanned_request(
                 // The scan writes `last_decoded_bytes` only for a literal with escapes. Without any, the
                 // decoded length equals the raw one and the buffer still holds an earlier target's text.
                 let has_escapes: bool = t.span_end - t.span_start != t.orig_bytes + 2u64
-                let orig_opt: Option<str> = if has_escapes
+                while next_decode < pending.len() && pending[next_decode].idx < i { next_decode += 1u64 }
+                let orig_opt: Option<str> = if has_escapes && next_decode < pending.len() && pending[next_decode].idx == i {
+                    let buf = std.mem.replace(mut pending[next_decode].buf, std.bytes.Bytes.new())
+                    next_decode += 1u64
+                    try {
+                        Option.Some(std.text.Builder.from_bytes(move buf)?.finish())
+                    } catch {
+                        std.Malformed { .. } => decode_json_string_span_strict(body, t.span_start, t.span_end)
+                    }
+                } else if has_escapes
                     && last_dec_tidx == Option.Some(i)
                     && last_dec_s == t.span_start
                     && last_dec_e == t.span_end
