@@ -260,3 +260,20 @@ test "nullable nested SSE metadata preserves valid usage" {
     let r = nullable_usage_sse(.OpenAiResponses, "event: response.created\ndata: {\"response\":{\"usage\":null}}\n\nevent: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens_details\":false,\"input_tokens\":7}}}\n\n")
     assert r.tap_ok && r.usage.input == 7
 }
+
+test "OpenAI cache writes are split from ordinary input with their TTL" {
+    // Example from the OpenAI prompt caching guide.
+    let r = nullable_usage_sse(.OpenAiResponses, "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":12000,\"input_tokens_details\":{\"cached_tokens\":4000,\"cache_write_tokens\":7000,\"cache_write_tokens_details\":{\"ttl_30m_tokens\":3000,\"ttl_12h_tokens\":4000}},\"output_tokens\":9}}}\n\n")
+    assert r.tap_ok && r.usage == UsageTokens { input: 1000, cache_read: 4000, cache_write: 7000, cache_write_1h: 4000, output: 9 }
+    let c = nullable_usage_sse(.OpenAiChatCompletions, "data: {\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":300,\"cache_write_tokens\":150}}}\n\n")
+    assert c.tap_ok && c.usage == UsageTokens { input: 50, cache_read: 300, cache_write: 150, output: 5 }
+}
+
+test "OpenAI null, missing or oversized cache write fields keep usage readable" {
+    for details in ["\"cache_write_tokens\":null", "\"cache_write_tokens_details\":null", "\"cache_write_tokens\":0,\"cache_write_tokens_details\":{\"ttl_12h_tokens\":null}"] {
+        let s = nullable_usage_sse(.OpenAiResponses, "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":4,$details}}}}\n\n")
+        assert s.tap_ok && s.usage == UsageTokens { input: 6, cache_read: 4 }
+    }
+    let big = nullable_usage_sse(.OpenAiResponses, "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":10,\"input_tokens_details\":{\"cache_write_tokens\":12,\"cache_write_tokens_details\":{\"ttl_12h_tokens\":99}}}}}\n\n")
+    assert big.tap_ok && big.usage == UsageTokens { cache_write: 12, cache_write_1h: 12 }
+}
