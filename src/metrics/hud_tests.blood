@@ -410,3 +410,19 @@ test "sanitize_terminal_text strips ESC, C0, C1, and bidi overrides across HUD r
     assert narrow.contains("[copied via wl-copy]")
     assert !contains_byte(narrow, 27u8)
 }
+
+test "HUD export command keeps tool search on and honors the server's own export line" {
+    for width in [60u16, 88u16, 110u16] {
+        let snap = HudSnapshot { port: 7777, copied_tool: "wl-copy" }
+        let full = render_hud_full(snap, HudRenderOpts { width, color: false, tick: 0 })
+        assert_box_aligned(full, width.to_u64())
+        assert full.contains("export ANTHROPIC_BASE_URL=http://127.0.0.1:7777")
+        assert full.contains("OPENAI_BASE_URL=http://127.0.0.1:7777")
+        assert full.contains("ENABLE_TOOL_SEARCH=true") && full.contains("[copied via wl-copy]")
+    }
+    // The user's own setting suppresses the default, as in `build_export_line`.
+    let st = HudState.new(BaselineTotals {}, 7777, "safe", "", 0u64)
+    st.export_line = build_export_line([("ENABLE_TOOL_SEARCH", "false")], 7777, ProxyConfig {})
+    let full = render_hud_full(st.snapshot(0u64), HudRenderOpts { width: 88, color: false, tick: 0 })
+    assert full.contains("OPENAI_BASE_URL=http://127.0.0.1:7777") && !full.contains("ENABLE_TOOL_SEARCH")
+}

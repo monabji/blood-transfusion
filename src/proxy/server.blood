@@ -978,6 +978,7 @@ pub fn run_proxy_server_controlled(
     cfg: ProxyConfig,
     stop_flag: std.sync.Atomic<bool>,
     bound_port_out: std.sync.Atomic<u64>,
+    env_vars: [(str, str)] = [],
 ) needs {
     http.HostLookup,
     std.sys.Random,
@@ -990,7 +991,7 @@ pub fn run_proxy_server_controlled(
     std.sys.Stdio,
     std.tasks.Tasks,
 } fails { std.sys.IoError } {
-    run_proxy_server_with_hooks(cfg, stop_flag, bound_port_out, Option.None, Option.None)?
+    run_proxy_server_with_hooks(cfg, stop_flag, bound_port_out, Option.None, Option.None, env_vars)?
 }
 
 pub fn run_proxy_server_with_hooks(
@@ -999,6 +1000,7 @@ pub fn run_proxy_server_with_hooks(
     bound_port_out: std.sync.Atomic<u64>,
     live_metrics_opt: Option<view std.sync.Mutex<LiveMetricsState>>,
     hud_dirty_opt: Option<view std.sync.Atomic<u64>>,
+    env_vars: [(str, str)] = [],
 ) needs {
     http.HostLookup,
     std.sys.Random,
@@ -1012,7 +1014,7 @@ pub fn run_proxy_server_with_hooks(
     std.tasks.Tasks,
 } fails { std.sys.IoError } {
     provide { EmbeddedDisplay, EmbeddedClipboard } {
-        serve_loop(cfg, stop_flag, bound_port_out, live_metrics_opt, hud_dirty_opt, [], false)?
+        serve_loop(cfg, stop_flag, bound_port_out, live_metrics_opt, hud_dirty_opt, [], false, env_vars)?
     }
 }
 
@@ -1026,6 +1028,7 @@ priv fn serve_loop(
     hud_dirty_opt: Option<view std.sync.Atomic<u64>>,
     tools: [ClipboardTool],
     copy_export: bool,
+    env_vars: [(str, str)],
 ) needs {
     http.HostLookup,
     std.sys.Random,
@@ -1042,7 +1045,7 @@ priv fn serve_loop(
         http.HostLookup.Cached(UPSTREAM_DNS_TTL_NS),
         http.Client.Reactor(upstream_reactor_config(cfg)),
     } {
-        serve_connections(cfg, stop_flag, bound_port_out, live_metrics_opt, hud_dirty_opt, tools, copy_export)?
+        serve_connections(cfg, stop_flag, bound_port_out, live_metrics_opt, hud_dirty_opt, tools, copy_export, env_vars)?
     }
 }
 
@@ -1054,6 +1057,7 @@ priv fn serve_connections(
     hud_dirty_opt: Option<view std.sync.Atomic<u64>>,
     tools: [ClipboardTool],
     copy_export: bool,
+    env_vars: [(str, str)],
 ) needs {
     http.Client,
     std.sys.Fs,
@@ -1105,11 +1109,12 @@ priv fn serve_connections(
     resolved.hud_mode = mode
     resolved.quiet = cfg.quiet || active
     let mode_disp = transfusion.compress.compression_mode_name(cfg.mode)
-    let export_line = "export ANTHROPIC_BASE_URL=http://127.0.0.1:$bound_port OPENAI_BASE_URL=http://127.0.0.1:$bound_port"
+    let export_line = build_export_line(env_vars, bound_port, cfg)
     let start = std.perf.now_ns()
     let color = active && cfg.color_choice == ColorChoice.Always
     let terminal = HudTerminal.new(HudTerminalOpts { color, is_tty: tty, fd: 2 })
     let hud = HudState.new(BaselineTotals {}, bound_port, mode_disp, resolved.copied_export_tool, start)
+    hud.export_line = export_line.clone()
     let local_live = std.sync.Mutex.new(LiveMetricsState.new(BaselineTotals {}))
     let local_dirty = std.sync.Atomic.new<u64>(0)
     let live: Option<view std.sync.Mutex<LiveMetricsState>> = if active && live_metrics_opt is .None {
@@ -1334,14 +1339,15 @@ pub fn run_proxy_server(
     let stop_flag = std.sync.Atomic.new<bool>(false)
     let bound_port_out = std.sync.Atomic.new<u64>(0u64)
     let is_tty = std.sys.Stdio.is_tty(2)
+    let env_vars = std.sys.Env.vars()
     if !copy_export && effective_hud_mode(cfg, is_tty, if is_tty { detect_terminal_width(2) } else { 80u16 }) == .Off {
-        return run_proxy_server_controlled(cfg, stop_flag, bound_port_out)?
+        return run_proxy_server_controlled(cfg, stop_flag, bound_port_out, env_vars.view_of())?
     }
     let resolved = cfg.clone()
     resolved.color_choice = if resolve_color_enabled(cfg.color_choice, 2) { ColorChoice.Always } else { ColorChoice.Never }
     let tools: Vec<ClipboardTool> = if copy_export { clipboard_tools() } else { [] }
     provide { ConsoleDisplay, ConsoleClipboard } {
-        serve_loop(resolved, stop_flag, bound_port_out, Option.None, Option.None, tools.view_of(), copy_export)?
+        serve_loop(resolved, stop_flag, bound_port_out, Option.None, Option.None, tools.view_of(), copy_export, env_vars.view_of())?
     }
 }
 

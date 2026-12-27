@@ -12,6 +12,8 @@ pub struct HudSnapshot {
     pub port: u16 = 0,
     pub mode: str = "safe",
     pub copied_tool: str = "",
+    /// Setup command from `build_export_line`. Empty means the default command for `port`.
+    pub export_line: str = "",
     pub uptime_ms: u64 = 0,
     pub requests: u64 = 0,
     pub sessions: u64 = 0,
@@ -64,6 +66,7 @@ pub struct HudState {
     pub port: u16 = DEFAULT_PORT,
     pub mode: str = "safe",
     pub copied_tool: str = "",
+    pub export_line: str = "",
     pub started_ns: u64 = 0,
     pub requests: u64 = 0,
     pub sessions: u64 = 0,
@@ -288,6 +291,7 @@ pub fn HudState.snapshot(s: HudState, now_ns: u64) -> HudSnapshot {
         port: s.port,
         mode: s.mode.clone(),
         copied_tool: s.copied_tool.clone(),
+        export_line: s.export_line.clone(),
         uptime_ms,
         requests: s.requests,
         sessions: s.sessions,
@@ -809,32 +813,33 @@ pub fn render_hud_full(snap: HudSnapshot, opts: HudRenderOpts) -> str {
     let right_hdr = "${dim}up ${format_duration_ms(snap.uptime_ms)} · ${snap.requests} req${reset}"
     push_box_lr(mut out, left_hdr, right_hdr, content_w, c)
 
-    // 1-line setup export command (+ copied badge if present)
+    // Setup export command, wrapped between assignments (+ copied badge if present)
     let copied = sanitize_single_line(snap.copied_tool)
-    let export_cmd = "export ANTHROPIC_BASE_URL=http://127.0.0.1:${snap.port} OPENAI_BASE_URL=http://127.0.0.1:${snap.port}"
-    let badge = if copied.len() > 0u64 { " [copied via $copied]" } else { "" }
-    let export_full_plain = "$export_cmd$badge"
-    if visible_width(export_full_plain) <= content_w {
-        let styled_badge = if badge.len() > 0u64 { " ${green}[copied via $copied]${reset}" } else { "" }
-        push_box_line(mut out, "${dim}${export_cmd}${reset}${styled_badge}", content_w, c)
-    } else if content_w >= 56u64 {
-        let l1 = "export ANTHROPIC_BASE_URL=http://127.0.0.1:${snap.port}"
-        let l2_plain = "       OPENAI_BASE_URL=http://127.0.0.1:${snap.port}$badge"
-        push_box_line(mut out, "${dim}${l1}${reset}", content_w, c)
-        if visible_width(l2_plain) <= content_w {
-            let styled_badge = if badge.len() > 0u64 { " ${green}[copied via $copied]${reset}" } else { "" }
-            push_box_line(mut out, "${dim}       OPENAI_BASE_URL=http://127.0.0.1:${snap.port}${reset}${styled_badge}", content_w, c)
+    let export_cmd = if snap.export_line.len() > 0u64 {
+        sanitize_single_line(snap.export_line)
+    } else {
+        build_export_line([], snap.port, ProxyConfig {})
+    }
+    let line = ""
+    for word in export_cmd.split(" ") {
+        if line.len() == 0u64 {
+            line = word.clone()
+        } else if visible_width("$line $word") <= content_w {
+            line = "$line $word"
         } else {
-            push_box_line(mut out, "${dim}       OPENAI_BASE_URL=http://127.0.0.1:${snap.port}${reset}", content_w, c)
-            if badge.len() > 0u64 {
-                let badge_line = if visible_width("       [copied via $copied]") <= content_w {
-                    "${dim}       [copied via $copied]${reset}"
-                } else {
-                    "${dim}[copied]${reset}"
-                }
-                push_box_line(mut out, badge_line, content_w, c)
-            }
+            push_box_line(mut out, "${dim}${line}${reset}", content_w, c)
+            line = "       $word"
         }
+    }
+    let badge = if copied.len() > 0u64 { " [copied via $copied]" } else { "" }
+    if badge.len() == 0u64 {
+        push_box_line(mut out, "${dim}${line}${reset}", content_w, c)
+    } else if visible_width("$line$badge") <= content_w {
+        push_box_line(mut out, "${dim}${line}${reset}${green}${badge}${reset}", content_w, c)
+    } else {
+        push_box_line(mut out, "${dim}${line}${reset}", content_w, c)
+        let badge_line = if visible_width("      $badge") <= content_w { "      $badge" } else { "[copied]" }
+        push_box_line(mut out, "${dim}${badge_line}${reset}", content_w, c)
     }
 
     push_box_rule(mut out, "├", "─", "┤", inner_w, c)

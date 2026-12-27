@@ -429,7 +429,7 @@ pub fn run_wrapped_agent(args: RunArgs) -> u8 needs {
         let proxy = fork {
             try {
                 provide { EmbeddedDisplay, ConsoleClipboard } {
-                    serve_loop(cfg, stop, bound, Option.Some(live), Option.Some(dirty), [], false)?
+                    serve_loop(cfg, stop, bound, Option.Some(live), Option.Some(dirty), [], false, [])?
                 }
             } catch {
                 std.sys.IoError { .. } => proxy_failed.store(true, .Release)
