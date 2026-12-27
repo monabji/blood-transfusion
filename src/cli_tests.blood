@@ -102,12 +102,33 @@ test "CLI child environment replaces proxy URLs and rejects malformed entries" {
         ("PATH", "/bin"), ("EMPTY", ""), ("WITH_EQUALS", "a=b"),
         ("ANTHROPIC_BASE_URL", "old"), ("OPENAI_BASE_URL", "old"), ("TRANSFUSION_PROXY_URL", "old"),
         ("", "empty"), ("A=B", "bad"), ("A\x00B", "bad"), ("BAD", "x\x00"),
-    ], 4321)
-    assert env.len() == 6
+        ("ENABLE_TOOL_SEARCH", "auto:5"),
+    ], 4321, ProxyConfig {})
+    assert env.len() == 7
     assert env[0] == "PATH=/bin" && env[1] == "EMPTY=" && env[2] == "WITH_EQUALS=a=b"
-    assert env[3] == "ANTHROPIC_BASE_URL=http://127.0.0.1:4321"
-    assert env[4] == "OPENAI_BASE_URL=http://127.0.0.1:4321"
-    assert env[5] == "TRANSFUSION_PROXY_URL=http://127.0.0.1:4321"
+    // A tool search setting the user chose is never replaced or duplicated.
+    assert env[3] == "ENABLE_TOOL_SEARCH=auto:5"
+    assert env[4] == "ANTHROPIC_BASE_URL=http://127.0.0.1:4321"
+    assert env[5] == "OPENAI_BASE_URL=http://127.0.0.1:4321"
+    assert env[6] == "TRANSFUSION_PROXY_URL=http://127.0.0.1:4321"
+}
+
+test "CLI preserves native tool search only for the official Anthropic upstream" {
+    let base = "export ANTHROPIC_BASE_URL=http://127.0.0.1:4321 OPENAI_BASE_URL=http://127.0.0.1:4321"
+    let official = ProxyConfig {}
+    let env = build_child_env([("PATH", "/bin")], 4321, official)
+    assert env.len() == 5 && env[4] == "ENABLE_TOOL_SEARCH=true"
+    assert build_export_line([("PATH", "/bin")], 4321, official) == "$base ENABLE_TOOL_SEARCH=true"
+    for value in ["", "true", "false", "auto"] {
+        assert build_child_env([("ENABLE_TOOL_SEARCH", value.clone())], 4321, official).len() == 4
+        assert build_export_line([("ENABLE_TOOL_SEARCH", value.clone())], 4321, official) == base
+    }
+    // A custom upstream may reject deferred tools, and older clients do not retry without them.
+    let forced = ProxyConfig { force_upstream: .Some("https://gateway.example") }
+    let custom = ProxyConfig { anthropic_upstream: "https://gateway.example" }
+    assert build_child_env([("PATH", "/bin")], 4321, forced).len() == 4
+    assert build_child_env([("PATH", "/bin")], 4321, custom).len() == 4
+    assert build_export_line([("PATH", "/bin")], 4321, forced) == base
 }
 
 test "CLI run propagates exit status, signals and spawn errors" {

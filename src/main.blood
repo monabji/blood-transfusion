@@ -443,6 +443,13 @@ Options accept --name value or --name=value. Environment defaults use TRANSFUSIO
 with PORT, MODE, DB, RECORD (1 or true), UPSTREAM, ANTHROPIC_UPSTREAM or OPENAI_UPSTREAM.
 Run passes every argument after CMD directly to the child and returns its exit code.
 
+Claude Code tool search
+  Claude Code before 2.1.304 loads every MCP tool schema upfront behind a proxy, which costs more
+  than running it without one. Run sets ENABLE_TOOL_SEARCH=true for the child to prevent this,
+  unless you set the variable yourself or use a custom Anthropic upstream. In other shells, export
+  ENABLE_TOOL_SEARCH=true next to ANTHROPIC_BASE_URL. A claude --tools list without ToolSearch
+  also loads every MCP schema upfront, with or without this proxy.
+
 Examples
   transfusion --mode=balanced --copy
   transfusion run -- claude --help

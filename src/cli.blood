@@ -295,8 +295,32 @@ pub fn copy_to_clipboard(text: str) -> Option<str> needs { std.sys.Env, std.sys.
     copy_with_tools(tools.view_of(), text)
 }
 
-pub fn build_child_env(vars: [(str, str)], port: u16) -> Vec<str> {
-    let entries: Vec<str> = Vec.with_capacity(vars.len + 3)
+/// Whether Anthropic traffic goes to the official API, which accepts `defer_loading` and
+/// `tool_reference`. A custom upstream may reject them, so tool search is not forced on there.
+priv fn is_official_anthropic_upstream(cfg: ProxyConfig) -> bool {
+    cfg.force_upstream is .None && cfg.anthropic_upstream == DEFAULT_ANTHROPIC_UPSTREAM
+}
+
+/// Claude Code before 2.1.304 loads every MCP tool schema upfront behind a custom base URL unless
+/// `ENABLE_TOOL_SEARCH` is set, so proxying alone would inflate the bill. Newer versions already
+/// default to deferral. A value the user set, including an empty one, always wins.
+priv fn needs_tool_search_default(vars: [(str, str)], cfg: ProxyConfig) -> bool {
+    if !is_official_anthropic_upstream(cfg) { return false }
+    for pair in vars {
+        let (key, _) = pair
+        if key == "ENABLE_TOOL_SEARCH" { return false }
+    }
+    true
+}
+
+/// Export command for using this proxy from another shell.
+pub fn build_export_line(vars: [(str, str)], port: u16, cfg: ProxyConfig) -> str {
+    let base = "export ANTHROPIC_BASE_URL=http://127.0.0.1:$port OPENAI_BASE_URL=http://127.0.0.1:$port"
+    if needs_tool_search_default(vars, cfg) { "$base ENABLE_TOOL_SEARCH=true" } else { base }
+}
+
+pub fn build_child_env(vars: [(str, str)], port: u16, cfg: ProxyConfig) -> Vec<str> {
+    let entries: Vec<str> = Vec.with_capacity(vars.len + 4)
     for pair in vars {
         let (key, value) = pair
         if key.len() == 0 || key.contains("=") || key.contains("\x00") || value.contains("\x00")
@@ -308,6 +332,7 @@ pub fn build_child_env(vars: [(str, str)], port: u16) -> Vec<str> {
     entries.push("ANTHROPIC_BASE_URL=http://127.0.0.1:$port")
     entries.push("OPENAI_BASE_URL=http://127.0.0.1:$port")
     entries.push("TRANSFUSION_PROXY_URL=http://127.0.0.1:$port")
+    if needs_tool_search_default(vars, cfg) { entries.push("ENABLE_TOOL_SEARCH=true") }
     entries
 }
 
@@ -326,7 +351,7 @@ priv fn run_child(
     }
     let cmd = std.sys.argv_command(args.cmd)
     let vars = std.sys.Env.vars()
-    cmd.env = .Some(build_child_env(vars.view_of(), port))
+    cmd.env = .Some(build_child_env(vars.view_of(), port, args.cfg))
     let child = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions {
             stdin: .Inherit, stdout: .Inherit, stderr: .Inherit,
@@ -431,7 +456,8 @@ pub fn run_wrapped_agent(args: RunArgs) -> u8 needs {
                 std.sys.Stdio.eprintln("transfusion run: proxy failed to start on 127.0.0.1:${cfg.port}")
             } else {
                 if args.copy_export {
-                    let export_line = "export ANTHROPIC_BASE_URL=http://127.0.0.1:$port OPENAI_BASE_URL=http://127.0.0.1:$port"
+                    let vars = std.sys.Env.vars()
+                    let export_line = build_export_line(vars.view_of(), port, args.cfg)
                     if copy_with_tools(tools.view_of(), export_line) is .Some(tool) {
                         if !args.cfg.quiet {
                             std.sys.Stdio.eprintln("[transfusion] export command copied via $tool")
