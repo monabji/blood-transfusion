@@ -17,7 +17,7 @@ PROVIDERS = {
     "openai.chat_completions": "openai_chat",
     "openai.responses": "openai_responses",
 }
-PASSES = ("logs", "dedup", "junk", "slicer", "tools")
+PASSES = ("logs", "dedup", "junk", "slicer", "tools", "system")
 READ = set("read read_file view_file readfile viewfile file_read open_file cat".split())
 READ_LIKE = READ | set(
     "str_replace_based_edit_tool str_replace_editor text_editor view".split()
@@ -243,11 +243,27 @@ def fingerprint(route, client, systems, tools, first):
     return "sess_" + final.hexdigest()[:24] if any(parts) else "", parts[1]
 
 
+def horizontal_rule(t):
+    return len(t) >= 3 and t[0] in "-*_" and set(t) <= {t[0], " "}
+
+
 def description(raw, n):
     cleaned = []
-    for line in lines(raw):
+    lower = raw.translate(ASCII_LOWER)
+    parts = []
+    pos = 0
+    while (start := lower.find("<example>", pos)) >= 0:
+        end = lower.find("</example>", start)
+        if end < 0:
+            break
+        parts.append(raw[pos:start])
+        pos = end + len("</example>")
+    source = " ".join([*parts, raw[pos:]])
+    if size(source.strip()) < 24:
+        source = raw
+    for line in lines(source):
         t = line.strip()
-        if t and not (len(t) >= 3 and t[0] in "-*_" and set(t) <= {t[0], " "}):
+        if t and not horizontal_rule(t):
             cleaned.append(re.sub("[ \t]+", " ", re.sub("^#{1,6} ", "", t)))
     s = "\n".join(cleaned) or raw
     if size(s) <= n:
@@ -283,13 +299,15 @@ def description(raw, n):
     return b[:best].decode().strip() + "..."
 
 
-def minify(obj, ctx="root", depth=0):
+def minify(obj, mode="aggressive", ctx="root", depth=0):
+    if mode != "aggressive":
+        return obj
     if depth > 64:
         raise ValueError("tools depth")
     if isinstance(obj, list):
         return [
             minify(
-                x, {"root": "tool", "schema": "schema"}.get(ctx, "literal"), depth + 1
+                x, mode, {"root": "tool", "schema": "schema"}.get(ctx, "literal"), depth + 1
             )
             for x in obj
         ]
@@ -297,6 +315,12 @@ def minify(obj, ctx="root", depth=0):
         return obj
     out = {}
     for k, v in obj.items():
+        if ctx == "schema" and (
+            k in ("$comment", "x-google-enum-descriptions", "examples")
+            or k == "title" and isinstance(v, str)
+        ):
+            minify(v, mode, "literal", depth + 1)  # Validate dropped subtrees too.
+            continue
         child = "literal"
         if k in ("const", "enum", "default", "examples", "cache_control"):
             pass
@@ -304,7 +328,7 @@ def minify(obj, ctx="root", depth=0):
             child = "schema"
         elif ctx in ("tool", "function", "schema"):
             if k == "description" and isinstance(v, str):
-                v = description(v, 240 if depth <= 2 else 140)
+                v = description(v, 100 if depth <= 2 else 50)
             elif ctx == "tool" and k == "function":
                 child = "function"
             elif ctx != "schema" and (
@@ -324,7 +348,7 @@ def minify(obj, ctx="root", depth=0):
                 in "items additionalProperties not if then else anyOf oneOf allOf prefixItems".split()
             ):
                 child = "schema"
-        out[k] = minify(v, child, depth + 1)
+        out[k] = minify(v, mode, child, depth + 1)
     return out
 
 
@@ -1384,6 +1408,10 @@ def slice_code(s, path, context):
         return result
 
 
+def reject_constant(value):
+    raise ValueError("invalid JSON number")
+
+
 def unique(pairs):
     obj = dict(pairs)
     if len(obj) != len(pairs):
@@ -1401,6 +1429,16 @@ def strings(obj, depth=0):
             yield from strings(item, depth + 1)
 
 
+def genuine_text(text):
+    rest = text.lstrip(" \t\r\n")
+    while rest.startswith("<system-reminder>"):
+        _, closed, rest = rest.partition("</system-reminder>")
+        if not closed:
+            return ""
+        rest = text = rest.lstrip(" \t\r\n")
+    return text if rest else ""
+
+
 def scan(body, route):
     calls = {}
     targets = []
@@ -1411,7 +1449,10 @@ def scan(body, route):
     systems = []
     anthropic = route == "anthropic.messages"
     field = "system" if anthropic else "instructions"
-    if field in body:
+    spans = {}
+    last_assistant = -1
+
+    if field in body and route != "openai.chat_completions":
         systems.append(body[field])
 
     def call(cid, name, inputs):
@@ -1477,32 +1518,32 @@ def scan(body, route):
         tool = role in ("tool", "function") or typ == "function_call_output"
         turn += not (tool and prev)
         prev = tool
+        if role == "assistant" or route == "openai.responses" and typ == "function_call":
+            last_assistant = i
         if role in ("system", "developer") and first is None and not anthropic:
             systems.append(content)
         if role == "user":
             if first is None:
                 first = content
-            texts = (
-                [content]
-                if isinstance(content, str)
-                else [
-                    x.get("text", "")
-                    for x in content
-                    if isinstance(x, dict) and x.get("type") in ("text", "input_text")
-                ]
-            )
-            texts = [
-                t
-                for t in texts
-                if t.strip() and not t.lstrip().startswith("<system-reminder>")
-            ]
-            text = "\n".join(texts)
+            if isinstance(content, str):
+                texts = [content]
+            else:
+                texts = []
+                for part in content:
+                    if not anthropic and isinstance(part, str):
+                        texts.append(part)
+                    elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                        if not anthropic or part.get("type") in ("text", "input_text"):
+                            texts.append(part["text"])
+            text = "\n".join(filter(None, map(genuine_text, texts)))
             if text:
-                prompt = cap(texts[-1] if anthropic else text, 16384)
+                prompt = cap(text, 16384)
         if anthropic:
-            for x in content if isinstance(content, list) else []:
+            for idx, x in enumerate(content if isinstance(content, list) else []):
                 if not isinstance(x, dict):
                     continue
+                if role in ("user", "system", "developer") and x.get("type") == "tool_addition":
+                    spans[id(content), idx] = i
                 if role == "assistant" and x.get("type") == "tool_use":
                     call(x["id"], x["name"], x.get("input", {}))
                 if role == "user" and x.get("type") == "tool_result":
@@ -1522,6 +1563,7 @@ def scan(body, route):
         first,
         targets,
         (prompt, "\n".join(errors[-2:]), "\n".join(args[-4:])),
+        {key: index > last_assistant for key, index in spans.items()},
     )
 
 
@@ -1542,15 +1584,24 @@ def pipeline(s, name, path, turn, prev, context, mode, restricted):
     return "", s
 
 
-def splice(raw, body, changes, compact_tools):
+def minify_addition(block):
+    tool = block.get("tool")
+    if not isinstance(tool, dict) or tool.get("type") != "tool_definition":
+        return
+    definition = tool.get("definition")
+    if isinstance(definition, dict):
+        return wire({**block, "tool": {
+            **tool, "definition": minify(definition, ctx="tool", depth=1)
+        }})
+
+
+def splice(raw, body, changes, spans, compact):
     """Only replace targeted JSON spans. Preserve all untouched wire bytes."""
     decoder = json.JSONDecoder()
     space = re.compile(r"\s*")
     edits = []
-    tool_delta = 0
 
     def walk(obj, pos):
-        nonlocal tool_delta
         pos = space.match(raw, pos).end()
         if not isinstance(obj, (dict, list)):
             return decoder.raw_decode(raw, pos)[1]
@@ -1563,11 +1614,11 @@ def splice(raw, body, changes, compact_tools):
                 pos = json.decoder.scanstring(raw, pos + 1)[1]
                 pos = space.match(raw, pos).end() + 1
             start = space.match(raw, pos).end()
-            if obj is body and key == "tools" and compact_tools is not None:
+            if (id(obj), key) in spans:
                 pos = decoder.raw_decode(raw, start)[1]
-                tool_delta = max(0, size(raw[start:pos]) - size(compact_tools))
-                if tool_delta:
-                    edits.append((start, pos, compact_tools))
+                replacement = compact(spans[id(obj), key], obj[key], raw[start:pos])
+                if replacement:
+                    edits.append((start, pos, replacement))
             elif (id(obj), key) in changes:
                 pos = json.decoder.scanstring(raw, start + 1)[1]
                 edits.append((start, pos, wire(changes[id(obj), key])))
@@ -1582,12 +1633,14 @@ def splice(raw, body, changes, compact_tools):
         result.extend((raw[cursor:start], text))
         cursor = end
     result.append(raw[cursor:])
-    return "".join(result), tool_delta
+    return "".join(result)
 
 
 class Replay:
     def __init__(self):
         self.cache = OrderedDict()
+        self.prompt_memo = OrderedDict()
+        self.prompt_bytes = 0
         self.used = 0
         self.evicted = False
 
@@ -1596,8 +1649,8 @@ class Replay:
             if not raw:
                 return raw, Counter(), 0, False
             text = raw.decode() if isinstance(raw, bytes) else raw
-            body = json.loads(text, object_pairs_hook=unique)
-            systems, first, targets, context = scan(body, route)
+            body = json.loads(text, object_pairs_hook=unique, parse_constant=reject_constant)
+            systems, first, targets, context, spans = scan(body, route)
             tools = body.get("tools", [])
             sid, th = fingerprint(route, client, systems, tools, first)
             if mode == "passthrough" or not sid:
@@ -1667,27 +1720,57 @@ class Replay:
                         and bases[path][2] != digest
                     ):
                         bases[path] = current
+            if th and isinstance(tools, list):
+                spans[id(body), "tools"] = False
+            # A single policy covers tools[] and all later inline tool definitions.
             policy = (sid, "__session_tools_policy__", th, 1)
-            compact_tools = None
-            if th:
+            if spans:
                 if policy in self.cache:
                     self.cache.move_to_end(policy)
                     enabled = self.cache[policy][0]
                 else:
                     enabled = mode == "aggressive" and not self.evicted
-                    staged[policy] = (enabled, "", 192)
-                if enabled:
-                    compact_tools = wire(minify(tools))
+                    if not self.evicted:
+                        staged[policy] = (enabled, "", 192)
+                if not enabled:
+                    spans.clear()
+
+            memo = {}
+
+            def compact(is_new, value, literal):
+                nonlocal replayed
+                key = (sid, sha(literal))
+                if key in memo:
+                    result = memo[key]
+                    known = True
+                elif key in self.prompt_memo:
+                    self.prompt_memo.move_to_end(key)
+                    result = self.prompt_memo[key]
+                    known = True
+                else:
+                    known = False
+                    if SECRET.search(literal):
+                        return
+                    result = wire(minify(value)) if value is tools else minify_addition(value)
+                    if not result or size(result) >= size(literal) or SECRET.search(result):
+                        return
+                    memo[key] = result
+                delta = size(literal) - size(result)
+                if not known and (policy in staged or is_new):
+                    credits["tools"] += delta
+                else:
+                    replayed += delta
+                return result
+
             sent = raw
-            if changes or compact_tools is not None:
-                sent, delta = splice(text, body, changes, compact_tools)
+            if changes or spans:
+                sent = splice(text, body, changes, spans, compact)
                 if isinstance(raw, bytes):
                     sent = sent.encode()
-                if delta:
-                    if policy in staged:
-                        credits["tools"] += delta
-                    else:
-                        replayed += delta
+            self.prompt_memo.update(memo)
+            self.prompt_bytes += sum(map(size, memo.values()))
+            while len(self.prompt_memo) > 8192 or self.prompt_bytes > 67108864:
+                self.prompt_bytes -= size(self.prompt_memo.popitem(last=False)[1])
             for k, v in staged.items():
                 self.cache[k] = v
                 self.used += v[2]

@@ -219,10 +219,25 @@ class PassTests(unittest.TestCase):
             for k in ("const", "default", "enum", "examples", "cache_control")
         }
         schemas[0]["input_schema"].update(literals)
-        result = ref.minify(schemas)
-        for k, v in literals.items():
-            self.assertEqual(result[0]["input_schema"][k], v)
-        self.assertLessEqual(ref.size(result[0]["description"]), 240)
+        schema = schemas[0]["input_schema"]
+        schema.update({"$comment": "notes", "title": "Search"})
+        schema["properties"]["title"] = {"description": "long " * 60}
+        for mode in ("safe", "balanced", "passthrough"):
+            self.assertEqual(ref.minify(schemas, mode), schemas)
+            raw, sent, credit, _ = run_actions([], mode, tools=schemas)
+            self.assertEqual(raw, sent)
+            self.assertFalse(credit)
+        result = ref.minify(schemas)[0]
+        compact = result["input_schema"]
+        for key in ("$comment", "title", "examples"):
+            self.assertNotIn(key, compact)
+        for key, value in literals.items():
+            if key != "examples":
+                self.assertEqual(compact[key], value)
+        self.assertLessEqual(ref.size(result["description"]), 100)
+        self.assertLessEqual(ref.size(compact["properties"]["title"]["description"]), 50)
+        self.assertEqual(ref.description("Search across all documents. <Example>demo</example> Keep.", 100),
+                         "Search across all documents. Keep.")
         cache = ref.Replay()
         raw, sent, credit, _ = run_actions([], "aggressive", cache, tools=schemas)
         self.assertNotEqual(raw, sent)
@@ -272,6 +287,44 @@ class ReplayTests(unittest.TestCase):
             ),
         )
         self.assertNotEqual(key("hello", []), key("different", []))
+
+    def test_prompt_policies_and_replay(self):
+        body = corpus.envelope(ROUTE, [])
+        text = "  Keep     this   rule.\n" * 80
+        block = {"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}
+        body["system"] = [block]
+        tool = {"type": "tool_definition", "definition": corpus.tools(ROUTE, 1)[0]}
+        addition = {"type": "tool_addition", "tool": tool}
+        body["messages"].append({"role": "system", "content": [addition]})
+        raw = ref.wire(body)
+        for mode in ref.MODES:
+            cache = ref.Replay()
+            sent, credit, reused, failed = cache.process(raw, ROUTE, "s", mode)
+            self.assertFalse(failed or reused)
+            self.assertEqual(json.loads(sent)["system"], [block])
+            self.assertFalse(credit["system"])
+            if mode == "passthrough":
+                self.assertEqual(raw, sent)
+                continue
+            if mode == "aggressive":
+                self.assertGreater(credit["tools"], 0)
+            else:
+                self.assertEqual(raw, sent)
+            for later in ("aggressive", "balanced", "safe"):
+                again, new, reused, failed = cache.process(raw, ROUTE, "s", later)
+                self.assertEqual(sent, again)
+                self.assertFalse(new or failed)
+                self.assertEqual(reused, sum(credit.values()))
+
+    def test_genuine_user_parts(self):
+        reminder = "<system-reminder>hidden</system-reminder>"
+        parts = [{"type": "text", "text": t} for t in ("first", reminder, reminder * 2 + " second")]
+        for route in corpus.ROUTES:
+            body = corpus.envelope(route, [])
+            msgs = body["input" if route == "openai.responses" else "messages"]
+            msgs[-1]["content"] = parts
+            msgs.append({"role": "user", "content": reminder})
+            self.assertEqual(ref.scan(body, route)[3][0], "first\nsecond")
 
     def test_unmodified_wire_spans(self):
         body = corpus.envelope(ROUTE, [corpus.logs(0, 80)])
@@ -368,7 +421,11 @@ class ReplayTests(unittest.TestCase):
         self.assertTrue(report["deterministic"])
         self.assertEqual(report["fail_open_count"], 0)
         savings = report["savings"]
-        self.assertTrue(all(savings["pass_bytes"][p] > 0 for p in ref.PASSES))
+        self.assertEqual(set(savings["pass_bytes"]), set(ref.PASSES))
+        # System prompts are always verbatim.
+        self.assertEqual(savings["pass_bytes"]["system"], 0)
+        for name in ("logs", "dedup", "junk", "slicer", "tools"):
+            self.assertGreater(savings["pass_bytes"][name], 0)
         self.assertEqual(
             savings["new_stripped_bytes"], sum(savings["pass_bytes"].values())
         )
