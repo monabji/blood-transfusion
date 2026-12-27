@@ -677,9 +677,9 @@ def render_cache_integrity(
     ):
         cx, cy = px + pw / 2, py + ph * 0.68
         lines.append(f'<rect x="{cx - 200:.1f}" y="{cy - 22:.1f}" width="400" height="58" rx="6" fill="#fef2f2" stroke="#b91c1c"/>')
-        lines.append(svg_text(cx, cy - 4, "Not a normal session: do not use for cost or savings", size=12, fill="#b91c1c", weight="700", anchor="middle"))
+        lines.append(svg_text(cx, cy - 4, "Restricted tools, uncontrolled warmth: not for cost or savings", size=12, fill="#b91c1c", weight="700", anchor="middle"))
         lines.append(svg_text(cx, cy + 12, "This run used --tools Read, so every request carried all MCP tool", size=10.5, fill="#b91c1c", anchor="middle"))
-        lines.append(svg_text(cx, cy + 26, "schemas. Large cached prefixes also raise the hit rate.", size=10.5, fill="#b91c1c", anchor="middle"))
+        lines.append(svg_text(cx, cy + 26, "schemas. Modes also started with different cache warmth.", size=10.5, fill="#b91c1c", anchor="middle"))
 
     # Legend inside panel bottom
     lg_x = lx + 18

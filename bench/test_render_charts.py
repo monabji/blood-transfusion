@@ -50,7 +50,7 @@ class ChartTest(unittest.TestCase):
         self.assertNotIn("(claude)", svg)
 
     def test_restricted_tools_run_is_labelled_invalid(self):
-        note = "do not use for cost or savings"
+        note = "Restricted tools, uncontrolled warmth: not for cost or savings"
         self.assertIn(note, self.cache(SKIPPED, [], live("claude", 98)))
         normal = live("claude", 98)
         normal["part_b"]["setup"] = {"tool_loading": "default"}
