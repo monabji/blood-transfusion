@@ -4,30 +4,6 @@ pub fn version_banner() -> str {
     "transfusion 0.1.0 (blood)\n"
 }
 
-priv fn parse_port_arg(s: str) -> u16 fails { std.Malformed } {
-    let parsed: u64 = try {
-        std.num.parse_u64(s)?
-    } catch {
-        std.Malformed { .. } | std.Overflow { .. } => fail std.Malformed { at: 0 }
-    }
-    if parsed == 0 || parsed > 65535 {
-        fail std.Malformed { at: 0 }
-    }
-    parsed.to_u16()
-}
-
-priv fn parse_u64_arg(s: str) -> u64 fails { std.Malformed } {
-    let parsed: u64 = try {
-        std.num.parse_u64(s)?
-    } catch {
-        std.Malformed { .. } | std.Overflow { .. } => fail std.Malformed { at: 0 }
-    }
-    if parsed == 0 {
-        fail std.Malformed { at: 0 }
-    }
-    parsed
-}
-
 priv fn run_bench_spike() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let body_b = std.bytes.Bytes.with_capacity(204_800)
     body_b.push_str("{\"model\":\"claude-sonnet-4-20250514\",\"messages\":[{\"role\":\"user\",\"content\":\"")
@@ -427,180 +403,153 @@ priv fn bench_phase3_e2e(iters: u64, raw: [u8], head_end: u64, body_len: u64) ->
 }
 
 priv fn usage_text() -> str {
-    "usage: transfusion [OPTIONS]\n       transfusion probe\n       transfusion bench-spike\n\noptions:\n  --port PORT                 Listen port on 127.0.0.1 (env: TRANSFUSION_PORT, default: 7777)\n  --mode MODE                 Compression mode: safe|balanced|aggressive|passthrough (env: TRANSFUSION_MODE, default: safe)\n  --passthrough               Alias for --mode passthrough\n  --db PATH                   SQLite telemetry DB path (env: TRANSFUSION_DB)\n  --no-db                     Disable SQLite persistence\n  --record                    Save sanitized request/response traces (env: TRANSFUSION_RECORD=1)\n  --record-max-bytes N        Max bytes per recorded trace body (default: 20971520)\n  --upstream URL              Force all routes to one upstream (env: TRANSFUSION_UPSTREAM)\n  --anthropic-upstream URL    Anthropic upstream base URL (env: TRANSFUSION_ANTHROPIC_UPSTREAM)\n  --openai-upstream URL       OpenAI upstream base URL (env: TRANSFUSION_OPENAI_UPSTREAM)\n  --allow-http                Allow cleartext HTTP and private/loopback upstreams\n  --quiet                     Suppress per-request stderr logs\n  --version                   Print version and exit\n  -h, --help                  Print this help message and exit\n"
+    r#"Usage
+  transfusion [PROXY_OPTIONS]
+  transfusion run [PROXY_OPTIONS] [--] CMD [ARGS...]
+  transfusion inspect [req_id|last] [--block N] [--width W] [--full] [--unified]
+  transfusion stats [--days N] [--project NAME] [--json] [--width W]
+  transfusion receipt [--markdown|--md] [--since today|7d|30d|all] [--session last] [--copy]
+  transfusion probe                  Check Anthropic and OpenAI connectivity
+  transfusion bench-spike            Run local latency benchmarks
+  transfusion --version              Print the version
+  transfusion -h, --help             Show this help
+
+Proxy options
+  --port PORT               Listen on 127.0.0.1 (default 7777, run uses 0 for a free port)
+  --mode MODE               safe (default, logs/dedup/junk), balanced (+slicing),
+                            aggressive (+tool schemas), passthrough (telemetry only)
+  --passthrough             Alias for --mode passthrough
+  --no-db                   Disable SQLite persistence
+  --record                  Record sanitized request and response traces
+  --record-max-bytes N      Limit each recorded body (default 20971520)
+  --upstream URL            Override both upstreams
+  --anthropic-upstream URL  Override the Anthropic endpoint
+  --openai-upstream URL     Override the OpenAI endpoint
+  --allow-http              Allow cleartext and private upstreams for local testing
+  --project NAME            Label telemetry (defaults to the current directory name)
+  --copy                    Copy the export command for the bound port
+  --compact                 Single-line status for small terminals
+  --no-hud                  Plain request logs instead of the live terminal display
+  --quiet                   Suppress startup, request logs and run summary
+
+Common options
+  --db PATH                 SQLite telemetry path (default ~/.transfusion/transfusion.sqlite)
+  --color auto|always|never Control color output (default auto)
+  --no-color                Alias for --color never
+
+Options accept --name value or --name=value. Environment defaults use TRANSFUSION_
+with PORT, MODE, DB, RECORD (1 or true), UPSTREAM, ANTHROPIC_UPSTREAM or OPENAI_UPSTREAM.
+Run passes every argument after CMD directly to the child and returns its exit code.
+
+Examples
+  transfusion --mode=balanced --copy
+  transfusion run -- claude --help
+  transfusion inspect last --block 1 --unified
+  transfusion stats --days 14 --json
+  transfusion receipt --md --since 7d --copy
+"#
+}
+
+priv fn cli_output(body: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(body)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+priv fn receipt_command(args: ReceiptArgs) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process,
+} {
+    let opts = args.opts
+    opts.color = resolve_color_enabled(args.color_choice, 1)
+    let .Ok(body) = render_receipt_from_db(args.db_path, opts) else {
+        std.sys.Stdio.eprintln("transfusion receipt: cannot read telemetry database")
+        return 1u8
+    }
+    let code = cli_output(body)
+    if args.copy {
+        if copy_to_clipboard(strip_ansi(body)) is .Some(tool) {
+            std.sys.Stdio.eprintln("[copied via $tool]")
+        } else {
+            std.sys.Stdio.eprintln("[clipboard unavailable, receipt printed above]")
+        }
+    }
+    code
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
         let args = std.os.args()
-        if args.len() > 0 && args[0] == "--version" {
-            return try {
-                std.sys.Stdio.write_out(version_banner())?
+        let action = match parse_cli_args_with_env(args.view_of()) {
+            .Ok(parsed) => parsed,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("transfusion: $msg")
+                return 2u8
+            },
+        }
+        match action {
+            .Help => cli_output(usage_text()),
+            .Version => cli_output(version_banner()),
+            .Run(run) => run_wrapped_agent(run),
+            .Serve(serve) => try {
+                run_proxy_server(serve.cfg, serve.copy_export)?
                 0u8
             } catch {
-                std.sys.IoError { .. } => 1u8
-            }
-        }
-        if args.len() > 0 && args[0] == "bench-spike" {
-            return try {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("transfusion: could not start proxy on 127.0.0.1:${serve.cfg.port}")
+                    1u8
+                }
+            },
+            .Inspect(inspect) => {
+                let opts = inspect.opts
+                opts.color = resolve_color_enabled(inspect.color_choice, 1)
+                if opts.width == 0 { opts.width = detect_terminal_width(1) }
+                run_inspect_command(inspect.db_path, inspect.target, opts)
+            },
+            .Stats(stats) => {
+                let opts = stats.opts
+                opts.color = resolve_color_enabled(stats.color_choice, 1)
+                if opts.width == 0 { opts.width = detect_terminal_width(1) }
+                run_stats_command(stats.db_path, stats.project, opts)
+            },
+            .Receipt(receipt) => receipt_command(receipt),
+            .BenchSpike => try {
                 run_bench_spike()?
                 0u8
             } catch {
                 std.sys.IoError { .. } => 1u8
-            }
-        }
-        if args.len() > 0 && args[0] == "probe" {
-            let ok_ant: bool = try {
-                let st = probe_upstream(
-                    "anthropic",
-                    "https://api.anthropic.com/v1/messages",
-                    r#"{"model":"claude-sonnet-4-20250514","max_tokens":1,"messages":[{"role":"user","content":"ping"}]}"#,
-                )?
-                st >= 200 && st < 500
-            } catch {
-                e => {
-                    std.sys.Stdio.eprintln("[probe] anthropic FAILED: ${e.describe()}")
-                    false
-                }
-            }
-            let ok_oai: bool = try {
-                let st = probe_upstream(
-                    "openai",
-                    "https://api.openai.com/v1/responses",
-                    r#"{"model":"gpt-4.1-mini","input":"ping"}"#,
-                )?
-                st >= 200 && st < 500
-            } catch {
-                e => {
-                    std.sys.Stdio.eprintln("[probe] openai FAILED: ${e.describe()}")
-                    false
-                }
-            }
-            return if ok_ant && ok_oai { 0u8 } else { 1u8 }
-        }
-
-        let port: u16 = DEFAULT_PORT
-        if std.sys.Env.var("TRANSFUSION_PORT") is .Some(p_env) {
-            port = try { parse_port_arg(p_env)? } catch { std.Malformed { .. } => DEFAULT_PORT }
-        }
-        let anthropic_upstream: str = std.sys.Env.var("TRANSFUSION_ANTHROPIC_UPSTREAM") ?? DEFAULT_ANTHROPIC_UPSTREAM
-        let openai_upstream: str = std.sys.Env.var("TRANSFUSION_OPENAI_UPSTREAM") ?? DEFAULT_OPENAI_UPSTREAM
-        let force_upstream: Option<str> = std.sys.Env.var("TRANSFUSION_UPSTREAM")
-        let db_path: str = default_db_path()
-        let no_db: bool = false
-        let record: bool = match std.sys.Env.var("TRANSFUSION_RECORD") {
-            .Some(v) => v == "1" || ascii_eq_lower(v, "true"),
-            .None => false,
-        }
-        let record_max_bytes: u64 = DEFAULT_RECORD_MAX_BYTES
-        let allow_http: bool = false
-        let allow_private: bool = false
-        let quiet: bool = false
-        let mode: transfusion.compress.CompressionMode = transfusion.compress.CompressionMode.Safe
-        if std.sys.Env.var("TRANSFUSION_MODE") is .Some(m_env) {
-            if transfusion.compress.parse_compression_mode(m_env) is .Some(parsed_m) {
-                mode = parsed_m
-            }
-        }
-
-        let i: u64 = 0
-        while i < args.len() {
-            let arg = args[i]
-            if arg == "--port" && i + 1 < args.len() {
-                i += 1
-                port = try {
-                    parse_port_arg(args[i])?
+            },
+            .Probe => {
+                let ok_ant: bool = try {
+                    let st = probe_upstream(
+                        "anthropic",
+                        "https://api.anthropic.com/v1/messages",
+                        r#"{"model":"claude-sonnet-4-20250514","max_tokens":1,"messages":[{"role":"user","content":"ping"}]}"#,
+                    )?
+                    st >= 200 && st < 500
                 } catch {
-                    std.Malformed { .. } => {
-                        std.sys.Stdio.eprintln("transfusion: invalid --port value")
-                        return 2u8
+                    e => {
+                        std.sys.Stdio.eprintln("[probe] anthropic FAILED: ${e.describe()}")
+                        false
                     }
                 }
-            } else if arg == "--mode" && i + 1 < args.len() {
-                i += 1
-                let .Some(parsed_m) = transfusion.compress.parse_compression_mode(args[i]) else {
-                    std.sys.Stdio.eprintln("transfusion: invalid --mode value (expected safe|balanced|aggressive|passthrough)")
-                    return 2u8
-                }
-                mode = parsed_m
-            } else if arg.starts_with("--mode=") {
-                let ab: [u8] = arg
-                let mval = std.text.from_utf8_lossy(ab[7u64..ab.len])
-                let .Some(parsed_m) = transfusion.compress.parse_compression_mode(mval) else {
-                    std.sys.Stdio.eprintln("transfusion: invalid --mode value (expected safe|balanced|aggressive|passthrough)")
-                    return 2u8
-                }
-                mode = parsed_m
-            } else if arg == "--passthrough" {
-                mode = transfusion.compress.CompressionMode.Passthrough
-            } else if arg == "--db" && i + 1 < args.len() {
-                i += 1
-                db_path = args[i].clone()
-            } else if arg == "--no-db" {
-                no_db = true
-            } else if arg == "--record" {
-                record = true
-            } else if arg == "--record-max-bytes" && i + 1 < args.len() {
-                i += 1
-                record_max_bytes = try {
-                    parse_u64_arg(args[i])?
+                let ok_oai: bool = try {
+                    let st = probe_upstream(
+                        "openai",
+                        "https://api.openai.com/v1/responses",
+                        r#"{"model":"gpt-4.1-mini","input":"ping"}"#,
+                    )?
+                    st >= 200 && st < 500
                 } catch {
-                    std.Malformed { .. } => {
-                        std.sys.Stdio.eprintln("transfusion: invalid --record-max-bytes value")
-                        return 2u8
+                    e => {
+                        std.sys.Stdio.eprintln("[probe] openai FAILED: ${e.describe()}")
+                        false
                     }
                 }
-            } else if arg == "--upstream" && i + 1 < args.len() {
-                i += 1
-                force_upstream = Option.Some(args[i].clone())
-            } else if arg == "--anthropic-upstream" && i + 1 < args.len() {
-                i += 1
-                anthropic_upstream = args[i].clone()
-            } else if arg == "--openai-upstream" && i + 1 < args.len() {
-                i += 1
-                openai_upstream = args[i].clone()
-            } else if arg == "--allow-http" {
-                allow_http = true
-                allow_private = true
-            } else if arg == "--quiet" {
-                quiet = true
-            } else if arg == "--help" || arg == "-h" {
-                return try {
-                    std.sys.Stdio.write_out(usage_text())?
-                    0u8
-                } catch {
-                    std.sys.IoError { .. } => 1u8
-                }
-            } else {
-                std.sys.Stdio.eprintln("transfusion: unknown option: $arg")
-                return 2u8
-            }
-            i += 1
-        }
-
-        let cfg = ProxyConfig {
-            port,
-            anthropic_upstream,
-            openai_upstream,
-            force_upstream,
-            db_path,
-            no_db,
-            record,
-            record_max_bytes,
-            allow_http,
-            allow_private_ips: allow_private,
-            quiet,
-            mode,
-        }
-
-        try {
-            run_proxy_server(cfg)?
-            0u8
-        } catch {
-            e => {
-                std.sys.Stdio.eprintln("transfusion: server error: $e")
-                1u8
-            }
+                if ok_ant && ok_oai { 0u8 } else { 1u8 }
+            },
         }
     }
 }

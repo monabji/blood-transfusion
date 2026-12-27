@@ -1037,6 +1037,7 @@ pub fn detect_terminal_width(fd_num: i32) -> u16 needs { std.sys.Tty } {
 }
 
 /// Stateful terminal writer supporting flicker-free in-place TTY redraws and clean non-TTY output.
+@derive(Copy)
 pub struct HudTerminal {
     pub color: bool = false,
     pub is_tty: bool = false,

@@ -1,0 +1,430 @@
+namespace transfusion
+
+pub struct ServeArgs {
+    pub cfg: ProxyConfig,
+    pub copy_export: bool = false,
+}
+
+pub struct RunArgs {
+    pub cfg: ProxyConfig,
+    pub cmd: Vec<str>,
+    pub copy_export: bool = false,
+}
+
+pub struct InspectArgs {
+    pub db_path: str,
+    pub target: str,
+    pub opts: InspectOptions,
+    pub color_choice: ColorChoice,
+}
+
+pub struct StatsArgs {
+    pub db_path: str,
+    pub project: str,
+    pub opts: StatsOptions,
+    pub color_choice: ColorChoice,
+}
+
+pub struct ReceiptArgs {
+    pub db_path: str,
+    pub opts: ReceiptOptions,
+    pub color_choice: ColorChoice,
+    pub copy: bool,
+}
+
+pub enum CliAction {
+    Serve(ServeArgs),
+    Run(RunArgs),
+    Inspect(InspectArgs),
+    Stats(StatsArgs),
+    Receipt(ReceiptArgs),
+    Probe,
+    BenchSpike,
+    Version,
+    Help,
+}
+
+priv fn cli_integer(s: str, min: u64, max: u64) -> Option<u64> {
+    let n = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if n < min || n > max { return .None }
+    .Some(n)
+}
+
+priv fn cli_defaults(args: [str]) -> ProxyConfig {
+    let run = args.len > 0 && args[0] == "run"
+    ProxyConfig { port: if run { 0u16 } else { DEFAULT_PORT }, hud_mode: .Auto }
+}
+
+/// Arguments exclude the program name. No environment or terminal reads here.
+pub fn parse_cli_args(args: [str]) -> Result<CliAction, str> {
+    parse_with_defaults(args, cli_defaults(args))
+}
+
+pub fn parse_cli_args_with_env(args: [str]) -> Result<CliAction, str> needs { std.sys.Env } {
+    if args.len > 0 && (args[0] == "probe" || args[0] == "bench-spike" || args[0] == "--version"
+        || args[0] == "--help" || args[0] == "-h") {
+        return parse_cli_args(args)
+    }
+    let cfg = cli_defaults(args)
+    cfg.db_path = default_db_path()
+    if std.sys.Env.var_non_empty("TRANSFUSION_PORT") is .Some(p) {
+        if cli_integer(p, 0, 65535) is .Some(n) { cfg.port = n.to_u16() }
+    }
+    if std.sys.Env.var_non_empty("TRANSFUSION_MODE") is .Some(m) {
+        if transfusion.compress.parse_compression_mode(m) is .Some(mode) { cfg.mode = mode }
+    }
+    if std.sys.Env.var_non_empty("TRANSFUSION_RECORD") is .Some(v) {
+        cfg.record = v == "1" || ascii_eq_lower(v, "true")
+    }
+    cfg.force_upstream = std.sys.Env.var_non_empty("TRANSFUSION_UPSTREAM")
+    cfg.anthropic_upstream = std.sys.Env.var_non_empty("TRANSFUSION_ANTHROPIC_UPSTREAM") ?? DEFAULT_ANTHROPIC_UPSTREAM
+    cfg.openai_upstream = std.sys.Env.var_non_empty("TRANSFUSION_OPENAI_UPSTREAM") ?? DEFAULT_OPENAI_UPSTREAM
+    parse_with_defaults(args, move cfg)
+}
+
+priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<CliAction, str> {
+    let cfg = move defaults
+    let first = if args.len == 0 { "" } else { args[0].clone() }
+    let run = first == "run"
+    let inspect = first == "inspect"
+    let stats = first == "stats"
+    let receipt = first == "receipt"
+    let proxy = !inspect && !stats && !receipt
+    if first == "probe" || first == "bench-spike" || first == "--version" {
+        if args.len != 1 { return .Err("unexpected argument; see transfusion --help") }
+        if first == "probe" { return .Ok(.Probe) }
+        if first == "bench-spike" { return .Ok(.BenchSpike) }
+        return .Ok(.Version)
+    }
+    let target = ""
+    let io = InspectOptions { width: 0 }
+    let so = StatsOptions { width: 0 }
+    let ro = ReceiptOptions {}
+    let copy = false
+    let i: u64 = if run || !proxy { 1 } else { 0 }
+    while i < args.len {
+        let arg = args[i]
+        if run && arg == "--" { i += 1; break }
+        if !arg.starts_with("-") {
+            if run { break }
+            if inspect && target.len() == 0 && arg.len() > 0 {
+                target = arg.clone()
+                i += 1
+                continue
+            }
+            return .Err("unexpected argument; see transfusion --help")
+        }
+        i += 1
+        if arg == "-h" || arg == "--help" { return .Ok(.Help) }
+        if arg == "--no-color" { cfg.color_choice = .Never; continue }
+        if (proxy || receipt) && arg == "--copy" { copy = true; continue }
+        if proxy {
+            match arg {
+                "--passthrough" => { cfg.mode = .Passthrough; continue },
+                "--no-db" => { cfg.no_db = true; continue },
+                "--record" => { cfg.record = true; continue },
+                "--allow-http" => { cfg.allow_http = true; cfg.allow_private_ips = true; continue },
+                "--compact" => { cfg.hud_mode = .Compact; continue },
+                "--no-hud" => { cfg.hud_mode = .Off; continue },
+                "--quiet" => { cfg.quiet = true; continue },
+                _ => (),
+            }
+        }
+        if inspect && arg == "--full" { io.full = true; continue }
+        if inspect && arg == "--unified" { io.unified = true; continue }
+        if stats && arg == "--json" { so.json = true; continue }
+        if receipt && (arg == "--markdown" || arg == "--md") { ro.markdown = true; continue }
+
+        // Only named value options can consume the next token. Never echo unknown input.
+        let pair = std.text.split_once(arg, "=") ?? std.text.Pair { before: arg.clone(), after: "" }
+        let key = pair.before
+        let supported = match key {
+            "--db" | "--color" => true,
+            "--project" => proxy || stats,
+            "--width" => inspect || stats,
+            "--block" => inspect,
+            "--days" => stats,
+            "--session" | "--since" => receipt,
+            "--port" | "--mode" | "--record-max-bytes" | "--upstream"
+            | "--anthropic-upstream" | "--openai-upstream" => proxy,
+            _ => false,
+        }
+        if !supported { return .Err("unknown option for this command; see transfusion --help") }
+        let value = if key.len() < arg.len() {
+            pair.after
+        } else {
+            if i == args.len || args[i].starts_with("-") { return .Err("missing value for $key") }
+            i += 1
+            args[i - 1].clone()
+        }
+        if value.len() == 0 { return .Err("missing value for $key") }
+        match key {
+            "--db" => { cfg.db_path = value.clone() },
+            "--project" => { cfg.project = transfusion.compress.redact_credentials_in_text(value) },
+            "--upstream" => { cfg.force_upstream = .Some(value.clone()) },
+            "--anthropic-upstream" => { cfg.anthropic_upstream = value.clone() },
+            "--openai-upstream" => { cfg.openai_upstream = value.clone() },
+            "--color" => {
+                cfg.color_choice = match value {
+                    "auto" => ColorChoice.Auto,
+                    "always" => ColorChoice.Always,
+                    "never" => ColorChoice.Never,
+                    _ => return .Err("--color expects auto, always or never"),
+                }
+            },
+            "--mode" => {
+                let .Some(mode) = transfusion.compress.parse_compression_mode(value) else {
+                    return .Err("--mode expects safe, balanced, aggressive or passthrough")
+                }
+                cfg.mode = mode
+            },
+            "--port" => {
+                let .Some(n) = cli_integer(value, 0, 65535) else { return .Err("--port expects 0..65535") }
+                cfg.port = n.to_u16()
+            },
+            "--width" => {
+                let .Some(n) = cli_integer(value, 1, 65535) else { return .Err("--width expects 1..65535") }
+                io.width = n.to_u16()
+                so.width = n.to_u16()
+            },
+            "--record-max-bytes" => {
+                let .Some(n) = cli_integer(value, 1, std.u64.MAX) else { return .Err("--record-max-bytes expects a positive integer") }
+                cfg.record_max_bytes = n
+            },
+            "--days" => {
+                let .Some(n) = cli_integer(value, 1, 36500) else { return .Err("--days expects 1..36500") }
+                so.days = n
+            },
+            "--block" => {
+                let .Some(n) = cli_integer(value, 0, std.u64.MAX) else { return .Err("--block expects a non-negative integer") }
+                io.block_filter = .Some(n)
+            },
+            "--since" => {
+                ro.since_days = match value {
+                    "today" => 1u64,
+                    "7d" => 7u64,
+                    "30d" => 30u64,
+                    "all" => 0u64,
+                    _ => return .Err("--since expects today, 7d, 30d or all"),
+                }
+            },
+            "--session" => {
+                if value != "last" { return .Err("--session expects last") }
+                ro.last_session_only = true
+            },
+            _ => return .Err("unknown option"),
+        }
+    }
+    let color_choice = cfg.color_choice
+    if inspect {
+        if target.len() == 0 { target = "last" }
+        return .Ok(.Inspect(InspectArgs { db_path: cfg.db_path, target, opts: io, color_choice }))
+    }
+    if stats {
+        return .Ok(.Stats(StatsArgs { db_path: cfg.db_path, project: cfg.project, opts: so, color_choice }))
+    }
+    if receipt {
+        return .Ok(.Receipt(ReceiptArgs { db_path: cfg.db_path, opts: ro, color_choice, copy }))
+    }
+    if run {
+        if i == args.len || args[i].len() == 0 { return .Err("run requires a command, e.g. transfusion run -- claude") }
+        let cmd: Vec<str> = []
+        while i < args.len { cmd.push(args[i].clone()); i += 1 }
+        return .Ok(.Run(RunArgs { cfg: move cfg, cmd: move cmd, copy_export: copy }))
+    }
+    .Ok(.Serve(ServeArgs { cfg: move cfg, copy_export: copy }))
+}
+
+priv struct ClipboardTool {
+    pub name: str,
+    pub path: str,
+}
+
+priv fn clipboard_tools() -> Vec<ClipboardTool> needs { std.sys.Env, std.sys.Fs } {
+    let names: Vec<str> = []
+    if std.os.target() is .MacOs {
+        names.push("pbcopy")
+    } else {
+        if std.sys.Env.var_non_empty("WAYLAND_DISPLAY") is .Some(_) { names.push("wl-copy") }
+        if std.sys.Env.var_non_empty("DISPLAY") is .Some(_) {
+            names.push("xclip")
+            names.push("xsel")
+        }
+    }
+    let tools: Vec<ClipboardTool> = []
+    for name in names.view_of() {
+        if std.sys.which(name, .BinaryOnly) is .Some(path) {
+            tools.push(ClipboardTool { name: name.clone(), path })
+        }
+    }
+    tools
+}
+
+priv fn clipboard_write(tool: ClipboardTool, text: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(tool.path)
+    if tool.name == "xclip" { cmd.args = ["-selection", "clipboard"] }
+    if tool.name == "xsel" { cmd.args = ["--clipboard", "--input"] }
+    cmd.timeout_ns = 2_000_000_000u64
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    try {
+        let child = std.sys.spawn_stdin(cmd)?
+        let written = try { child.write_all(text)?; true } catch { std.sys.IoError { .. } => false }
+        child.close_stdin()
+        let status = child.close_exit()?
+        written && status == std.sys.Exit.Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn copy_with_tools(tools: [ClipboardTool], text: str) -> Option<str> needs { std.sys.Process } {
+    for tool in tools {
+        if clipboard_write(tool, text) { return .Some(tool.name.clone()) }
+    }
+    .None
+}
+
+pub fn copy_to_clipboard(text: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let tools = clipboard_tools()
+    copy_with_tools(tools.view_of(), text)
+}
+
+pub fn build_child_env(vars: [(str, str)], port: u16) -> Vec<str> {
+    let entries: Vec<str> = Vec.with_capacity(vars.len + 3)
+    for pair in vars {
+        let (key, value) = pair
+        if key.len() == 0 || key.contains("=") || key.contains("\x00") || value.contains("\x00")
+            || key == "ANTHROPIC_BASE_URL" || key == "OPENAI_BASE_URL" || key == "TRANSFUSION_PROXY_URL" {
+            continue
+        }
+        entries.push("$key=$value")
+    }
+    entries.push("ANTHROPIC_BASE_URL=http://127.0.0.1:$port")
+    entries.push("OPENAI_BASE_URL=http://127.0.0.1:$port")
+    entries.push("TRANSFUSION_PROXY_URL=http://127.0.0.1:$port")
+    entries
+}
+
+priv fn run_child(
+    args: RunArgs,
+    port: u16,
+    signals: std.sys.SignalWatcher,
+    live: view std.sync.Mutex<LiveMetricsState>,
+    dirty: std.sync.Atomic<u64>,
+    mut hud: HudState,
+) -> u8 needs { std.sys.Process, std.sys.Signals, std.sys.Env, std.sys.Stdio } {
+    let program = std.path.file_name(args.cmd[0]) ?? "agent"
+    let name = sanitize_single_line(transfusion.compress.redact_credentials_in_text(program))
+    if !args.cfg.quiet {
+        std.sys.Stdio.eprintln("[transfusion] proxy http://127.0.0.1:$port (mode=${hud.mode}) -> $name")
+    }
+    let cmd = std.sys.argv_command(args.cmd)
+    let vars = std.sys.Env.vars()
+    cmd.env = .Some(build_child_env(vars.view_of(), port))
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Inherit, stdout: .Inherit, stderr: .Inherit,
+            own_group: false, reset_sigpipe: true, detached: false,
+        })?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("transfusion run: could not start $name")
+            return 127u8
+        }
+    }
+    let forwarded = false
+    let seen = 0u64
+    while true {
+        let status = try { child.wait_within(100_000_000u64)? } catch {
+            std.sys.IoError { .. } => {
+                child.abort()
+                std.sys.Stdio.eprintln("transfusion run: child wait failed")
+                return 1u8
+            }
+        }
+        if status is .Some(_) { break }
+        // Terminal Ctrl+C already reaches the child in our foreground group.
+        let signal = std.sys.Signals.try_recv(signals) ?? Option.None
+        if !forwarded && signal is .Some(.Term) {
+            forwarded = true
+            try { std.sys.Process.kill(child.pid().to_u64(), 15i32)? } catch {
+                std.os.Errno { code } => {
+                    if code != std.os.ESRCH { std.sys.Stdio.eprintln("transfusion run: cannot forward SIGTERM") }
+                }
+            }
+        }
+        // Bound memory on long runs, without rendering over the agent's terminal.
+        let seq = dirty.load(.Acquire)
+        if seq != seen {
+            seen = seq
+            let _ = hud.drain_from(live)
+        }
+    }
+    let status = child.close_exit() ?? std.sys.Exit.Unknown
+    match status {
+        .Code { code } => code,
+        .Signal { number } => if number <= 127u8 { 128u8 + number } else { 255u8 },
+        .Unknown => 1u8,
+    }
+}
+
+pub fn run_wrapped_agent(args: RunArgs) -> u8 needs {
+    http.Tls, http.HostLookup, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net,
+    std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+} {
+    let signals = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("transfusion run: cannot watch SIGINT and SIGTERM")
+            return 1u8
+        }
+    }
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let cfg = args.cfg.clone()
+    cfg.quiet = true
+    cfg.hud_mode = .Off
+    cfg.watch_signals = false
+    let stop = std.sync.Atomic.new<bool>(false)
+    let bound = std.sync.Atomic.new<u64>(0)
+    let proxy_failed = std.sync.Atomic.new<bool>(false)
+    let live = std.sync.Mutex.new(LiveMetricsState.new(BaselineTotals {}))
+    let dirty = std.sync.Atomic.new<u64>(0)
+    let tools: Vec<ClipboardTool> = if args.copy_export { clipboard_tools() } else { [] }
+    let start = std.perf.now_ns()
+    let hud = HudState.new(BaselineTotals {}, cfg.port, transfusion.compress.compression_mode_name(cfg.mode), "", start)
+    let code = 1u8
+    scope {
+        let proxy = fork {
+            try {
+                provide { EmbeddedDisplay, ConsoleClipboard } {
+                    serve_loop(cfg, stop, bound, Option.Some(live), Option.Some(dirty), tools.view_of())?
+                }
+            } catch {
+                std.sys.IoError { .. } => proxy_failed.store(true, .Release)
+            }
+        }
+        while bound.load(.Acquire) == 0 && !proxy_failed.load(.Acquire) && std.perf.now_ns() - start < 5_000_000_000u64 {
+            try { std.tasks.sleep(std.time.millis(10))? } catch { std.tasks.Cancelled {} => break }
+        }
+        let port = bound.load(.Acquire).to_u16()
+        if proxy_failed.load(.Acquire) || port == 0 {
+            std.sys.Stdio.eprintln("transfusion run: proxy failed to start on 127.0.0.1:${cfg.port}")
+        } else {
+            hud.set_port(port)
+            code = run_child(args, port, signals, live, dirty, mut hud)
+        }
+        stop.store(true, .Release)
+        let _ = std.tasks.Task.join_ok(move proxy)
+    }
+    let _ = hud.drain_from(live)
+    let _ = std.sync.Mutex.into_inner(move live)
+    if !args.cfg.quiet && hud.requests > 0 {
+        let opts = HudRenderOpts { color: resolve_color_enabled(cfg.color_choice, 2) }
+        std.sys.Stdio.eprintln(render_post_run_summary(hud.snapshot(std.perf.now_ns()), opts))
+    }
+    code
+}

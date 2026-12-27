@@ -335,6 +335,8 @@ priv fn snapshot_req_body_for_record(
     }
 }
 
+priv fn read_hud_dirty(counter: std.sync.Atomic<u64>) -> u64 { counter.load(.Acquire) }
+
 priv fn mark_hud_dirty(dirty: std.sync.Atomic<u64>) {
     let _ = dirty.fetch_add(1u64, .Release)
 }
@@ -864,6 +866,88 @@ pub fn handle_client_connection(
     }
 }
 
+// Blood restricts host Env and Tty access to the main thread. Embedded servers
+// keep the same poll loop without depending on those services in a fork.
+priv service ServerDisplay {
+    fn width() -> u16
+}
+
+priv service ServerClipboard {
+    fn copy(tools: [ClipboardTool], text: str) -> Option<str>
+}
+
+priv layer EmbeddedDisplay: ServerDisplay {
+    fn width() -> u16 { 80u16 }
+}
+
+priv layer EmbeddedClipboard: ServerClipboard {
+    fn copy(_tools: [ClipboardTool], _text: str) -> Option<str> { .None }
+}
+
+priv layer ConsoleDisplay: ServerDisplay needs { std.sys.Tty } {
+    fn width() -> u16 { detect_terminal_width(2) }
+}
+
+priv layer ConsoleClipboard: ServerClipboard needs { std.sys.Process } {
+    fn copy(tools: [ClipboardTool], text: str) -> Option<str> { copy_with_tools(tools, text) }
+}
+
+priv fn effective_hud_mode(cfg: ProxyConfig, tty: bool) -> HudMode {
+    if cfg.quiet { return .Off }
+    if cfg.hud_mode == .Auto { return if tty { HudMode.Full } else { HudMode.Off } }
+    cfg.hud_mode
+}
+
+priv fn draw_live_hud(
+    mut hud: HudState,
+    mut term: HudTerminal,
+    mode: HudMode,
+    live: Option<view std.sync.Mutex<LiveMetricsState>>,
+    tick: u64,
+) needs { std.sys.Stdio, ServerDisplay } {
+    if live is .Some(mu) { let _ = hud.drain_from(mu) }
+    let width = ServerDisplay.width()
+    let opts = HudRenderOpts { width, color: term.color, tick }
+    let snap = hud.snapshot(std.perf.now_ns())
+    if mode == .Compact {
+        term.draw_frame(render_hud_compact(snap, opts), .Compact)
+    } else {
+        term.draw_frame(render_hud_full(snap, opts), .Full)
+    }
+}
+
+// Startup I/O is optional. Only the accept loop consumes its results and writes frames.
+priv enum StartupUpdate {
+    Baseline(BaselineTotals),
+    Clipboard(Option<str>),
+}
+
+priv fn collect_startup_updates(
+    updates: std.sync.Channel<StartupUpdate>,
+    mut pending: u64,
+    mut hud: HudState,
+    cfg: ProxyConfig,
+) -> bool needs { std.sys.Stdio } {
+    let changed = false
+    while pending > 0 {
+        let .Ok(update) = updates.try_recv() else { break }
+        pending -= 1
+        changed = true
+        match update {
+            .Baseline(totals) => { hud.baseline = totals },
+            .Clipboard(tool) => {
+                if tool is .Some(name) {
+                    hud.copied_tool = name.clone()
+                    if !cfg.quiet && cfg.hud_mode == .Off {
+                        std.sys.Stdio.eprintln("[copied via $name]")
+                    }
+                }
+            },
+        }
+    }
+    changed
+}
+
 /// Runs the local HTTP/1.1 -> HTTPS/TLS 1.3 streaming proxy bound strictly to `127.0.0.1:<port>`,
 /// exposing `stop_flag` and `bound_port_out` for clean programmatic lifecycle control in tests.
 pub fn run_proxy_server_controlled(
@@ -901,6 +985,29 @@ pub fn run_proxy_server_with_hooks(
     std.sys.Stdio,
     std.tasks.Tasks,
 } fails { std.sys.IoError } {
+    provide { EmbeddedDisplay, EmbeddedClipboard } {
+        serve_loop(cfg, stop_flag, bound_port_out, live_metrics_opt, hud_dirty_opt, [])?
+    }
+}
+
+priv fn serve_loop(
+    cfg: ProxyConfig,
+    stop_flag: std.sync.Atomic<bool>,
+    bound_port_out: std.sync.Atomic<u64>,
+    live_metrics_opt: Option<view std.sync.Mutex<LiveMetricsState>>,
+    hud_dirty_opt: Option<view std.sync.Atomic<u64>>,
+    tools: [ClipboardTool],
+) needs {
+    http.Tls,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals, ServerDisplay, ServerClipboard,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
     let resolved = cfg.clone()
     if resolved.project.len() == 0u64 {
         resolved.project = try {
@@ -913,7 +1020,6 @@ pub fn run_proxy_server_with_hooks(
     defer { std.sys.Net.close(move listener) ?? () }
     std.sys.Net.set_nonblocking(listener, true)?
     let bound_port: u16 = std.sys.Net.local_port(listener)?
-    bound_port_out.store(bound_port.to_u64(), .Release)
 
     let watcher: Option<std.sys.SignalWatcher> = if cfg.watch_signals {
         Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
@@ -936,16 +1042,31 @@ pub fn run_proxy_server_with_hooks(
         }
     }
 
-    if !cfg.quiet {
-        let db_disp: str = if cfg.no_db || cfg.db_path.len() == 0 { "disabled" } else { cfg.db_path }
-        let rec_disp: str = if cfg.record { "on" } else { "off" }
-        let mode_disp: str = transfusion.compress.compression_mode_name(cfg.mode)
-        std.sys.Stdio.eprintln("transfusion proxy listening on http://127.0.0.1:$bound_port")
-        std.sys.Stdio.eprintln("  anthropic upstream -> ${cfg.anthropic_upstream}")
-        std.sys.Stdio.eprintln("  openai upstream    -> ${cfg.openai_upstream}")
-        std.sys.Stdio.eprintln("  mode=$mode_disp db=$db_disp record=$rec_disp")
-        std.sys.Stdio.eprintln("  export ANTHROPIC_BASE_URL=http://127.0.0.1:$bound_port")
-        std.sys.Stdio.eprintln("  export OPENAI_BASE_URL=http://127.0.0.1:$bound_port")
+    let tty = std.sys.Stdio.is_tty(2)
+    let mode = effective_hud_mode(cfg, tty)
+    let active = mode != HudMode.Off
+    resolved.hud_mode = mode
+    resolved.quiet = cfg.quiet || active
+    let mode_disp = transfusion.compress.compression_mode_name(cfg.mode)
+    let export_line = "export ANTHROPIC_BASE_URL=http://127.0.0.1:$bound_port OPENAI_BASE_URL=http://127.0.0.1:$bound_port"
+    let start = std.perf.now_ns()
+    let color = active && cfg.color_choice == ColorChoice.Always
+    let terminal = HudTerminal.new(HudTerminalOpts { color, is_tty: tty, fd: 2 })
+    let hud = HudState.new(BaselineTotals {}, bound_port, mode_disp, resolved.copied_export_tool, start)
+    let local_live = std.sync.Mutex.new(LiveMetricsState.new(BaselineTotals {}))
+    let local_dirty = std.sync.Atomic.new<u64>(0)
+    let live: Option<view std.sync.Mutex<LiveMetricsState>> = if active && live_metrics_opt is .None {
+        Option.Some(local_live)
+    } else { live_metrics_opt }
+    let dirty: Option<view std.sync.Atomic<u64>> = if active && hud_dirty_opt is .None {
+        Option.Some(local_dirty)
+    } else { hud_dirty_opt }
+    if active {
+        draw_live_hud(mut hud, mut terminal, mode, live, 0)
+    } else if !cfg.quiet {
+        std.sys.Stdio.eprintln("transfusion proxy listening on http://127.0.0.1:$bound_port (mode=$mode_disp)")
+        std.sys.Stdio.eprintln(export_line)
+        if hud.copied_tool.len() > 0 { std.sys.Stdio.eprintln("[copied via ${hud.copied_tool}]") }
     }
 
     let boot_nonce: u64 = std.time.wall_ns().to_u64() ^ std.perf.now_ns()
@@ -961,21 +1082,43 @@ pub fn run_proxy_server_with_hooks(
             mut cache_state,
             cfg.warm_load_limit,
             DEFAULT_SNAPSHOT_LRU_MAX_ENTRIES,
-            cfg.quiet,
+            resolved.quiet,
         )
     }
-    if !cfg.quiet {
+    if !resolved.quiet {
         std.sys.Stdio.eprintln(
             "  cache warmed: blocks=${cache_state.blocks.len()} (${cache_state.blocks.cur_bytes()}B) snaps=${cache_state.snapshots.len()}"
         )
     }
     let cache_mu = std.sync.Mutex.new(move cache_state)
 
+    let updates = std.sync.Channel.new<StartupUpdate>(2)
+    let pending = 0u64
+    let tick = 0u64
     scope {
+        let startup: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if tools.len > 0 && resolved.copied_export_tool.len() == 0 {
+            pending += 1
+            let task = fork {
+                let tool = ServerClipboard.copy(tools, export_line)
+                let _ = updates.try_send(StartupUpdate.Clipboard(tool))
+            }
+            startup.push_linear(move task)
+        }
+        if active && !cfg.no_db && cfg.db_path.len() > 0 {
+            pending += 1
+            let now_ms = std.time.wall_ns() / 1_000_000i64
+            let today = (now_ms / 86_400_000i64) * 86_400_000i64
+            let task = fork {
+                let totals = load_baseline_totals(cfg.db_path, today)
+                let _ = updates.try_send(StartupUpdate.Baseline(totals))
+            }
+            startup.push_linear(move task)
+        }
         let db_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         if !cfg.no_db && cfg.db_path.len() > 0 {
             let dbt = fork {
-                run_store_worker(cfg.db_path, cfg.quiet, store_healthy, store_ch)
+                run_store_worker(cfg.db_path, resolved.quiet, store_healthy, store_ch)
             }
             db_tasks.push_linear(move dbt)
         }
@@ -1001,8 +1144,8 @@ pub fn run_proxy_server_with_hooks(
                         store_healthy,
                         cache_mu,
                         store_ch,
-                        live_metrics_opt,
-                        hud_dirty_opt,
+                        live,
+                        dirty,
                     )
                 }
             }
@@ -1011,6 +1154,9 @@ pub fn run_proxy_server_with_hooks(
         }
 
         let events: Vec<std.sys.PollEvent> = []
+        let last_draw = start
+        let last_seen = 0u64
+        bound_port_out.store(bound_port.to_u64(), .Release)
         let running: bool = true
         while running {
             if stop_flag.load(.Acquire) {
@@ -1036,6 +1182,18 @@ pub fn run_proxy_server_with_hooks(
             if sig_opt is .Some(_) {
                 running = false
                 break
+            }
+
+            let changed = pending > 0 && collect_startup_updates(updates, mut pending, mut hud, resolved)
+            if active {
+                let now = std.perf.now_ns()
+                let seq = if dirty is .Some(counter) { read_hud_dirty(counter) } else { 0u64 }
+                if changed || seq != last_seen || now - last_draw >= 500_000_000u64 {
+                    last_seen = seq
+                    last_draw = now
+                    tick += 1
+                    draw_live_hud(mut hud, mut terminal, mode, live, tick)
+                }
             }
 
             let ei: u64 = 0
@@ -1067,6 +1225,7 @@ pub fn run_proxy_server_with_hooks(
             }
         }
 
+        stop_flag.store(true, .Release)
         // Shutdown order: stop workers first, then close & drain store DB worker.
         std.sync.Channel.close(fd_ch)
         workers.drain_with { move task =>
@@ -1076,24 +1235,35 @@ pub fn run_proxy_server_with_hooks(
         db_tasks.drain_with { move task =>
             let _ = std.tasks.Task.join_ok(move task)
         }
+        startup.drain_with { move task =>
+            let _ = std.tasks.Task.join_ok(move task)
+        }
     }
+    let _ = collect_startup_updates(updates, mut pending, mut hud, resolved)
+    std.sync.Channel.release(move updates)
     std.sync.Channel.release(move fd_ch)
     std.sync.Channel.close_drain(move store_ch) { move cmd =>
         release_store_command(move cmd)
     }
     let final_cache = std.sync.Mutex.into_inner(move cache_mu)
 
-    if !cfg.quiet {
+    if active {
+        draw_live_hud(mut hud, mut terminal, mode, live, tick + 1)
+        terminal.finish()
+        std.sys.Stdio.eprintln("Run 'transfusion inspect last' or 'transfusion receipt' to review savings")
+    } else if !cfg.quiet {
         std.sys.Stdio.eprintln(
             "[transfusion] cache stats: blocks=${final_cache.blocks.len()} (${final_cache.blocks.cur_bytes()}B) hits=${final_cache.blocks.hits()} misses=${final_cache.blocks.misses()} evictions=${final_cache.blocks.evictions()} snaps=${final_cache.snapshots.len()} snap_evictions=${final_cache.snapshots.evictions()}"
         )
         std.sys.Stdio.eprintln("[transfusion] shutdown complete")
     }
+    let _ = std.sync.Mutex.into_inner(move local_live)
 }
 
 /// Runs the local streaming proxy until SIGINT or SIGTERM.
 pub fn run_proxy_server(
     cfg: ProxyConfig,
+    copy_export: bool = false,
 ) needs {
     http.Tls,
     http.HostLookup,
@@ -1101,13 +1271,21 @@ pub fn run_proxy_server(
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
-    std.sys.Signals,
+    std.sys.Signals, std.sys.Tty, std.sys.Env, std.sys.Process,
     std.sys.Stdio,
     std.tasks.Tasks,
 } fails { std.sys.IoError } {
     let stop_flag = std.sync.Atomic.new<bool>(false)
     let bound_port_out = std.sync.Atomic.new<u64>(0u64)
-    run_proxy_server_controlled(cfg, stop_flag, bound_port_out)?
+    if !copy_export && effective_hud_mode(cfg, std.sys.Stdio.is_tty(2)) == .Off {
+        return run_proxy_server_controlled(cfg, stop_flag, bound_port_out)?
+    }
+    let resolved = cfg.clone()
+    resolved.color_choice = if resolve_color_enabled(cfg.color_choice, 2) { ColorChoice.Always } else { ColorChoice.Never }
+    let tools: Vec<ClipboardTool> = if copy_export { clipboard_tools() } else { [] }
+    provide { ConsoleDisplay, ConsoleClipboard } {
+        serve_loop(resolved, stop_flag, bound_port_out, Option.None, Option.None, tools.view_of())?
+    }
 }
 
 /// Probes live TLS 1.3 + SNI + HTTP/1.1 connectivity to an HTTPS endpoint using `http.HttpStream`.
