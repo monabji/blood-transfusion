@@ -507,8 +507,43 @@ priv fn json_kind_summary(raw: [u8]) -> str {
     }
 }
 
+priv fn extract_unguttered_bytes(bytes: [u8]) -> Option<Vec<u8>> {
+    let spans = split_line_spans(bytes)
+    let g = detect_gutter(bytes, spans.view_of())
+    if !g.has_gutter {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let i: u64 = g.first_code_idx
+    while i < g.code_end_idx {
+        let sp = spans[i]
+        let line: [u8] = bytes[sp.start..sp.content_end]
+        let (ln_opt, off) = strip_line_gutter(line)
+        if ln_opt is .Some(_) {
+            out.push_bytes(bytes[sp.start + off..sp.end])
+        } else {
+            out.push_bytes(bytes[sp.start..sp.end])
+        }
+        i += 1u64
+    }
+    .Some(out.into_vec())
+}
+
 priv fn compact_large_json(bytes: [u8]) -> Option<str> {
-    let trimmed = trim_ascii_slice(bytes)
+    if bytes.len < 8192u64 {
+        return .None
+    }
+    let raw_trimmed = trim_ascii_slice(bytes)
+    if raw_trimmed.len == 0u64 {
+        return .None
+    }
+    let unguttered_vec: Vec<u8> = if raw_trimmed[0] != 123u8 && raw_trimmed[0] != 91u8 {
+        extract_unguttered_bytes(bytes) ?? []
+    } else {
+        []
+    }
+    let src: [u8] = if unguttered_vec.len() > 0u64 { unguttered_vec.view_of() } else { bytes }
+    let trimmed = trim_ascii_slice(src)
     if trimmed.len < 8192u64 || (trimmed[0] != 123u8 && trimmed[0] != 91u8) {
         return .None
     }

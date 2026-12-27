@@ -265,3 +265,35 @@ test "junk places SVG omission marker before last path, skips CSV sniff on .md, 
     }
     assert !guard_junk_blob(CompressInput { tool_name: "Bash", meta_known: true, content: std.text.from_utf8_lossy(eb.view_of()) }).changed
 }
+
+test "junk compacts large JSON fixtures wrapped with OpenCode v2.6.7 colon line-number gutter" {
+    let jb = std.bytes.Bytes.new()
+    jb.push_str("Read file /tmp/repo/fixtures/request_log.json, lines 1-500\n")
+    jb.push_str("1: {\n")
+    jb.push_str("2:   \"schema_version\": 1,\n")
+    jb.push_str("3:   \"dataset\": \"rate_limiter\",\n")
+    jb.push_str("4:   \"records\": [\n")
+    let ln: u64 = 5u64
+    let ri: u64 = 0u64
+    while ri < 120u64 {
+        let comma: str = if ri + 1u64 < 120u64 { "," } else { "" }
+        jb.push_str("$ln:     {\"id\": \"rate-$ri\", \"seq\": $ri, \"category\": \"alpha\", \"region\": \"us-east-1\"}$comma\n")
+        ln += 1u64
+        ri += 1u64
+    }
+    jb.push_str("$ln:   ]\n")
+    ln += 1u64
+    jb.push_str("$ln: }\n")
+    let raw = std.text.from_utf8_lossy(jb.view_of())
+    let out = guard_junk_blob(CompressInput {
+        tool_name: "read",
+        file_path: "/tmp/repo/fixtures/request_log.json",
+        meta_known: true,
+        content: raw,
+    })
+    assert out.changed
+    assert out.pass_name == "junk"
+    assert out.comp_text.contains("large JSON object compacted")
+    assert out.comp_text.contains("\"records\": array[120]")
+    assert out.comp_text.contains("[use offset/limit to inspect specific lines]")
+}

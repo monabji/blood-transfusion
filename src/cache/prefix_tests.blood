@@ -1438,6 +1438,18 @@ test "OpenAI reminder-only arrays retain the last genuine prompt and awk FNR byp
     assert extract_compress_context(responses, r)?.latest_user_prompt == "fix validate_sig\nthen test"
     assert is_shell_range_command("awk 'FNR >= 84 && FNR <= 162' src/main.rs")
     assert !is_shell_range_command("awk 'myFNR == 5' src/main.rs")
+    // Direct head/tail and file-dump pipes stay bypassed as explicit range reads.
+    assert is_shell_range_command("head -50 src/big_parser.rs")
+    assert is_shell_range_command("tail -n 30 src/big_parser.rs")
+    assert is_shell_range_command("cd /tmp/repo && tail -20 app.log")
+    assert is_shell_range_command("cat src/big_parser.rs | head -n 50")
+    assert is_shell_range_command("nl -ba src/big_parser.rs | tail -20")
+    assert is_shell_range_command("ENV=1 cat src/big_parser.rs | head -30")
+    // Piped test/build runners ending in `| tail -N` or `| head -n N` must NOT bypass compression.
+    assert !is_shell_range_command("python3 -m unittest -v 2>&1 | tail -20")
+    assert !is_shell_range_command("node --test --test-reporter=spec test/visible.test.js 2>&1 | tail -40")
+    assert !is_shell_range_command("pytest -q | head -n 40")
+    assert !is_shell_range_command("cargo test 2>&1 | tee out.log | tail -20")
 }
 
 test "inspections truncate at valid UTF-8 boundaries and warm replay credits only bytes" {

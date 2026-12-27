@@ -685,3 +685,78 @@ export function divGuardAndInstanceof(a: any, obj: any): number {
     assert out.comp_text.contains("export function targetAfterDefInst(s: string): number {")
     assert out.comp_text.contains("return s.length + 21;")
 }
+
+test "slicer handles OpenCode v2.6.7 Read file header and colon line-number gutter for Python and JS" {
+    // Python
+    let pb = std.bytes.Bytes.new()
+    pb.push_str("Read file /tmp/repo/rate_limiter/bucket.py, lines 1-310\n")
+    let ln: u64 = 1u64
+    pb.push_str("$ln: class TokenBucket:\n"); ln += 1u64
+    pb.push_str("$ln:     def _refill(self, now):\n"); ln += 1u64
+    pb.push_str("$ln:         added = now * 1.0\n"); ln += 1u64
+    pb.push_str("$ln:         self.tokens = added\n"); ln += 1u64
+    pb.push_str("$ln: \n"); ln += 1u64
+    let pi: u64 = 0u64
+    while pi < 15u64 {
+        pb.push_str("$ln: def rl_helper_$pi(x):\n"); ln += 1u64
+        let pj: u64 = 0u64
+        while pj < 18u64 {
+            pb.push_str("$ln:     v$pj = x + $pj\n"); ln += 1u64
+            pj += 1u64
+        }
+        pb.push_str("$ln:     return v0\n"); ln += 1u64
+        pb.push_str("$ln: \n"); ln += 1u64
+        pi += 1u64
+    }
+    let py_out = slice_code_query_aware(
+        CompressInput {
+            tool_name: "read",
+            file_path: "/tmp/repo/rate_limiter/bucket.py",
+            meta_known: true,
+            content: std.text.from_utf8_lossy(pb.view_of()),
+        },
+        CompressContext { latest_user_prompt: "fix _refill in TokenBucket" },
+    )
+    assert py_out.changed
+    assert py_out.pass_name == "slicer"
+    assert py_out.comp_text.contains("Read file /tmp/repo/rate_limiter/bucket.py, lines 1-310")
+    assert py_out.comp_text.contains("2:     def _refill(self, now):")
+    assert py_out.comp_text.contains("3:         added = now * 1.0")
+    assert py_out.comp_text.contains("omitted by transfusion")
+
+    // JS
+    let jb = std.bytes.Bytes.new()
+    jb.push_str("Read file /tmp/repo/src/emitter.js, lines 1-300\n")
+    let jln: u64 = 1u64
+    jb.push_str("$jln: class EventEmitter {\n"); jln += 1u64
+    jb.push_str("$jln:   once(pattern, fn) {\n"); jln += 1u64
+    jb.push_str("$jln:     return fn;\n"); jln += 1u64
+    jb.push_str("$jln:   }\n"); jln += 1u64
+    jb.push_str("$jln: }\n"); jln += 1u64
+    let ji: u64 = 0u64
+    while ji < 14u64 {
+        jb.push_str("$jln: function eeHelper$ji(n) {\n"); jln += 1u64
+        let jj: u64 = 0u64
+        while jj < 18u64 {
+            jb.push_str("$jln:   const v$jj = n + $jj;\n"); jln += 1u64
+            jj += 1u64
+        }
+        jb.push_str("$jln:   return v0;\n"); jln += 1u64
+        jb.push_str("$jln: }\n"); jln += 1u64
+        ji += 1u64
+    }
+    let js_out = slice_code_query_aware(
+        CompressInput {
+            tool_name: "read",
+            file_path: "/tmp/repo/src/emitter.js",
+            meta_known: true,
+            content: std.text.from_utf8_lossy(jb.view_of()),
+        },
+        CompressContext { latest_user_prompt: "fix once in EventEmitter" },
+    )
+    assert js_out.changed
+    assert js_out.pass_name == "slicer"
+    assert js_out.comp_text.contains("Read file /tmp/repo/src/emitter.js, lines 1-300")
+    assert js_out.comp_text.contains("2:   once(pattern, fn) {")
+    assert js_out.comp_text.contains("omitted by transfusion")
+}

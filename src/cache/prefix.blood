@@ -443,19 +443,124 @@ priv fn has_awk_nr_filter(lower: str) -> bool {
     false
 }
 
+priv fn first_cmd_token_is_file_dump(seg: str) -> bool {
+    let trimmed = std.text.from_utf8_lossy(std.text.trim_start_view(seg))
+    let b: [u8] = trimmed
+    let i: u64 = 0u64
+    // Skip leading env assignments (KEY=VAL) and whitespace.
+    while i < b.len {
+        while i < b.len && (b[i] == 32u8 || b[i] == 9u8) {
+            i += 1u64
+        }
+        let tok_s: u64 = i
+        while i < b.len && b[i] != 32u8 && b[i] != 9u8 {
+            i += 1u64
+        }
+        if i == tok_s {
+            return false
+        }
+        let tok = std.text.from_utf8_lossy(b[tok_s..i])
+        if tok.contains("=") {
+            continue
+        }
+        return tok == "cat"
+            || tok == "nl"
+            || tok == "bat"
+            || tok == "head"
+            || tok == "tail"
+            || tok == "less"
+            || tok == "more"
+            || tok == "type"
+            || tok == "get-content"
+    }
+    false
+}
+
+priv fn segment_has_head_or_tail_range(seg: str) -> bool {
+    seg.contains("head -n")
+        || seg.contains("tail -n")
+        || has_head_or_tail_num_flag(seg)
+}
+
 priv fn is_shell_range_command(cmd: [u8]) -> bool {
     let lower = ascii_to_lower(std.text.from_utf8_lossy(cmd))
-    lower.contains("sed -n")
+    if lower.contains("sed -n")
         || lower.contains("sed -en")
         || lower.contains("sed -rn")
         || lower.contains("sed -ne")
         || lower.contains("sed -nr")
         || lower.contains("sed --quiet")
         || lower.contains("sed --silent")
-        || lower.contains("head -n")
-        || lower.contains("tail -n")
-        || has_head_or_tail_num_flag(lower)
         || has_awk_nr_filter(lower)
+    {
+        return true
+    }
+    // Check head/tail per shell chain (`&&`, `||`, `;`). A direct `head`/`tail` or a
+    // file-dump pipe (`cat foo | head -50`) is an explicit file-range read; a trailing
+    // `| tail -20` on a test/build runner (`python3 -m unittest -v 2>&1 | tail -20`) is not.
+    let b: [u8] = lower
+    let chain_start: u64 = 0u64
+    let seg_start: u64 = 0u64
+    let pipe_depth: u64 = 0u64
+    let in_sq: bool = false
+    let in_dq: bool = false
+    let i: u64 = 0u64
+    while i <= b.len {
+        let at_end: bool = i == b.len
+        let is_chain_sep: bool = false
+        let is_pipe_sep: bool = false
+        let sep_len: u64 = 1u64
+        if !at_end {
+            let c: u8 = b[i]
+            if c == 39u8 && !in_dq {
+                in_sq = !in_sq
+            } else if c == 34u8 && !in_sq {
+                in_dq = !in_dq
+            } else if c == 92u8 && in_dq && i + 1u64 < b.len {
+                i += 2u64
+                continue
+            } else if !in_sq && !in_dq {
+                if c == 59u8 || c == 10u8 { // ';' or '\n'
+                    is_chain_sep = true
+                } else if c == 38u8 && i + 1u64 < b.len && b[i + 1u64] == 38u8 { // '&&'
+                    is_chain_sep = true
+                    sep_len = 2u64
+                } else if c == 124u8 {
+                    if i + 1u64 < b.len && b[i + 1u64] == 124u8 { // '||'
+                        is_chain_sep = true
+                        sep_len = 2u64
+                    } else {
+                        is_pipe_sep = true
+                    }
+                }
+            }
+        }
+        if at_end || is_chain_sep || is_pipe_sep {
+            let seg = std.text.from_utf8_lossy(b[seg_start..i])
+            if segment_has_head_or_tail_range(seg) {
+                if pipe_depth == 0u64 {
+                    return true
+                }
+                let first_pipe_end: u64 = std.bytes.find_byte(b, chain_start, i, 124u8)
+                let first_seg = std.text.from_utf8_lossy(b[chain_start..first_pipe_end])
+                if first_cmd_token_is_file_dump(first_seg) {
+                    return true
+                }
+            }
+            if is_pipe_sep {
+                pipe_depth += 1u64
+                seg_start = i + 1u64
+            } else if is_chain_sep {
+                pipe_depth = 0u64
+                chain_start = i + sep_len
+                seg_start = chain_start
+            }
+            i += sep_len
+            continue
+        }
+        i += 1u64
+    }
+    false
 }
 
 priv fn is_non_reminder_user_raw(raw: [u8], mut scratch: std.bytes.Bytes) -> bool {
