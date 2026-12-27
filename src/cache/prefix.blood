@@ -220,7 +220,7 @@ priv fn ToolCallTable.lookup(t: ToolCallTable, id: str) -> ToolCallMeta {
 }
 
 /// Forgets every call logged after the first `len`, restoring the definitions they shadowed.
-priv fn ToolCallTable.rewind(mut t: ToolCallTable, len: u64) {
+priv fn rewind_tool_calls(mut t: ToolCallTable, len: u64) {
     while t.log.len() > len {
         let last: u64 = t.log.len() - 1u64
         let id: str = t.log[last].id.clone()
@@ -1793,7 +1793,7 @@ priv struct ScanState {
     target_scratch: std.bytes.Bytes,
 }
 
-priv fn ScanState.new() -> ScanState {
+priv fn new_scan_state() -> ScanState {
     ScanState {
         top: TopFields { acc: FingerprintAccumulator.new() },
         calls: ToolCallTable { index: std.Map.new<str, u64>() },
@@ -1844,7 +1844,7 @@ priv fn scan_llm_request_with_memo(
     if route == RouteKind.Passthrough || body.len == 0u64 {
         return ScannedRequest {}
     }
-    let st = ScanState.new()
+    let st = new_scan_state()
     if !scan_whole_body(route, body, tools_memo, mut st) {
         return ScannedRequest { fail_open: true }
     }
@@ -2113,9 +2113,22 @@ priv fn peek_object_str_eq(raw_obj: [u8], field: str, want: str) -> bool {
 
 /// Sorts edit indices O(N log N) without cloning raw JSON buffers, validates non-overlapping
 /// bounds and delimiters, and splices string (`"..."`) and raw array / object (`[...]`, `{...}`) edits.
-pub fn splice_json_raw_edits(orig: [u8], move edits: Vec<RawSpanEdit>) -> Option<Vec<u8>> {
+priv fn splice_json_raw_edits(orig: [u8], move edits: Vec<RawSpanEdit>) -> Option<Vec<u8>> {
+    let placed: Vec<PlacedEdit> = []
+    splice_with_settled(orig, SettledPrefix {}, move edits, mut placed)
+}
+
+/// `splice_json_raw_edits` that also splices the ready-made literals of `settled`, whose edits are in body
+/// order. `placed` receives every string edit of `edits` in body order with its position in the output.
+priv fn splice_with_settled(
+    orig: [u8],
+    settled: SettledPrefix,
+    move edits: Vec<RawSpanEdit>,
+    mut placed: Vec<PlacedEdit>,
+) -> Option<Vec<u8>> {
     let n: u64 = edits.len()
-    if n == 0u64 {
+    let n_settled: u64 = settled.edits.len()
+    if n + n_settled == 0u64 {
         return .None
     }
     let order: Vec<u64> = Vec.with_capacity<u64>(n)
@@ -2167,11 +2180,24 @@ pub fn splice_json_raw_edits(orig: [u8], move edits: Vec<RawSpanEdit>) -> Option
         }
     }
 
-    let cursor: u64 = 0u64
-    let v: u64 = 0u64
-    while v < n {
-        let ed = edits[order[v]]
-        if ed.start < cursor || ed.end > orig.len || ed.end <= ed.start {
+    let out = std.bytes.Bytes.with_capacity(orig.len)
+    let pos: u64 = 0u64
+    let k: u64 = 0u64
+    let j: u64 = 0u64
+    while k < n || j < n_settled {
+        if j < n_settled && (k == n || settled.edits[j].start < edits[order[k]].start) {
+            let se = settled.edits[j]
+            if se.start < pos || !is_valid_quoted_span(orig, se.start, se.end) {
+                return .None
+            }
+            out.push_bytes(orig[pos..se.start])
+            out.push_bytes(settled.literals.view_range(se.at, se.at + se.len))
+            pos = se.end
+            j += 1u64
+            continue
+        }
+        let ed = edits[order[k]]
+        if ed.start < pos || ed.end > orig.len || ed.end <= ed.start {
             return .None
         }
         if ed.is_raw_json {
@@ -2184,32 +2210,21 @@ pub fn splice_json_raw_edits(orig: [u8], move edits: Vec<RawSpanEdit>) -> Option
             if orig[ed.end - 1u64] != open + 2u8 || raw.len < 2u64 || raw[0] != open || raw[raw.len - 1u64] != open + 2u8 {
                 return .None
             }
-        } else if !is_valid_quoted_span(orig, ed.start, ed.end) {
-            return .None
-        }
-        cursor = ed.end
-        v += 1u64
-    }
-
-    let out = std.bytes.Bytes.with_capacity(orig.len)
-    let pos: u64 = 0u64
-    let k: u64 = 0u64
-    while k < n {
-        let ed = edits[order[k]]
-        if ed.start > pos {
             out.push_bytes(orig[pos..ed.start])
-        }
-        if ed.is_raw_json {
-            out.push_bytes(ed.raw_bytes.view_of())
+            out.push_bytes(raw)
         } else {
+            if !is_valid_quoted_span(orig, ed.start, ed.end) {
+                return .None
+            }
+            out.push_bytes(orig[pos..ed.start])
+            let at: u64 = out.len()
             std.json.push_str(mut out, ed.text)
+            placed.push(PlacedEdit { start: ed.start, end: ed.end, at, len: out.len() - at })
         }
         pos = ed.end
         k += 1u64
     }
-    if pos < orig.len {
-        out.push_bytes(orig[pos..orig.len])
-    }
+    out.push_bytes(orig[pos..orig.len])
     .Some(out.into_vec())
 }
 
@@ -3153,17 +3168,108 @@ pub fn process_request_prefix_mode_with_policy(
         return res
     }
 
+    let is_readonly_route: bool = route == RouteKind.AnthropicCountTokens
+    let key = CheckpointKey { route, mode, store_policy, client_session_id: client_session_id.clone() }
     // Hashing runs outside the lock, on a copy of the few memoized digests.
-    let tools_memo: ToolsDigestMemo = cache_mu.with { mut st => st.tools_digests.clone() }
-    // `count_tokens` never publishes, so an empty memo would only cost it a wasted hash.
-    let scan = if route == RouteKind.AnthropicCountTokens && tools_memo.entries.len() == 0u64 {
-        scan_llm_request(route, body, client_session_id)
-    } else {
-        scan_llm_request_with_memo(route, body, client_session_id, Option.Some(tools_memo))
+    let (tools_memo, taken, may_capture): (ToolsDigestMemo, Option<SessionCheckpoint>, bool) = cache_mu.with { mut st =>
+        let cp_opt: Option<SessionCheckpoint> = if is_readonly_route { Option.None } else { st.checkpoints.take(key, body) }
+        (st.tools_digests.clone(), move cp_opt, !is_readonly_route && st.checkpoints.accepts(body.len))
     }
-    if scan.fail_open {
+    // `count_tokens` never publishes, so an empty memo would only cost it a wasted hash.
+    let memo_opt: Option<view ToolsDigestMemo> = if is_readonly_route && tools_memo.entries.len() == 0u64 {
+        Option.None
+    } else {
+        Option.Some(tools_memo)
+    }
+
+    let settled = SettledPrefix {}
+    let resumed_opt: Option<SessionCheckpoint> = Option.None
+    let spare_opt: Option<SessionCheckpoint> = Option.None
+    let lent: u64 = 0u64
+    if move taken is .Some(got) {
+        let cp = move got
+        lent = cp.mem_bytes
+        match resume_checkpoint(mut cp, route, body, memo_opt) {
+            .Resumed => { resumed_opt = Option.Some(move cp) },
+            .Unrelated => { spare_opt = Option.Some(move cp) },
+            .Broken => (),
+        }
+    }
+    let was_resumed: bool = resumed_opt is .Some(_)
+    let state = new_scan_state()
+    let cp_opt: Option<SessionCheckpoint> = Option.None
+    if move resumed_opt is .Some(got) {
+        let cp = move got
+        state = std.mem.replace(mut cp.scan, new_scan_state())
+        settled = std.mem.replace(mut cp.settled, SettledPrefix {})
+        cp_opt = Option.Some(move cp)
+    } else if !scan_whole_body(route, body, memo_opt, mut state) {
+        cache_mu.with { mut st => st.checkpoints.settle_loan(lent) }
         res.fail_open = true
         return res
+    }
+    let scan = finish_scan(route, client_session_id, mut state)
+
+    res = resolve_scanned_request(route, body, mode, store_policy, cache_mu, store_ch_opt, mut scan, mut settled)
+
+    // Put the advanced (or a new) checkpoint back. Any failure discards it: the next turn starts over.
+    let keep: bool = !is_readonly_route && !res.fail_open && scan.fingerprint.valid
+    let stored_opt: Option<SessionCheckpoint> = Option.None
+    if keep {
+        state.targets = std.mem.replace(mut scan.targets, [])
+        state.target_scratch = std.bytes.Bytes.new()
+        state.fp_scratch = std.bytes.Bytes.with_capacity(256)
+        settled.session_id = scan.fingerprint.session_id.clone()
+        if move cp_opt is .Some(got) {
+            let cp = move got
+            cp.scan = move state
+            cp.settled = move settled
+            stored_opt = Option.Some(move cp)
+        } else if may_capture {
+            if capture_checkpoint(move key, body, move state) is .Some(got) {
+                let cp = move got
+                cp.settled = move settled
+                stored_opt = Option.Some(move cp)
+            }
+        }
+    }
+    let dropped: Vec<SessionCheckpoint> = cache_mu.with { mut st =>
+        let out: Vec<SessionCheckpoint> = []
+        if was_resumed { st.checkpoints.resumed += 1u64 }
+        if move spare_opt is .Some(spare) {
+            out.append_move(st.checkpoints.put(move spare, "", lent))
+            lent = 0u64
+        }
+        if move stored_opt is .Some(got) {
+            let cp = move got
+            cp.mem_bytes = measure_checkpoint(cp)
+            out.append_move(st.checkpoints.put(move cp, body, lent))
+        } else if lent > 0u64 {
+            st.checkpoints.settle_loan(lent)
+        }
+        move out
+    }
+    let _ = dropped.len()
+    res
+}
+
+/// Resolves every target of a scanned request, publishes new blocks and splices the outgoing body.
+/// `settled` names the leading targets an earlier turn already resolved. They are replayed as long as
+/// everything they relied on still holds, otherwise all targets are resolved from scratch. On success
+/// `settled` is extended with the targets this request resolved.
+priv fn resolve_scanned_request(
+    route: RouteKind,
+    body: [u8],
+    mode: transfusion.compress.CompressionMode,
+    store_policy: StorePolicy,
+    cache_mu: view std.sync.Mutex<PrefixCacheState>,
+    store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
+    mut scan: ScannedRequest,
+    mut settled: SettledPrefix,
+) -> PrefixProcessResult {
+    let res = PrefixProcessResult {
+        orig_bytes: body.len,
+        sent_bytes: body.len,
     }
     if route != RouteKind.AnthropicCountTokens {
         if scan.tools_learned is .Some(entry) {
@@ -3186,6 +3292,7 @@ pub fn process_request_prefix_mode_with_policy(
     }
 
     let is_readonly_route: bool = route == RouteKind.AnthropicCountTokens
+    let memory_only: bool = store_policy == StorePolicy.MemoryOnly
     let session_id = scan.fingerprint.session_id.clone()
     let has_first_user = scan.fingerprint.has_first_user
     let n_targets: u64 = scan.targets.len()
@@ -3217,6 +3324,27 @@ pub fn process_request_prefix_mode_with_policy(
 
     let deadline_ns: u64 = std.perf.now_ns() + DB_READ_THROUGH_TIMEOUT_NS
 
+    // Block keys bind the session, so another session id invalidates every settled target.
+    if settled.items.len() > 0u64 {
+        let replays: bool = settled.session_id == session_id && cache_mu.with { mut st =>
+            let raw_misses: bool = memory_only && (st.blocks.evictions() > 0u64 || st.blocks.sealed())
+            replay_settled(settled, mut st.blocks, raw_misses)
+        }
+        if !replays { truncate_settled(mut settled, 0u64) }
+    }
+    let n_settled: u64 = settled.items.len()
+    for it in settled.items.view_of() {
+        match it.kind {
+            .Cached => { res.cache_hits += 1u64 },
+            .Credential | .SealedRaw => { res.cache_misses += 1u64 },
+            .Bypassed | .Unsettled => (),
+        }
+        res.replayed_stripped_bytes += it.stripped
+    }
+    let fresh: Vec<FreshOutcome> = Vec.with_capacity<FreshOutcome>(n_targets - n_settled)
+    let bases: Vec<u64> = Vec.with_capacity<u64>(n_targets - n_settled)
+    let live_by_path: std.Map<str, u64> = std.Map.new<str, u64>()
+
     // Precompute bypass flags, transcript-local preceding base binding (`:b<hash8>`), and cache keys.
     let eff_block_keys: Vec<str> = Vec.with_capacity<str>(n_targets)
     let keys: Vec<str> = Vec.with_capacity<str>(n_targets)
@@ -3224,8 +3352,18 @@ pub fn process_request_prefix_mode_with_policy(
     let snap_elig_static: Vec<bool> = Vec.with_capacity<bool>(n_targets)
     let prev_base_tidx: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n_targets)
     let cand_base_by_path: std.Map<str, u64> = std.Map.new<str, u64>()
+    let transcript_bases: std.Map<str, u64> = std.Map.new<str, u64>()
 
     let pi: u64 = 0u64
+    // Settled targets keep their slot but are skipped by every step below, exactly like bypassed ones.
+    while pi < n_settled {
+        eff_block_keys.push("")
+        keys.push("")
+        bypassed.push(true)
+        snap_elig_static.push(false)
+        prev_base_tidx.push(Option.None)
+        pi += 1u64
+    }
     while pi < n_targets {
         let t = scan.targets[pi]
         let is_sens: bool = t.has_sensitive_path || is_sensitive_file_path(t.file_path)
@@ -3244,7 +3382,18 @@ pub fn process_request_prefix_mode_with_policy(
 
         let eff_key: str = t.block_key.clone()
         let p_opt: Option<u64> = Option.None
+        let base: u64 = NO_TARGET
         if elig {
+            if n_settled > 0u64 && !cand_base_by_path.contains_str(t.file_path) {
+                if last_settled_read(settled, scan.targets, t.file_path) is .Some(at) {
+                    cand_base_by_path.insert(t.file_path.clone(), settled.items[at].base)
+                    if settled.items[at].live != NO_TARGET {
+                        transcript_bases.insert(t.file_path.clone(), settled.items[at].live)
+                        live_by_path.insert(t.file_path.clone(), settled.items[at].live)
+                    }
+                }
+            }
+            base = pi
             if cand_base_by_path.get_cloned_str(t.file_path) is .Some(pidx) {
                 let pt = scan.targets[pidx]
                 if pt.turn_index < t.turn_index {
@@ -3254,6 +3403,8 @@ pub fn process_request_prefix_mode_with_policy(
                 }
                 if pt.content_hash != t.content_hash && pt.turn_index < t.turn_index {
                     cand_base_by_path.insert(t.file_path.clone(), pi)
+                } else {
+                    base = pidx
                 }
             } else {
                 cand_base_by_path.insert(t.file_path.clone(), pi)
@@ -3262,6 +3413,8 @@ pub fn process_request_prefix_mode_with_policy(
         prev_base_tidx.push(p_opt)
         keys.push(make_block_cache_key(session_id, eff_key, t.content_hash))
         eff_block_keys.push(eff_key)
+        bases.push(base)
+        fresh.push(FreshOutcome { kind: if is_byp { SettledKind.Bypassed } else { SettledKind.Unsettled } })
         pi += 1u64
     }
 
@@ -3270,7 +3423,6 @@ pub fn process_request_prefix_mode_with_policy(
     let policy_keys: [str; 2] = [policies[POLICY_TOOLS].cache_key.clone(), policies[POLICY_SYSTEM].cache_key.clone()]
     let policy_cached: Vec<Option<BlockCacheEntry>> = Vec.with_capacity<Option<BlockCacheEntry>>(2u64)
     let blocks_evicted: bool = false
-    let memory_only: bool = store_policy == StorePolicy.MemoryOnly
     let stage_blocks: bool = !is_readonly_route || memory_only
     let misses_stay_raw: bool = false
     let should_read_blocks_db: bool = cache_mu.with { mut st =>
@@ -3279,7 +3431,9 @@ pub fn process_request_prefix_mode_with_policy(
             if bypassed[li] {
                 cached_entries.push(Option.None)
             } else {
-                cached_entries.push(st.blocks.get(keys[li]))
+                let hit = st.blocks.get(keys[li])
+                if hit is .Some(_) { fresh[li - n_settled].handle = st.blocks.handle(keys[li]) }
+                cached_entries.push(move hit)
             }
             li += 1u64
         }
@@ -3360,9 +3514,11 @@ pub fn process_request_prefix_mode_with_policy(
                     .Absent => (),
                     .Found(row) => {
                         let hydrated = hydrate_db_block_entry(row, t.orig_bytes, t.content_hash)
-                        let (winning, _) = cache_mu.with { mut st =>
-                            st.blocks.put_if_absent(keys[idx].clone(), move hydrated)
+                        let (winning, handle) = cache_mu.with { mut st =>
+                            let (win, _) = st.blocks.put_if_absent(keys[idx].clone(), move hydrated)
+                            (win, st.blocks.handle(keys[idx]))
                         }
+                        fresh[idx - n_settled].handle = handle
                         db_resolved[idx] = Option.Some(winning)
                     },
                 }
@@ -3467,7 +3623,7 @@ pub fn process_request_prefix_mode_with_policy(
     let last_dec_s: u64 = scan.last_decoded_span_start
     let last_dec_e: u64 = scan.last_decoded_span_end
     let last_dec_opt: Option<std.bytes.Bytes> = if last_dec_tidx is .Some(_) {
-        Option.Some(move scan.last_decoded_bytes)
+        Option.Some(std.mem.replace(mut scan.last_decoded_bytes, std.bytes.Bytes.new()))
     } else {
         Option.None
     }
@@ -3475,8 +3631,7 @@ pub fn process_request_prefix_mode_with_policy(
     // Step 3: resolve targets in chronological order, tracking strictly transcript-local bases.
     let edits: Vec<RawSpanEdit> = []
     let block_edits_count: u64 = 0u64
-    let transcript_bases: std.Map<str, u64> = std.Map.new<str, u64>()
-    let i: u64 = 0u64
+    let i: u64 = n_settled
     while i < n_targets {
         if bypassed[i] {
             i += 1u64
@@ -3502,9 +3657,13 @@ pub fn process_request_prefix_mode_with_policy(
                     }
                     if should_upd {
                         transcript_bases.insert(t.file_path.clone(), i)
+                        fresh[i - n_settled].became_live = true
                     }
                 }
+                fresh[i - n_settled].kind = SettledKind.Cached
+                fresh[i - n_settled].edited = !hit.unchanged
                 if !hit.unchanged {
+                    fresh[i - n_settled].stripped = hit.orig_bytes.saturating_sub(hit.comp_bytes)
                     if !is_readonly_route {
                         res.replayed_stripped_bytes += hit.orig_bytes.saturating_sub(hit.comp_bytes)
                     }
@@ -3522,6 +3681,7 @@ pub fn process_request_prefix_mode_with_policy(
                 res.cache_misses += 1u64
                 // A --no-db miss at capacity may already have been sent raw: never compress it.
                 if misses_stay_raw {
+                    fresh[i - n_settled].kind = SettledKind.SealedRaw
                     i += 1u64
                     continue
                 }
@@ -3563,6 +3723,7 @@ pub fn process_request_prefix_mode_with_policy(
 
                 // Credential screening BEFORE compression & persistence.
                 if transfusion.compress.contains_credential_pattern(orig_text) {
+                    fresh[i - n_settled].kind = SettledKind.Credential
                     i += 1u64
                     continue
                 }
@@ -3625,6 +3786,7 @@ pub fn process_request_prefix_mode_with_policy(
                     }
                     if should_upd {
                         transcript_bases.insert(t.file_path.clone(), i)
+                        fresh[i - n_settled].became_live = true
                     }
                     if !is_readonly_route && orig_len <= MAX_SNAPSHOT_BYTES {
                         staged_snaps.push(FileSnapshotEntry {
@@ -3696,8 +3858,9 @@ pub fn process_request_prefix_mode_with_policy(
 
     // Step 4: ATOMIC request-wide publish (read-only count_tokens only plans it, and only in MemoryOnly mode).
     if stage_blocks && (staged_blocks.len() > 0u64 || staged_snaps.len() > 0u64) {
-        let (publish_failed, winners): (bool, Vec<(u64, BlockCacheEntry)>) = cache_mu.with { mut st =>
+        let (publish_failed, winners, handles): (bool, Vec<(u64, BlockCacheEntry)>, Vec<Option<BlockHandle>>) = cache_mu.with { mut st =>
             let inserted_keys: Vec<str> = []
+            let entry_handles: Vec<Option<BlockHandle>> = []
             let batch_blocks: Vec<CompressedBlockRow> = []
             let conflicts: Vec<(u64, BlockCacheEntry)> = []
             let plan = st.blocks.admission_plan()
@@ -3733,6 +3896,7 @@ pub fn process_request_prefix_mode_with_policy(
                 } else {
                     conflicts.push((bi, win))
                 }
+                entry_handles.push(if is_readonly_route { Option.None } else { st.blocks.handle(sb.key) })
                 bi += 1u64
             }
 
@@ -3763,7 +3927,7 @@ pub fn process_request_prefix_mode_with_policy(
                                 let _ = st.blocks.remove(inserted_keys[rk])
                                 rk += 1u64
                             }
-                            return (true, [])
+                            return (true, [], [])
                         }
                     } else {
                         let rk: u64 = 0u64
@@ -3771,7 +3935,7 @@ pub fn process_request_prefix_mode_with_policy(
                             let _ = st.blocks.remove(inserted_keys[rk])
                             rk += 1u64
                         }
-                        return (true, [])
+                        return (true, [], [])
                     }
                 }
             }
@@ -3784,7 +3948,7 @@ pub fn process_request_prefix_mode_with_policy(
                 let _ = st.snapshots.put_latest(skey, sn.clone())
                 su += 1u64
             }
-            (false, conflicts)
+            (false, conflicts, entry_handles)
         }
         if publish_failed {
             res.replayed_stripped_bytes = 0u64
@@ -3802,6 +3966,13 @@ pub fn process_request_prefix_mode_with_policy(
             let lost = wi < winners.len() && winners[wi].0 == bi
             let win = if lost { winners[wi].1.clone() } else { sb.entry.clone() }
             if lost { wi += 1u64 }
+            if sb.policy_slot is .None {
+                let slot: u64 = sb.target_idx - n_settled
+                fresh[slot].kind = SettledKind.Cached
+                fresh[slot].handle = handles[bi]
+                fresh[slot].edited = !win.unchanged
+                fresh[slot].stripped = if win.unchanged { 0u64 } else { win.orig_bytes.saturating_sub(win.comp_bytes) }
+            }
             if sb.policy_slot is .Some(slot) {
                 policies[slot].inserted = !lost && !is_readonly_route
                 policies[slot].name = win.pass_name.clone()
@@ -3925,22 +4096,20 @@ pub fn process_request_prefix_mode_with_policy(
     }
 
     // Filter out any edit cleared by a concurrent winner (`win.unchanged == true`).
-    let final_edits: Vec<RawSpanEdit> = []
-    let fe: u64 = 0u64
-    let final_block_mods: u64 = 0u64
-    while fe < edits.len() {
-        let ed = edits[fe]
+    let final_edits: Vec<RawSpanEdit> = Vec.with_capacity<RawSpanEdit>(edits.len())
+    let final_block_mods: u64 = settled.edits.len()
+    for ed in move edits {
         if ed.is_raw_json || ed.text.len() > 0u64 {
             if !ed.is_raw_json {
                 final_block_mods += 1u64
             }
-            final_edits.push(ed.clone())
+            final_edits.push(ed)
         }
-        fe += 1u64
     }
 
-    if final_edits.len() > 0u64 {
-        match splice_json_raw_edits(body, move final_edits) {
+    let placed: Vec<PlacedEdit> = []
+    if final_edits.len() + settled.edits.len() > 0u64 {
+        match splice_with_settled(body, settled, move final_edits, mut placed) {
             .Some(new_body) => {
                 res.sent_bytes = new_body.len()
                 res.blocks_modified = final_block_mods - prompt_edits_count
@@ -3954,8 +4123,13 @@ pub fn process_request_prefix_mode_with_policy(
                 res.fail_open = true
                 res.rewritten = Option.None
                 res.sent_bytes = body.len
+                return res
             },
         }
+    }
+    if !is_readonly_route {
+        let sent: [u8] = if res.rewritten is .Some(nb) { nb.view_of() } else { body }
+        extend_settled(mut settled, scan.targets, bases, move live_by_path, fresh, placed, sent)
     }
     res
 }

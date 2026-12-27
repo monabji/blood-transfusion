@@ -351,6 +351,12 @@ pub fn FingerprintAccumulator.has_user(acc: FingerprintAccumulator) -> bool {
     acc.has_user
 }
 
+/// Copies the finished first-user digest of an earlier scan whose leading messages were byte-identical.
+pub fn FingerprintAccumulator.adopt_user(mut acc: FingerprintAccumulator, from: FingerprintAccumulator) {
+    acc.user_h = from.user_h
+    acc.has_user = from.has_user
+}
+
 /// Digest pair computed by a memo miss, for the caller to publish once the whole body has validated.
 pub fn FingerprintAccumulator.tools_learned(acc: FingerprintAccumulator) -> Option<ToolsDigestEntry> {
     acc.tools_learned

@@ -1,0 +1,596 @@
+namespace transfusion
+
+// Warm-turn fast path. Agents resend the whole conversation every turn, so after each request the proxy
+// keeps, in memory only, the exact bytes it scanned plus the scanner state at every message boundary and
+// the compressed literal it sent for every `tool_result`. The next request reuses that work for the messages
+// it repeats byte for byte and scans only the rest. Nothing here is a source of truth: any mismatch drops
+// back to the full path, which produces the same bytes.
+
+/// Hard cap on all checkpoints together, including those lent to in-flight requests.
+pub const DEFAULT_CHECKPOINT_MAX_BYTES: u64 = 50_331_648 // 48 MiB
+priv const DEFAULT_CHECKPOINT_SLOTS: u64 = 16
+/// The full path is already well below 100 us here; small side calls must not displace real sessions.
+priv const DEFAULT_CHECKPOINT_MIN_BODY_BYTES: u64 = 16_384
+/// Newest message boundaries probed when picking a checkpoint; breakpoints only move near the tail.
+priv const PROBED_MARKS: u64 = 64
+priv const PROBE_BYTES: u64 = 64
+/// Struct, map-node and allocator overhead charged per retained target, call and mark.
+priv const RETAINED_RECORD_BYTES: u64 = 512
+priv const NO_TARGET: u64 = 18_446_744_073_709_551_615u64
+
+/// How one historical `tool_result` was resolved, as far as that is certain to repeat.
+@derive(Copy, std.Eq)
+priv enum SettledKind {
+    /// Not reproducible without re-running the pipeline.
+    Unsettled,
+    /// Explicit range, sensitive or ambiguous path: always verbatim.
+    Bypassed,
+    /// Replays a `BlockLru` entry, valid only while that very entry is still cached.
+    Cached,
+    /// The original text itself matches a credential pattern: always verbatim, never cached.
+    Credential,
+    /// Declined by a full `--no-db` cache: verbatim for as long as the cache keeps misses raw.
+    SealedRaw,
+}
+
+/// One historical target the pipeline does not need to look at again.
+@derive(Copy)
+priv struct SettledTarget {
+    kind: SettledKind,
+    handle: BlockHandle,
+    stripped: u64,
+    /// Number of `SettledPrefix.edits` up to and including this target.
+    edits_end: u64,
+    /// Pass 2 candidate base for this target's path once it was seen, or `NO_TARGET` when ineligible.
+    base: u64,
+    /// Pass 2 transcript base for this target's path once it was resolved, or `NO_TARGET`.
+    live: u64,
+}
+
+/// Outcome of a target resolved by the current request, before it is known to be reproducible.
+@derive(Copy)
+priv struct FreshOutcome {
+    kind: SettledKind = SettledKind.Unsettled,
+    handle: Option<BlockHandle> = Option.None,
+    stripped: u64 = 0,
+    edited: bool = false,
+    became_live: bool = false,
+}
+
+/// A quoted literal replacing `start..end`, stored as `len` bytes at `at` of some buffer.
+@derive(Copy)
+priv struct PlacedEdit {
+    start: u64,
+    end: u64,
+    at: u64,
+    len: u64,
+}
+
+/// Leading targets of a session whose wire bytes are already known.
+priv struct SettledPrefix {
+    session_id: str = "",
+    items: Vec<SettledTarget> = [],
+    edits: Vec<PlacedEdit> = [],
+    /// Concatenated JSON literals exactly as they were sent.
+    literals: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn truncate_settled(mut s: SettledPrefix, len: u64) {
+    if s.items.len() <= len { return }
+    s.items.truncate(len)
+    let edits: u64 = if len == 0u64 { 0u64 } else { s.items[len - 1u64].edits_end }
+    s.edits.truncate(edits)
+    s.literals.truncate(if edits == 0u64 { 0u64 } else { s.edits[edits - 1u64].at + s.edits[edits - 1u64].len })
+}
+
+/// Confirms that every settled target would resolve the same way now, then promotes and counts
+/// them exactly as the full path's lookups would.
+priv fn replay_settled(s: SettledPrefix, mut blocks: BlockLru, misses_stay_raw: bool) -> bool {
+    for it in s.items.view_of() {
+        if (it.kind == SettledKind.Cached && !blocks.holds(it.handle))
+            || (it.kind == SettledKind.SealedRaw && !misses_stay_raw)
+        {
+            return false
+        }
+    }
+    for it in s.items.view_of() {
+        match it.kind {
+            .Cached => blocks.touch(it.handle),
+            .Credential | .SealedRaw => { blocks.misses += 1u64 },
+            .Bypassed | .Unsettled => (),
+        }
+    }
+    true
+}
+
+/// Index of the newest settled target that read `path`, carrying its Pass 2 bases.
+priv fn last_settled_read(s: SettledPrefix, targets: Vec<ToolResultTarget>, path: str) -> Option<u64> {
+    let i: u64 = s.items.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.items[i].base != NO_TARGET && targets[i].file_path == path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Appends the freshly resolved targets up to the first one that is not certain to repeat.
+/// `sent` is the rewritten body `placed` points into.
+priv fn extend_settled(
+    mut s: SettledPrefix,
+    targets: Vec<ToolResultTarget>,
+    bases: Vec<u64>,
+    move live_by_path: std.Map<str, u64>,
+    outcomes: Vec<FreshOutcome>,
+    placed: Vec<PlacedEdit>,
+    sent: [u8],
+) {
+    let first: u64 = s.items.len()
+    let at: u64 = 0u64
+    let i: u64 = first
+    while i < targets.len() {
+        let o = outcomes[i - first]
+        if o.kind == SettledKind.Unsettled { return }
+        if o.kind == SettledKind.Cached && (o.handle is .None) { return }
+        let start: u64 = targets[i].span_start
+        while at < placed.len() && placed[at].start < start {
+            at += 1u64
+        }
+        let edited: bool = at < placed.len() && placed[at].start == start
+        if edited != o.edited { return }
+        if edited {
+            let e = placed[at]
+            s.edits.push(PlacedEdit { start: e.start, end: e.end, at: s.literals.len(), len: e.len })
+            s.literals.push_bytes(sent[e.at..e.at + e.len])
+        }
+        let base: u64 = bases[i - first]
+        let live: u64 = NO_TARGET
+        if base != NO_TARGET {
+            if o.became_live {
+                live = i
+                live_by_path.insert(targets[i].file_path.clone(), i)
+            } else {
+                live = live_by_path.get_cloned_str(targets[i].file_path) ?? NO_TARGET
+            }
+        }
+        s.items.push(SettledTarget {
+            kind: o.kind,
+            handle: o.handle ?? BlockHandle { slot: NO_TARGET, gen: 0u64 },
+            stripped: o.stripped,
+            edits_end: s.edits.len(),
+            base,
+            live,
+        })
+        i += 1u64
+    }
+}
+
+/// What must match before a checkpoint may even be tried. `PIPELINE_PASS_VER` is a build constant and
+/// checkpoints never outlive the process, so a pass upgrade always starts from an empty store.
+priv struct CheckpointKey {
+    route: RouteKind,
+    mode: transfusion.compress.CompressionMode,
+    store_policy: StorePolicy,
+    client_session_id: str,
+}
+
+priv fn CheckpointKey.matches(a: CheckpointKey, b: CheckpointKey) -> bool {
+    a.route == b.route
+        && a.mode == b.mode
+        && a.store_policy == b.store_policy
+        && a.client_session_id == b.client_session_id
+}
+
+/// Reusable work of one conversation. Holds request text, so it is never logged, shown or persisted.
+priv struct SessionCheckpoint {
+    key: CheckpointKey,
+    /// Raw request bytes before the conversation array.
+    head_raw: std.bytes.Bytes,
+    /// Raw bytes from the array's `[` through the last marked message.
+    items_raw: std.bytes.Bytes,
+    scan: ScanState,
+    settled: SettledPrefix = SettledPrefix {},
+    mem_bytes: u64 = 0,
+    stamp: u64 = 0,
+}
+
+/// Replaces `buf[keep..]` with `more`, growing by an eighth instead of doubling.
+priv fn replace_tail(mut buf: std.bytes.Bytes, keep: u64, more: [u8]) {
+    buf.truncate(keep)
+    let want: u64 = keep + more.len
+    if want > buf.cap() {
+        let grown = std.bytes.Bytes.with_capacity(want + want / 8u64 + 4096u64)
+        grown.push_bytes(buf.view_of())
+        buf = move grown
+    }
+    buf.push_bytes(more)
+}
+
+/// Checkpoint of a request that went through the full scan. `.None` when no message boundary is reusable.
+priv fn capture_checkpoint(move key: CheckpointKey, body: [u8], move scan: ScanState) -> Option<SessionCheckpoint> {
+    if scan.marks.len() == 0u64 || (scan.head is .None) {
+        return .None
+    }
+    let end: u64 = scan.marks[scan.marks.len() - 1u64].end
+    let start: u64 = scan.items_start
+    let items_raw = std.bytes.Bytes.new()
+    replace_tail(mut items_raw, 0u64, body[start..end])
+    let head_raw = std.bytes.Bytes.new()
+    head_raw.push_bytes(body[0..start])
+    .Some(SessionCheckpoint { key, head_raw, items_raw, scan })
+}
+
+priv fn shift_spans(mut spans: Vec<(u64, u64)>, from: u64, add: u64, sub: u64) {
+    let i: u64 = from
+    while i < spans.len() {
+        let (s, e) = spans[i]
+        spans[i] = (s + add - sub, e + add - sub)
+        i += 1u64
+    }
+}
+
+/// Log lengths separating reused scan state from what the current request adds.
+@derive(Copy)
+priv struct ScanFloors {
+    targets: u64,
+    marks: u64,
+    user_spans: u64,
+    msg_system_spans: u64,
+    tool_additions: u64,
+    errors: u64,
+    tool_args: u64,
+}
+
+priv fn scan_floors(st: ScanState) -> ScanFloors {
+    ScanFloors {
+        targets: st.targets.len(),
+        marks: st.marks.len(),
+        user_spans: st.ctx.user_spans.len(),
+        msg_system_spans: st.ctx.msg_system_spans.len(),
+        tool_additions: st.ctx.tool_addition_spans.len(),
+        errors: st.ctx.error_spans.len(),
+        tool_args: st.ctx.tool_arg_spans.len(),
+    }
+}
+
+/// Moves every conversation offset recorded at or after `from` by `add - sub`. Offsets are never below `sub`.
+priv fn shift_scan(mut st: ScanState, from: ScanFloors, add: u64, sub: u64) {
+    if add == sub { return }
+    let i: u64 = from.targets
+    while i < st.targets.len() {
+        st.targets[i].span_start = st.targets[i].span_start + add - sub
+        st.targets[i].span_end = st.targets[i].span_end + add - sub
+        i += 1u64
+    }
+    i = from.marks
+    while i < st.marks.len() {
+        st.marks[i].end = st.marks[i].end + add - sub
+        if st.marks[i].last_assistant_end > 0u64 {
+            st.marks[i].last_assistant_end = st.marks[i].last_assistant_end + add - sub
+        }
+        i += 1u64
+    }
+    shift_spans(mut st.ctx.user_spans, from.user_spans, add, sub)
+    shift_spans(mut st.ctx.msg_system_spans, from.msg_system_spans, add, sub)
+    shift_spans(mut st.ctx.tool_addition_spans, from.tool_additions, add, sub)
+    shift_spans(mut st.ctx.error_spans, from.errors, add, sub)
+    shift_spans(mut st.ctx.tool_arg_spans, from.tool_args, add, sub)
+    if st.ctx.last_assistant_end > 0u64 {
+        st.ctx.last_assistant_end = st.ctx.last_assistant_end + add - sub
+    }
+}
+
+/// Rewinds the conversation part of the scan to the first `marks` boundaries.
+priv fn rewind_scan(mut st: ScanState, marks: u64) {
+    st.marks.truncate(marks)
+    let at: u64 = marks - 1u64
+    st.group = ToolTurnGroup { turn: st.marks[at].turn, prev_was_tool: st.marks[at].prev_was_tool }
+    rewind_tool_calls(mut st.calls, st.marks[at].calls)
+    st.targets.truncate(st.marks[at].targets)
+    st.ctx.user_spans.truncate(st.marks[at].user_spans)
+    st.ctx.latest_user_from = st.marks[at].latest_user_from
+    st.ctx.latest_user_turn = st.marks[at].latest_user_turn
+    st.ctx.msg_system_spans.truncate(st.marks[at].msg_system_spans)
+    st.ctx.tool_addition_spans.truncate(st.marks[at].tool_additions)
+    st.ctx.error_spans.truncate(st.marks[at].errors)
+    st.ctx.tool_arg_spans.truncate(st.marks[at].tool_args)
+    st.ctx.last_assistant_end = st.marks[at].last_assistant_end
+    st.ctx.last_decoded_tidx = Option.None
+}
+
+@derive(Copy, std.Eq)
+priv enum ResumeOutcome {
+    /// `scan` now describes the new body exactly as a full scan would.
+    Resumed,
+    /// Nothing in common; the checkpoint is unchanged.
+    Unrelated,
+    /// The new part does not parse; the checkpoint must be discarded.
+    Broken,
+}
+
+/// Fields before the conversation array of `body`, or `.None` when there is no such array.
+priv fn scan_head(route: RouteKind, body: [u8], tools_memo: Option<view ToolsDigestMemo>) -> Option<(TopFields, u64)> {
+    let st = new_scan_state()
+    let found: bool = try {
+        let p = std.json.Pull.with_surrogates(body, std.json.Surrogates.Reject)
+        p.peek_kind()? is .Object && {
+            p.enter_object()?
+            scan_top_fields(route, body, mut p, tools_memo, mut st)? is .Items
+        }
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !found { return .None }
+    .Some((st.top.clone(), st.items_start))
+}
+
+/// Brings the checkpoint forward to `body`, reusing every leading message that is byte-identical.
+priv fn resume_checkpoint(
+    mut cp: SessionCheckpoint,
+    route: RouteKind,
+    body: [u8],
+    tools_memo: Option<view ToolsDigestMemo>,
+) -> ResumeOutcome {
+    let anthropic: bool = route == RouteKind.AnthropicMessages
+    let same_head: bool = std.bytes.starts_with(body, cp.head_raw.view_of())
+    let head_opt: Option<(TopFields, u64)> = if same_head {
+        match cp.scan.head.clone() {
+            .Some(top) => Option.Some((top, cp.head_raw.len())),
+            .None => Option.None,
+        }
+    } else if anthropic {
+        // A volatile billing header or a moved system breakpoint. Only Anthropic keeps the digests of the
+        // head and of the conversation apart, so only there can one change without rescanning the other.
+        scan_head(route, body, tools_memo)
+    } else {
+        Option.None
+    }
+    let .Some((top, start)) = move head_opt else { return .Unrelated }
+
+    let same: u64 = std.bytes.common_prefix_len(cp.items_raw.view_of(), body[start..body.len])
+    let old_start: u64 = cp.scan.items_start
+    let marks: u64 = cp.scan.marks.len()
+    while marks > 0u64 && cp.scan.marks[marks - 1u64].end - old_start > same {
+        marks -= 1u64
+    }
+    if marks == 0u64 { return .Unrelated }
+
+    rewind_scan(mut cp.scan, marks)
+    truncate_settled(mut cp.settled, cp.scan.targets.len())
+    if start != old_start {
+        shift_scan(mut cp.scan, ScanFloors { targets: 0, marks: 0, user_spans: 0, msg_system_spans: 0, tool_additions: 0, errors: 0, tool_args: 0 }, start, old_start)
+        let i: u64 = 0u64
+        while i < cp.settled.edits.len() {
+            cp.settled.edits[i].start = cp.settled.edits[i].start + start - old_start
+            cp.settled.edits[i].end = cp.settled.edits[i].end + start - old_start
+            i += 1u64
+        }
+    }
+    let from: u64 = cp.scan.marks[marks - 1u64].end
+    if !resume_scan_at(mut cp.scan, route, body, from, start, move top, tools_memo) {
+        return .Broken
+    }
+
+    let end: u64 = cp.scan.marks[cp.scan.marks.len() - 1u64].end
+    replace_tail(mut cp.items_raw, from - start, body[from..end])
+    if !same_head {
+        cp.head_raw.clear()
+        cp.head_raw.push_bytes(body[0..start])
+    }
+    .Resumed
+}
+
+/// Scans `body[from..]`, which starts right after a marked message of the conversation array at `start`.
+/// The tail is parsed behind a stand-in for the skipped messages, so nesting depth, separators and
+/// duplicate keys are validated exactly as in the whole document.
+priv fn resume_scan_at(
+    mut st: ScanState,
+    route: RouteKind,
+    body: [u8],
+    from: u64,
+    start: u64,
+    move top: TopFields,
+    tools_memo: Option<view ToolsDigestMemo>,
+) -> bool {
+    st.head = Option.Some(top.clone())
+    st.top = move top
+    let head_system_spans: u64 = st.top.system_spans.len()
+    let head_tools_count: u64 = st.top.tools_count
+    let assistant_end: u64 = st.ctx.last_assistant_end
+    let fresh = scan_floors(st)
+    st.top.items_count = 0u64
+    st.ctx.last_assistant_end = 0u64
+
+    let doc = std.bytes.Bytes.with_capacity(body.len - from + 32u64)
+    doc.push_str("{\"")
+    doc.push_str(items_key(route))
+    doc.push_str("\":[0")
+    let skipped: u64 = doc.len()
+    doc.push_bytes(body[from..body.len])
+
+    let ok: bool = try {
+        let p = std.json.Pull.with_surrogates(doc.view_of(), std.json.Surrogates.Reject)
+        p.enter_object()?
+        let opened: bool = scan_top_fields(route, doc.view_of(), mut p, tools_memo, mut st)? is .Items
+        p.enter_array()?
+        let _ = p.next_elem_kind()?
+        p.skip_value()?
+        if route == RouteKind.AnthropicMessages {
+            st.top.acc.adopt_user(st.items_acc)
+        } else {
+            st.top.acc = st.items_acc.clone()
+        }
+        opened && scan_items(route, doc.view_of(), mut p, mut st)? && {
+            st.items_acc = st.top.acc.clone()
+            scan_remaining_fields(route, doc.view_of(), mut p, tools_memo, mut st)?
+        }
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok { return false }
+
+    let i: u64 = fresh.marks
+    while i < st.marks.len() && st.marks[i].last_assistant_end == 0u64 {
+        i += 1u64
+    }
+    let without_assistant: u64 = i
+    let had_assistant: bool = st.ctx.last_assistant_end > 0u64
+    shift_scan(mut st, fresh, from, skipped)
+    i = fresh.marks
+    while i < without_assistant {
+        st.marks[i].last_assistant_end = assistant_end
+        i += 1u64
+    }
+    if !had_assistant { st.ctx.last_assistant_end = assistant_end }
+    st.ctx.last_decoded_span_start = st.ctx.last_decoded_span_start + from
+    st.ctx.last_decoded_span_end = st.ctx.last_decoded_span_end + from
+    if st.ctx.last_decoded_tidx is .Some(_) {
+        st.ctx.last_decoded_span_start -= skipped
+        st.ctx.last_decoded_span_end -= skipped
+    }
+    shift_spans(mut st.top.system_spans, head_system_spans, from, skipped)
+    if st.top.tools_count > head_tools_count && st.top.tools_span_end > 0u64 {
+        st.top.tools_span_start = st.top.tools_span_start + from - skipped
+        st.top.tools_span_end = st.top.tools_span_end + from - skipped
+    }
+    st.items_start = start
+    true
+}
+
+/// Bytes this checkpoint keeps resident, rounded up by a flat charge per retained record.
+priv fn measure_checkpoint(cp: SessionCheckpoint) -> u64 {
+    let records: u64 = cp.scan.targets.len() + cp.scan.calls.log.len() + cp.scan.marks.len() + cp.settled.items.len()
+    let text: u64 = 0u64
+    for t in cp.scan.targets.view_of() {
+        text += t.tool_use_id.len() + t.block_key.len() + t.tool_name.len() + t.file_path.len()
+    }
+    for c in cp.scan.calls.log.view_of() {
+        text += c.id.len() * 2u64 + c.meta.name.len() + c.meta.file_path.len()
+    }
+    cp.head_raw.cap() + cp.items_raw.cap() + cp.settled.literals.cap() + text + (records + 1u64) * RETAINED_RECORD_BYTES
+}
+
+/// End of the newest probed message boundary of `cp` that `body` shares at the same offset, else 0.
+/// A cheap, unverified hint: `resume` compares every byte.
+priv fn SessionCheckpoint.probe(cp: SessionCheckpoint, body: [u8]) -> u64 {
+    let raw = cp.items_raw.view_of()
+    let start: u64 = cp.scan.items_start
+    let n: u64 = cp.scan.marks.len()
+    let tried: u64 = 0u64
+    while tried < n {
+        // The newest boundaries, then the very first one so an edited or rewound history still matches.
+        let at: u64 = if tried < PROBED_MARKS { n - 1u64 - tried } else { 0u64 }
+        let end: u64 = cp.scan.marks[at].end
+        let from: u64 = if end - start > PROBE_BYTES { end - PROBE_BYTES } else { start }
+        if end <= body.len && std.bytes.eq(body[from..end], raw[from - start..end - start]) {
+            return end
+        }
+        if tried >= PROBED_MARKS { break }
+        tried += 1u64
+    }
+    0u64
+}
+
+/// Bounded in-memory set of checkpoints. A request takes one out, advances it and puts it back, so no
+/// comparison or copy runs under the cache lock and a concurrent twin simply uses the full path.
+pub struct CheckpointStore {
+    priv max_bytes: u64 = DEFAULT_CHECKPOINT_MAX_BYTES,
+    /// 0 disables the fast path.
+    priv max_slots: u64 = DEFAULT_CHECKPOINT_SLOTS,
+    priv min_body_bytes: u64 = DEFAULT_CHECKPOINT_MIN_BODY_BYTES,
+    priv slots: Vec<SessionCheckpoint> = [],
+    /// Bytes of the stored checkpoints plus those currently lent out.
+    priv bytes: u64 = 0,
+    priv clock: u64 = 0,
+    /// Requests that reused at least one message so far.
+    priv resumed: u64 = 0,
+}
+
+/// Whether a request of `body_len` bytes is worth a checkpoint of its own.
+pub fn CheckpointStore.accepts(cs: CheckpointStore, body_len: u64) -> bool {
+    cs.max_slots > 0u64 && body_len >= cs.min_body_bytes
+}
+
+priv fn CheckpointStore.remove(mut cs: CheckpointStore, at: u64) -> Option<SessionCheckpoint> {
+    try {
+        Option.Some(cs.slots.swap_remove(at)?)
+    } catch {
+        std.NotFound {} => Option.None
+    }
+}
+
+/// Lends out the checkpoint that shares the longest probed prefix with `body`. Its bytes stay
+/// accounted until `settle_loan`.
+pub fn CheckpointStore.take(mut cs: CheckpointStore, key: CheckpointKey, body: [u8]) -> Option<SessionCheckpoint> {
+    let best: u64 = 0u64
+    let best_at: Option<u64> = Option.None
+    let i: u64 = 0u64
+    while i < cs.slots.len() {
+        if cs.slots[i].key.matches(key) {
+            let start: u64 = cs.slots[i].scan.items_start
+            let score: u64 = cs.slots[i].probe(body)
+            // Not aligned: the head changed length, so only a full parse can tell.
+            if score == 0u64 && start < body.len && body[start] != 91u8 { score = 1u64 }
+            if score > best {
+                best = score
+                best_at = Option.Some(i)
+            }
+        }
+        i += 1u64
+    }
+    let .Some(at) = best_at else { return .None }
+    cs.remove(at)
+}
+
+/// Ends a loan of `lent` bytes and stores `cp` if it fits. Returns displaced checkpoints so the caller
+/// frees them outside the lock.
+pub fn CheckpointStore.put(
+    mut cs: CheckpointStore,
+    move cp: SessionCheckpoint,
+    body: [u8],
+    lent: u64,
+) -> Vec<SessionCheckpoint> {
+    let dropped: Vec<SessionCheckpoint> = []
+    cs.bytes -= lent
+    let need: u64 = cp.mem_bytes
+    // Concurrent twins of one conversation share its newest messages: keep only the latest. Forks that
+    // merely start alike keep their own checkpoint.
+    let i: u64 = 0u64
+    while i < cs.slots.len() {
+        let n: u64 = cs.slots[i].scan.marks.len()
+        if cs.slots[i].key.matches(cp.key)
+            && cs.slots[i].settled.session_id == cp.settled.session_id
+            && cs.slots[i].probe(body) >= cs.slots[i].scan.marks[n - 1u64 - std.num.min(n - 1u64, 7u64)].end
+        {
+            cs.bytes -= cs.slots[i].mem_bytes
+            if cs.remove(i) is .Some(old) { dropped.push(old) }
+        } else {
+            i += 1u64
+        }
+    }
+    while cs.slots.len() > 0u64 && (cs.slots.len() >= cs.max_slots || cs.bytes + need > cs.max_bytes) {
+        let oldest: u64 = 0u64
+        let j: u64 = 1u64
+        while j < cs.slots.len() {
+            if cs.slots[j].stamp < cs.slots[oldest].stamp { oldest = j }
+            j += 1u64
+        }
+        cs.bytes -= cs.slots[oldest].mem_bytes
+        if cs.remove(oldest) is .Some(old) { dropped.push(old) }
+    }
+    if cs.max_slots == 0u64 || cs.bytes + need > cs.max_bytes {
+        dropped.push(move cp)
+        return dropped
+    }
+    cs.clock += 1u64
+    cp.stamp = cs.clock
+    cs.bytes += need
+    cs.slots.push(move cp)
+    dropped
+}
+
+/// Ends a loan whose checkpoint was discarded.
+pub fn CheckpointStore.settle_loan(mut cs: CheckpointStore, lent: u64) {
+    cs.bytes -= lent
+}

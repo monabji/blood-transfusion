@@ -548,6 +548,7 @@ pub struct PrefixCacheState {
     pub blocks_db_may_have_more: bool = false,
     pub snapshots_db_may_have_more: bool = false,
     pub tools_digests: ToolsDigestMemo = ToolsDigestMemo {},
+    pub checkpoints: CheckpointStore = CheckpointStore {},
 }
 
 pub fn PrefixCacheState.new(max_entries: u64, max_bytes: u64) -> PrefixCacheState {
