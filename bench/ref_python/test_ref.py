@@ -224,6 +224,19 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(
             audit.TRAJECTORY.read_text(), "".join(map(corpus.screened, rows))
         )
+        for previous, current in zip(rows, rows[1:]):
+            before, after = previous["body"], current["body"]
+            self.assertEqual(before["tools"], after["tools"])
+            self.assertEqual(before["system"], after["system"])
+            self.assertEqual(
+                ref.wire(before["messages"]), ref.wire(after["messages"][:-2])
+            )
+        checkpoints = [
+            i // 2 + 1
+            for i, message in enumerate(rows[-1]["body"]["messages"])
+            if "cache_control" in message["content"][-1]
+        ]
+        self.assertEqual(checkpoints, [2, 7, 13])
         for mode in ref.MODES:
             cache = ref.Replay()
             historical = []

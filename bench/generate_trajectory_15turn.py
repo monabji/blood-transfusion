@@ -1,4 +1,4 @@
-"""A growing Messages transcript. Only the last breakpoint moves."""
+"""A growing Messages transcript. All four breakpoints stay pinned once introduced."""
 
 import argparse
 from pathlib import Path
@@ -100,7 +100,6 @@ def trajectory():
                 {
                     "type": "text",
                     "text": "Investigate the failing ledger test in src/rates.py. Start with apply_rate and preserve unrelated rules.",
-                    "cache_control": cc,
                 }
             ],
         }
@@ -130,13 +129,10 @@ def trajectory():
                     },
                 ]
             )
-        messages = history.copy()
-        if turn > 1:
-            content = history[-1]["content"]
-            messages[-1] = {
-                "role": "user",
-                "content": [content[0], dict(content[1], cache_control=cc)],
-            }
+            # Keep the tool schema and three transcript checkpoints, including
+            # the first sliced read and the last result before the restart.
+            if turn in (2, 7, 13):
+                history[-1]["content"][-1]["cache_control"] = cc
         body = {
             "model": "claude-haiku-5-5",
             "max_tokens": 256,
@@ -146,10 +142,9 @@ def trajectory():
                 {
                     "type": "text",
                     "text": "You are maintaining a currency ledger. Explain each finding with file and line numbers. Never edit unrelated rules.",
-                    "cache_control": cc,
                 }
             ],
-            "messages": messages,
+            "messages": history.copy(),
         }
         yield dict(
             turn=turn, route=route, client_session_id="bench-15turn-s1", body=body
