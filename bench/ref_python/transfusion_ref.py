@@ -1637,12 +1637,39 @@ def splice(raw, body, changes, spans, compact):
 
 
 class Replay:
-    def __init__(self):
-        self.cache = OrderedDict()
+    def __init__(self, capacity=16384):
+        # Simulate SQLite read-through by retaining every pinned result and policy.
+        # Only deterministic prompt rewrites can be evicted and recomputed.
+        self.cache = {}
+        self.capacity = max(0, capacity)
         self.prompt_memo = OrderedDict()
         self.prompt_bytes = 0
-        self.used = 0
-        self.evicted = False
+
+    def _publish(self, staged, memo):
+        total = self.prompt_bytes + sum(map(size, memo.values()))
+        evicted = []
+        try:
+            for key, value in staged.items():
+                self.cache[key] = value
+            for key, value in memo.items():
+                self.prompt_memo[key] = value
+            while len(self.prompt_memo) > self.capacity or total > 67108864:
+                key, value = next(iter(self.prompt_memo.items()))
+                if key not in memo:
+                    evicted.append((key, value))
+                self.prompt_memo.popitem(last=False)
+                total -= size(value)
+        except Exception:
+            for key, value in reversed(evicted):
+                self.prompt_memo[key] = value
+                self.prompt_memo.move_to_end(key, last=False)
+            # Only misses are staged. A setter may raise after inserting its key.
+            for key in staged:
+                self.cache.pop(key, None)
+            for key in memo:
+                self.prompt_memo.pop(key, None)
+            raise
+        self.prompt_bytes = total
 
     def process(self, raw, route, client, mode):
         try:
@@ -1681,13 +1708,12 @@ class Replay:
                 ):
                     candidates[path] = current
                 ck = (sid, effective, digest, 1)
-                if ck in self.cache:
-                    self.cache.move_to_end(ck)
-                    tag, result, _ = self.cache[ck]
+                if ck in staged or ck in self.cache:
+                    tag, result = staged[ck] if ck in staged else self.cache[ck]
                     if tag:
                         replayed += size(s) - size(result)
                 else:
-                    if self.evicted or SECRET.search(s):
+                    if SECRET.search(s):
                         continue
                     prev = bound[:3] if bound and bases.get(path) is bound else None
                     tag, result = pipeline(
@@ -1697,14 +1723,7 @@ class Replay:
                         continue
                     if tag:
                         credits[tag] += size(s) - size(result)
-                    weight = (
-                        64
-                        + size(effective)
-                        + len(sid)
-                        + 64
-                        + (size(result) if tag else 0)
-                    )
-                    staged[ck] = (tag, result if tag else "", weight)
+                    staged[ck] = (tag, result if tag else "")
                 if tag:
                     changes[id(obj), key] = result
                 if (
@@ -1726,12 +1745,10 @@ class Replay:
             policy = (sid, "__session_tools_policy__", th, 1)
             if spans:
                 if policy in self.cache:
-                    self.cache.move_to_end(policy)
                     enabled = self.cache[policy][0]
                 else:
-                    enabled = mode == "aggressive" and not self.evicted
-                    if not self.evicted:
-                        staged[policy] = (enabled, "", 192)
+                    enabled = mode == "aggressive"
+                    staged[policy] = (enabled, "")
                 if not enabled:
                     spans.clear()
 
@@ -1744,7 +1761,6 @@ class Replay:
                     result = memo[key]
                     known = True
                 elif key in self.prompt_memo:
-                    self.prompt_memo.move_to_end(key)
                     result = self.prompt_memo[key]
                     known = True
                 else:
@@ -1772,26 +1788,9 @@ class Replay:
                 sent = splice(text, body, changes, spans, compact)
                 if isinstance(raw, bytes):
                     sent = sent.encode()
-            self.prompt_memo.update(memo)
-            self.prompt_bytes += sum(map(size, memo.values()))
-            while len(self.prompt_memo) > 8192 or self.prompt_bytes > 67108864:
-                self.prompt_bytes -= size(self.prompt_memo.popitem(last=False)[1])
-            for k, v in staged.items():
-                self.cache[k] = v
-                self.used += v[2]
-                while len(self.cache) > 8192 or self.used > 67108864:
-                    self.used -= self.cache.popitem(last=False)[1][2]
-                    self.evicted = True
+            self._publish(staged, memo)
             return sent, credits, replayed, False
-        except (
-            ValueError,
-            TypeError,
-            AttributeError,
-            IndexError,
-            KeyError,
-            RecursionError,
-            OverflowError,
-        ):
+        except Exception:
             return raw, Counter(), 0, True
 
 

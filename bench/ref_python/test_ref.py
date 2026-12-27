@@ -272,6 +272,67 @@ class PassTests(unittest.TestCase):
 
 
 class ReplayTests(unittest.TestCase):
+    @staticmethod
+    def pinned_body():
+        schemas = corpus.tools(ROUTE, 1)
+        body = corpus.envelope(ROUTE, [corpus.logs(0, 80), corpus.logs(1, 80)], schemas)
+        tool = {"type": "tool_definition", "definition": schemas[0]}
+        addition = {"type": "tool_addition", "tool": tool}
+        body["messages"].insert(1, {"role": "system", "content": [addition]})
+        return body
+
+    def test_capacity_only_bounds_recomputable_memos(self):
+        body = self.pinned_body()
+        raw = ref.wire(body)
+        body["messages"].append({"role": "assistant", "content": "done"})
+        later = ref.wire(body)
+        for capacity in (0, 1, 2):
+            cache = ref.Replay(capacity)
+            first = cache.process(raw, ROUTE, "original", "aggressive")
+            self.assertGreater(first[1]["tools"], 0)
+            self.assertGreater(first[1]["logs"], 0)
+            for client in ("second", "third"):
+                self.assertEqual(cache.process(raw, ROUTE, client, "aggressive"), first)
+                self.assertLessEqual(len(cache.prompt_memo), capacity)
+            sent, _, _, failed = cache.process(later, ROUTE, "original", "safe")
+            self.assertFalse(failed)
+            expected = json.loads(first[0])
+            expected["messages"].append(body["messages"][-1])
+            self.assertEqual(sent, ref.wire(expected))
+
+    def test_store_exceptions_preserve_wire_and_prior_session(self):
+        raw = json.dumps(self.pinned_body(), indent=2).encode()
+        for attr, method, index in (
+            ("cache", "__contains__", 2),
+            ("cache", "__setitem__", 2),
+            ("prompt_memo", "__contains__", 1),
+            ("prompt_memo", "__setitem__", 2),
+            ("prompt_memo", "popitem", 2),
+        ):
+            with self.subTest(attr=attr, method=method, index=index):
+                cache = ref.Replay(2)
+                first = cache.process(raw, ROUTE, "old", "aggressive")
+                self.assertNotEqual(first[0], raw)
+                before = cache.cache.copy(), cache.prompt_memo.copy(), cache.prompt_bytes
+                original = getattr(cache, attr)
+                calls = 0
+
+                def fault(store, *args, **kwargs):
+                    nonlocal calls
+                    value = getattr(type(original), method)(store, *args, **kwargs)
+                    calls += 1
+                    if calls == index:
+                        raise OSError("injected store error")
+                    return value
+
+                store = type("FaultStore", (type(original),), {})(original)
+                setattr(type(store), method, fault)
+                setattr(cache, attr, store)
+                self.assertEqual(cache.process(raw, ROUTE, "new", "aggressive"), (raw, {}, 0, True))
+                self.assertEqual((cache.cache, cache.prompt_memo, cache.prompt_bytes), before)
+                self.assertEqual(cache.process(raw, ROUTE, "new", "aggressive"), first)
+                self.assertEqual(cache.process(raw, ROUTE, "old", "safe")[0], first[0])
+
     def test_fingerprint(self):
         def key(system, tools):
             return ref.fingerprint(ROUTE, "s", [system], tools, "user")
