@@ -1,9 +1,11 @@
 """Generate seeded, synthetic coding transcripts with measured request sizes."""
 
 import argparse
+import hashlib
 import json
 import random
 import re
+import sys
 from collections import Counter
 from pathlib import Path
 
@@ -13,6 +15,13 @@ else:
     from ref_python.transfusion_ref import SECRET, wire
 
 ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / "bench/fixtures"
+MANIFEST = FIXTURES / "corpus_500.manifest.json"
+DEFAULT_SEED = 4477
+# Snapshots from SOURCE_COMMIT, not the live files, so repo edits cannot change the corpus.
+# The .txt suffix keeps them out of Blood tooling; payloads still show the original paths.
+SOURCES = FIXTURES / "corpus_sources"
+SOURCE_COMMIT = "2167481"
 ROUTES = ("anthropic.messages", "openai.chat_completions", "openai.responses")
 BUCKETS = (
     "10kb-25kb",
@@ -96,6 +105,44 @@ RUNNERS = [
     ),
 ]
 LANGS = ("py", "ts", "rs", "go", "cpp", "blood")
+
+
+def pinned_source(path):
+    snapshot = SOURCES / (Path(path).name + ".txt")
+    try:
+        return snapshot.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise FileNotFoundError(
+            f"pinned corpus source missing: {snapshot} (snapshot of {path} at "
+            f"{SOURCE_COMMIT}); restore it with git checkout"
+        ) from None
+
+
+def corpus_digest(path):
+    """Hash the whole file, and each JSONL line without its newline."""
+    whole = hashlib.sha256()
+    payloads = {}
+    with open(path, "rb") as f:
+        for number, line in enumerate(f, 1):
+            whole.update(line)
+            if line.strip():
+                digest = hashlib.sha256(line.rstrip(b"\n")).hexdigest()
+                payloads[json.loads(line).get("id", f"line {number}")] = digest
+    return {"corpus_sha256": whole.hexdigest(), "payloads": payloads}
+
+
+def manifest_mismatch(digest, manifest):
+    """Return None on a match, otherwise a description of what differs."""
+    if digest["corpus_sha256"] == manifest["corpus_sha256"]:
+        return None
+    got, want = digest["payloads"], manifest["payloads"]
+    ids = sorted(i for i in got.keys() | want.keys() if got.get(i) != want.get(i))
+    shown = ", ".join(ids[:20]) + (", ..." if len(ids) > 20 else "")
+    return (
+        f"corpus SHA-256 {digest['corpus_sha256']} does not match manifest "
+        f"{manifest['corpus_sha256']}; {len(ids)} payloads differ"
+        + (f": {shown}" if ids else " (order or line endings changed)")
+    )
 
 
 def source(lang, count, seed=0):
@@ -340,7 +387,7 @@ def payload(kind, index, n, route):
         )[index % 5]
         excerpt = "\n".join(
             x
-            for x in (ROOT / real).read_text().splitlines()
+            for x in pinned_source(real).splitlines()
             if not re.search(r"(?i)sk-ant-|nvapi-|authorization|bearer |x-api-key", x)
         )
         actions = [
@@ -473,18 +520,20 @@ def generate(seed):
         raise ValueError(remain)
 
 
-def main():
+def main(argv=None):
     p = argparse.ArgumentParser()
-    p.add_argument("--seed", type=int, default=4477)
+    p.add_argument("--seed", type=int, default=DEFAULT_SEED)
     p.add_argument("--out", type=Path, default=ROOT / "bench/data/corpus_500.jsonl")
     p.add_argument(
         "--sample-out", type=Path, default=ROOT / "bench/fixtures/sample_corpus.jsonl"
     )
-    a = p.parse_args()
+    a = p.parse_args(argv)
     counts = Counter()
     sample = []
     a.out.parent.mkdir(parents=True, exist_ok=True)
-    with a.out.open("w", encoding="utf-8") as f:
+    # Check a temporary file first so a mismatch never replaces an existing corpus.
+    partial = a.out.with_name(a.out.name + ".partial")
+    with partial.open("w", encoding="utf-8", newline="\n") as f:
         for row in generate(a.seed):
             line = screened(row)
             counts[row["category"]] += 1
@@ -494,13 +543,25 @@ def main():
     data = "".join(sample).encode()
     if len(data) >= 400000:
         raise ValueError("sample too large")
+    digest = corpus_digest(partial)
+    if a.seed == DEFAULT_SEED:
+        mismatch = manifest_mismatch(
+            digest, json.loads(MANIFEST.read_text(encoding="utf-8"))
+        )
+        if mismatch:
+            print(f"ERROR: {mismatch}\nNot replacing {a.out}; see {partial}", file=sys.stderr)
+            return 1
+    partial.replace(a.out)
     a.sample_out.parent.mkdir(parents=True, exist_ok=True)
     a.sample_out.write_bytes(data)
     print(
         f"{sum(counts.values())} payloads, buckets {COUNTS}, categories {dict(counts)}"
     )
     print(f"Sample: {len(sample)} payloads, {len(data)} bytes")
+    checked = "matches manifest" if a.seed == DEFAULT_SEED else "custom seed, not checked"
+    print(f"SHA-256: {digest['corpus_sha256']} ({checked})")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

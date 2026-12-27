@@ -1,0 +1,552 @@
+namespace transfusion.compress
+
+priv const MYERS_MAX_D: i64 = 256
+priv const DIFF_CONTEXT: u64 = 3u64
+
+@derive(std.Eq, Copy)
+priv enum DiffOpKind {
+    Equal,
+    Delete,
+    Insert,
+}
+
+@derive(Copy)
+priv struct DiffOp {
+    kind: DiffOpKind,
+    old_idx: u64,
+    new_idx: u64,
+}
+
+priv struct LineSeq {
+    spans: Vec<LineSpan>,
+    hashes: Vec<u64>,
+    cmp_starts: Vec<u64>,
+    gutter: GutterInfo,
+}
+
+@overflow(wrap)
+priv fn mix_line_hash(body_h: u64, term_h: u64) -> u64 {
+    body_h ^ (term_h * 31u64)
+}
+
+priv fn build_line_seq(bytes: [u8], move spans: Vec<LineSpan>, gutter: GutterInfo, strip_gutter: bool) -> LineSeq {
+    let n: u64 = spans.len()
+    let hashes: Vec<u64> = Vec.with_capacity<u64>(n)
+    let cmp_starts: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let sp = spans[i]
+        let start: u64 = sp.start
+        if strip_gutter && i >= gutter.first_code_idx && i < gutter.code_end_idx {
+            let line: [u8] = bytes[sp.start..sp.content_end]
+            let (ln_opt, off) = strip_line_gutter(line)
+            if ln_opt is .Some(_) {
+                start = sp.start + off
+            }
+        }
+        cmp_starts.push(start)
+        // Include exact line terminator bytes in hash so CRLF vs LF and trailing-newline diffs are never hidden.
+        hashes.push(mix_line_hash(fnv1a_64(bytes[start..sp.content_end]), fnv1a_64(bytes[sp.content_end..sp.end])))
+        i += 1u64
+    }
+    LineSeq { spans, hashes, cmp_starts, gutter }
+}
+
+priv fn line_seq_eq(
+    old_b: [u8],
+    old_s: LineSeq,
+    oi: u64,
+    new_b: [u8],
+    new_s: LineSeq,
+    ni: u64,
+) -> bool {
+    if old_s.hashes[oi] != new_s.hashes[ni] {
+        return false
+    }
+    let os: u64 = old_s.cmp_starts[oi]
+    let oce: u64 = old_s.spans[oi].content_end
+    let oe: u64 = old_s.spans[oi].end
+    let ns: u64 = new_s.cmp_starts[ni]
+    let nce: u64 = new_s.spans[ni].content_end
+    let ne: u64 = new_s.spans[ni].end
+    old_b[os..oce] == new_b[ns..nce] && old_b[oce..oe] == new_b[nce..ne]
+}
+
+priv fn file_line_num_for_idx(base_ln: u64, g: GutterInfo, strip_gutter: bool, idx: u64) -> u64 {
+    if strip_gutter && g.has_gutter {
+        if idx >= g.first_code_idx {
+            base_ln + (idx - g.first_code_idx)
+        } else {
+            // Leading wrapper line (e.g. `<file>`): clamp to start line rather than shifting code lines.
+            base_ln
+        }
+    } else {
+        base_ln + idx
+    }
+}
+
+priv fn tri_offset(d: i64) -> u64 {
+    ((d * (d + 1i64)) / 2i64).to_u64()
+}
+
+priv fn tri_index(d: i64, k: i64) -> u64 {
+    tri_offset(d) + ((k + d) / 2i64).to_u64()
+}
+
+/// Runs flat-triangle Myers shortest-edit-script on slices `[p..p+a_len]` and `[p..p+b_len]`.
+/// Returns `Option.None` if the edit distance exceeds `MYERS_MAX_D` (guaranteed bounded latency).
+priv fn compute_myers_middle(
+    old_b: [u8],
+    old_s: LineSeq,
+    new_b: [u8],
+    new_s: LineSeq,
+    prefix_len: u64,
+    a_len: i64,
+    b_len: i64,
+) -> Option<Vec<DiffOp>> {
+    let diff_delta: i64 = if a_len > b_len { a_len - b_len } else { b_len - a_len }
+    if diff_delta > MYERS_MAX_D {
+        return .None
+    }
+
+    let offset: i64 = MYERS_MAX_D + 1i64
+    let v_len: u64 = (2i64 * MYERS_MAX_D + 3i64).to_u64()
+    let v: Vec<i64> = Vec.with_capacity<i64>(v_len)
+    let vi: u64 = 0u64
+    while vi < v_len {
+        v.push(0i64)
+        vi += 1u64
+    }
+
+    // Dynamic flat triangle: row d stores d+1 entries for k = -d, -d+2, ..., d.
+    let trace: Vec<i64> = Vec.with_capacity<i64>(64u64)
+    let found_d: i64 = -1i64
+    let d: i64 = 0i64
+
+    while d <= MYERS_MAX_D {
+        let k: i64 = -d
+        while k <= d {
+            let x: i64 = if d == 0i64 {
+                0i64
+            } else if k == -d || (k != d && v[(offset + k - 1i64).to_u64()] < v[(offset + k + 1i64).to_u64()]) {
+                v[(offset + k + 1i64).to_u64()]
+            } else {
+                v[(offset + k - 1i64).to_u64()] + 1i64
+            }
+            let y: i64 = x - k
+            while x < a_len && y < b_len && line_seq_eq(old_b, old_s, prefix_len + x.to_u64(), new_b, new_s, prefix_len + y.to_u64()) {
+                x += 1i64
+                y += 1i64
+            }
+            v[(offset + k).to_u64()] = x
+            trace.push(x)
+            if x >= a_len && y >= b_len {
+                found_d = d
+                break
+            }
+            k += 2i64
+        }
+        if found_d >= 0i64 {
+            break
+        }
+        d += 1i64
+    }
+
+    if found_d < 0i64 {
+        return .None
+    }
+
+    let rev_ops: Vec<DiffOp> = []
+    let cx: i64 = a_len
+    let cy: i64 = b_len
+    let bd: i64 = found_d
+    while bd > 0i64 {
+        let ck: i64 = cx - cy
+        let prev_k: i64 = if ck == -bd {
+            ck + 1i64
+        } else if ck == bd {
+            ck - 1i64
+        } else {
+            let left_x: i64 = trace[tri_index(bd - 1i64, ck - 1i64)]
+            let right_x: i64 = trace[tri_index(bd - 1i64, ck + 1i64)]
+            if left_x < right_x { ck + 1i64 } else { ck - 1i64 }
+        }
+        let prev_x: i64 = trace[tri_index(bd - 1i64, prev_k)]
+        let prev_y: i64 = prev_x - prev_k
+        while cx > prev_x && cy > prev_y {
+            cx -= 1i64
+            cy -= 1i64
+            rev_ops.push(DiffOp {
+                kind: DiffOpKind.Equal,
+                old_idx: prefix_len + cx.to_u64(),
+                new_idx: prefix_len + cy.to_u64(),
+            })
+        }
+        if cx == prev_x {
+            cy -= 1i64
+            rev_ops.push(DiffOp {
+                kind: DiffOpKind.Insert,
+                old_idx: prefix_len + cx.to_u64(),
+                new_idx: prefix_len + cy.to_u64(),
+            })
+        } else {
+            cx -= 1i64
+            rev_ops.push(DiffOp {
+                kind: DiffOpKind.Delete,
+                old_idx: prefix_len + cx.to_u64(),
+                new_idx: prefix_len + cy.to_u64(),
+            })
+        }
+        bd -= 1i64
+    }
+    while cx > 0i64 && cy > 0i64 {
+        cx -= 1i64
+        cy -= 1i64
+        rev_ops.push(DiffOp {
+            kind: DiffOpKind.Equal,
+            old_idx: prefix_len + cx.to_u64(),
+            new_idx: prefix_len + cy.to_u64(),
+        })
+    }
+
+    let ops: Vec<DiffOp> = Vec.with_capacity<DiffOp>(rev_ops.len())
+    let ri: u64 = rev_ops.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        ops.push(rev_ops[ri])
+    }
+    .Some(ops)
+}
+
+priv fn push_hunk_line(mut out: std.bytes.Bytes, prefix_byte: u8, bytes: [u8], cmp_start: u64, sp: LineSpan) {
+    out.push_byte(prefix_byte)
+    out.push_bytes(bytes[cmp_start..sp.content_end])
+    if sp.end > sp.content_end {
+        out.push_bytes(bytes[sp.content_end..sp.end])
+        if bytes[sp.end - 1u64] != 10u8 {
+            out.push_byte(10u8)
+        }
+    } else {
+        out.push_str("\n\\ No newline at end of file\n")
+    }
+}
+
+/// Pass 2 — Redundant File-Read Deduplicator & Diff-on-Reread (Safe Mode).
+/// Pure, deterministic, edit-safe: strips sequential line-number gutters only for comparison
+/// while keeping code indentation and whitespace untouched in emitted unified diff hunks.
+priv fn dedup_file_read_opt(inp: CompressInput, prev: FileSnapshotRef) -> Option<CompressOutcome> {
+    if inp.has_explicit_range || inp.is_error || inp.is_multi_part || inp.file_path.len() == 0u64 {
+        return .None
+    }
+
+    let new_bytes: [u8] = inp.content
+    let new_spans = split_line_spans(new_bytes)
+    let new_g = detect_gutter(new_bytes, new_spans.view_of())
+
+    // Case A — Unchanged re-read: emit 1-line pointer referencing earlier turn.
+    if prev.content_hash.len() > 0u64 && prev.content_hash == inp.content_hash {
+        let first_ln: u64 = if new_g.has_gutter { new_g.start_line } else { 1u64 }
+        let line_count: u64 = if new_g.has_gutter {
+            new_g.code_line_count
+        } else {
+            new_spans.len()
+        }
+        let last_ln: u64 = if line_count > 0u64 { first_ln + line_count - 1u64 } else { first_ln }
+        let h8 = short_hash8(inp.content_hash)
+        let pointer = "[transfusion: unchanged since turn ${prev.turn_seen} of ${inp.file_path} (lines $first_ln-$last_ln, sha256:$h8) — refer to earlier read]"
+        if pointer.len() < inp.content.len() {
+            return Option.Some(CompressOutcome {
+                comp_text: pointer,
+                pass_name: "dedup_unchanged",
+                pass_ver: PIPELINE_PASS_VER,
+                changed: true,
+            })
+        }
+        return .None
+    }
+
+    // Case B — Modified re-read: compute compact unified diff against previous snapshot.
+    if prev.content.len() == 0u64 || inp.content.len() == 0u64 {
+        return .None
+    }
+    let old_bytes: [u8] = prev.content
+    let old_spans = split_line_spans(old_bytes)
+    let old_g = detect_gutter(old_bytes, old_spans.view_of())
+    let strip_gutter: bool = old_g.has_gutter && new_g.has_gutter
+
+    // When both reads are guttered, verify leading/trailing wrapper metadata matches identically
+    // and diff ONLY the code spans so metadata lines never get clamped or post-EOF line numbers.
+    let eff_old_spans: Vec<LineSpan> = old_spans
+    let eff_new_spans: Vec<LineSpan> = new_spans
+    let eff_old_g: GutterInfo = old_g
+    let eff_new_g: GutterInfo = new_g
+    if strip_gutter {
+        if old_g.code_end_idx == 0u64 || new_g.code_end_idx == 0u64 {
+            return .None
+        }
+        let old_lead_end: u64 = eff_old_spans[old_g.first_code_idx].start
+        let new_lead_end: u64 = eff_new_spans[new_g.first_code_idx].start
+        let old_trail_start: u64 = eff_old_spans[old_g.code_end_idx - 1u64].end
+        let new_trail_start: u64 = eff_new_spans[new_g.code_end_idx - 1u64].end
+        if old_bytes[0..old_lead_end] != new_bytes[0..new_lead_end]
+            || old_bytes[old_trail_start..old_bytes.len] != new_bytes[new_trail_start..new_bytes.len]
+        {
+            return .None
+        }
+        let old_code: Vec<LineSpan> = Vec.with_capacity<LineSpan>(old_g.code_end_idx - old_g.first_code_idx)
+        let oci: u64 = old_g.first_code_idx
+        while oci < old_g.code_end_idx {
+            old_code.push(eff_old_spans[oci])
+            oci += 1u64
+        }
+        let new_code: Vec<LineSpan> = Vec.with_capacity<LineSpan>(new_g.code_end_idx - new_g.first_code_idx)
+        let nci: u64 = new_g.first_code_idx
+        while nci < new_g.code_end_idx {
+            new_code.push(eff_new_spans[nci])
+            nci += 1u64
+        }
+        eff_old_spans = move old_code
+        eff_new_spans = move new_code
+        eff_old_g = GutterInfo {
+            has_gutter: true,
+            start_line: old_g.start_line,
+            first_code_idx: 0u64,
+            code_end_idx: eff_old_spans.len(),
+            code_line_count: eff_old_spans.len(),
+        }
+        eff_new_g = GutterInfo {
+            has_gutter: true,
+            start_line: new_g.start_line,
+            first_code_idx: 0u64,
+            code_end_idx: eff_new_spans.len(),
+            code_line_count: eff_new_spans.len(),
+        }
+    }
+
+    let old_seq = build_line_seq(old_bytes, move eff_old_spans, eff_old_g, strip_gutter)
+    let new_seq = build_line_seq(new_bytes, move eff_new_spans, eff_new_g, strip_gutter)
+    let n: u64 = old_seq.spans.len()
+    let m: u64 = new_seq.spans.len()
+    let min_nm: u64 = if n < m { n } else { m }
+
+    let p: u64 = 0u64
+    while p < min_nm && line_seq_eq(old_bytes, old_seq, p, new_bytes, new_seq, p) {
+        p += 1u64
+    }
+    let s: u64 = 0u64
+    while p + s < min_nm && line_seq_eq(old_bytes, old_seq, n - 1u64 - s, new_bytes, new_seq, m - 1u64 - s) {
+        s += 1u64
+    }
+
+    if p + s == n && p + s == m {
+        // Never hide real whitespace/terminator or shifted line-range changes as unchanged.
+        if strip_gutter && old_g.start_line != new_g.start_line {
+            return .None
+        }
+        let first_ln: u64 = if new_g.has_gutter { new_g.start_line } else { 1u64 }
+        let line_count: u64 = if new_g.has_gutter { new_g.code_line_count } else { m }
+        let last_ln: u64 = if line_count > 0u64 { first_ln + line_count - 1u64 } else { first_ln }
+        let h8 = short_hash8(inp.content_hash)
+        let pointer = "[transfusion: unchanged since turn ${prev.turn_seen} of ${inp.file_path} (lines $first_ln-$last_ln, sha256:$h8) — refer to earlier read]"
+        if pointer.len() < inp.content.len() {
+            return Option.Some(CompressOutcome {
+                comp_text: pointer,
+                pass_name: "dedup_unchanged",
+                pass_ver: PIPELINE_PASS_VER,
+                changed: true,
+            })
+        }
+        return .None
+    }
+
+    let a_len: u64 = n - p - s
+    let b_len: u64 = m - p - s
+    if a_len == 0u64 && b_len == 0u64 {
+        return .None
+    }
+    let mid_ops: Vec<DiffOp> = if a_len == 0u64 {
+        let ins: Vec<DiffOp> = Vec.with_capacity<DiffOp>(b_len)
+        let bi: u64 = 0u64
+        while bi < b_len {
+            ins.push(DiffOp { kind: DiffOpKind.Insert, old_idx: p, new_idx: p + bi })
+            bi += 1u64
+        }
+        ins
+    } else if b_len == 0u64 {
+        let dels: Vec<DiffOp> = Vec.with_capacity<DiffOp>(a_len)
+        let ai: u64 = 0u64
+        while ai < a_len {
+            dels.push(DiffOp { kind: DiffOpKind.Delete, old_idx: p + ai, new_idx: p })
+            ai += 1u64
+        }
+        dels
+    } else {
+        let .Some(found) = compute_myers_middle(
+            old_bytes,
+            old_seq,
+            new_bytes,
+            new_seq,
+            p,
+            a_len.to_i64(),
+            b_len.to_i64(),
+        ) else {
+            return .None
+        }
+        found
+    }
+
+    // Build full edit list with prefix/suffix equal ops only inside hunk context margin.
+    let pre_ctx_start: u64 = if p > DIFF_CONTEXT { p - DIFF_CONTEXT } else { 0u64 }
+    let suf_ctx_end_old: u64 = if n - s + DIFF_CONTEXT < n { n - s + DIFF_CONTEXT } else { n }
+    let full_ops: Vec<DiffOp> = Vec.with_capacity<DiffOp>((p - pre_ctx_start) + mid_ops.len() + (suf_ctx_end_old - (n - s)))
+    let pi: u64 = pre_ctx_start
+    while pi < p {
+        full_ops.push(DiffOp { kind: DiffOpKind.Equal, old_idx: pi, new_idx: pi })
+        pi += 1u64
+    }
+    let added: u64 = 0u64
+    let removed: u64 = 0u64
+    let mi: u64 = 0u64
+    while mi < mid_ops.len() {
+        let op = mid_ops[mi]
+        if op.kind == DiffOpKind.Insert {
+            added += 1u64
+        } else if op.kind == DiffOpKind.Delete {
+            removed += 1u64
+        }
+        full_ops.push(op)
+        mi += 1u64
+    }
+    if added == 0u64 && removed == 0u64 {
+        return .None
+    }
+    let si: u64 = 0u64
+    let max_suf: u64 = if s < DIFF_CONTEXT { s } else { DIFF_CONTEXT }
+    while si < max_suf {
+        full_ops.push(DiffOp {
+            kind: DiffOpKind.Equal,
+            old_idx: n - s + si,
+            new_idx: m - s + si,
+        })
+        si += 1u64
+    }
+
+    let old_base_ln: u64 = if strip_gutter { old_g.start_line } else { 1u64 }
+    let new_base_ln: u64 = if strip_gutter { new_g.start_line } else { 1u64 }
+    let prev8 = short_hash8(prev.content_hash)
+    let curr8 = short_hash8(inp.content_hash)
+
+    let out = std.bytes.Bytes.with_capacity(inp.content.len() / 2u64 + 256u64)
+    out.push_str("[transfusion: modified since turn ")
+    out.push_i64(prev.turn_seen)
+    out.push_str(" of ")
+    out.push_str(inp.file_path)
+    out.push_str(" (sha256:")
+    out.push_str(prev8)
+    out.push_str(" -> ")
+    out.push_str(curr8)
+    out.push_str(", +")
+    out.push_u64(added)
+    out.push_str(" -")
+    out.push_u64(removed)
+    out.push_str(" lines)]\n")
+    out.push_str("--- a/")
+    out.push_str(inp.file_path)
+    out.push_str(" (turn ")
+    out.push_i64(prev.turn_seen)
+    out.push_str(")\n+++ b/")
+    out.push_str(inp.file_path)
+    out.push_str(" (turn ")
+    out.push_u64(inp.turn_index)
+    out.push_str(")\n")
+
+    // Group non-equal ops into unified diff hunks with merging context windows (DIFF_CONTEXT = 3).
+    let op_i: u64 = 0u64
+    let flen: u64 = full_ops.len()
+    while op_i < flen {
+        while op_i < flen && full_ops[op_i].kind == DiffOpKind.Equal {
+            op_i += 1u64
+        }
+        if op_i >= flen {
+            break
+        }
+        let h_start: u64 = if op_i > DIFF_CONTEXT { op_i - DIFF_CONTEXT } else { 0u64 }
+        let last_chg: u64 = op_i
+        let scan: u64 = op_i + 1u64
+        while scan < flen {
+            if full_ops[scan].kind != DiffOpKind.Equal {
+                if scan - last_chg <= 2u64 * DIFF_CONTEXT + 1u64 {
+                    last_chg = scan
+                } else {
+                    break
+                }
+            } else if scan - last_chg > 2u64 * DIFF_CONTEXT {
+                break
+            }
+            scan += 1u64
+        }
+        let h_end: u64 = if last_chg + DIFF_CONTEXT + 1u64 < flen {
+            last_chg + DIFF_CONTEXT + 1u64
+        } else {
+            flen
+        }
+
+        let old_count: u64 = 0u64
+        let new_count: u64 = 0u64
+        let oi: u64 = h_start
+        while oi < h_end {
+            let k = full_ops[oi].kind
+            if k == DiffOpKind.Equal {
+                old_count += 1u64
+                new_count += 1u64
+            } else if k == DiffOpKind.Delete {
+                old_count += 1u64
+            } else {
+                new_count += 1u64
+            }
+            oi += 1u64
+        }
+        let old_start_ln: u64 = file_line_num_for_idx(old_base_ln, eff_old_g, strip_gutter, full_ops[h_start].old_idx)
+        let new_start_ln: u64 = file_line_num_for_idx(new_base_ln, eff_new_g, strip_gutter, full_ops[h_start].new_idx)
+        out.push_str("@@ -")
+        out.push_u64(old_start_ln)
+        out.push_str(",")
+        out.push_u64(old_count)
+        out.push_str(" +")
+        out.push_u64(new_start_ln)
+        out.push_str(",")
+        out.push_u64(new_count)
+        out.push_str(" @@\n")
+
+        let ej: u64 = h_start
+        while ej < h_end {
+            let op = full_ops[ej]
+            if op.kind == DiffOpKind.Equal {
+                push_hunk_line(mut out, 32u8, new_bytes, new_seq.cmp_starts[op.new_idx], new_seq.spans[op.new_idx])
+            } else if op.kind == DiffOpKind.Delete {
+                push_hunk_line(mut out, 45u8, old_bytes, old_seq.cmp_starts[op.old_idx], old_seq.spans[op.old_idx])
+            } else {
+                push_hunk_line(mut out, 43u8, new_bytes, new_seq.cmp_starts[op.new_idx], new_seq.spans[op.new_idx])
+            }
+            ej += 1u64
+        }
+        op_i = h_end
+    }
+
+    let comp_text = std.text.from_utf8_lossy(out.view_of())
+    let comp_len: u64 = comp_text.len()
+    let orig_len: u64 = inp.content.len()
+    if comp_len * 100u64 < orig_len * 65u64 && comp_len + 64u64 < orig_len && !is_ws_only_str(comp_text) {
+        return Option.Some(CompressOutcome {
+            comp_text,
+            pass_name: "dedup_diff",
+            pass_ver: PIPELINE_PASS_VER,
+            changed: true,
+        })
+    }
+    .None
+}
+
+pub fn dedup_file_read(inp: CompressInput, prev: FileSnapshotRef) -> CompressOutcome {
+    dedup_file_read_opt(inp, prev) ?? unchanged_outcome(inp.content)
+}

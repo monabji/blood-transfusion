@@ -1,0 +1,813 @@
+namespace transfusion.compress
+
+@derive(std.Eq, Copy)
+priv enum LogKind {
+    GenericCli,
+    Pytest,
+    PyUnittest,
+    JestVitest,
+    CargoOrBlood,
+    GoTest,
+    JsBuildLint,
+    Git,
+}
+
+priv struct AnsiCleanResult {
+    bytes: Vec<u8>,
+    modified: bool,
+    had_ansi_or_cr: bool,
+}
+
+/// Single O(n) pass stripping ANSI escape sequences (CSI, OSC, 3-byte charset ESC, 2-byte ESC)
+/// and resolving standalone `\r` progress-bar overwrites while preserving `\r\r\n` lines cleanly.
+/// Zero-copy fast path when neither ESC nor CR appears in `input`.
+priv fn strip_ansi_and_cr(input: [u8], preserve_crlf: bool) -> AnsiCleanResult {
+    let first_esc: u64 = std.bytes.find_byte(input, 0u64, input.len, 27u8)
+    let first_cr: u64 = std.bytes.find_byte(input, 0u64, input.len, 13u8)
+    if first_esc >= input.len && first_cr >= input.len {
+        return AnsiCleanResult {
+            bytes: [],
+            modified: false,
+            had_ansi_or_cr: false,
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(input.len)
+    let had_ansi_or_cr: bool = false
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i < input.len {
+        let c: u8 = input[i]
+        if c == 27u8 { // ESC
+            had_ansi_or_cr = true
+            if i + 1u64 >= input.len {
+                break
+            }
+            let nxt: u8 = input[i + 1u64]
+            if nxt == 91u8 { // CSI: ESC [ ... 0x40..=0x7E
+                i += 2u64
+                while i < input.len {
+                    let fb: u8 = input[i]
+                    i += 1u64
+                    if fb >= 64u8 && fb <= 126u8 {
+                        break
+                    }
+                }
+            } else if nxt == 93u8 { // OSC: ESC ] ... BEL or ESC \
+                i += 2u64
+                while i < input.len {
+                    let ob: u8 = input[i]
+                    if ob == 7u8 {
+                        i += 1u64
+                        break
+                    }
+                    if ob == 27u8 && i + 1u64 < input.len && input[i + 1u64] == 92u8 {
+                        i += 2u64
+                        break
+                    }
+                    i += 1u64
+                }
+            } else if nxt >= 40u8 && nxt <= 43u8 {
+                // 3-byte ISO-2022 charset designation (e.g. ESC ( B, ESC ) 0)
+                i += if i + 2u64 < input.len { 3u64 } else { input.len - i }
+            } else {
+                // 2-byte ESC sequence (e.g. ESC =, ESC M)
+                i += 2u64
+            }
+            continue
+        }
+        if c == 13u8 { // '\r'
+            let j: u64 = i
+            while j < input.len && input[j] == 13u8 {
+                j += 1u64
+            }
+            if j < input.len && input[j] == 10u8 {
+                if preserve_crlf {
+                    out.push_bytes(input[i..j + 1u64])
+                } else {
+                    // '\r\n' or '\r\r\n': normalize to a single '\n' without erasing current line.
+                    out.push_byte(10u8)
+                }
+                line_start = out.len()
+                i = j + 1u64
+                continue
+            }
+            // Standalone '\r' progress-bar overwrite: rewind current line.
+            if out.len() > line_start {
+                out.truncate(line_start)
+            }
+            had_ansi_or_cr = true
+            i = j
+            continue
+        }
+        out.push_byte(c)
+        if c == 10u8 {
+            line_start = out.len()
+        }
+        i += 1u64
+    }
+
+    AnsiCleanResult {
+        bytes: out.into_vec(),
+        modified: true,
+        had_ansi_or_cr,
+    }
+}
+
+priv fn is_pytest_dot_progress_line(trimmed: [u8]) -> bool {
+    if trimmed.len < 6u64 {
+        return false
+    }
+    let pct_pos = find_subbytes(trimmed, 0u64, b"%]")
+    let .Some(pp) = pct_pos else { return false }
+    if pp + 2u64 != trimmed.len {
+        return false
+    }
+    let br_pos = std.bytes.find_byte(trimmed, 0u64, pp, 91u8) // '['
+    if br_pos >= pp || br_pos == 0u64 {
+        return false
+    }
+    // Verify everything before '[' is only passing/skipping markers (., s, x, space).
+    // Never drop lines containing 'F' (FAILED) or 'E' (ERROR) or 'X' (XPASS).
+    let i: u64 = 0u64
+    let dot_count: u64 = 0u64
+    while i < br_pos {
+        let c: u8 = trimmed[i]
+        if c == 46u8 || c == 115u8 || c == 120u8 { // '.', 's', 'x'
+            dot_count += 1u64
+        } else if c != 32u8 {
+            return false
+        }
+        i += 1u64
+    }
+    dot_count >= 1u64
+}
+
+priv fn is_third_party_stack_frame(raw_line: [u8], trimmed: [u8]) -> bool {
+    let looks_like_frame: bool =
+        bytes_starts_with(trimmed, b"at ")
+        || bytes_starts_with(trimmed, b"File \"")
+        || bytes_starts_with(trimmed, b"0x")
+        || (raw_line.len > 0u64 && raw_line[0] == 9u8)
+        || (trimmed.len >= 2u64 && trimmed[0] == 35u8 && trimmed[1] >= 48u8 && trimmed[1] <= 57u8)
+    if !looks_like_frame {
+        return false
+    }
+    bytes_contains(trimmed, b"node_modules/")
+        || bytes_contains(trimmed, b"/site-packages/")
+        || bytes_contains(trimmed, b"/dist-packages/")
+        || bytes_contains(trimmed, b"/.cargo/registry/")
+        || bytes_contains(trimmed, b"/usr/lib/")
+        || bytes_contains(trimmed, b"/lib/python")
+        || bytes_contains(trimmed, b"node:internal/")
+        || bytes_contains(trimmed, b"internal/modules/")
+        || bytes_contains(trimmed, b"<frozen importlib")
+        || bytes_contains(trimmed, b"runtime/panic.go")
+        || bytes_contains(trimmed, b"testing/testing.go")
+}
+
+priv fn is_warning_or_diag_line(trimmed: [u8]) -> bool {
+    bytes_contains_ci(trimmed, b"warning:")
+        || bytes_contains_ci(trimmed, b"npm warn")
+        || bytes_contains(trimmed, b"WARN")
+        || bytes_contains(trimmed, b"DeprecationWarning")
+        || bytes_contains(trimmed, b"error TS")
+}
+
+priv fn is_git_progress_line(trimmed: [u8]) -> bool {
+    bytes_starts_with(trimmed, b"remote: Counting objects")
+        || bytes_starts_with(trimmed, b"remote: Compressing objects")
+        || bytes_starts_with(trimmed, b"remote: Total ")
+        || bytes_starts_with(trimmed, b"remote: Enumerating objects")
+        || bytes_starts_with(trimmed, b"Receiving objects:")
+        || bytes_starts_with(trimmed, b"Resolving deltas:")
+        || bytes_starts_with(trimmed, b"Unpacking objects:")
+        || bytes_starts_with(trimmed, b"Counting objects:")
+        || bytes_starts_with(trimmed, b"Compressing objects:")
+        || bytes_starts_with(trimmed, b"Writing objects:")
+}
+
+priv fn is_py_unittest_pass_line(trimmed: [u8]) -> bool {
+    if !bytes_contains(trimmed, b" (") {
+        return false
+    }
+    bytes_ends_with(trimmed, b") ... ok")
+        || bytes_contains(trimmed, b") ... skipped")
+        || bytes_ends_with(trimmed, b") ... expected failure")
+}
+
+priv fn is_py_unittest_line(trimmed: [u8]) -> bool {
+    is_py_unittest_pass_line(trimmed)
+        || (bytes_contains(trimmed, b" (") && (bytes_ends_with(trimmed, b") ... FAIL") || bytes_ends_with(trimmed, b") ... ERROR") || bytes_ends_with(trimmed, b") ... unexpected success")))
+        || (bytes_starts_with(trimmed, b"Ran ") && bytes_contains(trimmed, b" test") && bytes_contains(trimmed, b" in "))
+}
+
+priv fn detect_log_kind(bytes: [u8], spans: [LineSpan]) -> (LogKind, bool, bool, bool) {
+    let pytest_hits: u64 = 0u64
+    let py_unittest_hits: u64 = 0u64
+    let jest_hits: u64 = 0u64
+    let cargo_hits: u64 = 0u64
+    let go_hits: u64 = 0u64
+    let js_hits: u64 = 0u64
+    let git_hits: u64 = 0u64
+    let has_tp_frames: bool = false
+    let has_dup_warn: bool = false
+    let has_consec_dup: bool = false
+    let warn_map: std.Map<u64, bool> = std.Map.new<u64, bool>()
+    let prev_hash: u64 = 0u64
+    let prev_len: u64 = 0u64
+    let run_len: u64 = 0u64
+    let tp_run: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < spans.len() {
+        let sp = spans[i]
+        let raw: [u8] = bytes[sp.start..sp.content_end]
+        let tr: [u8] = trim_ascii_slice(raw)
+
+        if tr.len > 0u64 {
+            let any_runner: bool =
+                py_unittest_hits >= 2u64
+                || jest_hits >= 2u64
+                || cargo_hits >= 2u64
+                || go_hits >= 2u64
+                || js_hits >= 2u64
+                || git_hits >= 2u64
+            if !any_runner {
+                let lh: u64 = fnv1a_64(raw)
+                if lh == prev_hash && raw.len == prev_len {
+                    run_len += 1u64
+                    if run_len >= 3u64 {
+                        has_consec_dup = true
+                    }
+                } else {
+                    prev_hash = lh
+                    prev_len = raw.len
+                    run_len = 1u64
+                }
+
+                if is_third_party_stack_frame(raw, tr) {
+                    tp_run += 1u64
+                    if tp_run >= 2u64 {
+                        has_tp_frames = true
+                    }
+                } else {
+                    tp_run = 0u64
+                }
+
+                if is_warning_or_diag_line(tr) {
+                    let wh: u64 = fnv1a_64(tr)
+                    if warn_map.contains(wh) {
+                        has_dup_warn = true
+                    } else {
+                        warn_map.insert(wh, true)
+                    }
+                }
+            }
+
+            // Runner signals
+            if bytes_contains(tr, b"=== FAILURES ===")
+                || bytes_contains(tr, b"=== ERRORS ===")
+                || bytes_contains(tr, b"=== short test summary info ===")
+                || bytes_contains(tr, b"test session starts")
+                || bytes_contains(tr, b" PASSED")
+                || bytes_contains(tr, b" SKIPPED")
+                || is_pytest_dot_progress_line(tr)
+            {
+                pytest_hits += 1u64
+                if pytest_hits >= 2u64 {
+                    return (LogKind.Pytest, false, false, false)
+                }
+            }
+            if is_py_unittest_line(tr) {
+                py_unittest_hits += 1u64
+            }
+            if bytes_starts_with(tr, b"PASS ")
+                || bytes_starts_with(tr, b"FAIL ")
+                || bytes_starts_with(tr, b"Test Suites:")
+                || bytes_starts_with(tr, b"Test Files ")
+                || bytes_starts_with(tr, b"\xE2\x9C\x93 ") // "✓ "
+                || bytes_starts_with(tr, b"\xE2\x9C\x94 ") // "✔ "
+                || bytes_starts_with(tr, b"\xE2\x88\x9A ") // "√ "
+            {
+                jest_hits += 1u64
+            }
+            if bytes_starts_with(tr, b"Compiling ")
+                || bytes_starts_with(tr, b"Downloading ")
+                || bytes_starts_with(tr, b"Downloaded ")
+                || bytes_starts_with(tr, b"Checking ")
+                || bytes_starts_with(tr, b"Fresh ")
+                || bytes_starts_with(tr, b"Locking ")
+                || bytes_starts_with(tr, b"Updating ")
+                || bytes_starts_with(tr, b"test result:")
+                || bytes_starts_with(tr, b"ok listed=")
+                || (bytes_starts_with(tr, b"test ") && (bytes_contains(tr, b" ... ok") || bytes_contains(tr, b" ... FAILED") || bytes_contains(tr, b" ... ignored")))
+            {
+                cargo_hits += 1u64
+            }
+            if bytes_starts_with(tr, b"=== RUN")
+                || bytes_starts_with(tr, b"=== PAUSE")
+                || bytes_starts_with(tr, b"=== CONT")
+                || bytes_starts_with(tr, b"--- PASS:")
+                || bytes_starts_with(tr, b"--- FAIL:")
+                || bytes_starts_with(tr, b"ok  \t")
+                || bytes_starts_with(tr, b"FAIL\t")
+            {
+                go_hits += 1u64
+            }
+            if bytes_starts_with(tr, b"npm notice")
+                || bytes_starts_with(tr, b"npm warn")
+                || bytes_starts_with(tr, b"npm http fetch")
+                || bytes_starts_with(tr, b"error TS")
+                || bytes_starts_with(tr, b"ERROR in")
+                || (bytes_starts_with(tr, b"added ") && bytes_contains(tr, b"packages"))
+                || (bytes_starts_with(tr, b"asset ") && bytes_contains(tr, b"[emitted]"))
+                || bytes_contains(tr, b"modules transformed")
+                || (bytes_starts_with(tr, b"dist/") && bytes_contains(tr, b"kB"))
+                || bytes_starts_with(tr, b"\xE2\x9C\x96 ") // "✖ "
+            {
+                js_hits += 1u64
+            }
+            if is_git_progress_line(tr)
+                || bytes_starts_with(tr, b"diff --git ")
+                || bytes_starts_with(tr, b"CONFLICT ")
+            {
+                git_hits += 1u64
+            }
+        }
+        i += 1u64
+    }
+
+    let kind = if pytest_hits >= 2u64 {
+        LogKind.Pytest
+    } else if py_unittest_hits >= 2u64 {
+        LogKind.PyUnittest
+    } else if jest_hits >= 2u64 {
+        LogKind.JestVitest
+    } else if cargo_hits >= 2u64 {
+        LogKind.CargoOrBlood
+    } else if go_hits >= 2u64 {
+        LogKind.GoTest
+    } else if js_hits >= 2u64 {
+        LogKind.JsBuildLint
+    } else if git_hits >= 2u64 {
+        LogKind.Git
+    } else {
+        LogKind.GenericCli
+    }
+    (kind, has_tp_frames, has_dup_warn, has_consec_dup)
+}
+
+priv fn should_collapse_passing_or_progress(
+    kind: LogKind,
+    trimmed: [u8],
+    in_pytest_fail_section: bool,
+    in_git_diff: bool,
+) -> bool {
+    if trimmed.len == 0u64 {
+        return false
+    }
+    match kind {
+        .Pytest => {
+            if in_pytest_fail_section {
+                return false
+            }
+            if bytes_contains(trimmed, b"FAILED") || bytes_contains(trimmed, b"ERROR") {
+                return false
+            }
+            bytes_contains(trimmed, b" PASSED")
+                || bytes_contains(trimmed, b" SKIPPED")
+                || bytes_contains(trimmed, b" XFAIL")
+                || is_pytest_dot_progress_line(trimmed)
+        },
+        .PyUnittest => {
+            if in_pytest_fail_section {
+                return false
+            }
+            is_py_unittest_pass_line(trimmed)
+        },
+        .JestVitest => {
+            if bytes_starts_with(trimmed, b"FAIL ")
+                || bytes_starts_with(trimmed, b"Test Suites:")
+                || bytes_starts_with(trimmed, b"Tests:")
+                || bytes_starts_with(trimmed, b"Test Files")
+            {
+                return false
+            }
+            bytes_starts_with(trimmed, b"PASS ")
+                || bytes_starts_with(trimmed, b"\xE2\x9C\x93 ") // "✓ "
+                || bytes_starts_with(trimmed, b"\xE2\x9C\x94 ") // "✔ "
+                || bytes_starts_with(trimmed, b"\xE2\x88\x9A ") // "√ "
+                || bytes_starts_with(trimmed, b"\xE2\x97\x8B ") // "○ "
+        },
+        .CargoOrBlood => {
+            if bytes_starts_with(trimmed, b"test result:")
+                || bytes_starts_with(trimmed, b"Finished ")
+                || bytes_starts_with(trimmed, b"ok listed=")
+                || bytes_contains(trimmed, b"FAILED")
+            {
+                return false
+            }
+            bytes_starts_with(trimmed, b"Compiling ")
+                || bytes_starts_with(trimmed, b"Downloading ")
+                || bytes_starts_with(trimmed, b"Downloaded ")
+                || bytes_starts_with(trimmed, b"Checking ")
+                || bytes_starts_with(trimmed, b"Fresh ")
+                || bytes_starts_with(trimmed, b"Locking ")
+                || bytes_starts_with(trimmed, b"Updating ")
+                || (bytes_starts_with(trimmed, b"test ") && (bytes_contains(trimmed, b" ... ok") || bytes_contains(trimmed, b" ... ignored")))
+        },
+        .GoTest => {
+            if bytes_starts_with(trimmed, b"--- FAIL:") || bytes_starts_with(trimmed, b"FAIL\t") {
+                return false
+            }
+            bytes_starts_with(trimmed, b"=== RUN")
+                || bytes_starts_with(trimmed, b"=== PAUSE")
+                || bytes_starts_with(trimmed, b"=== CONT")
+                || bytes_starts_with(trimmed, b"--- PASS:")
+                || bytes_starts_with(trimmed, b"ok  \t")
+                || bytes_starts_with(trimmed, b"ok \t")
+        },
+        .JsBuildLint => {
+            if bytes_starts_with(trimmed, b"error TS")
+                || bytes_starts_with(trimmed, b"ERROR in")
+                || bytes_starts_with(trimmed, b"\xE2\x9C\x96 ") // "✖ "
+            {
+                return false
+            }
+            bytes_starts_with(trimmed, b"npm notice")
+                || bytes_starts_with(trimmed, b"npm http fetch")
+                || (bytes_starts_with(trimmed, b"added ") && bytes_contains(trimmed, b"packages"))
+                || (bytes_starts_with(trimmed, b"asset ") && bytes_contains(trimmed, b"[emitted]"))
+                || (bytes_starts_with(trimmed, b"dist/") && bytes_contains(trimmed, b"kB") && bytes_contains(trimmed, b"gzip:"))
+                || (bytes_starts_with(trimmed, b"\xE2\x9C\x93 ") && bytes_contains(trimmed, b"modules transformed"))
+                || bytes_starts_with(trimmed, b"transforming (")
+                || bytes_starts_with(trimmed, b"rendering chunks")
+        },
+        .Git => {
+            if in_git_diff
+                || bytes_starts_with(trimmed, b"CONFLICT")
+                || bytes_starts_with(trimmed, b"UU ")
+            {
+                return false
+            }
+            is_git_progress_line(trimmed)
+        },
+        .GenericCli => false,
+    }
+}
+
+priv fn flush_omitted_pass(mut out: std.bytes.Bytes, mut count: u64) {
+    if count > 0u64 {
+        out.push_str("[transfusion: ")
+        out.push_u64(count)
+        out.push_str(" passing/progress lines omitted]\n")
+        count = 0u64
+    }
+}
+
+priv fn flush_tp_frames(
+    bytes: [u8],
+    mut out: std.bytes.Bytes,
+    mut tp_buf: Vec<LineSpan>,
+) {
+    let n: u64 = tp_buf.len()
+    if n == 0u64 {
+        return
+    }
+    if n == 1u64 {
+        let sp = tp_buf[0]
+        out.push_bytes(bytes[sp.start..sp.content_end])
+        out.push_byte(10u8)
+    } else {
+        out.push_str("[transfusion: ")
+        out.push_u64(n)
+        out.push_str(" third-party/stdlib stack frames omitted]\n")
+    }
+    tp_buf.clear()
+}
+
+priv fn is_diff_body_or_header_line(raw: [u8]) -> bool {
+    if raw.len == 0u64 {
+        return false
+    }
+    let c: u8 = raw[0]
+    c == 32u8 // ' '
+        || c == 43u8 // '+'
+        || c == 45u8 // '-'
+        || c == 92u8 // '\'
+        || bytes_starts_with(raw, b"index ")
+        || bytes_starts_with(raw, b"@@ ")
+        || bytes_starts_with(raw, b"@@@ ")
+        || bytes_starts_with(raw, b"diff --git ")
+        || bytes_starts_with(raw, b"diff --cc ")
+        || bytes_starts_with(raw, b"new file")
+        || bytes_starts_with(raw, b"deleted file")
+        || bytes_starts_with(raw, b"rename ")
+        || bytes_starts_with(raw, b"copy from ")
+        || bytes_starts_with(raw, b"copy to ")
+        || bytes_starts_with(raw, b"dissimilarity ")
+        || bytes_starts_with(raw, b"old mode")
+        || bytes_starts_with(raw, b"new mode")
+        || bytes_starts_with(raw, b"similarity ")
+        || bytes_starts_with(raw, b"Binary files")
+}
+
+priv fn flush_consec_dup(
+    bytes: [u8],
+    mut out: std.bytes.Bytes,
+    last_span: LineSpan,
+    mut last_count: u64,
+    mut has_last: bool,
+) {
+    if !has_last {
+        return
+    }
+    let last_raw: [u8] = bytes[last_span.start..last_span.content_end]
+    out.push_bytes(last_raw)
+    if last_count >= 3u64 {
+        out.push_str("  [×")
+        out.push_u64(last_count)
+        out.push_str("]")
+    } else if last_count == 2u64 {
+        out.push_byte(10u8)
+        out.push_bytes(last_raw)
+    }
+    out.push_byte(10u8)
+    last_count = 0u64
+    has_last = false
+}
+
+priv fn push_capped_quote_text(mut out: std.bytes.Bytes, text: str, max_bytes: u64) {
+    let b: [u8] = text
+    let limit: u64 = utf8_floor_boundary(b, max_bytes)
+    let i: u64 = 0u64
+    while i < limit {
+        let c: u8 = b[i]
+        if c == 34u8 { // '"'
+            out.push_byte(39u8)
+        } else if c == 10u8 || c == 13u8 || c == 9u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    if b.len > limit {
+        out.push_str("...")
+    }
+}
+
+priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
+    if inp.has_explicit_range || inp.content.len() < 96u64 {
+        return .None
+    }
+    if inp.meta_known {
+        let low_tool = ascii_lower_str(inp.tool_name)
+        if is_file_read_tool_name(low_tool)
+            || low_tool == "grep"
+            || low_tool == "rg"
+            || low_tool == "ripgrep"
+            || low_tool == "grep_search"
+            || low_tool == "search_files"
+            || low_tool == "glob"
+            || low_tool == "find_files"
+            || low_tool == "list_dir"
+        {
+            return .None
+        }
+    }
+
+    let orig_bytes: [u8] = inp.content
+    let has_diff_markers: bool =
+        bytes_contains(orig_bytes, b"diff --git ")
+        || bytes_contains(orig_bytes, b"diff --cc ")
+        || bytes_contains(orig_bytes, b"@@ -")
+        || bytes_contains(orig_bytes, b"@@@ ")
+    let cleaned = strip_ansi_and_cr(orig_bytes, has_diff_markers)
+    let work: [u8] = if cleaned.modified { cleaned.bytes.view_of() } else { orig_bytes }
+    let spans = split_line_spans(work)
+    if spans.len() == 0u64 {
+        return .None
+    }
+    // Never run log compaction on guttered source code (e.g. `cat -n` or editor view).
+    if detect_gutter(work, spans.view_of()).has_gutter {
+        return .None
+    }
+
+    let (kind, has_tp_frames, has_dup_warn, has_consec_dup) = detect_log_kind(work, spans.view_of())
+    if kind == LogKind.GenericCli
+        && !cleaned.had_ansi_or_cr
+        && !has_tp_frames
+        && !has_dup_warn
+        && !has_consec_dup
+    {
+        return .None
+    }
+
+    let out = std.bytes.Bytes.with_capacity(work.len)
+    let omitted_pass: u64 = 0u64
+    let tp_buf: Vec<LineSpan> = []
+    let last_span = LineSpan { start: 0u64, end: 0u64, content_end: 0u64 }
+    let last_count: u64 = 0u64
+    let has_last: bool = false
+
+    let warn_seen_idx: std.Map<str, u64> = std.Map.new<str, u64>()
+    let warn_texts: Vec<str> = []
+    let warn_counts: Vec<u64> = []
+
+    let in_pytest_fail: bool = false
+    let in_diff_hunk: bool = false
+    let diff_blank_keep_until: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < spans.len() {
+        let sp = spans[i]
+        let raw: [u8] = work[sp.start..sp.content_end]
+        let tr: [u8] = trim_ascii_slice(raw)
+
+        // Track pytest / unittest failure & error blocks so passing-like assertions inside diffs/tracebacks are preserved.
+        if kind == LogKind.Pytest {
+            if bytes_starts_with(tr, b"=== FAILURES ===") || bytes_starts_with(tr, b"=== ERRORS ===") {
+                in_pytest_fail = true
+            } else if bytes_starts_with(tr, b"=== short test summary info ===")
+                || (bytes_starts_with(tr, b"===") && (bytes_contains(tr, b" passed") || bytes_contains(tr, b" failed") || bytes_contains(tr, b" error")))
+            {
+                in_pytest_fail = false
+            }
+        } else if kind == LogKind.PyUnittest {
+            if bytes_starts_with(tr, b"FAIL: ")
+                || bytes_starts_with(tr, b"ERROR: ")
+                || bytes_starts_with(tr, b"====================")
+            {
+                in_pytest_fail = true
+            } else if bytes_starts_with(tr, b"Ran ") && bytes_contains(tr, b" test") && bytes_contains(tr, b" in ") {
+                in_pytest_fail = false
+            }
+        }
+        // Independent unified-patch / git-diff protection regardless of LogKind.
+        let starts_diff: bool =
+            bytes_starts_with(raw, b"diff --git ")
+            || bytes_starts_with(raw, b"diff --cc ")
+            || bytes_starts_with(raw, b"@@ -")
+            || bytes_starts_with(raw, b"@@@ ")
+            || (bytes_starts_with(raw, b"--- ")
+                && i + 1u64 < spans.len()
+                && bytes_starts_with(work[spans[i + 1u64].start..spans[i + 1u64].content_end], b"+++ "))
+        if starts_diff {
+            in_diff_hunk = true
+        } else if in_diff_hunk && !is_diff_body_or_header_line(raw) {
+            let keep_blank: bool = false
+            if raw.len == 0u64 {
+                if i < diff_blank_keep_until {
+                    keep_blank = true
+                } else {
+                    let j: u64 = i
+                    while j < spans.len() && spans[j].content_end == spans[j].start {
+                        j += 1u64
+                    }
+                    if j < spans.len() && is_diff_body_or_header_line(work[spans[j].start..spans[j].content_end]) {
+                        diff_blank_keep_until = j
+                        keep_blank = true
+                    }
+                }
+            }
+            if !keep_blank {
+                in_diff_hunk = false
+            }
+        }
+
+        // Preserve patch/diff lines verbatim (zero collapsing, zero dedup, exact CRLF/EOF bytes).
+        if in_diff_hunk {
+            flush_omitted_pass(mut out, mut omitted_pass)
+            flush_tp_frames(work, mut out, mut tp_buf)
+            flush_consec_dup(work, mut out, last_span, mut last_count, mut has_last)
+            out.push_bytes(work[sp.start..sp.end])
+            i += 1u64
+            continue
+        }
+
+        // 1. Passing/progress line collapsing
+        if should_collapse_passing_or_progress(kind, tr, in_pytest_fail, false) {
+            flush_consec_dup(work, mut out, last_span, mut last_count, mut has_last)
+            flush_tp_frames(work, mut out, mut tp_buf)
+            omitted_pass += 1u64
+            i += 1u64
+            continue
+        }
+
+        // 2. Third-party / stdlib stack frame collapsing
+        if is_third_party_stack_frame(raw, tr) {
+            flush_omitted_pass(mut out, mut omitted_pass)
+            flush_consec_dup(work, mut out, last_span, mut last_count, mut has_last)
+            tp_buf.push(sp)
+            i += 1u64
+            continue
+        }
+
+        flush_omitted_pass(mut out, mut omitted_pass)
+        flush_tp_frames(work, mut out, mut tp_buf)
+
+        // 3. Deterministic non-consecutive warning/error deduplication (preserves first occurrence verbatim)
+        if is_warning_or_diag_line(tr) {
+            let wkey = std.text.from_utf8_lossy(tr)
+            if warn_seen_idx.get_cloned_str(wkey) is .Some(widx) {
+                warn_counts[widx] += 1u64
+                i += 1u64
+                continue
+            }
+            let new_idx = warn_texts.len()
+            warn_seen_idx.insert(wkey.clone(), new_idx)
+            warn_texts.push(wkey)
+            warn_counts.push(1u64)
+            flush_consec_dup(work, mut out, last_span, mut last_count, mut has_last)
+            out.push_bytes(raw)
+            out.push_byte(10u8)
+            i += 1u64
+            continue
+        }
+
+        // 4. Consecutive identical lines collapsing (`×N` for N >= 3) — zero-copy span tracking
+        if has_last && raw == work[last_span.start..last_span.content_end] {
+            last_count += 1u64
+            i += 1u64
+            continue
+        }
+        flush_consec_dup(work, mut out, last_span, mut last_count, mut has_last)
+        last_span = sp
+        last_count = 1u64
+        has_last = true
+        i += 1u64
+    }
+
+    flush_omitted_pass(mut out, mut omitted_pass)
+    flush_tp_frames(work, mut out, mut tp_buf)
+    flush_consec_dup(work, mut out, last_span, mut last_count, mut has_last)
+
+    // Emit deterministic summary of deduplicated warnings in first-seen order.
+    let dup_warn_total: u64 = 0u64
+    let wi: u64 = 0u64
+    while wi < warn_counts.len() {
+        if warn_counts[wi] > 1u64 {
+            dup_warn_total += 1u64
+        }
+        wi += 1u64
+    }
+    if dup_warn_total > 0u64 {
+        out.push_str("[transfusion: deduplicated repeated warnings: ")
+        let shown: u64 = 0u64
+        let wj: u64 = 0u64
+        while wj < warn_counts.len() && shown < 20u64 {
+            if warn_counts[wj] > 1u64 {
+                if shown > 0u64 {
+                    out.push_str(", ")
+                }
+                out.push_str("\"")
+                push_capped_quote_text(mut out, warn_texts[wj], 140u64)
+                out.push_str("\" ×")
+                out.push_u64(warn_counts[wj])
+                shown += 1u64
+            }
+            wj += 1u64
+        }
+        if dup_warn_total > shown {
+            out.push_str(", ...")
+            out.push_str(" (+")
+            out.push_u64(dup_warn_total - shown)
+            out.push_str(" more)")
+        }
+        out.push_str("]\n")
+    }
+
+    // Preserve absence of trailing newline if original had none.
+    let out_view: [u8] = out.view_of()
+    let final_len: u64 = out_view.len
+    if orig_bytes.len > 0u64 && orig_bytes[orig_bytes.len - 1u64] != 10u8 && final_len > 0u64 && out_view[final_len - 1u64] == 10u8 {
+        final_len -= 1u64
+    }
+    let comp_text = std.text.from_utf8_lossy(out_view[0..final_len])
+    let orig_len: u64 = inp.content.len()
+    let comp_len: u64 = comp_text.len()
+    let saves_enough: bool =
+        comp_len < orig_len
+        && (cleaned.had_ansi_or_cr
+            || comp_len * 10u64 <= orig_len * 9u64
+            || orig_len - comp_len >= 128u64)
+    if !saves_enough || is_ws_only_str(comp_text) {
+        return .None
+    }
+    Option.Some(CompressOutcome {
+        comp_text,
+        pass_name: "logs",
+        pass_ver: PIPELINE_PASS_VER,
+        changed: true,
+    })
+}
+
+/// Pass 1 — Build, Test & CLI Log Compactor (Safe Mode).
+/// Pure, deterministic, single-pass O(n) compactor. Never runs on known file-read/search tools
+/// or guttered source code, and preserves unified git patches verbatim regardless of runner kind.
+pub fn compact_logs(inp: CompressInput) -> CompressOutcome {
+    compact_logs_opt(inp) ?? unchanged_outcome(inp.content)
+}
