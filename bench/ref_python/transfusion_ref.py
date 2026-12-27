@@ -1,0 +1,1659 @@
+"""Offline, standard-library reference for the Transfusion request hot path."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import time
+from collections import Counter, OrderedDict, defaultdict
+from itertools import groupby
+from pathlib import Path
+from urllib.parse import unquote
+
+MODES = ("passthrough", "safe", "balanced", "aggressive")
+PROVIDERS = {
+    "anthropic.messages": "anthropic",
+    "openai.chat_completions": "openai_chat",
+    "openai.responses": "openai_responses",
+}
+PASSES = ("logs", "dedup", "junk", "slicer", "tools")
+READ = set("read read_file view_file readfile viewfile file_read open_file cat".split())
+READ_LIKE = READ | set(
+    "str_replace_based_edit_tool str_replace_editor text_editor view".split()
+)
+NOT_LOG = READ_LIKE | set(
+    "grep rg ripgrep grep_search search_files glob find_files list_dir".split()
+)
+RANGES = set(
+    "offset limit start_line end_line startLine endLine StartLine EndLine view_range ViewRange line_range LineRange lines".split()
+)
+PATHS = set(
+    "file_path path filePath filepath target_file absolute_path filename file".split()
+)
+SHELL_RANGE = re.compile(
+    r"sed -(?:n|en|rn|-quiet|-silent)|(?:head|tail)\s+-(?:n|\d)|awk [^\n]*\bf?nr[ \t]*(?:[<>]|==)",
+    re.I,
+)
+SECRET = re.compile(
+    r"-----BEGIN [^\n]{0,80}PRIVATE KEY-----|(?<![a-zA-Z0-9_])(?:"
+    r"(?:sk-(?:ant|proj|live|test|oai|secret)-|gh[posu]_|github_pat_|glpat-|nvapi-)[\w./+=-]{6,}|"
+    r"sk-[\w./+=-]{20,}|xox[bp]-[\w./+=-]{8,}|(?:AKIA|ASIA)[\w./+=-]{16,}|"
+    r"(?i:(?:bearer |basic )[ \t]*[\w./+=-]{6,}|"
+    r"(?:(?:x-api-key|authorization)\\*[\"']?[ \t]*:[ \t]*\\*|(?:api[_-]?key|secret|password|passwd|access_token|refresh_token|client_secret|aws_secret_access_key)=)"
+    r"[\"']?(?!<?redacted>?\b)[^ \t\r\n\"'\\,;}\]]{6,}))",
+    re.ASCII,
+)
+GUTTER = re.compile(r"^ *(\d{1,10})(?:→|\t|\|(?: |(?=\r?\n?$)))")
+ANSI = re.compile(
+    r"\x1b(?:\[[^@-~]*(?:[@-~]|$)|\].*?(?:\a|\x1b\\|\Z)|[(-+].?|.?)", re.S
+)
+
+
+def sensitive(path):
+    p = re.split("[?#]", unquote(path).lower().removeprefix("file://"))[0].strip()
+    p = re.sub(r":\d+(?:[-:,]\d+)*$", "", p.replace("\\", "/").rstrip("/"))
+    b = p.split("/")[-1]
+    return bool(
+        re.search(
+            r"(?:^|/)\.(?:ssh|aws|kube|docker|gnupg)/|^/?proc/|secret|credential|password|passwd|token|private[_-]key|service[-_]account",
+            p,
+        )
+        or b.startswith((".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"))
+        or b
+        in ".dev.vars .npmrc .netrc _netrc .pgpass .pypirc .htpasswd .vault-token .bash_history .zsh_history auth.json hosts.yml wrangler.toml terraform.tfstate".split()
+        or b.endswith(
+            tuple(
+                ".env .pem .key .key.bak .p8 .p12 .pfx .jks .keystore .kdbx .ppk .tfvars .tfstate".split()
+            )
+        )
+    )
+
+
+def wire(obj):
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def size(s):
+    return len(s.encode())
+
+
+def cap(s, n):
+    return s.encode()[:n].decode(errors="ignore")
+
+
+def sha(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+def lines(s):
+    return s.removesuffix("\n").split("\n") if s else []
+
+
+def gutter(rows):
+    seq = count = before = prev = 0
+    for i, row in enumerate(rows):
+        if not row.rstrip("\r\n"):
+            continue
+        m = GUTTER.match(row)
+        if m and (num := int(m[1])):
+            if not count:
+                first, start = i, num
+            seq += not count or prev + 1 == num
+            prev, end = num, i + 1
+            count += 1
+        elif count >= 2:
+            trail = sum(bool(x.rstrip("\r\n")) for x in rows[i:])
+            if trail > 25 or (
+                trail * 4 > count and not row.strip().startswith(("<", "("))
+            ):
+                return
+            break
+        else:
+            before += 1
+            if before > 2:
+                return
+    if count >= 2 and seq * 10 >= count * 9:
+        return first, end, start
+
+
+def frame(h, tag, data):
+    for x in (tag, data):
+        b = x.encode() if isinstance(x, str) else x
+        h.update(len(b).to_bytes(8, "little"))
+        h.update(b)
+
+
+def canonical(h, obj, depth=0):
+    if depth > 64:
+        raise ValueError("nesting")
+    if isinstance(obj, dict):
+        keys = sorted(obj.keys() - {"cache_control"})
+        frame(h, "obj", len(keys).to_bytes(8, "little"))
+        for k in keys:
+            frame(h, "ok", k)
+            canonical(h, obj[k], depth + 1)
+    elif isinstance(obj, list):
+        frame(h, "arr", len(obj).to_bytes(8, "little"))
+        for v in obj:
+            canonical(h, v, depth + 1)
+    elif isinstance(obj, str):
+        frame(h, "str", obj)
+    elif isinstance(obj, bool):
+        frame(h, "bool", str(int(obj)))
+    elif obj is None:
+        frame(h, "null", "")
+    else:
+        frame(h, "num", wire(obj))
+
+
+def fingerprint(route, client, systems, tools, first):
+    final = hashlib.sha256()
+    frame(final, "domain", "transfusion:session:v1")
+    frame(final, "provider", PROVIDERS[route])
+    if client:
+        frame(final, "client_session", client)
+    parts = []
+    for name, tag, items in (
+        ("system", "sys", systems),
+        ("tools", "tool", tools),
+        ("first_user", "usr", [] if first is None else [first]),
+    ):
+        h = hashlib.sha256()
+        seen = False
+        for item in items:
+            if tag == "tool":
+                frame(h, "tool_start", "")
+                canonical(h, item)
+                frame(h, "tool_end", "")
+                seen = True
+                continue
+            for x in item if isinstance(item, list) else [item]:
+                if (
+                    isinstance(x, dict)
+                    and x.keys() <= {"type", "text", "cache_control"}
+                    and x.get("type") in ("text", "input_text")
+                    and isinstance(x.get("text"), str)
+                ):
+                    x = x["text"]
+                if isinstance(x, str):
+                    if tag == "sys" and x.lstrip().startswith(
+                        "x-anthropic-billing-header:"
+                    ):
+                        continue
+                    frame(h, tag + "_t", x)
+                elif isinstance(x, dict):
+                    frame(h, tag + "_b", "start")
+                    canonical(h, x)
+                    frame(h, tag + "_b", "end")
+                else:
+                    canonical(h, x)
+                seen = True
+        parts.append(h.hexdigest() if seen else "")
+        frame(final, name, parts[-1])
+    return "sess_" + final.hexdigest()[:24] if any(parts) else "", parts[1]
+
+
+def description(raw, n):
+    cleaned = []
+    for line in lines(raw):
+        t = line.strip()
+        if t and not (len(t) >= 3 and t[0] in "-*_" and set(t) <= {t[0], " "}):
+            cleaned.append(re.sub("[ \t]+", " ", re.sub("^#{1,6} ", "", t)))
+    s = "\n".join(cleaned) or raw
+    if size(s) <= n:
+        return s
+    b = s.encode()
+    cut = min(
+        [len(b)]
+        + [
+            p
+            for x in (b"\nexamples:", b"\nexample:", b"<example>")
+            if (p := b.lower().find(x)) >= 24
+        ]
+    )
+    b = b[:cut].strip()
+    if len(b) <= n:
+        return b.decode()
+    end = size(cap(b.decode(), n - 3))
+    best = next(
+        (
+            i
+            for i in range(end, end // 2, -1)
+            if b[i - 1] == 10 or b[i - 1] == 46 and b[i] in b" \n"
+        ),
+        None,
+    )
+    if not best:
+        best = next(
+            (i - 1 for i in range(end, end // 2, -1) if b[i - 1] in b" \t"), end
+        )
+    tick = bytes([96])
+    if b[:best].count(tick) % 2 and b[:best].rfind(tick) > 16:
+        best = b[:best].rfind(tick)
+    return b[:best].decode().strip() + "..."
+
+
+def minify(obj, ctx="root", depth=0):
+    if depth > 64:
+        raise ValueError("tools depth")
+    if isinstance(obj, list):
+        return [
+            minify(
+                x, {"root": "tool", "schema": "schema"}.get(ctx, "literal"), depth + 1
+            )
+            for x in obj
+        ]
+    if not isinstance(obj, dict):
+        return obj
+    out = {}
+    for k, v in obj.items():
+        child = "literal"
+        if k in ("const", "enum", "default", "examples", "cache_control"):
+            pass
+        elif ctx == "map":
+            child = "schema"
+        elif ctx in ("tool", "function", "schema"):
+            if k == "description" and isinstance(v, str):
+                v = description(v, 240 if depth <= 2 else 140)
+            elif ctx == "tool" and k == "function":
+                child = "function"
+            elif ctx != "schema" and (
+                k == "parameters" or ctx == "tool" and k == "input_schema"
+            ):
+                child = "schema"
+            elif ctx == "schema" and k in (
+                "properties",
+                "patternProperties",
+                "$defs",
+                "definitions",
+            ):
+                child = "map"
+            elif (
+                ctx == "schema"
+                and k
+                in "items additionalProperties not if then else anyOf oneOf allOf prefixItems".split()
+            ):
+                child = "schema"
+        out[k] = minify(v, child, depth + 1)
+    return out
+
+
+PYTEST = re.compile(
+    r"=== (?:FAILURES|ERRORS|short test summary info) ===|test session starts| PASSED| SKIPPED|^[.sx \t]+\[.*%\]$"
+)
+JEST = ("PASS ", "✓ ", "√ ")
+CARGO = (
+    "Compiling ",
+    "Downloading ",
+    "Downloaded ",
+    "Checking ",
+    "Fresh ",
+    "Locking ",
+    "Updating ",
+)
+GO = ("=== RUN", "=== PAUSE", "=== CONT", "--- PASS:", "ok  \t")
+GIT = (
+    "remote: Counting objects",
+    "remote: Compressing objects",
+    "remote: Total ",
+    "remote: Enumerating objects",
+    "Receiving objects:",
+    "Resolving deltas:",
+    "Unpacking objects:",
+    "Counting objects:",
+    "Compressing objects:",
+    "Writing objects:",
+)
+FRAME = re.compile(
+    r'^(?:at |File "|0x|#\d|\t).*?(?:node_modules/|/site-packages/|/dist-packages/|/\.cargo/registry/|/usr/lib/|/lib/python|node:internal/|internal/modules/|<frozen importlib|runtime/panic.go|testing/testing.go)'
+)
+WARN = re.compile("(?i:warning:|npm warn)|WARN|DeprecationWarning|error TS")
+DIFF = ("diff --git ", "diff --cc ", "@@ -", "@@@ ")
+PATCH = (
+    " ",
+    "+",
+    "-",
+    "\\",
+    "index ",
+    "@@ ",
+    "@@@ ",
+    "diff --git ",
+    "diff --cc ",
+    "new file",
+    "deleted file",
+    "rename ",
+    "copy from ",
+    "copy to ",
+    "dissimilarity ",
+    "old mode",
+    "new mode",
+    "similarity ",
+    "Binary files",
+)
+JS = re.compile(
+    r"^(?:npm notice|npm http fetch|added .*packages|asset .*\[emitted\]|dist/.*kB.*gzip:|✓ .*modules transformed|transforming \(|rendering chunks)"
+)
+
+
+def runner(rows):
+    hits = [0] * 6
+    for raw in rows:
+        t = raw.strip()
+        hits[0] += bool(PYTEST.search(t))
+        if hits[0] >= 2:
+            return 0
+        hits[1] += t.startswith(JEST + ("FAIL ", "Test Suites:", "Test Files "))
+        hits[2] += (
+            t.startswith(CARGO + ("test result:", "ok listed="))
+            or t.startswith("test ")
+            and any(x in t for x in (" ... ok", " ... FAILED", " ... ignored"))
+        )
+        hits[3] += t.startswith(GO + ("--- FAIL:", "FAIL\t"))
+        hits[4] += (
+            t.startswith(
+                (
+                    "npm notice",
+                    "npm warn",
+                    "npm http fetch",
+                    "error TS",
+                    "ERROR in",
+                    "✖ ",
+                )
+            )
+            or "modules transformed" in t
+            or t.startswith("dist/")
+            and "kB" in t
+            or t.startswith("added ")
+            and "packages" in t
+            or t.startswith("asset ")
+            and "[emitted]" in t
+        )
+        hits[5] += t.startswith(GIT + ("diff --git ", "CONFLICT "))
+    return next((i for i, n in enumerate(hits) if n >= 2), -1)
+
+
+def passing(kind, t, failed):
+    if kind == 0:
+        return (
+            not failed
+            and "FAILED" not in t
+            and "ERROR" not in t
+            and (
+                " PASSED" in t
+                or " SKIPPED" in t
+                or " XFAIL" in t
+                or re.match(r"^[.sx \t]+\[.*%\]$", t)
+            )
+        )
+    if kind == 1:
+        return t.startswith(JEST + ("○ ",))
+    if kind == 2:
+        return "FAILED" not in t and (
+            t.startswith(CARGO)
+            or t.startswith("test ")
+            and (" ... ok" in t or " ... ignored" in t)
+        )
+    if kind == 3:
+        return t.startswith(GO + ("ok \t",))
+    if kind == 4:
+        return JS.match(t)
+    if kind == 5:
+        return t.startswith(GIT)
+
+
+def logs(s, tool=""):
+    if tool in NOT_LOG or size(s) < 96:
+        return
+    clean = ANSI.sub("", s)
+    if "\r" in clean:
+        if not any(m in s for m in DIFF):
+            clean = re.sub(r"\r+\n", "\n", clean)
+        clean = re.sub(r"(?m)^[^\n]*\r(?![\r\n])", "", clean)
+    rows = lines(clean)
+    if gutter(rows):
+        return
+    kind = runner(rows)
+    warnings = Counter()
+
+    def events():
+        failed = diff = False
+        keep_to = 0
+        for i, row in enumerate(rows):
+            raw = row.removesuffix("\r")
+            t = raw.strip()
+            if t.startswith(("=== FAILURES ===", "=== ERRORS ===")):
+                failed = True
+            elif t.startswith("=== short test summary info ===") or re.match(
+                "===.* (passed|failed|error)", t
+            ):
+                failed = False
+            if (
+                raw.startswith(DIFF)
+                or raw.startswith("--- ")
+                and i + 1 < len(rows)
+                and rows[i + 1].startswith("+++ ")
+            ):
+                diff = True
+            elif diff and not raw.startswith(PATCH) and i >= keep_to:
+                keep_to = i
+                while keep_to < len(rows) and not rows[keep_to].rstrip("\r"):
+                    keep_to += 1
+                diff = (
+                    keep_to > i
+                    and keep_to < len(rows)
+                    and rows[keep_to].startswith(PATCH)
+                )
+            if diff:
+                yield "diff", row
+            elif passing(kind, t, failed):
+                yield "pass", raw
+            elif FRAME.match(t) or raw.startswith("\t") and FRAME.match(raw):
+                yield "frame", raw
+            elif WARN.search(t):
+                warnings[t] += 1
+                if warnings[t] == 1:
+                    yield "warn", raw
+            else:
+                yield ("raw", raw), raw
+
+    out = []
+    for tag, group in groupby(events(), lambda e: e[0]):
+        values = [x for _, x in group]
+        n = len(values)
+        if tag == "pass":
+            out.append(f"[transfusion: {n} passing/progress lines omitted]")
+        elif tag == "frame" and n > 1:
+            out.append(f"[transfusion: {n} third-party/stdlib stack frames omitted]")
+        elif isinstance(tag, tuple) and n >= 3:
+            out.append(f"{values[0]}  [×{n}]")
+        else:
+            out.extend(values)
+    repeated = []
+    for t, n in warnings.items():
+        if n > 1:
+            label = cap(t, 140).replace('"', "'").replace("\t", " ") + (
+                "..." if size(t) > 140 else ""
+            )
+            repeated.append(f'"{label}" ×{n}')
+    if repeated:
+        tail = f", ... (+{len(repeated) - 20} more)" if len(repeated) > 20 else ""
+        out.append(
+            "[transfusion: deduplicated repeated warnings: "
+            + ", ".join(repeated[:20])
+            + tail
+            + "]"
+        )
+    result = "\n".join(out) + ("\n" if s.endswith("\n") else "")
+    a, b = size(s), size(result)
+    if b < a and result.strip() and (clean != s or b * 10 <= a * 9 or a - b >= 128):
+        return result
+
+
+MYERS_MAX_D = 256
+DIFF_CONTEXT = 3
+
+
+def myers(a, b):
+    n, m = len(a), len(b)
+    p = q = 0
+    while p < min(n, m) and a[p] == b[p]:
+        p += 1
+    while q < min(n, m) - p and a[n - q - 1] == b[m - q - 1]:
+        q += 1
+    if p + q == min(n, m):
+        return " " * p + "-" * (n - p - q) + "+" * (m - p - q) + " " * q
+    trace = []
+    frontier = {1: p}
+
+    def down(d, k, v):
+        return k == -d or k != d and v[k - 1] < v[k + 1]
+
+    for d in range(MYERS_MAX_D + 1):
+        trace.append(frontier)
+        nxt = {}
+        for k in range(-d, d + 1, 2):
+            x = frontier[k + 1] if down(d, k, frontier) else frontier[k - 1] + 1
+            y = x - k
+            while x < n - q and y < m - q and a[x] == b[y]:
+                x += 1
+                y += 1
+            nxt[k] = x
+            if x >= n - q and y >= m - q:
+                rev = []
+                for j in range(d, 0, -1):
+                    k = x - y
+                    ins = down(j, k, trace[j])
+                    prev = k + 1 if ins else k - 1
+                    px = trace[j][prev]
+                    py = px - prev
+                    rev.append(" " * min(x - px, y - py))
+                    rev.append("+" if ins else "-")
+                    x, y = px, py
+                return " " * p + "".join(reversed(rev)) + " " * q
+        frontier = nxt
+
+
+def terminated(s):
+    return [x + "\n" for x in s.split("\n")[:-1]] + (
+        [] if not s or s.endswith("\n") else [s.rsplit("\n", 1)[-1]]
+    )
+
+
+def dedup(s, path, turn, prev):
+    old, then, digest = prev
+    a, b = terminated(old), terminated(s)
+    ga, gb = gutter(a), gutter(b)
+    start = end = 1
+    if ga and gb:
+        i, j, start = ga
+        k, stop, end = gb
+        if a[:i] != b[:k] or a[j:] != b[stop:]:
+            return
+        a = [GUTTER.sub("", x) for x in a[i:j]]
+        b = [GUTTER.sub("", x) for x in b[k:stop]]
+    h = sha(s)[:8]
+    if a == b:
+        if start != end:
+            return
+        return f"[transfusion: unchanged since turn {then} of {path} (lines {end}-{end + len(b) - 1}, sha256:{h}) — refer to earlier read]"
+    ops = myers(a, b)
+    if not ops:
+        return
+    out = [
+        f"[transfusion: modified since turn {then} of {path} (sha256:{digest[:8]} -> {h}, +{ops.count('+')} -{ops.count('-')} lines)]\n--- a/{path} (turn {then})\n+++ b/{path} (turn {turn})\n"
+    ]
+    groups = []
+    c = DIFF_CONTEXT
+    for i, op in enumerate(ops):
+        if op == " ":
+            continue
+        if groups and i - c <= groups[-1][1]:
+            groups[-1][1] = min(i + c + 1, len(ops))
+        else:
+            groups.append([max(0, i - c), min(i + c + 1, len(ops))])
+    oldidx = newidx = cursor = 0
+    for left, right in groups:
+        oldidx += left - cursor
+        newidx += left - cursor
+        block = ops[left:right]
+        out.append(
+            f"@@ -{start + oldidx},{len(block) - block.count('+')} +{end + newidx},{len(block) - block.count('-')} @@\n"
+        )
+        for op in block:
+            row = a[oldidx] if op == "-" else b[newidx]
+            out.append(op + row)
+            if not row.endswith("\n"):
+                out.append(
+                    "\n" if row.endswith("\r") else "\n\\ No newline at end of file\n"
+                )
+            oldidx += op != "+"
+            newidx += op != "-"
+        cursor = right
+    result = "".join(out)
+    if size(result) * 100 < size(s) * 65 and size(result) + 64 < size(s):
+        return result
+
+
+HINT = "[use offset/limit to inspect specific lines]"
+LOCKS = set(
+    "package-lock.json npm-shrinkwrap.json pnpm-lock.yaml cargo.lock yarn.lock poetry.lock composer.lock gemfile.lock uv.lock bun.lock package.lock flake.lock go.sum".split()
+)
+
+
+def lockfile(s, path, base):
+    rows = [r.removesuffix("\r") for r in lines(s)]
+    version = ""
+    samples = []
+    count = 0
+    for row in rows:
+        t = row.strip()
+        if not version and ("lockfileVersion" in t or t.startswith("version = ")):
+            version = t
+        if base in ("cargo.lock", "poetry.lock", "uv.lock"):
+            count += t == "[[package]]"
+            if t.startswith('name = "') and len(samples) < 12:
+                samples.append(t)
+            continue
+        if base == "go.sum":
+            entry = bool(t)
+        elif base in ("package-lock.json", "npm-shrinkwrap.json"):
+            entry = t.startswith('"node_modules/')
+        elif base == "yarn.lock":
+            entry = len(t) > 2 and row[0] not in " \t#" and t.endswith(":")
+        elif base == "pnpm-lock.yaml":
+            entry = t.startswith(("'/", "/")) and t.endswith(":")
+        else:
+            entry = t.startswith(('"name"', "name = ", '"node_modules/'))
+        if entry:
+            count += 1
+            if len(samples) < 12:
+                samples.append(t.split(" ")[0] if base == "go.sum" else cap(t, 64))
+    out = [
+        f"[transfusion: lockfile compacted — {path or 'lockfile'} ({len(rows)} lines, {size(s)} bytes, sha256:{sha(s)[:8]})]"
+    ]
+    if version:
+        out.append("version: " + version)
+    if count:
+        out.append(f"entries: {count}")
+    if samples:
+        out.extend(["sample entries:"] + ["  - " + x for x in samples])
+    out.extend(["head:"] + ["  " + cap(x, 120) for x in rows[:4]])
+    if len(rows) > 6:
+        out.extend(["tail:"] + ["  " + cap(x, 120) for x in rows[-2:]])
+    return "\n".join(out + [HINT])
+
+
+def json_summary(s):
+    # Retain raw array element spelling, including whitespace and escaped characters.
+    t = s.strip()
+    decoder = json.JSONDecoder()
+    obj = decoder.decode(t)
+    if isinstance(obj, list):
+        out = [
+            f"[transfusion: large JSON array compacted ({len(obj)} elements, {size(s)} bytes)]"
+        ]
+        if obj and isinstance(obj[0], dict) and obj[0]:
+            out.append("element[0] keys: " + ", ".join(list(obj[0])[:20]))
+        pos = 1
+        for i in range(len(obj)):
+            while t[pos] in " \r\n\t,":
+                pos += 1
+            _, end = decoder.raw_decode(t, pos)
+            if i < 2 or i == len(obj) - 1:
+                sample = t[pos:end]
+                out.append(
+                    f"{'first' if i < 2 else 'last'}[{i}]: "
+                    + cap(sample, 400)
+                    + ("..." if size(sample) > 400 else "")
+                )
+            pos = end
+    else:
+        out = [
+            f"[transfusion: large JSON object compacted ({len(obj)} top-level keys, {size(s)} bytes)]"
+        ]
+        for k, v in list(obj.items())[:40]:
+            if isinstance(v, list):
+                kind = f"array[{len(v)}]"
+            elif isinstance(v, dict):
+                kind = f"object{{{len(v)}}}"
+            elif isinstance(v, str):
+                kind = f"string[{size(wire(v)) - 2}B]"
+            else:
+                kind = (
+                    "bool" if isinstance(v, bool) else "null" if v is None else "number"
+                )
+            out.append(f'  "{k}": {kind}')
+        if len(obj) > 40:
+            out.append(f"  ... (+{len(obj) - 40} more keys)")
+    return "\n".join(out + [HINT])
+
+
+def junk_candidate(s, path, tool):
+    b = s.encode()
+    n = len(b)
+    base = path.replace("\\", "/").split("/")[-1].lower()
+    ext = os.path.splitext(base)[1]
+    head = b[:512]
+    if (not tool or tool in READ_LIKE) and (
+        base in LOCKS
+        or not path
+        and (
+            any(
+                x in head
+                for x in (
+                    b"# yarn lockfile v1",
+                    b"lockfileVersion:",
+                    b'"lockfileVersion"',
+                    b"# This file is automatically @generated by Cargo.",
+                )
+            )
+            or b'"requires": true' in head
+            and b'"packages"' in head
+        )
+    ):
+        return lockfile(s, path, base)
+    if (
+        "\0" in s
+        or s.count("�") * 20 > n
+        or len(re.findall(r"[\0-\x08\x0b\x0c\x0e-\x1f]", ANSI.sub("", s))) * 10 > n
+    ):
+        return (
+            f"[transfusion: binary/non-text blob compacted ({n} bytes, sha256:{sha(s)[:8]})]\npreview: "
+            + re.sub(rb"[^ -~]", b".", b[:160]).decode()
+        )
+    if "base64," in s:
+        result = re.sub(
+            r"(data:.{0,115}?;base64,)([A-Za-z0-9+/=_-]{512,})",
+            lambda m: (
+                m[1]
+                + f"[transfusion: {len(m[2])} base64 bytes omitted, sha256:{sha(m[2])[:8]}]"
+            ),
+            s,
+            flags=re.S,
+        )
+        if result != s:
+            return result
+    count = s.count("\n") + int(not s.endswith("\n"))
+    avg = n // count
+    if (
+        n >= 2048
+        and avg >= 60
+        and s.count(" ") * 20 < n
+        and len(re.sub(rb"[^a-zA-Z0-9+/=_ \r\t\n-]", b"", b)) * 100 >= 98 * n
+    ):
+        return (
+            f"[transfusion: base64 blob compacted ({n} chars, ~{n * 3 // 4} decoded bytes, sha256:{sha(s)[:8]})]\nhead: {cap(s, 64)}\ntail: "
+            + b[-32:].decode(errors="ignore")
+        )
+    if (
+        n >= 2048
+        and ext in ("", ".svg", ".html", ".htm", ".xml")
+        and "<svg" in s.lower()
+    ):
+
+        def attr(m):
+            return (
+                m[1] + f"[transfusion: {size(m[3])}B path data omitted]" + m[2]
+                if size(m[3]) >= 512
+                else m[0]
+            )
+
+        svg = re.sub(r"""(?<!\S)((?:d|points)=(["']))(.*?)\2""", attr, s, flags=re.S)
+        rows = terminated(svg)
+        shapes = [
+            i
+            for i, r in enumerate(rows)
+            if r.strip().startswith(("<path", "<polygon", "<polyline"))
+        ]
+        if len(shapes) > 20:
+            for i in shapes[3:-1]:
+                rows[i] = ""
+            rows[shapes[-1]] = (
+                f"<!-- [transfusion: {len(shapes) - 4} SVG path elements omitted] -->\n"
+                + rows[shapes[-1]]
+            )
+            return "".join(rows)
+        if svg != s:
+            return svg
+    prose = ext in (".md", ".rst", ".markdown", ".txt")
+    bundle = base.endswith((".min.js", ".min.css", ".bundle.js", ".chunk.js", ".map"))
+    if not bundle and size(s.strip()) >= 8192 and s.lstrip().startswith(("[", "{")):
+        try:
+            return json_summary(s)
+        except json.JSONDecodeError:
+            pass
+    if n >= 2048 and (
+        bundle
+        or not prose
+        and avg > 400
+        and sum(s.count(x) for x in "{}();=:,") * 100 >= n * 4
+    ):
+        return (
+            f"[transfusion: minified/bundle file compacted — {path or 'minified asset'} ({count} lines, {n} bytes, avg {avg} chars/line)]\nhead: {cap(s, 300)}\ntail: "
+            + b[-200:].decode(errors="ignore")
+            + "\n"
+            + HINT
+        )
+    if (
+        not prose
+        and n >= 8192
+        and count >= 80
+        and b[:4096].count(b"{") + b[:4096].count(b"}") <= 8
+    ):
+        rows = [r.removesuffix("\r") for r in lines(s)]
+
+        def cols(row, d):
+            return 1 + sum(x.count(d) for x in row.strip().split('"')[::2])
+
+        d = "\t" if cols(rows[0], "\t") > cols(rows[0], ",") else ","
+        width = cols(rows[0], d)
+        if (
+            width >= 3
+            and sum(
+                cols(x, d) == width for x in [x for x in rows[1:] if x.strip()][:10]
+            )
+            >= 8
+        ):
+            label = "CSV" if d == "," else "TSV"
+            return "\n".join(
+                [
+                    f"[transfusion: large {label} compacted ({count - 1} rows x {width} cols, {n} bytes)]",
+                    *rows[:6],
+                    f"[... {count - 9} rows omitted ...]",
+                    *rows[-3:],
+                    HINT,
+                ]
+            )
+
+
+def junk(s, path="", tool=""):
+    if size(s) < 1024:
+        return
+    result = junk_candidate(s, path, tool)
+    if result and size(result) * 4 <= size(s) * 3:
+        return result
+
+
+STOP = set(
+    """the and for with this that from into file files line lines function class struct enum const let var pub priv return error true false null none some code please fix add update check make use using have has not are was were will can should would self def async export import string bool void any""".split()
+)
+IDENT = re.compile("[A-Za-z_][A-Za-z_0-9]*")
+SPLIT = re.compile("_|(?<=[a-z])(?=[A-Z])")
+LANG = {
+    ext: lang
+    for lang, exts in {
+        "ts": "ts tsx js jsx mjs cjs",
+        "py": "py pyi",
+        "rs": "rs blood bl",
+        "go": "go",
+        "cpp": "c h cc cpp cxx hpp hh",
+    }.items()
+    for ext in exts.split()
+}
+
+
+def language(path, s):
+    ext = os.path.splitext(path)[1].lower()
+    if ext:
+        return LANG.get(ext[1:])
+    head = cap(s, 2048)
+    if "namespace " in head and ("pub fn " in head or "priv fn " in head):
+        return "rs"
+    if "func " in head and "package " in head:
+        return "go"
+    if "fn " in head and "->" in head and "let " in head:
+        return "rs"
+    if "def " in head and "import " in head:
+        return "py"
+    if "function " in head or "export " in head:
+        return "ts"
+
+
+CONTROL = set(
+    "if else for while switch catch return new do match loop try finally synchronized sizeof typeof delete throw yield await".split()
+)
+
+
+def declaration(t, lang, parent):
+    if lang == "rs":
+        t = re.sub(
+            r'^(?:(?:pub(?:\([^)]*\))?|priv|async|unsafe|const|default|extern "[^"]*")\s+){1,6}',
+            "",
+            t,
+        )
+        if m := re.match(r"impl(?:<[^>]*>)?\s+(?:.*? for )?(\w+)", t):
+            return "impl", m[1]
+        if m := re.match(r"(fn|enum|struct|trait|mod)\s+(\w+)", t):
+            return m.groups()
+        if m := re.match(r'test "([^"]+)"', t):
+            return "test", m[1]
+    if lang == "ts":
+        t = re.sub(
+            r"^(?:(?:export|default|declare|async|public|private|protected|static|readonly|override|abstract)\s+){1,6}",
+            "",
+            t,
+        )
+        if m := re.match(r"(function|class|interface|type)\*?\s+(\w+)", t):
+            return m.groups()
+        if m := re.match(r"(?:const|let|var)\s+(\w+).*=>\s*(?:\{|$)", t):
+            return "fn", m[1]
+        if parent and (m := re.match(r"(?:(?:get|set) )?(\w+)\s*[(<]", t)):
+            if m[1] not in CONTROL:
+                return "method", m[1]
+    if lang == "go":
+        if m := re.match(r"func\s+(?:\([^)]*\)\s*)?(\w+)", t):
+            return "func", m[1]
+        if m := re.match(r"type\s+(\w+)\s+(struct|interface)", t):
+            return m[2], m[1]
+    if lang == "cpp":
+        if m := re.match(r"(namespace|struct|class)\s+(\w+)", t):
+            return m.groups()
+        if (
+            "(" in t
+            and ")" in t
+            and not t.startswith(("#", "typedef "))
+            and (m := re.search(r"(\w+)\s*$", t.split("(")[0]))
+            and m.start() > 0
+            and m[1] not in CONTROL
+        ):
+            return "fn", m[1]
+
+
+# Track lexical state across lines so punctuation in strings, regexes, comments
+# and template literals never terminates the enclosing function.
+JS_PREFIX = re.compile(
+    r"\b(?:in|of|do|new|case|void|else|throw|yield|await|return|typeof|delete|default|instanceof)\s*$"
+)
+JS_REGEX = re.compile(r"/(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\[])+/[a-zA-Z]*")
+RAW_RS = re.compile(r'(?:[bc]?r)(#*)"')
+RAW_CPP = re.compile(r'(?:u8|u|U|L)?R"([^()\s\\]{0,16})\(')
+QUOTED = re.compile(r""""(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)""")
+RUST_CHAR = re.compile(r"'(?:\\.[^']{0,8}|[^\\'])'")
+
+
+def brace_lines(code, lang):
+    depth = [0]
+    masked = []
+    closing = ""
+    template = False
+    stack = []
+    for row in code:
+        punctuation = []
+        d = depth[-1]
+        i = 0
+        while i < len(row):
+            if closing:
+                stop = row.find(closing, i)
+                if stop < 0:
+                    break
+                i = stop + len(closing)
+                closing = ""
+                continue
+            c = row[i]
+            if template:
+                if c == "\\":
+                    i += 2
+                    continue
+                if row.startswith("$" + "{", i):
+                    d += 1
+                    template = False
+                    i += 2
+                    continue
+                if c == "\x60":
+                    stack.pop()
+                    template = False
+                i += 1
+                continue
+            if row.startswith("//", i):
+                break
+            if row.startswith("/*", i):
+                closing = "*/"
+                i += 2
+                continue
+            if lang == "ts" and c == "/":
+                before = row[:i].rstrip()
+                if (
+                    not before
+                    or before[-1] in "([{,;:=!&|?+-*%^~<>"
+                    or JS_PREFIX.search(before)
+                ):
+                    if m := JS_REGEX.match(row, i):
+                        i = m.end()
+                        continue
+            if lang == "rs" and c in "bcr" and (m := RAW_RS.match(row, i)):
+                closing = '"' + m[1]
+                i = m.end()
+                continue
+            if lang == "cpp" and c in "uULR" and (m := RAW_CPP.match(row, i)):
+                closing = ")" + m[1] + '"'
+                i = m.end()
+                continue
+            if c == "\x60" and lang == "ts":
+                if len(stack) >= 64:
+                    return None
+                stack.append(d)
+                template = True
+            elif c == "\x60" and lang == "go":
+                closing = c
+            elif c in ("'", '"'):
+                pattern = RUST_CHAR if lang == "rs" and c == "'" else QUOTED
+                m = pattern.match(row, i)
+                i = m.end() if m else i + 1
+                continue
+            elif c == "{":
+                d += 1
+                punctuation.append(c)
+            elif c == "}" and d:
+                d -= 1
+                if stack and d == stack[-1]:
+                    template = True
+            elif c == ";":
+                punctuation.append(c)
+            i += 1
+        depth.append(d)
+        masked.append("".join(punctuation))
+    if depth[-1] or closing or stack or template:
+        return None
+    return depth, masked
+
+
+def brace_symbols(code, lang):
+    scanned = brace_lines(code, lang)
+    if not scanned:
+        return []
+    depth, masked = scanned
+    result = []
+    parent = ""
+    until = -1
+    i = 0
+    while i < len(code):
+        if i > until:
+            parent = ""
+        start = i
+        i += 1
+        if depth[start] and not (parent and depth[start] == 1):
+            continue
+        decl = declaration(code[start].strip(), lang, parent)
+        if not decl:
+            continue
+        kind, name = decl
+        for j in range(start, min(start + (2 if kind == "type" else 8), len(code))):
+            if j > start and declaration(code[j].strip(), lang, parent):
+                break
+            if "{" in masked[j]:
+                end = j
+                while end + 1 < len(code) and depth[end + 1] > depth[j]:
+                    end += 1
+                container = kind in (
+                    "class",
+                    "namespace",
+                    "impl",
+                    "mod",
+                    "trait",
+                    "interface",
+                )
+                result.append((start, j, end, kind, name, parent, container))
+                if container:
+                    parent, until = name, end
+                i = (j if container else end) + 1
+                break
+            if ";" in masked[j]:
+                break
+    return result
+
+
+def python_symbols(code):
+    import io
+    import tokenize
+
+    masked = code.copy()
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO("\n".join(code)).readline):
+            if tok.type not in (tokenize.STRING, tokenize.COMMENT):
+                continue
+            a, b = tok.start[0] - 1, tok.end[0] - 1
+            if b > a:
+                for j in range(a + 1, b + 1):
+                    masked[j] = ""
+    except (tokenize.TokenError, IndentationError):
+        return []
+    result = []
+    indent = [
+        len(x) - len(x.lstrip()) + 3 * x[: len(x) - len(x.lstrip())].count("\t")
+        for x in code
+    ]
+    parent = ""
+    i = 0
+    while i < len(code):
+        start = i
+        i += 1
+        if not masked[start].strip() or masked[start].lstrip().startswith("#"):
+            continue
+        if not indent[start]:
+            parent = ""
+        elif not parent or indent[start] > 4:
+            continue
+        m = re.match(r"(?:async )?(def|class)\s+(\w+)", masked[start].strip())
+        if not m:
+            continue
+        kind, name = m.groups()
+        for j in range(start, min(start + 6, len(code))):
+            if not (colon := re.search(r":\s*([^#]*)", masked[j].rsplit(")", 1)[-1])):
+                continue
+            end = j
+            if not colon[1].strip():
+                for k in range(j + 1, len(code)):
+                    if masked[k].lstrip().startswith("#"):
+                        continue
+                    if masked[k].strip() and indent[k] <= indent[start]:
+                        break
+                    if code[k].strip():
+                        end = k
+            result.append((start, j, end, kind, name, parent, kind == "class"))
+            if kind == "class":
+                parent = name
+            else:
+                i = end + 1
+            break
+    return result
+
+
+def slice_code(s, path, context):
+    lang = language(path, s)
+    if not lang:
+        return
+    rows = terminated(s)
+    g = gutter(rows)
+    first, end, base = g or (0, len(rows), 1)
+    count = end - first
+    if count <= 250:
+        return
+    code = [r.rstrip("\r\n") for r in rows[first:end]]
+    numbers = list(range(base, base + count))
+    if g:
+        for i, r in enumerate(code):
+            if m := GUTTER.match(r):
+                numbers[i] = int(m[1])
+                code[i] = r[m.end() :]
+    py = lang == "py"
+    symbols = python_symbols(code) if py else brace_symbols(code, lang)
+    if len(symbols) < 3:
+        return
+    terms = set()
+    refs = []
+    for src in context:
+        for token in IDENT.findall(src):
+            for t in [token, *SPLIT.split(token)]:
+                if len(terms) < 128 and len(t) >= 3 and t.lower() not in STOP:
+                    terms.add(t.lower())
+            if len(terms) >= 128:
+                break
+        for prefix in ([os.path.basename(path) + ":"] if path else []) + ["line "]:
+            refs.extend(
+                int(x) for x in re.findall(re.escape(prefix) + r"(\d{1,7})", src, re.I)
+            )
+            refs = refs[:32]
+    scored = []
+    for a, j, k, kind, name, parent, container in symbols:
+        if container:
+            continue
+        while a and code[a - 1].strip().startswith(
+            ("@", "#") if py else ("//", "/*", "* ", "*/", "#[", "@")
+        ):
+            a -= 1
+        score = 100 * (name.lower() in terms) + 120 * any(
+            numbers[a] <= v <= numbers[k] for v in refs
+        )
+        score += 35 * sum(t.lower() in terms for t in SPLIT.split(name))
+        if score < 35 and k > j:
+            hits = {
+                t.lower()
+                for t in IDENT.findall("".join(rows[first + j : first + k + 1]))
+            } & terms
+            score += min(60, 15 * len(hits))
+        label = (
+            kind
+            + " "
+            + (parent + ("." if lang in ("ts", "py") else "::") if parent else "")
+            + name
+        )
+        scored.append(
+            (
+                a,
+                j,
+                k,
+                label,
+                score,
+                kind in ("struct", "enum", "type", "interface") and k - a < 25,
+            )
+        )
+    relevant = any(x[4] >= 35 for x in scored)
+    fallback = [x[0] for x in scored if not x[5]]
+    preserve = set(fallback[:2] + fallback[-1:])
+    out = rows[:first]
+    cursor = omitted = 0
+    for a, j, k, label, score, small_type in scored:
+        if k - a < 6 or score >= 35 or not relevant and (small_type or a in preserve):
+            continue
+        left, right = max(35, j + 1), k + int(py)
+        if right - left < 4:
+            continue
+        out.extend(rows[first + cursor : first + left])
+        out.append(
+            f"{'#' if py else '//'} ... [lines {numbers[left]}-{numbers[right - 1]} omitted by transfusion: {label}] ...\n"
+        )
+        cursor = right
+        omitted += right - left
+    out.extend(rows[first + cursor :])
+    result = "".join(out)
+    if not result.endswith("\n"):
+        result += "\n"
+    result += f"{'#' if py else '//'} [transfusion: kept {count - omitted}/{count} lines; request omitted line ranges with offset/limit for verbatim code]"
+    if omitted >= 30 and size(result) * 100 < size(s) * 80:
+        return result
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key")
+    return obj
+
+
+def strings(obj, depth=0):
+    if depth > 16:
+        return
+    if isinstance(obj, str):
+        yield obj
+    if isinstance(obj, (list, dict)):
+        for item in obj.values() if isinstance(obj, dict) else obj:
+            yield from strings(item, depth + 1)
+
+
+def scan(body, route):
+    calls = {}
+    targets = []
+    args = []
+    errors = []
+    prompt = ""
+    first = None
+    systems = []
+    anthropic = route == "anthropic.messages"
+    field = "system" if anthropic else "instructions"
+    if field in body:
+        systems.append(body[field])
+
+    def call(cid, name, inputs):
+        raw = "\n".join(strings(inputs))
+        args.append(cap(raw, 4096))
+        data = (
+            json.loads(raw, object_pairs_hook=unique)
+            if isinstance(inputs, str)
+            else inputs
+        )
+        if not isinstance(data, dict):
+            data = {}
+        paths = {v for k, v in data.items() if k in PATHS and isinstance(v, str) and v}
+        path = next(iter(paths), "")
+        bypass = (
+            len(paths) > 1
+            or sensitive(path)
+            or any(data.get(k) is not None for k in RANGES)
+            or any(SHELL_RANGE.search(str(data.get(k, ""))) for k in ("cmd", "command"))
+        )
+        calls[cid] = (name.lower(), path, bypass)
+
+    def result(cid, obj, key, turn):
+        if not cid:
+            return
+        name, path, skip = calls.get(cid, ("", "", False))
+        data = obj.get(key)
+        err = obj.get("is_error", False)
+        if err:
+            errors.append(cap("\n".join(strings(data)), 8192))
+        if skip:
+            return
+        if isinstance(data, str):
+            targets.append((obj, key, f"s:{size(cid)}:{cid}:r0", turn, name, path, err))
+        elif isinstance(data, list):
+            for i, x in enumerate(data):
+                if (
+                    isinstance(x, dict)
+                    and x.get("type") in ("text", "input_text", "output_text")
+                    and isinstance(x.get("text"), str)
+                ):
+                    targets.append(
+                        (
+                            x,
+                            "text",
+                            f"a:{size(cid)}:{cid}:{i}:r0",
+                            turn,
+                            name,
+                            path,
+                            err or len(data) > 1,
+                        )
+                    )
+
+    msgs = body.get("input" if route == "openai.responses" else "messages", [])
+    turn = 0
+    prev = False
+    for i, m in enumerate([msgs] if isinstance(msgs, str) else msgs):
+        if isinstance(m, str):
+            m = {"role": "user", "content": m}
+        role = m.get("role")
+        typ = m.get("type")
+        content = m.get("content")
+        tool = role in ("tool", "function") or typ == "function_call_output"
+        turn += not (tool and prev)
+        prev = tool
+        if role in ("system", "developer") and first is None and not anthropic:
+            systems.append(content)
+        if role == "user":
+            if first is None:
+                first = content
+            texts = (
+                [content]
+                if isinstance(content, str)
+                else [
+                    x.get("text", "")
+                    for x in content
+                    if isinstance(x, dict) and x.get("type") in ("text", "input_text")
+                ]
+            )
+            texts = [
+                t
+                for t in texts
+                if t.strip() and not t.lstrip().startswith("<system-reminder>")
+            ]
+            text = "\n".join(texts)
+            if text:
+                prompt = cap(texts[-1] if anthropic else text, 16384)
+        if anthropic:
+            for x in content if isinstance(content, list) else []:
+                if not isinstance(x, dict):
+                    continue
+                if role == "assistant" and x.get("type") == "tool_use":
+                    call(x["id"], x["name"], x.get("input", {}))
+                if role == "user" and x.get("type") == "tool_result":
+                    result(x["tool_use_id"], x, "content", i)
+        elif typ == "function_call":
+            call(m["call_id"], m["name"], m["arguments"])
+        elif typ == "function_call_output":
+            result(m["call_id"], m, "output", turn)
+        elif role == "assistant":
+            for x in m.get("tool_calls", []):
+                f = x["function"]
+                call(x["id"], f["name"], f["arguments"])
+        elif role == "tool":
+            result(m["tool_call_id"], m, "content", turn)
+    return (
+        systems,
+        first,
+        targets,
+        (prompt, "\n".join(errors[-2:]), "\n".join(args[-4:])),
+    )
+
+
+def pipeline(s, name, path, turn, prev, context, mode, restricted):
+    def candidates():
+        if prev and s == prev[0]:
+            yield "dedup", dedup(s, path, turn, prev)
+        yield "junk", junk(s, path, name)
+        if prev and s != prev[0]:
+            yield "dedup", dedup(s, path, turn, prev)
+        yield "logs", logs(s, name)
+        if not restricted and mode in ("balanced", "aggressive"):
+            yield "slicer", slice_code(s, path, context)
+
+    for tag, result in candidates():
+        if result and result.strip() and size(result) < size(s):
+            return tag, result
+    return "", s
+
+
+def splice(raw, body, changes, compact_tools):
+    """Only replace targeted JSON spans. Preserve all untouched wire bytes."""
+    decoder = json.JSONDecoder()
+    space = re.compile(r"\s*")
+    edits = []
+    tool_delta = 0
+
+    def walk(obj, pos):
+        nonlocal tool_delta
+        pos = space.match(raw, pos).end()
+        if not isinstance(obj, (dict, list)):
+            return decoder.raw_decode(raw, pos)[1]
+        pos += 1
+        for idx, key in enumerate(obj if isinstance(obj, dict) else range(len(obj))):
+            pos = space.match(raw, pos).end()
+            if idx:
+                pos = space.match(raw, pos + 1).end()
+            if isinstance(obj, dict):
+                pos = json.decoder.scanstring(raw, pos + 1)[1]
+                pos = space.match(raw, pos).end() + 1
+            start = space.match(raw, pos).end()
+            if obj is body and key == "tools" and compact_tools is not None:
+                pos = decoder.raw_decode(raw, start)[1]
+                tool_delta = max(0, size(raw[start:pos]) - size(compact_tools))
+                if tool_delta:
+                    edits.append((start, pos, compact_tools))
+            elif (id(obj), key) in changes:
+                pos = json.decoder.scanstring(raw, start + 1)[1]
+                edits.append((start, pos, wire(changes[id(obj), key])))
+            else:
+                pos = walk(obj[key], start)
+        return space.match(raw, pos).end() + 1
+
+    walk(body, 0)
+    result = []
+    cursor = 0
+    for start, end, text in edits:
+        result.extend((raw[cursor:start], text))
+        cursor = end
+    result.append(raw[cursor:])
+    return "".join(result), tool_delta
+
+
+class Replay:
+    def __init__(self):
+        self.cache = OrderedDict()
+        self.used = 0
+        self.evicted = False
+
+    def process(self, raw, route, client, mode):
+        try:
+            if not raw:
+                return raw, Counter(), 0, False
+            text = raw.decode() if isinstance(raw, bytes) else raw
+            body = json.loads(text, object_pairs_hook=unique)
+            systems, first, targets, context = scan(body, route)
+            tools = body.get("tools", [])
+            sid, th = fingerprint(route, client, systems, tools, first)
+            if mode == "passthrough" or not sid:
+                for obj, key, *_ in targets:
+                    sha(obj[key])
+                return raw, Counter(), 0, False
+            changes = {}
+            staged = {}
+            candidates = {}
+            bases = {}
+            credits = Counter()
+            replayed = 0
+            for obj, key, block, turn, name, path, restricted in targets:
+                s = obj[key]
+                digest = sha(s)
+                eligible = bool(
+                    path and name in READ and first is not None and not restricted
+                )
+                bound = candidates.get(path) if eligible else None
+                effective = block
+                if bound and bound[1] < turn:
+                    effective += ":b" + sha(bound[3] + ":" + bound[2])[:8]
+                else:
+                    bound = None
+                current = (s, turn, digest, block)
+                if eligible and (
+                    path not in candidates or bound and bound[2] != digest
+                ):
+                    candidates[path] = current
+                ck = (sid, effective, digest, 1)
+                if ck in self.cache:
+                    self.cache.move_to_end(ck)
+                    tag, result, _ = self.cache[ck]
+                    if tag:
+                        replayed += size(s) - size(result)
+                else:
+                    if self.evicted or SECRET.search(s):
+                        continue
+                    prev = bound[:3] if bound and bases.get(path) is bound else None
+                    tag, result = pipeline(
+                        s, name, path, turn, prev, context, mode, restricted
+                    )
+                    if tag and SECRET.search(result):
+                        continue
+                    if tag:
+                        credits[tag] += size(s) - size(result)
+                    weight = (
+                        64
+                        + size(effective)
+                        + len(sid)
+                        + 64
+                        + (size(result) if tag else 0)
+                    )
+                    staged[ck] = (tag, result if tag else "", weight)
+                if tag:
+                    changes[id(obj), key] = result
+                if (
+                    eligible
+                    and tag not in ("slicer", "junk")
+                    and not (
+                        tag == "dedup" and result.startswith("[transfusion: unchanged")
+                    )
+                ):
+                    if (
+                        path not in bases
+                        or bases[path][1] < turn
+                        and bases[path][2] != digest
+                    ):
+                        bases[path] = current
+            policy = (sid, "__session_tools_policy__", th, 1)
+            compact_tools = None
+            if th:
+                if policy in self.cache:
+                    self.cache.move_to_end(policy)
+                    enabled = self.cache[policy][0]
+                else:
+                    enabled = mode == "aggressive" and not self.evicted
+                    staged[policy] = (enabled, "", 192)
+                if enabled:
+                    compact_tools = wire(minify(tools))
+            sent = raw
+            if changes or compact_tools is not None:
+                sent, delta = splice(text, body, changes, compact_tools)
+                if isinstance(raw, bytes):
+                    sent = sent.encode()
+                if delta:
+                    if policy in staged:
+                        credits["tools"] += delta
+                    else:
+                        replayed += delta
+            for k, v in staged.items():
+                self.cache[k] = v
+                self.used += v[2]
+                while len(self.cache) > 8192 or self.used > 67108864:
+                    self.used -= self.cache.popitem(last=False)[1][2]
+                    self.evicted = True
+            return sent, credits, replayed, False
+        except (
+            ValueError,
+            TypeError,
+            AttributeError,
+            IndexError,
+            KeyError,
+            RecursionError,
+            OverflowError,
+        ):
+            return raw, Counter(), 0, True
+
+
+def summary(samples):
+    def stats(values):
+        v = sorted(values)
+        n = len(v)
+        return dict(
+            count=n,
+            mean_us=sum(v) / n,
+            **{f"p{p}_us": v[(n * p - 1) // 100] for p in (50, 95, 99)},
+        )
+
+    groups = {}
+    for key, label in (("category", "by_category"), ("size_bucket", "by_bucket")):
+        g = defaultdict(list)
+        for row, us in samples:
+            g[row[key]].append(us)
+        groups[label] = {k: stats(v) for k, v in g.items()}
+    values = [us for _, us in samples]
+    result = stats(values)
+    result["samples"] = result.pop("count")
+    return dict(result, max_us=max(values), **groups)
+
+
+def peak_rss():
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1])
+    except OSError:
+        pass
+    return 0
+
+
+def benchmark(path, mode, iters, warmup):
+    corpus = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            row = json.loads(line, object_pairs_hook=unique)
+            corpus.append((row, wire(row.pop("body"))))
+    if not corpus:
+        raise ValueError("empty corpus")
+    timings = []
+    cold = []
+    payloads = []
+    savings = Counter()
+    new = Counter({p: 0 for p in PASSES})
+    mismatches = 0
+    # Independent session state per iteration. Even with --iters 1, verify a second replay.
+    for run in range(-warmup, max(2, iters) + 1):
+        isolated = run == max(2, iters)
+        replay = Replay()
+        for i, (row, raw) in enumerate(corpus):
+            if isolated:
+                replay = Replay()
+            begin = time.perf_counter_ns()
+            sent, passed, reused, failed = replay.process(
+                raw, row["route"], row["session_id"], mode
+            )
+            us = (time.perf_counter_ns() - begin) // 1000
+            if isolated:
+                cold.append((row, us))
+                continue
+            if run < 0:
+                continue
+            if run < iters:
+                timings.append((row, us))
+            digest = sha(sent)
+            if run:
+                mismatches += digest != payloads[i]["sha256"]
+                continue
+            info = {k: row[k] for k in ("id", "category", "size_bucket")}
+            info.update(
+                orig_bytes=size(raw),
+                sent_bytes=size(sent),
+                fail_open=failed,
+                passes=[p for p in PASSES if passed[p]],
+                sha256=digest,
+            )
+            payloads.append(info)
+            savings.update(
+                orig_bytes=size(raw),
+                sent_bytes=size(sent),
+                new_stripped_bytes=sum(passed.values()),
+                replayed_stripped_bytes=reused,
+            )
+            new.update(passed)
+    return dict(
+        engine="python",
+        mode=mode,
+        corpus_count=len(corpus),
+        warmup=warmup,
+        iters=iters,
+        deterministic=not mismatches,
+        determinism_mismatches=mismatches,
+        fail_open_count=sum(x["fail_open"] for x in payloads),
+        peak_rss_kib=peak_rss(),
+        binary_size_bytes=os.path.getsize(__file__),
+        session_replay=summary(timings),
+        cold_isolated=summary(cold),
+        savings=dict(savings, pass_bytes=new),
+        per_payload=payloads,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--corpus", required=True)
+    parser.add_argument("--mode", choices=MODES, default="safe")
+    parser.add_argument("--iters", type=int, default=3)
+    parser.add_argument("--warmup", type=int, default=1)
+    parser.add_argument("--out", type=Path, required=True)
+    a = parser.parse_args()
+    if a.iters < 1 or a.warmup < 0:
+        parser.error("require iters >= 1 and warmup >= 0")
+    output = benchmark(a.corpus, a.mode, a.iters, a.warmup)
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    a.out.write_text(json.dumps(output, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()
