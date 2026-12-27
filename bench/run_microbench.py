@@ -188,6 +188,28 @@ def write_attribution_csv(out_path, runs):
                 )
 
 
+def check_measured_runs(mode, runs, expected_ids):
+    """Check the actual timed corpus too, without timing another replay."""
+    if not expected_ids or len(set(expected_ids)) != len(expected_ids):
+        raise ValueError("Expected a nonempty corpus with unique payload IDs")
+    reference = {}
+    for engine in ("blood", "node", "python"):
+        report = runs[engine]
+        rows = report["per_payload"]
+        if (not report["deterministic"] or report["determinism_mismatches"]
+                or report["fail_open_count"]):
+            raise ValueError(f"{mode}/{engine}: nondeterminism or fail-open during replay")
+        if (report["corpus_count"] != len(expected_ids) or len(rows) != len(expected_ids)
+                or {row["id"] for row in rows} != set(expected_ids)):
+            raise ValueError(f"{mode}/{engine}: missing, unexpected or duplicate payloads")
+        for row in rows:
+            digest = row["sha256"]
+            signature = (digest, row["orig_bytes"], row["sent_bytes"], sorted(row["passes"]))
+            if (not digest or len(digest) != 64 or row["fail_open"]
+                    or reference.setdefault(row["id"], signature) != signature):
+                raise ValueError(f"{mode}/{engine}: parity failure for {row['id']}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run TRANSFUSION Benchmark 1 microbenchmark suite.")
     parser.add_argument("--corpus", default="bench/data/corpus_500.jsonl")
@@ -199,7 +221,8 @@ def main():
     parser.add_argument("--python-ref", default="bench/ref_python/transfusion_ref.py")
     parser.add_argument("--node-ref", default="bench/ref_node/transfusion_ref.mjs")
     parser.add_argument("--real-db", default="")
-    parser.add_argument("--skip-parity", action="store_true")
+    parser.add_argument("--skip-parity", action="store_true",
+                        help="Skip the sample preflight and measured-corpus parity checks")
     parser.add_argument("--out-json", default="bench/results/bench1_microbench.json")
     parser.add_argument("--out-buckets-csv", default="bench/results/bench1_latency_by_bucket.csv")
     parser.add_argument("--out-attribution-csv", default="bench/results/bench1_pass_attribution.csv")
@@ -240,6 +263,9 @@ def main():
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     metadata = collect_machine_metadata(args.transfusion_bin, args.python_ref, args.node_ref)
     runs = {}
+    if not args.skip_parity:
+        with open(args.corpus, encoding="utf-8") as corpus:
+            expected_ids = [json.loads(line)["id"] for line in corpus if line.strip()]
 
     with tempfile.TemporaryDirectory(prefix="transfusion-bench1-") as tmpdir:
         tmp = Path(tmpdir)
@@ -297,6 +323,9 @@ def main():
                     rep = json.load(fh)
                 rep["external_peak_rss_kib"] = ext_rss_kib
                 runs[mode][eng] = rep
+            if not args.skip_parity:
+                check_measured_runs(mode, runs[mode], expected_ids)
+                print(f"Verified {len(expected_ids)} measured payloads [{mode}] across all engines.")
 
         real_db_replay = None
         if args.real_db and os.path.exists(args.real_db) and os.path.getsize(args.real_db) > 0:
