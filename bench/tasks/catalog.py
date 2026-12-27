@@ -3444,6 +3444,11 @@ def get_task(task_id: str) -> TaskSpec:
 def materialize_task(task_id: str, dest_dir: Union[str, Path]) -> Path:
     """Write the initial buggy multi-file repo (WITHOUT hidden tests) into dest_dir."""
     task = get_task(task_id)
+    overlap = set(task.files) & set(task.hidden_tests)
+    if overlap:
+        raise AssertionError(
+            f"Task {task_id} has overlapping files and hidden_tests: {sorted(overlap)}"
+        )
     root = Path(dest_dir)
     root.mkdir(parents=True, exist_ok=True)
     for rel_path, content in task.files.items():

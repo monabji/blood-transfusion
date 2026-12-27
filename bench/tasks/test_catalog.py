@@ -34,18 +34,24 @@ def _hidden_cmd(task: TaskSpec) -> Tuple[str, ...]:
     return ("node", "--test", "--test-reporter=spec", "test/hidden.test.js")
 
 
-def _run(cmd: Tuple[str, ...], cwd: Path) -> subprocess.CompletedProcess[str]:
+def _run(cmd: Tuple[str, ...], cwd: Path) -> Tuple[int, str, str, bool]:
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    return subprocess.run(
-        list(cmd),
-        cwd=str(cwd),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            list(cmd),
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        return proc.returncode, proc.stdout or "", proc.stderr or "", False
+    except subprocess.TimeoutExpired as exc:
+        out = (exc.stdout or "") if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
+        err = (exc.stderr or "") if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", "replace")
+        return -1, out, err, True
 
 
 def _source_files(root: Path, language: str) -> List[Path]:
@@ -59,8 +65,53 @@ def _source_files(root: Path, language: str) -> List[Path]:
     return sorted(out)
 
 
+def _check_no_leakage(task: TaskSpec, root: Path, issues: List[str]) -> None:
+    overlap = set(task.files) & set(task.hidden_tests)
+    if overlap:
+        issues.append(f"hidden_tests overlap task.files: {sorted(overlap)}")
+
+    hidden_contents = {
+        hrel: content.strip()
+        for hrel, content in task.hidden_tests.items()
+        if content.strip()
+    }
+    for hrel in task.hidden_tests:
+        if (root / hrel).exists():
+            issues.append(f"hidden test {hrel} leaked into initial workspace")
+
+    for p in root.rglob("*"):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root).as_posix()
+        try:
+            text = p.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        stripped = text.strip()
+        for hrel, hcontent in hidden_contents.items():
+            if stripped and stripped == hcontent:
+                issues.append(f"hidden test content from {hrel} leaked into {rel}")
+
+    for rel_path, spec in task.reference_fix.items():
+        target = root / rel_path
+        if not target.exists():
+            continue
+        content = target.read_text(encoding="utf-8")
+        if isinstance(spec, str):
+            if content == spec:
+                issues.append(f"reference_fix content leaked into {rel_path}")
+        elif not callable(spec):
+            for old, new in spec:
+                if old != new and old not in content and new in content:
+                    issues.append(f"reference_fix snippet already present in {rel_path}")
+
+
 def validate_task(task: TaskSpec) -> Dict[str, object]:
     issues: List[str] = []
+    vis_buggy_rc = -1
+    hid_buggy_rc = -1
+    vis_fixed_rc = -1
+    hid_fixed_rc = -1
     with tempfile.TemporaryDirectory(prefix=f"tf_eval_{task.task_id}_") as td:
         root = Path(td)
         materialize_task(task.task_id, root)
@@ -70,8 +121,18 @@ def validate_task(task: TaskSpec) -> Dict[str, object]:
         if len(srcs) < 3:
             issues.append(f"expected >=3 source files, got {len(srcs)}")
         max_lines = max((len(p.read_text(encoding="utf-8").splitlines()) for p in srcs), default=0)
-        if max_lines < 350 or max_lines > 500:
-            issues.append(f"expected primary source 350-500 lines, max={max_lines}")
+        primary_path = root / task.primary_source
+        primary_lines = (
+            len(primary_path.read_text(encoding="utf-8").splitlines())
+            if primary_path.exists()
+            else 0
+        )
+        if not primary_path.exists():
+            issues.append(f"primary source {task.primary_source} missing from workspace")
+        elif primary_lines < 350 or primary_lines > 500:
+            issues.append(
+                f"expected primary source {task.primary_source} 350-500 lines, got {primary_lines}"
+            )
         fixture = root / task.fixture_path
         fixture_bytes = fixture.stat().st_size if fixture.exists() else 0
         if fixture_bytes < 16384:
@@ -82,18 +143,20 @@ def validate_task(task: TaskSpec) -> Dict[str, object]:
             issues.append(f"expected JSON fixture >20KB, got {fixture_bytes} bytes")
         if task.language == "node" and fixture_bytes <= 25600:
             issues.append(f"expected package-lock.json >25KB, got {fixture_bytes} bytes")
-        for hrel in task.hidden_tests:
-            if (root / hrel).exists():
-                issues.append(f"hidden test {hrel} leaked into initial workspace")
+        _check_no_leakage(task, root, issues)
 
         # Clean git init check
-        gi = _run(("git", "init", "-q"), root)
-        if gi.returncode != 0:
-            issues.append(f"git init failed: {gi.stderr.strip()}")
+        gi_rc, _, gi_err, gi_to = _run(("git", "init", "-q"), root)
+        if gi_to:
+            issues.append("git init timed out")
+        elif gi_rc != 0:
+            issues.append(f"git init failed: {gi_err.strip()}")
 
         # 2. Buggy state must fail visible tests
-        vis_buggy = _run(task.test_cmd, root)
-        if vis_buggy.returncode == 0:
+        vis_buggy_rc, _, _, vis_buggy_to = _run(task.test_cmd, root)
+        if vis_buggy_to:
+            issues.append("buggy visible tests timed out")
+        elif vis_buggy_rc == 0:
             issues.append("buggy visible tests unexpectedly PASSED")
 
         # 3. Buggy state must fail hidden tests (tested in a separate copy so initial workspace stays clean)
@@ -101,45 +164,72 @@ def validate_task(task: TaskSpec) -> Dict[str, object]:
             hroot = Path(hd)
             materialize_task(task.task_id, hroot)
             inject_hidden_tests(task.task_id, hroot)
-            hid_buggy = _run(_hidden_cmd(task), hroot)
-            if hid_buggy.returncode == 0:
+            hid_buggy_rc, _, _, hid_buggy_to = _run(_hidden_cmd(task), hroot)
+            if hid_buggy_to:
+                issues.append("buggy hidden tests timed out")
+            elif hid_buggy_rc == 0:
                 issues.append("buggy hidden tests unexpectedly PASSED")
 
         # 4. Fixed state must pass BOTH visible and hidden tests
         apply_reference_fix(task.task_id, root)
-        vis_fixed = _run(task.test_cmd, root)
-        if vis_fixed.returncode != 0:
-            issues.append(f"fixed visible tests FAILED:\n{vis_fixed.stdout[-600:]}\n{vis_fixed.stderr[-600:]}")
+        vis_fixed_rc, vf_out, vf_err, vis_fixed_to = _run(task.test_cmd, root)
+        if vis_fixed_to:
+            issues.append("fixed visible tests timed out")
+        elif vis_fixed_rc != 0:
+            issues.append(f"fixed visible tests FAILED:\n{vf_out[-600:]}\n{vf_err[-600:]}")
         inject_hidden_tests(task.task_id, root)
-        hid_fixed = _run(_hidden_cmd(task), root)
-        if hid_fixed.returncode != 0:
-            issues.append(f"fixed hidden tests FAILED:\n{hid_fixed.stdout[-600:]}\n{hid_fixed.stderr[-600:]}")
+        hid_fixed_rc, hf_out, hf_err, hid_fixed_to = _run(_hidden_cmd(task), root)
+        if hid_fixed_to:
+            issues.append("fixed hidden tests timed out")
+        elif hid_fixed_rc != 0:
+            issues.append(f"fixed hidden tests FAILED:\n{hf_out[-600:]}\n{hf_err[-600:]}")
 
         return {
             "task_id": task.task_id,
             "lang": task.language,
             "src_files": len(srcs),
+            "primary_lines": primary_lines,
             "max_lines": max_lines,
             "fixture_kb": round(fixture_bytes / 1024.0, 1),
-            "vis_buggy_rc": vis_buggy.returncode,
-            "vis_fixed_rc": vis_fixed.returncode,
-            "hid_fixed_rc": hid_fixed.returncode,
+            "vis_buggy_rc": vis_buggy_rc,
+            "buggy_hidden_rc": hid_buggy_rc,
+            "vis_fixed_rc": vis_fixed_rc,
+            "hid_fixed_rc": hid_fixed_rc,
             "issues": issues,
         }
 
 
 def run_all_validations() -> int:
     print(f"Validating {len(TASKS)} tasks...")
-    header = f"{'Task ID':<24} {'Lang':<6} {'Src':>3} {'MaxL':>5} {'FixKB':>6} {'BugVis':>6} {'OkVis':>5} {'OkHid':>5}  Status"
+    header = (
+        f"{'Task ID':<24} {'Lang':<6} {'Src':>3} {'PriL':>5} {'MaxL':>5} "
+        f"{'FixKB':>6} {'BugVis':>6} {'BugHid':>6} {'OkVis':>5} {'OkHid':>5}  Status"
+    )
     print(header)
     print("-" * len(header))
     failures: List[Dict[str, object]] = []
     for task in TASKS:
-        res = validate_task(task)
+        try:
+            res = validate_task(task)
+        except subprocess.TimeoutExpired:
+            res = {
+                "task_id": task.task_id,
+                "lang": task.language,
+                "src_files": 0,
+                "primary_lines": 0,
+                "max_lines": 0,
+                "fixture_kb": 0.0,
+                "vis_buggy_rc": -1,
+                "buggy_hidden_rc": -1,
+                "vis_fixed_rc": -1,
+                "hid_fixed_rc": -1,
+                "issues": ["validation timed out"],
+            }
         status = "PASS" if not res["issues"] else "FAIL"
         print(
             f"{res['task_id']:<24} {res['lang']:<6} {res['src_files']:>3} "
-            f"{res['max_lines']:>5} {res['fixture_kb']:>6.1f} {res['vis_buggy_rc']:>6} "
+            f"{res['primary_lines']:>5} {res['max_lines']:>5} {res['fixture_kb']:>6.1f} "
+            f"{res['vis_buggy_rc']:>6} {res['buggy_hidden_rc']:>6} "
             f"{res['vis_fixed_rc']:>5} {res['hid_fixed_rc']:>5}  {status}"
         )
         if res["issues"]:

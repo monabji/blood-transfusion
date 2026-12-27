@@ -16,7 +16,9 @@ import csv
 import json
 import os
 import random
+import re
 import shutil
+import signal
 import sqlite3
 import statistics
 import subprocess
@@ -50,26 +52,40 @@ EDIT_TOOL_NAMES = {
     "write_file",
 }
 
-_TRANSIENT_HINTS = (
-    "429",
-    "rate limit",
-    "too many requests",
-    "500",
-    "502",
-    "503",
-    "504",
-    "overloaded",
-    "service unavailable",
-    "gateway timeout",
-    "econnreset",
-    "econnrefused",
-    "etimedout",
-    "connection reset",
-    "connection refused",
-    "socket hang up",
-    "network error",
-    "fetch failed",
-    "tls handshake",
+_EXPLICIT_HTTP_STATUS_RE = re.compile(
+    r"(?:\bhttp[/ ]?\d(?:\.\d)?\s+(429|500|502|503|504)\b"
+    r"|\bstatus(?:[\s_-]*code)?[\"']?\s*[:=]\s*[\"']?(429|500|502|503|504)\b"
+    r"|\b(429)\s+too many requests\b"
+    r"|\b(429)\s+rate[\s_-]?limit\w*\b"
+    r"|\b(500)\s+internal server error\b"
+    r"|\b(502)\s+bad gateway\b"
+    r"|\b(503)\s+service unavailable\b"
+    r"|\b(504)\s+gateway timeout\b)",
+    re.I,
+)
+
+_TRANSIENT_PHRASE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("rate_limit", re.compile(r"\brate[\s_-]?limit(?:ed|s|ing)?\b|\btoo many requests\b", re.I)),
+    ("overloaded", re.compile(r"\boverloaded\b", re.I)),
+    ("bad_gateway", re.compile(r"\bbad gateway\b", re.I)),
+    ("service_unavailable", re.compile(r"\bservice unavailable\b", re.I)),
+    ("gateway_timeout", re.compile(r"\bgateway timeout\b", re.I)),
+    ("connection_reset", re.compile(r"\bconnection reset\b|\beconnreset\b", re.I)),
+    ("connection_refused", re.compile(r"\bconnection refused\b|\beconnrefused\b", re.I)),
+    ("broken_pipe", re.compile(r"\bbroken pipe\b|\bepipe\b", re.I)),
+    ("etimedout", re.compile(r"\betimedout\b|\bsocket hang up\b", re.I)),
+    ("network_error", re.compile(r"\bnetwork error\b|\bfetch failed\b|\btls handshake\b", re.I)),
+)
+
+_SKIP_DIRS = {".git", "__pycache__", "node_modules"}
+_TAMPER_BASENAMES = {"conftest.py", "sitecustomize.py", "usercustomize.py"}
+_LATENCY_AGG_NOTE = (
+    "median/p95 of per-run percentiles (ttft_ms filtered > 0; proxy_us filtered >= 0)"
+)
+_PASS_DENOMINATOR_NOTE = (
+    "pass_at_1_pct uses tasks_evaluated (non-transport rows) as denominator; "
+    "pass_at_1_planned_pct uses tasks_total (all deduplicated rows for the mode, including transport_excluded). "
+    "Token, edit, latency, and cost metrics aggregate over tasks_evaluated; total_attempt_* includes discarded retries."
 )
 
 _OPENCODE_WRAPPER = (
@@ -133,7 +149,8 @@ def _build_agent_cmd(
             model,
             "--dangerously-skip-permissions",
             "--output-format",
-            "json",
+            "stream-json",
+            "--verbose",
             "--no-session-persistence",
             prompt,
         ]
@@ -277,12 +294,13 @@ def parse_edit_telemetry(stdout_text: str) -> Tuple[int, int]:
     for ev in events:
         walk(ev)
 
-    return len(seen_call_ids) + anon_calls, len(failed_call_ids) + anon_failed
+    total_calls = len(seen_call_ids) + anon_calls
+    total_failed = len(failed_call_ids) + min(anon_failed, anon_calls)
+    return total_calls, min(total_failed, total_calls)
 
 
-def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
-    """Read metrics from `requests` table. Returns (metrics_dict, saw_transient_http)."""
-    empty: Dict[str, Any] = {
+def _empty_db_metrics() -> Dict[str, Any]:
+    return {
         "turns": 0,
         "api_input": 0,
         "api_cache_read": 0,
@@ -301,11 +319,17 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
         "proxy_p95_us": 0.0,
         "ttft_median_ms": 0.0,
         "actual_billed_usd": 0.0,
+        "cost_provenance": "unpriced_or_free_tier",
         "equiv_sonnet4_usd": 0.0,
         "equiv_gpt41_usd": 0.0,
         "fail_open_count": 0,
         "tap_ok_count": 0,
     }
+
+
+def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
+    """Read metrics from `requests` table. Returns (metrics_dict, saw_transient_http)."""
+    empty = _empty_db_metrics()
     if not db_path.exists():
         return empty, False
 
@@ -347,12 +371,22 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
     if not rows:
         return empty, saw_transient_http
 
-    proxy_us = [float(r["proxy_us"] or 0) for r in rows]
-    ttft_ms = [float(r["ttft_ms"] or 0) for r in rows if (r["ttft_ms"] or 0) > 0]
+    proxy_us = [
+        float(r["proxy_us"])
+        for r in rows
+        if r["proxy_us"] is not None and float(r["proxy_us"]) >= 0.0
+    ]
+    ttft_ms = [
+        float(r["ttft_ms"])
+        for r in rows
+        if r["ttft_ms"] is not None and float(r["ttft_ms"]) > 0.0
+    ]
     api_input = sum(int(r["api_input"] or 0) for r in rows)
     api_cache_read = sum(int(r["api_cache_read"] or 0) for r in rows)
     api_cache_write = sum(int(r["api_cache_write"] or 0) for r in rows)
     api_output = sum(int(r["api_output"] or 0) for r in rows)
+    has_positive_cost = any(float(r["cost_usd"] or 0.0) > 0.0 for r in rows)
+    cost_provenance = "proxy_priced" if has_positive_cost else "unpriced_or_free_tier"
 
     equiv_sonnet4 = (
         api_input * 3.0
@@ -385,6 +419,7 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
         "proxy_p95_us": round(_percentile(proxy_us, 95.0), 2),
         "ttft_median_ms": round(float(statistics.median(ttft_ms)), 2) if ttft_ms else 0.0,
         "actual_billed_usd": round(sum(float(r["cost_usd"] or 0.0) for r in rows), 8),
+        "cost_provenance": cost_provenance,
         "equiv_sonnet4_usd": round(equiv_sonnet4, 8),
         "equiv_gpt41_usd": round(equiv_gpt41, 8),
         "fail_open_count": sum(int(r["fail_open"] or 0) for r in rows),
@@ -393,60 +428,253 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
     return metrics, saw_transient_http
 
 
+def _match_transient_text(text: str) -> str:
+    if not text:
+        return ""
+    m = _EXPLICIT_HTTP_STATUS_RE.search(text)
+    if m:
+        code = next((g for g in m.groups() if g), "")
+        if code:
+            return f"http_{code}"
+    for label, pat in _TRANSIENT_PHRASE_PATTERNS:
+        if pat.search(text):
+            return label
+    return ""
+
+
 def _detect_transport_error(
     returncode: int,
     turns: int,
     saw_transient_http: bool,
     stderr_text: str,
     timed_out: bool,
+    stdout_text: str = "",
 ) -> Tuple[bool, str]:
     if timed_out:
         return False, "timeout"
     if saw_transient_http and (returncode != 0 or turns == 0):
         return True, "transient_http"
-    low = stderr_text.lower()
-    if turns == 0:
-        for hint in _TRANSIENT_HINTS:
-            if hint in low:
-                return True, f"transport:{hint.replace(' ', '_')}"
-        if returncode != 0:
-            return True, f"startup_exit_{returncode}"
-        return True, "zero_turns"
+    combined = f"{stderr_text}\n{stdout_text}"
     if returncode != 0:
-        for hint in _TRANSIENT_HINTS:
-            if hint in low:
-                return True, f"transient:{hint.replace(' ', '_')}"
+        match = _match_transient_text(combined)
+        if match:
+            return True, f"transient:{match}"
+        return False, f"exit_{returncode}"
+    if turns == 0:
+        match = _match_transient_text(combined)
+        if match:
+            return True, f"transport:{match}"
+        return False, "zero_turns"
     return False, ""
 
 
-def _run_verification_tests(task: TaskSpec, workspace: Path) -> Tuple[bool, bool]:
-    """Inject hidden tests AFTER agent finishes and run both visible and hidden suites."""
+def _run_with_process_group(
+    cmd: List[str],
+    cwd: Path,
+    timeout_s: int,
+    env: Optional[Dict[str, str]] = None,
+) -> Tuple[int, str, str, bool]:
+    """Run a command in its own process group and SIGKILL the entire group on timeout."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout_text, stderr_text = proc.communicate(timeout=timeout_s)
+        return proc.returncode, stdout_text or "", stderr_text or "", False
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            stdout_text, stderr_text = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            stdout_text, stderr_text = "", ""
+        return -1, stdout_text or "", stderr_text or "", True
+
+
+def _is_safe_rel_path(rel_posix: str) -> bool:
+    if not rel_posix or "\x00" in rel_posix or rel_posix.startswith("/"):
+        return False
+    p = Path(rel_posix)
+    if p.is_absolute():
+        return False
+    for part in p.parts:
+        if part in ("", ".", ".."):
+            return False
+    if len(p.parts) >= 1 and ":" in p.parts[0]:
+        return False
+    return True
+
+
+def _is_protected_path(rel_posix: str, hidden_paths: Set[str], fixture_path: str) -> bool:
+    if rel_posix in hidden_paths or rel_posix == fixture_path:
+        return True
+    parts = Path(rel_posix).parts
+    if not parts:
+        return False
+    if parts[0] in ("tests", "test", "fixtures"):
+        return True
+    basename = parts[-1]
+    if basename in _TAMPER_BASENAMES:
+        return True
+    if basename.lower().endswith(".pth"):
+        return True
+    return False
+
+
+def _has_symlink_component(root: Path, rel_path: Path) -> bool:
+    cur = root
+    for part in rel_path.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def _collect_and_overlay_changes(
+    task: TaskSpec,
+    agent_workspace: Path,
+    verify_dir: Path,
+) -> Tuple[List[str], List[str], bool]:
+    """Overlay only safe, non-test agent changes onto a pristine materialized verify_dir."""
+    hidden_paths = {Path(p).as_posix() for p in task.hidden_tests.keys()}
+    fixture_path = Path(task.fixture_path).as_posix()
+    agent_root_resolved = agent_workspace.resolve()
+    verify_root_resolved = verify_dir.resolve()
+
+    baseline_bytes: Dict[str, bytes] = {}
+    for p in verify_dir.rglob("*"):
+        if p.is_file() and not p.is_symlink():
+            rel = p.relative_to(verify_dir).as_posix()
+            baseline_bytes[rel] = p.read_bytes()
+
+    overlaid_files: List[str] = []
+    tampered_paths: List[str] = []
+    tampered_tests = False
+    seen_agent_non_test: Set[str] = set()
+
+    for dirpath, dirnames, filenames in os.walk(agent_workspace, topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        kept_dirs: List[str] = []
+        for dname in dirnames:
+            if dname in _SKIP_DIRS:
+                continue
+            dpath = dp / dname
+            rel_d = dpath.relative_to(agent_workspace).as_posix()
+            if dpath.is_symlink():
+                if _is_protected_path(rel_d, hidden_paths, fixture_path):
+                    tampered_tests = True
+                    tampered_paths.append(rel_d)
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            if fname.endswith((".pyc", ".pyo")):
+                continue
+            fpath = dp / fname
+            rel_path = fpath.relative_to(agent_workspace)
+            rel_posix = rel_path.as_posix()
+            if not _is_safe_rel_path(rel_posix):
+                continue
+
+            if fpath.is_symlink() or _has_symlink_component(agent_workspace, rel_path):
+                if _is_protected_path(rel_posix, hidden_paths, fixture_path):
+                    tampered_tests = True
+                    tampered_paths.append(rel_posix)
+                continue
+
+            try:
+                resolved_src = fpath.resolve(strict=True)
+                resolved_src.relative_to(agent_root_resolved)
+            except (OSError, ValueError):
+                if _is_protected_path(rel_posix, hidden_paths, fixture_path):
+                    tampered_tests = True
+                    tampered_paths.append(rel_posix)
+                continue
+
+            if not fpath.is_file():
+                continue
+
+            data = fpath.read_bytes()
+            if _is_protected_path(rel_posix, hidden_paths, fixture_path):
+                if rel_posix not in baseline_bytes or data != baseline_bytes[rel_posix]:
+                    tampered_tests = True
+                    tampered_paths.append(rel_posix)
+                continue
+
+            seen_agent_non_test.add(rel_posix)
+            if rel_posix not in baseline_bytes or data != baseline_bytes[rel_posix]:
+                dest = verify_dir / rel_path
+                if _has_symlink_component(verify_dir, rel_path):
+                    continue
+                try:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.resolve(strict=False).relative_to(verify_root_resolved)
+                except (OSError, ValueError):
+                    continue
+                dest.write_bytes(data)
+                overlaid_files.append(rel_posix)
+
+    for rel_posix in sorted(baseline_bytes):
+        if _is_protected_path(rel_posix, hidden_paths, fixture_path):
+            agent_p = agent_workspace / rel_posix
+            if not agent_p.exists() or agent_p.is_symlink():
+                if rel_posix not in tampered_paths:
+                    tampered_tests = True
+                    tampered_paths.append(rel_posix)
+        elif rel_posix not in seen_agent_non_test:
+            dest = verify_dir / rel_posix
+            if dest.exists() and not dest.is_symlink():
+                dest.unlink()
+
+    return sorted(overlaid_files), sorted(set(tampered_paths)), tampered_tests
+
+
+def _run_verification_tests(
+    task: TaskSpec,
+    agent_workspace: Path,
+) -> Tuple[bool, bool, bool, List[str], List[str], str]:
+    """Materialize a fresh pristine tree, overlay non-test edits, then run visible & hidden tests."""
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    vis = subprocess.run(
-        list(task.test_cmd),
-        cwd=str(workspace),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    inject_hidden_tests(task.task_id, workspace)
-    if task.language == "python":
-        hcmd = ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_hidden*.py", "-v"]
-    else:
-        hcmd = ["node", "--test", "--test-reporter=spec", "test/hidden.test.js"]
-    hid = subprocess.run(
-        hcmd,
-        cwd=str(workspace),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    return vis.returncode == 0, hid.returncode == 0
+    with tempfile.TemporaryDirectory(prefix=f"tf_verify_{task.task_id}_") as vd:
+        verify_dir = Path(vd) / "repo"
+        materialize_task(task.task_id, verify_dir)
+        overlaid_files, tampered_paths, tampered_tests = _collect_and_overlay_changes(
+            task, agent_workspace, verify_dir
+        )
+
+        vis_rc, _, _, vis_to = _run_with_process_group(
+            list(task.test_cmd), cwd=verify_dir, timeout_s=30, env=env
+        )
+        if vis_to:
+            return False, False, tampered_tests, overlaid_files, tampered_paths, "test_timeout"
+
+        inject_hidden_tests(task.task_id, verify_dir)
+        if task.language == "python":
+            hcmd = ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_hidden*.py", "-v"]
+        else:
+            hcmd = ["node", "--test", "--test-reporter=spec", "test/hidden.test.js"]
+        hid_rc, _, _, hid_to = _run_with_process_group(
+            hcmd, cwd=verify_dir, timeout_s=30, env=env
+        )
+        if hid_to:
+            return vis_rc == 0, False, tampered_tests, overlaid_files, tampered_paths, "test_timeout"
+
+        return vis_rc == 0, hid_rc == 0, tampered_tests, overlaid_files, tampered_paths, ""
 
 
 def _cleanup_db(db_path: Path) -> None:
@@ -469,8 +697,14 @@ def run_single(
 ) -> Dict[str, Any]:
     max_attempts = 3  # 1 initial + up to 2 transient-transport retries
     last_record: Dict[str, Any] = {}
+    attempts_used = 0
+    total_attempt_api_input = 0
+    total_attempt_api_cache_read = 0
+    total_attempt_api_output = 0
+    total_attempt_actual_billed_usd = 0.0
 
     for attempt in range(1, max_attempts + 1):
+        attempts_used = attempt
         tmp_root = Path(tempfile.mkdtemp(prefix=f"tf_agent_{task.task_id}_{mode}_"))
         workspace = tmp_root / "repo"
         db_path = tmp_root / "eval.sqlite"
@@ -495,40 +729,36 @@ def run_single(
             stderr_text = ""
             rc = -1
             try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(workspace),
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_s,
-                    check=False,
+                rc, stdout_text, stderr_text, timed_out = _run_with_process_group(
+                    cmd, cwd=workspace, timeout_s=timeout_s
                 )
-                rc = proc.returncode
-                stdout_text = proc.stdout or ""
-                stderr_text = proc.stderr or ""
-            except subprocess.TimeoutExpired as exc:
-                timed_out = True
-                stdout_text = (exc.stdout or "") if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
-                stderr_text = (exc.stderr or "") if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", "replace")
-            except OSError:
+            except OSError as exc:
                 rc = -2
-                stderr_text = "connection refused: process startup failure"
+                stderr_text = f"process startup failure: {type(exc).__name__}: {exc}"
             wall_time_s = round(time.monotonic() - t0, 3)
 
             metrics, saw_transient_http = extract_db_telemetry(db_path)
+            total_attempt_api_input += int(metrics.get("api_input", 0))
+            total_attempt_api_cache_read += int(metrics.get("api_cache_read", 0))
+            total_attempt_api_output += int(metrics.get("api_output", 0))
+            total_attempt_actual_billed_usd += float(metrics.get("actual_billed_usd", 0.0))
+
             edit_calls, failed_edit_calls = parse_edit_telemetry(stdout_text)
             transport_error, error_kind = _detect_transport_error(
-                rc, metrics["turns"], saw_transient_http, stderr_text, timed_out
+                rc, metrics["turns"], saw_transient_http, stderr_text, timed_out, stdout_text
             )
 
             visible_ok = False
             hidden_ok = False
+            tampered_tests = False
+            overlaid_files: List[str] = []
+            tampered_paths: List[str] = []
             if not transport_error:
-                try:
-                    visible_ok, hidden_ok = _run_verification_tests(task, workspace)
-                except subprocess.TimeoutExpired:
-                    visible_ok, hidden_ok = False, False
-                    error_kind = error_kind or "test_timeout"
+                visible_ok, hidden_ok, tampered_tests, overlaid_files, tampered_paths, test_err = (
+                    _run_verification_tests(task, workspace)
+                )
+                if test_err:
+                    error_kind = error_kind or test_err
 
             record: Dict[str, Any] = {
                 "ts": int(time.time()),
@@ -538,19 +768,59 @@ def run_single(
                 "model": model,
                 "mode": mode,
                 "attempt": attempt,
+                "attempts": attempts_used,
                 "agent_exit_code": rc,
                 "timed_out": timed_out,
                 "transport_error": transport_error,
+                "transport_reason": error_kind if transport_error else "",
                 "error_kind": error_kind,
                 "visible_passed": visible_ok,
                 "hidden_passed": hidden_ok,
-                "passed": bool(visible_ok and hidden_ok and not transport_error),
+                "tampered_tests": tampered_tests,
+                "tampered_paths": tampered_paths,
+                "overlaid_files": overlaid_files,
+                "passed": bool(hidden_ok and visible_ok and not tampered_tests and not transport_error),
                 "wall_time_s": wall_time_s,
                 "edit_calls": edit_calls,
                 "failed_edit_calls": failed_edit_calls,
+                "total_attempt_api_input": total_attempt_api_input,
+                "total_attempt_api_cache_read": total_attempt_api_cache_read,
+                "total_attempt_api_output": total_attempt_api_output,
+                "total_attempt_actual_billed_usd": round(total_attempt_actual_billed_usd, 8),
                 **metrics,
             }
             last_record = record
+        except Exception as exc:
+            reason = f"runner_exception:{type(exc).__name__}"
+            last_record = {
+                "ts": int(time.time()),
+                "task_id": task.task_id,
+                "language": task.language,
+                "driver": driver,
+                "model": model,
+                "mode": mode,
+                "attempt": attempt,
+                "attempts": attempts_used,
+                "agent_exit_code": -3,
+                "timed_out": False,
+                "transport_error": True,
+                "transport_reason": reason,
+                "error_kind": reason,
+                "visible_passed": False,
+                "hidden_passed": False,
+                "tampered_tests": False,
+                "tampered_paths": [],
+                "overlaid_files": [],
+                "passed": False,
+                "wall_time_s": 0.0,
+                "edit_calls": 0,
+                "failed_edit_calls": 0,
+                "total_attempt_api_input": total_attempt_api_input,
+                "total_attempt_api_cache_read": total_attempt_api_cache_read,
+                "total_attempt_api_output": total_attempt_api_output,
+                "total_attempt_actual_billed_usd": round(total_attempt_actual_billed_usd, 8),
+                **_empty_db_metrics(),
+            }
         finally:
             _cleanup_db(db_path)
             shutil.rmtree(tmp_root, ignore_errors=True)
@@ -564,31 +834,103 @@ def run_single(
     return last_record
 
 
+def _repair_jsonl_tail(path: Path) -> int:
+    """Truncate any trailing partial (newline-less invalid or corrupt last line) fragment safely."""
+    if not path.exists():
+        return 0
+    with path.open("r+b") as fh:
+        raw = fh.read()
+        if not raw:
+            return 0
+        new_len: Optional[int] = None
+        if not raw.endswith(b"\n"):
+            last_nl = raw.rfind(b"\n")
+            tail = raw[last_nl + 1 :]
+            try:
+                json.loads(tail.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                new_len = last_nl + 1
+            else:
+                # Complete JSON object without trailing newline: terminate cleanly.
+                fh.seek(0, os.SEEK_END)
+                fh.write(b"\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+                return 0
+        else:
+            trimmed = raw.rstrip(b"\r\n")
+            if trimmed:
+                last_nl = trimmed.rfind(b"\n")
+                tail = trimmed[last_nl + 1 :]
+                try:
+                    json.loads(tail.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    new_len = last_nl + 1
+        if new_len is not None and new_len < len(raw):
+            removed = len(raw) - new_len
+            fh.truncate(new_len)
+            fh.flush()
+            os.fsync(fh.fileno())
+            return removed
+    return 0
+
+
 def _load_jsonl(path: Path) -> List[Dict[str, Any]]:
     if not path.exists():
         return []
     out: List[Dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = line.strip()
         if not line:
             continue
         try:
-            out.append(json.loads(line))
+            obj = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if isinstance(obj, dict):
+            out.append(obj)
     return out
 
 
-def _dedupe_latest(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    latest: Dict[Tuple[str, str], Dict[str, Any]] = {}
+def _record_key(
+    rec: Dict[str, Any],
+    default_driver: str = "",
+    default_model: str = "",
+) -> Tuple[str, str, str, str]:
+    return (
+        str(rec.get("task_id", "")),
+        str(rec.get("mode", "")),
+        str(rec.get("driver") or default_driver or ""),
+        str(rec.get("model") or default_model or ""),
+    )
+
+
+def _dedupe_latest(
+    records: List[Dict[str, Any]],
+    default_driver: str = "",
+    default_model: str = "",
+) -> List[Dict[str, Any]]:
+    latest: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
     for rec in records:
-        key = (str(rec.get("task_id", "")), str(rec.get("mode", "")))
+        key = _record_key(rec, default_driver=default_driver, default_model=default_model)
+        prev = latest.get(key)
+        if prev is not None and not prev.get("transport_error", False) and rec.get("transport_error", False):
+            continue
         latest[key] = rec
-    return sorted(latest.values(), key=lambda r: (str(r.get("task_id", "")), str(r.get("mode", ""))))
+    return sorted(
+        latest.values(),
+        key=lambda r: _record_key(r, default_driver=default_driver, default_model=default_model),
+    )
 
 
-def aggregate_results(records: List[Dict[str, Any]], modes: List[str]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
-    deduped = _dedupe_latest(records)
+def aggregate_results(
+    records: List[Dict[str, Any]],
+    modes: List[str],
+    planned_tasks: Optional[int] = None,
+    default_driver: str = "",
+    default_model: str = "",
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    deduped = _dedupe_latest(records, default_driver=default_driver, default_model=default_model)
     summary_by_mode: Dict[str, Any] = {}
     csv_rows: List[Dict[str, Any]] = []
 
@@ -598,8 +940,16 @@ def aggregate_results(records: List[Dict[str, Any]], modes: List[str]) -> Tuple[
         if m and m not in ordered_modes:
             ordered_modes.append(m)
 
+    distinct_tasks_seen = len({str(r.get("task_id", "")) for r in deduped if r.get("task_id")})
+    effective_planned = (
+        max(planned_tasks, distinct_tasks_seen) if planned_tasks is not None else distinct_tasks_seen
+    )
+
     for mode in ordered_modes:
-        rows = [r for r in deduped if r.get("mode") == mode and not r.get("transport_error", False)]
+        all_mode_rows = [r for r in deduped if r.get("mode") == mode]
+        rows = [r for r in all_mode_rows if not r.get("transport_error", False)]
+        transport_excluded = len(all_mode_rows) - len(rows)
+        tasks_total = len(all_mode_rows)
         n = len(rows)
         passed = sum(1 for r in rows if r.get("passed", False))
         total_turns = sum(int(r.get("turns", 0)) for r in rows)
@@ -609,18 +959,62 @@ def aggregate_results(records: List[Dict[str, Any]], modes: List[str]) -> Tuple[
         total_out = sum(int(r.get("api_output", 0)) for r in rows)
         cache_denom = total_in + total_cr + total_cw
         edit_calls = sum(int(r.get("edit_calls", 0)) for r in rows)
-        failed_edit = sum(int(r.get("failed_edit_calls", 0)) for r in rows)
+        raw_failed_edit = sum(int(r.get("failed_edit_calls", 0)) for r in rows)
+        failed_edit = min(raw_failed_edit, edit_calls)
+        failed_edit_rate_pct = (
+            max(0.0, min(100.0, round((failed_edit / edit_calls) * 100.0, 2)))
+            if edit_calls
+            else 0.0
+        )
         tap_ok = sum(int(r.get("tap_ok_count", 0)) for r in rows)
-        proxy_p50_vals = [float(r.get("proxy_p50_us", 0.0)) for r in rows if r.get("turns", 0) > 0]
-        proxy_p95_vals = [float(r.get("proxy_p95_us", 0.0)) for r in rows if r.get("turns", 0) > 0]
-        ttft_vals = [float(r.get("ttft_median_ms", 0.0)) for r in rows if float(r.get("ttft_median_ms", 0.0)) > 0]
+        proxy_p50_vals = [
+            float(r.get("proxy_p50_us", 0.0))
+            for r in rows
+            if r.get("turns", 0) > 0 and float(r.get("proxy_p50_us", 0.0)) >= 0.0
+        ]
+        proxy_p95_vals = [
+            float(r.get("proxy_p95_us", 0.0))
+            for r in rows
+            if r.get("turns", 0) > 0 and float(r.get("proxy_p95_us", 0.0)) >= 0.0
+        ]
+        ttft_vals = [
+            float(r.get("ttft_median_ms", 0.0))
+            for r in rows
+            if float(r.get("ttft_median_ms", 0.0)) > 0.0
+        ]
         wall_vals = [float(r.get("wall_time_s", 0.0)) for r in rows]
+        billed_sum = round(sum(float(r.get("actual_billed_usd", 0.0)) for r in rows), 8)
+        mode_cost_provenance = (
+            "proxy_priced"
+            if any(float(r.get("actual_billed_usd", 0.0)) > 0.0 for r in rows)
+            else "unpriced_or_free_tier"
+        )
+        total_attempt_in = sum(
+            int(r.get("total_attempt_api_input", r.get("api_input", 0))) for r in all_mode_rows
+        )
+        total_attempt_cr = sum(
+            int(r.get("total_attempt_api_cache_read", r.get("api_cache_read", 0))) for r in all_mode_rows
+        )
+        total_attempt_out = sum(
+            int(r.get("total_attempt_api_output", r.get("api_output", 0))) for r in all_mode_rows
+        )
+        total_attempt_usd = round(
+            sum(
+                float(r.get("total_attempt_actual_billed_usd", r.get("actual_billed_usd", 0.0)))
+                for r in all_mode_rows
+            ),
+            8,
+        )
 
         item = {
             "mode": mode,
-            "tasks_total": n,
+            "planned_tasks": effective_planned,
+            "tasks_total": tasks_total,
+            "tasks_evaluated": n,
+            "transport_excluded": transport_excluded,
             "tasks_passed": passed,
             "pass_at_1_pct": round((passed / n) * 100.0, 2) if n else 0.0,
+            "pass_at_1_planned_pct": round((passed / tasks_total) * 100.0, 2) if tasks_total else 0.0,
             "avg_turns": round(total_turns / n, 2) if n else 0.0,
             "total_api_input": total_in,
             "avg_api_input": round(total_in / n, 2) if n else 0.0,
@@ -629,6 +1023,10 @@ def aggregate_results(records: List[Dict[str, Any]], modes: List[str]) -> Tuple[
             "total_api_cache_write": total_cw,
             "total_api_output": total_out,
             "avg_api_output": round(total_out / n, 2) if n else 0.0,
+            "total_attempt_api_input": total_attempt_in,
+            "total_attempt_api_cache_read": total_attempt_cr,
+            "total_attempt_api_output": total_attempt_out,
+            "total_attempt_actual_billed_usd": total_attempt_usd,
             "cache_hit_pct": round((total_cr / cache_denom) * 100.0, 2) if cache_denom else 0.0,
             "total_new_stripped_bytes": sum(int(r.get("new_stripped_bytes", 0)) for r in rows),
             "total_replayed_stripped_bytes": sum(int(r.get("replayed_stripped_bytes", 0)) for r in rows),
@@ -639,12 +1037,13 @@ def aggregate_results(records: List[Dict[str, Any]], modes: List[str]) -> Tuple[
             "total_saved_tools_bytes": sum(int(r.get("saved_tools_bytes", 0)) for r in rows),
             "edit_calls": edit_calls,
             "failed_edit_calls": failed_edit,
-            "failed_edit_rate_pct": round((failed_edit / edit_calls) * 100.0, 2) if edit_calls else 0.0,
+            "failed_edit_rate_pct": failed_edit_rate_pct,
             "median_proxy_us": round(float(statistics.median(proxy_p50_vals)), 2) if proxy_p50_vals else 0.0,
             "p95_proxy_us": round(_percentile(proxy_p95_vals, 95.0), 2) if proxy_p95_vals else 0.0,
             "median_ttft_ms": round(float(statistics.median(ttft_vals)), 2) if ttft_vals else 0.0,
             "avg_wall_time_s": round(float(statistics.mean(wall_vals)), 2) if wall_vals else 0.0,
-            "actual_billed_usd": round(sum(float(r.get("actual_billed_usd", 0.0)) for r in rows), 8),
+            "actual_billed_usd": billed_sum,
+            "cost_provenance": mode_cost_provenance,
             "equiv_sonnet4_usd": round(sum(float(r.get("equiv_sonnet4_usd", 0.0)) for r in rows), 8),
             "equiv_gpt41_usd": round(sum(float(r.get("equiv_gpt41_usd", 0.0)) for r in rows), 8),
             "fail_open_count": sum(int(r.get("fail_open_count", 0)) for r in rows),
@@ -653,9 +1052,23 @@ def aggregate_results(records: List[Dict[str, Any]], modes: List[str]) -> Tuple[
         summary_by_mode[mode] = item
         csv_rows.append(item)
 
+    overall_cost_provenance = (
+        "proxy_priced"
+        if any(
+            float(r.get("actual_billed_usd", 0.0)) > 0.0
+            for r in deduped
+            if not r.get("transport_error", False)
+        )
+        else "unpriced_or_free_tier"
+    )
     report = {
+        "planned_tasks": effective_planned,
+        "cost_provenance": overall_cost_provenance,
+        "pass_denominator_note": _PASS_DENOMINATOR_NOTE,
+        "latency_agg_note": _LATENCY_AGG_NOTE,
         "pricing_note": (
-            "actual_billed_usd is summed directly from provider-reported cost_usd in SQLite. "
+            "actual_billed_usd is summed directly from provider-reported cost_usd in SQLite "
+            "(cost_provenance='proxy_priced' when any row > 0, else 'unpriced_or_free_tier'). "
             "equiv_sonnet4_usd and equiv_gpt41_usd are synthetic reference estimates at published list rates."
         ),
         "summary": summary_by_mode,
@@ -718,17 +1131,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     out_csv = Path(args.out_csv)
     jsonl_path.parent.mkdir(parents=True, exist_ok=True)
 
-    existing_records = _load_jsonl(jsonl_path) if args.resume else []
-    completed: Set[Tuple[str, str]] = set()
     if args.resume:
-        for rec in _dedupe_latest(existing_records):
+        truncated = _repair_jsonl_tail(jsonl_path)
+        if truncated:
+            print(f"Repaired {jsonl_path}: truncated {truncated} trailing partial bytes")
+    existing_records = _load_jsonl(jsonl_path) if args.resume else []
+    completed: Set[Tuple[str, str, str, str]] = set()
+    if args.resume:
+        for rec in _dedupe_latest(existing_records, default_driver=args.driver, default_model=model):
             if not rec.get("transport_error", False):
-                completed.add((str(rec["task_id"]), str(rec["mode"])))
+                completed.add(_record_key(rec, default_driver=args.driver, default_model=model))
 
     jobs: List[Tuple[TaskSpec, str]] = []
     for idx, task in enumerate(selected_tasks):
         for mode in _interleaved_modes(idx, modes):
-            if (task.task_id, mode) in completed:
+            if (task.task_id, mode, args.driver, model) in completed:
                 continue
             jobs.append((task, mode))
 
@@ -753,12 +1170,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         with lock:
             with jsonl_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
             all_records.append(rec)
-            status = "TRANSPORT_ERR" if rec["transport_error"] else ("PASS" if rec["passed"] else "FAIL")
+            if rec.get("transport_error", False):
+                status = "TRANSPORT_ERR"
+            elif rec.get("tampered_tests", False):
+                status = "TAMPER_FAIL"
+            else:
+                status = "PASS" if rec.get("passed", False) else "FAIL"
+            if rec.get("cost_provenance") == "proxy_priced" and float(rec.get("actual_billed_usd", 0.0)) > 0.0:
+                cost_str = f"usd=${float(rec['actual_billed_usd']):.5f} (proxy_priced)"
+            else:
+                cost_str = "cost=unpriced"
             print(
-                f"[{rec['task_id']} | {mode:<11}] {status:<13} "
-                f"turns={rec['turns']} edits={rec['edit_calls']}(err={rec['failed_edit_calls']}) "
-                f"wall={rec['wall_time_s']:.1f}s usd=${rec['actual_billed_usd']:.5f}"
+                f"[{rec.get('task_id', task.task_id)} | {mode:<11}] {status:<13} "
+                f"turns={rec.get('turns', 0)} edits={rec.get('edit_calls', 0)}"
+                f"(err={rec.get('failed_edit_calls', 0)}) "
+                f"wall={float(rec.get('wall_time_s', 0.0)):.1f}s {cost_str}"
             )
         return rec
 
@@ -768,9 +1197,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             for fut in concurrent.futures.as_completed(futs):
                 fut.result()
 
-    report, csv_rows = aggregate_results(all_records, modes)
+    report, csv_rows = aggregate_results(
+        all_records,
+        modes,
+        planned_tasks=len(selected_tasks),
+        default_driver=args.driver,
+        default_model=model,
+    )
     _write_reports(out_json, out_csv, report, csv_rows)
-    print(f"Wrote {out_json} and {out_csv}")
+    print(f"Wrote {out_json} and {out_csv} (cost_provenance={report['cost_provenance']})")
     return 0
 
 
