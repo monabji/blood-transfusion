@@ -36,6 +36,7 @@ Then in another shell:
 ```bash
 export ANTHROPIC_BASE_URL=http://127.0.0.1:7777
 export OPENAI_BASE_URL=http://127.0.0.1:7777
+export ENABLE_TOOL_SEARCH=true   # keeps MCP tools deferred on Claude Code before 2.1.304
 ```
 
 ### 3. Inspect, measure, and share
@@ -66,16 +67,19 @@ Full methodology, raw JSON/CSV data, and charts live in [`bench/RESULTS.md`](./b
 | :--- | :--- |
 | **Bench 1 — Microbench** (`500` payloads, `balanced`, `session_replay`) | **81.7%** size reduction (`safe`: **64.2%**); Blood p50 **181 µs** / p95 **1,584 µs** / **172.6 MiB** RSS (`19.2×` faster p95 than Node.js `v26.12.0`, `44.9×` faster than Python `3.14.8`); `10–25 KiB` p95 **66 µs**, `25–100 KiB` **208 µs**, `100–250 KiB` **517 µs** |
 | **Bench 2A — Deterministic 15-turn prefix audit** (`balanced`, restart @ T8) | **0** prefix breaks across 37 `cache_control` breakpoints vs. **9** for naive stateless (**74.0%** byte reduction) |
-| **Bench 2C — Live Anthropic 15-turn audit** (`claude`) | Hit rate: `passthrough` **98.8%** · `safe` **99.0%** · `balanced` **99.0%** · `aggressive` **96.6%**. Cost vs. `passthrough` (`$0.0372`): `safe` **+2.6%** · `balanced` **+0.3%** · `aggressive` **-11.2%** (colder start) |
+| **Bench 2C — Live Anthropic 15-turn audit** (`claude`) | **No valid cost result yet.** See the correction below. |
 | **Bench 3 — 24-task Agent A/B** (`proxy_priced`) | Pass@1 and cost: `passthrough` **22/24**, `$0.2458` · `safe` **23/24**, `$0.2475` · `balanced` **23/24**, `$0.2477` · `aggressive` **22/24**, `$0.2369`; `0` failed edits in all 4 modes |
 
+> [!WARNING]
+> **Correction (2026-12-28): do not quote the earlier Bench 2C costs, including "`aggressive` -11.2%", as savings.** The audit ran Claude Code with `--tools Read`, which sends about 73K tokens of MCP schemas that a normal session defers, so the baseline was inflated and most of the saving was on schemas normal users never load. The costs also ignored Claude Haiku 5.5's 5× price for prompts over 100,000 tokens. [`bench/RESULTS.md`](./bench/RESULTS.md) has the recomputed costs. They are not savings either. A rerun with normal tool loading and a no-proxy baseline is pending.
+
 **Targets missed:**
-- **Cost:** the 25–45% reduction target was missed in every mode. `safe` and `balanced` cost slightly more than `passthrough` in both live benchmarks.
-- **Speed:** no mode finished faster than `passthrough`, and agent-eval median TTFT was slower in all three compression modes (`612`–`686 ms` vs. `572 ms`).
+- **Cost:** the 25–45% reduction target was missed in every mode. `safe` and `balanced` cost slightly more than `passthrough` in Bench 3, the only live benchmark with a usable cost comparison.
+- **Speed:** no mode finished Bench 3 faster than `passthrough`, and agent-eval median TTFT was slower in all three compression modes (`612`–`686 ms` vs. `572 ms`).
 - **Latency:** compression p95 is above `1 ms` for payloads over 250 KiB, reaching **4.10 ms** at `1–2 MiB`.
 
 **Honest caveats:**
-- The live results are one run per mode (or per task and mode) on build `2e2204d`, so small differences may be noise. `aggressive` started Bench 2C with a colder provider cache (`42,517` vs. about `154,675` first-turn cache-read tokens), so its lower cost is not a like-for-like comparison.
+- The live results are one run per mode (or per task and mode) on build `2e2204d`, so small differences may be noise.
 - Bench 1 used the `performance` governor on a shared machine (1-minute load average 4.3 to 5.9 on 32 logical cores). The Python footprint (`79.9 KiB`) counts only the `python3` stub and reference script, not `libpython` or the stdlib.
 - Bench 3 uses prompted multi-file bugfix tasks with generated contextual helper functions. There is no current NVIDIA result (Bench 2B).
 

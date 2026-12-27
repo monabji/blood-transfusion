@@ -4,6 +4,9 @@ Reproducible benchmark suite for **Phase 5**: latency/memory/footprint vs. Node.
 
 All visualization and reporting scripts use **Python 3 stdlib only** (no `matplotlib`, `numpy`, or third-party packages).
 
+> [!WARNING]
+> **Do not quote the checked-in Benchmark 2C (live Anthropic cache audit) costs as savings.** That run used `--tools Read`, which made Claude Code send every MCP tool schema upfront, so its baseline was inflated. The costs stored in `bench2_cache_audit_anthropic.json` and `bench2_cache_turns_anthropic.csv` also ignore Haiku 5.5's higher price for prompts over 100,000 tokens. The raw files are kept as recorded. `RESULTS.md` shows the recomputed costs, and `run_cache_audit.py` is fixed but has not been rerun live.
+
 ## Directory Layout
 
 | Path | Purpose |
@@ -12,7 +15,8 @@ All visualization and reporting scripts use **Python 3 stdlib only** (no `matplo
 | `generate_trajectory_15turn.py` | Generates the deterministic 15-turn Anthropic `cache_control` trajectory fixture. |
 | `verify_parity.py` | Verifies byte-identical compression output parity across Blood, Node.js, and Python. |
 | `run_microbench.py` | **Benchmark 1:** Compares Blood vs. Node.js vs. Python (`p50`/`p95`/`p99` µs, Peak RSS via `VmHWM` + `wait4`, binary/runtime sizes, pass attribution). |
-| `run_cache_audit.py` | **Benchmark 2:** Part A deterministic 15-turn prefix audit (with turn-8 SQLite restart & naive baseline contrast) + Part B live server-side KV cache audit. |
+| `run_cache_audit.py` | **Benchmark 2:** Part A deterministic 15-turn prefix audit (with turn-8 SQLite restart & naive baseline contrast) + Part B live server-side KV cache audit. With `--driver claude` it loads tools normally, adds a no-proxy `direct` arm and primes every arm first. |
+| `run_prefix_audit.py` | Compares any Claude Code arms with chosen `--tools`, binary and mode, and lists what fills the first request. |
 | `run_agent_eval.py` | **Benchmark 3:** 24-task / 96-run coding-agent eval (`passthrough`, `safe`, `balanced`, `aggressive`) measuring Pass@1, tokens, failed `Edit` rate, TTFT, wall time, retries, and usage-priced cost. |
 | `bill_breakdown.py` | Splits recorded Claude Haiku 5.5 cost into input, cache read, cache write and output, from the Benchmark 2C and 3 CSVs. Offline. |
 | `render_charts.py` | Pure-Python SVG renderer producing `latency_comparison.svg`, `cache_integrity.svg`, `agent_ab_eval.svg`, and `pass_attribution.svg`. |
@@ -51,10 +55,11 @@ python3 bench/run_microbench.py \
 python3 bench/run_cache_audit.py --skip-live
 
 # Live audit via Claude Code. The separate directory keeps the offline files intact.
-# Without --include-aggressive only passthrough, safe and balanced run.
+# Without --include-aggressive only direct, passthrough, safe and balanced run.
 python3 bench/run_cache_audit.py --driver claude --include-aggressive --results-dir /tmp/tf_anthropic_audit
 cp /tmp/tf_anthropic_audit/bench2_cache_audit.json bench/results/bench2_cache_audit_anthropic.json
 cp /tmp/tf_anthropic_audit/bench2_cache_turns.csv bench/results/bench2_cache_turns_anthropic.csv
+cp /tmp/tf_anthropic_audit/bench2_cache_requests.json bench/results/bench2_cache_requests_anthropic.json
 
 # Optional live audit via OpenCode / NVIDIA NIM (overwrites the unsuffixed files)
 python3 bench/run_cache_audit.py --driver opencode-nvidia --include-aggressive
@@ -73,9 +78,10 @@ Add `--resume` to continue an interrupted run. For a fresh run, point `--jsonl`,
 ```bash
 python3 bench/bill_breakdown.py \
   --turns bench/results/bench2_cache_turns_anthropic.csv \
+  --requests bench/results/bench2_cache_requests_anthropic.json \
   --eval bench/results/bench3_agent_eval.csv
 ```
-The script reads rates from `src/metrics/pricing.blood`. It exits with an error if the recorded totals do not fit those rates.
+The script reads rates from `src/metrics/pricing.blood`. It reprices the cache audit from per-request tokens, and exits with an error if usage or recorded eval totals do not reconcile.
 
 ### Rendering Charts & Report
 ```bash
@@ -91,6 +97,7 @@ Both scripts auto-detect `bench/results/bench2_cache_audit_anthropic.json` if pr
 
 - **Model and driver:** `claude-haiku-5-5` through Claude Code, one run on 2026-12-27.
 - **Build:** the live runs used a release build of commit `2e2204d`. Later commits changed prefix storage and the tool minifier. Replaying the 500-payload corpus in `safe`, `balanced` and `aggressive` gave the same SHA-256 for all 1,500 outputs on that build and on the later `main` build. This covers compression output, not live cost or timing.
+- **Per-request usage:** `bench2_cache_requests_anthropic.json` was extracted on 2026-12-28 from Claude Code's session transcripts for that same run. It holds token counts and Claude Code's reported cost only. It adds up to every recorded turn exactly.
 - **Offline audit:** `bench2_cache_audit.json` holds only the deterministic check, rerun on the later `main` build. `bench2_cache_turns.csv` has a header and no rows because no live turns ran with it.
 - **NVIDIA:** there is no current result. Repeated attempts got HTTP 429 on turn 1, and the older NVIDIA numbers were removed because they came from an earlier build.
 
@@ -104,7 +111,7 @@ The artifacts do not record a commit or binary hash, so update this section when
 - **TTFT** is the first upstream response body chunk, which can arrive before any generated text.
 - **Stripped bytes** are bytes removed from requests. Do not convert them, including tool-schema bytes, into token savings.
 - **Sample size** is one live run per mode, or one per task and mode. Agent paths vary between runs, so small differences do not show a saving, a speedup or an accuracy change.
-- **Cache warmth** is not controlled. Compare `first_turn_cache_read` across modes before comparing Benchmark 2 costs.
+- **Cache warmth** was not controlled in the checked-in live run. New `--driver claude` runs prime every arm and set `setup.comparable` to false if the arms still start unequally. Other drivers are not primed, so compare `first_turn_cache_read` first.
 
 ## Replaying Your Own Recorded Sessions
 

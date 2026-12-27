@@ -146,7 +146,7 @@ To win over Hacker News, X, and power users paying $100–$200/mo, TRANSFUSION m
 - [x] **Benchmark 2 — Live Prompt-Cache Integrity Audit:**
   - **Part A (deterministic 15-turn Anthropic `cache_control` replay, restart @ T8, 37 breakpoints):** **0** prefix breaks and `fail_open=0` across all 4 modes (`safe`: **57.8%** reduction, `balanced`: **74.0%**, `aggressive`: **77.7%**), vs. **9** prefix breaks for a naive stateless baseline in `balanced`/`aggressive`.
   - **Part B (live NVIDIA KV cache):** no current result. Repeated attempts got HTTP 429, and the older numbers were removed because they came from an earlier build.
-  - **Part C (live Anthropic `claude`, 15-turn session, one run per mode, build `2e2204d`):** `passthrough` **98.8%** hit rate, **`$0.0372`**, 87.2 s; `safe` **99.0%**, **`$0.0382`** (**+2.6%**), +6.1% wall; `balanced` **99.0%**, **`$0.0373`** (**+0.3%**), +5.7% wall; `aggressive` **96.6%**, **`$0.0330`** (**-11.2%**), +0.7% wall. `0` fail-open / `0` HTTP errors. `aggressive` started from a colder provider cache (`42,517` vs. about `154,675` first-turn cache-read tokens), so its cost is not a like-for-like comparison.
+  - **Part C (live Anthropic `claude`, 15-turn session, build `2e2204d`): no valid cost result.** **Correction (2026-12-28):** do not quote the earlier figures, including `aggressive` -11.2%, as savings. The run used `--tools Read`, which removes ToolSearch and sends about 73K tokens of MCP schemas that a normal session defers, so its baseline was inflated. The costs also ignored Haiku 5.5's 5× price for prompts over 100,000 tokens. Recomputed per request, matching Claude Code's own reported cost on all 60 turns: `passthrough` $0.0372 → `$0.1175`, `safe` $0.0382 → `$0.0813`, `balanced` $0.0373 → `$0.0651`, `aggressive` $0.0330 (unchanged). Those gaps come from inflated prompts sitting near the threshold and are not savings either. `run_cache_audit.py` now loads tools normally, adds a no-proxy arm and primes every arm. The live rerun is pending.
 - [x] **Benchmark 3 — End-to-End Agent Quality A/B Eval:**
   - Ran **24** reproducible coding tasks × **4** modes (`96` runs, one per task and mode, build `2e2204d`, `cost_provenance: proxy_priced`, prompted multi-file bugfix catalog with generated contextual helper functions).
   - *Results:* `passthrough` **22/24** Pass@1 (`5.58` avg turns, `0/37` failed edits, `572 ms` median TTFT, `16.1 s` avg wall, **`$0.2458`**); `safe` **23/24** (`5.92`, `0/37`, `615 ms`, `16.4 s`, **`$0.2475`**); `balanced` **23/24** (`6.29`, `0/33`, `612 ms`, `17.9 s`, **`$0.2477`**); `aggressive` **22/24** (`6.29`, `0/32`, `686 ms`, `17.8 s`, **`$0.2369`**). No retries in any mode.
@@ -157,9 +157,9 @@ To win over Hacker News, X, and power users paying $100–$200/mo, TRANSFUSION m
 ### Exit Criteria
 - [x] Reproducible benchmark report checked into `bench/RESULTS.md` with raw JSON/CSV data (`bench/results/`) and 4 SVG charts (`bench/charts/`).
 - [ ] *Unfulfilled headline targets (explicitly disclosed):*
-  - **Cost (25–45% lower): missed in every mode.** Live session: `safe` +2.6%, `balanced` +0.3%, `aggressive` -11.2% (colder start). Agent eval: +0.7%, +0.8%, -3.6%.
+  - **Cost (25–45% lower): missed in every mode.** The live session has no valid result (see Part C). Agent eval: +0.7%, +0.8%, -3.6%.
   - **TTFT (1.4×–2.5× faster): not shown.** Agent eval median TTFT was slower than `passthrough` (`572 ms`) in all three compression modes (`612`–`686 ms`).
-  - **Wall time: missed in every mode.** Live session +0.7% to +6.1%; agent eval +2.0% to +11.4%.
+  - **Wall time: missed in every mode.** The live session has no valid baseline; agent eval +2.0% to +11.4%.
   - **p95 below `1 ms`: met only up to 250 KiB.** `balanced` is **1.58 ms** over the whole corpus and up to **4.10 ms** in the `1 MiB–2 MiB` bucket.
 
 ---
