@@ -14,6 +14,7 @@ import {
   guardJunkBlobOpt,
   isSensitiveFilePath,
   isShellRangeCommand,
+  minifyToolAddition,
   minifyToolsArray,
   processRequest,
   runBenchmark,
@@ -175,7 +176,7 @@ test("Pass 4 (slicer): keeps queried function verbatim and omits others with lin
   assert.ok(out.compText.includes("[transfusion: kept "));
 });
 
-test("Pass 5 (tools): minifies descriptions while preserving const/enum/default/examples/cache_control", () => {
+test("Pass 5 (tools): minifies descriptions while dropping only schema annotations", () => {
   const tools = [
     {
       name: "read_file",
@@ -192,9 +193,12 @@ test("Pass 5 (tools): minifies descriptions while preserving const/enum/default/
             enum: ["fast", "safe"],
             default: "safe",
             examples: ["a".repeat(300)],
+            title: "Mode",
+            $comment: "internal",
             description: "Mode selector. ".repeat(20),
           },
           tag: { const: "VERY_LONG_CONST_".repeat(20) },
+          title: { type: "string", default: { title: "kept", examples: [1] } },
         },
       },
     },
@@ -204,9 +208,13 @@ test("Pass 5 (tools): minifies descriptions while preserving const/enum/default/
   assert.deepEqual(min[0].cache_control, { type: "ephemeral" });
   assert.deepEqual(min[0].input_schema.properties.mode.enum, ["fast", "safe"]);
   assert.equal(min[0].input_schema.properties.mode.default, "safe");
-  assert.equal(min[0].input_schema.properties.mode.examples[0], "a".repeat(300));
+  for (const key of ["examples", "title", "$comment"]) {
+    assert.ok(!(key in min[0].input_schema.properties.mode), key);
+  }
+  assert.deepEqual(min[0].input_schema.properties.title, tools[0].input_schema.properties.title);
   assert.equal(min[0].input_schema.properties.tag.const, "VERY_LONG_CONST_".repeat(20));
-  assert.ok(min[0].description.length <= 240);
+  assert.ok(min[0].description.length <= 100);
+  assert.ok(min[0].input_schema.properties.mode.description.length <= 50);
 });
 
 test("Escape hatches, sensitive paths, credential guard, and fingerprinting", () => {
@@ -395,4 +403,151 @@ test("numeric YAML keys survive dedup, junk and logs", () => {
   assert.equal(dedupFileReadOpt(input, { content: Buffer.from(old), contentHash: sha256(old), turnSeen: 1 }), null);
   assert.equal(guardJunkBlobOpt(input), null);
   assert.equal(compactLogsOpt({ ...input, toolName: "Bash" }), null);
+});
+
+test("Node spec reporter keeps failures, totals and failure details verbatim", () => {
+  const passes = Array.from({ length: 20 }, (_, i) => `✔ case ${i} (0.1ms)`);
+  const totals = ["✖ boom (1ms)", "ℹ tests 21", "ℹ pass 20", "ℹ fail 1", "", "✖ failing tests:", ""];
+  const details = ["✖ boom (1ms)", "  same", "  same", "  same", "✔ quoted in details"];
+  const frames = ["    at a (node:internal/x:1:1)", "    at b (node:internal/x:2:1)"];
+  const out = compactLogsOpt({
+    metaKnown: true, hasExplicitRange: false, toolName: "Bash",
+    content: [...passes, ...totals, ...details, ...frames].join("\n"),
+  });
+  assert.equal(out.compText, [
+    "[transfusion: 20 passing/progress lines omitted]", ...totals, ...details,
+    "[transfusion: 2 third-party/stdlib stack frames omitted]",
+  ].join("\n"));
+});
+
+const block = (head, n) => [`${head} {`, ...Array.from({ length: n }, (_, i) => `  const v${i} = ${i};`), "}", ""];
+const slice = (lines, latestUserPrompt, filePath = "src/a.ts") => sliceCodeQueryAwareOpt(
+  { filePath, content: lines.join("\n") }, { latestUserPrompt },
+);
+
+test("Slicer keeps called helpers and the footer, and groups adjacent omissions", () => {
+  const lines = [
+    ...Array.from({ length: 40 }, (_, i) => `import x${i} from "x${i}";`), "",
+    ...Array.from({ length: 12 }, (_, i) => block(`function unrelated${i}()`, 12)).flat(),
+    ...block("function sharedHelper()", 12),
+    "function parseHeaders() {", "  return sharedHelper();", ...Array(8).fill("  step();"), "}", "",
+    ...block("function trailing()", 30),
+    "export { parseHeaders };", "",
+  ];
+  const out = slice(lines, "fix parseHeaders").compText;
+  assert.ok(out.includes(block("function sharedHelper()", 12).join("\n")), "callee kept whole");
+  assert.ok(out.includes("export { parseHeaders };"));
+  assert.equal(out.split("omitted by transfusion: function unrelated0").length, 2);
+  assert.match(out, /lines 42-220 omitted by transfusion: function unrelated0, .*\+7 more\]/);
+  for (const line of out.split("\n")) {
+    assert.ok(line.startsWith("// ") || lines.includes(line), `edited line: ${line}`);
+  }
+});
+
+test("Slicer scores JS test titles as labels", () => {
+  const lines = Array.from({ length: 30 }, (_, i) =>
+    block(`test("${i === 20 ? "rejects expired tokens" : `case ${i}`}", () =>`, 12)).flat();
+  const out = slice(lines, "expired handling", "a.test.mjs").compText;
+  assert.ok(out.includes('test("rejects expired tokens", () => {\n  const v0 = 0;'));
+  assert.ok(!out.includes('test("case 19"'));
+  assert.ok(out.includes("test case_21"));
+});
+
+const bigTool = (name) => ({
+  name, description: "Reads a file from disk. ".repeat(30), input_schema: { type: "object", title: "T" },
+});
+const addition = (name) => ({ type: "tool_addition", tool: { type: "tool_definition", definition: bigTool(name) } });
+
+test("tool_addition minification matches tools[] and rejects other shapes", () => {
+  const min = minifyToolAddition(addition("late"));
+  assert.deepEqual(min.tool.definition, minifyToolsArray([bigTool("late")])[0]);
+  assert.equal(minifyToolAddition({ type: "tool_addition", tool: { type: "tool_reference", name: "x" } }), null);
+  assert.equal(minifyToolAddition({ type: "tool_removal", tool: addition("x").tool }), null);
+});
+
+test("Tools policy is pinned per session, replays identical bytes and leaves system text raw", () => {
+  const system = `# Rules\n\n\n\n${"Always   be careful.   \n".repeat(200)}`;
+  const turn1 = { system, tools: [bigTool("a")], messages: [
+    { role: "user", content: "start" }, { role: "system", content: [addition("late")] },
+  ] };
+  const turn2 = { ...turn1, messages: [
+    ...turn1.messages, { role: "assistant", content: "ok" }, { role: "user", content: "next" },
+  ] };
+  const run = (body, mode, lru) => processRequest("anthropic.messages", JSON.stringify(body), mode, lru);
+
+  for (const mode of ["safe", "balanced"]) {
+    const lru = new PrefixLru();
+    assert.equal(run(turn1, mode, lru).outStr, JSON.stringify(turn1), mode);
+    assert.equal(run(turn2, "aggressive", lru).outStr, JSON.stringify(turn2), `${mode} then aggressive`);
+  }
+
+  const lru = new PrefixLru();
+  const first = run(turn1, "aggressive", lru);
+  const sent = JSON.parse(first.outStr);
+  assert.equal(sent.system, system);
+  assert.deepEqual(first.passes, ["tools"]);
+  const second = run(turn2, "safe", lru);
+  assert.ok(second.outStr.startsWith(first.outStr.slice(0, -2)), "prefix must stay byte-identical");
+  assert.deepEqual(second.passes, []);
+  assert.equal(second.newStrippedBytes, 0);
+  assert.equal(second.replayedStrippedBytes, first.newStrippedBytes);
+});
+
+test("Legacy functions[] is minified and tools plus functions fails open", () => {
+  const messages = [{ role: "user", content: "hi" }];
+  const functions = [{ name: "f", description: "word ".repeat(100), parameters: { type: "object" } }];
+  const run = (body) => processRequest("openai.chat_completions", JSON.stringify(body), "aggressive", new PrefixLru());
+  assert.deepEqual(run({ functions, messages }).passes, ["tools"]);
+  const both = { tools: functions, functions, messages };
+  const out = run(both);
+  assert.equal(out.failOpen, true);
+  assert.equal(out.outStr, JSON.stringify(both));
+});
+
+test("Untouched, malformed, over-deep and credential-bearing requests are forwarded byte-exact", () => {
+  const run = (raw) => processRequest("anthropic.messages", raw, "aggressive", new PrefixLru());
+  const spaced = '{ "system": "s", "max": 1.0, "messages": [ {"role": "user", "content": "caf\\u00e9"} ] }';
+  assert.equal(run(spaced).outStr, spaced);
+  const deep = `{"system":${"[".repeat(80)}${"]".repeat(80)},"messages":[]}`;
+  for (const raw of ["{bad", "[]", deep]) {
+    const out = run(raw);
+    assert.equal(out.failOpen, true, raw.slice(0, 20));
+    assert.equal(out.outStr, raw);
+  }
+  const content = `sk-ant-api03-1234567890abcdef\n${"same line\n".repeat(50)}`;
+  const secret = JSON.stringify({ messages: [
+    { role: "user", content: "run" },
+    { role: "assistant", content: [{ type: "tool_use", id: "t", name: "Bash", input: { command: "x" } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content }] },
+  ] });
+  assert.equal(run(secret).outStr, secret);
+});
+
+test("A sliced read never becomes the base of a later unchanged marker", () => {
+  const content = Array.from({ length: 30 }, (_, i) => block(`function fn${i}()`, 12)).flat().join("\n");
+  const read = (id) => [
+    { role: "assistant", content: [{ type: "tool_use", id, name: "Read", input: { file_path: "src/a.ts" } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: id, content }] },
+  ];
+  const body = { messages: [{ role: "user", content: "look at fn12" }, ...read("a"), ...read("b")] };
+  const out = processRequest("anthropic.messages", JSON.stringify(body), "balanced", new PrefixLru());
+  assert.deepEqual(out.passes, ["slicer"]);
+  assert.ok(!out.outStr.includes("unchanged since turn"));
+});
+
+test("Query context skips reminders, joins text blocks and ignores tool argument names", () => {
+  const content = Array.from({ length: 30 }, (_, i) => block(`function ${i === 14 ? "path" : i === 20 ? "retryUpload" : `fn${i}`}()`, 12))
+    .flat().join("\n");
+  const body = { messages: [
+    { role: "user", content: [
+      { type: "text", text: "<system-reminder>fn9</system-reminder>\nlook at retryUpload" },
+      { type: "text", text: "and fn25" },
+    ] },
+    { role: "assistant", content: [{ type: "tool_use", id: "a", name: "Read", input: { path: "src/a.ts" } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "a", content }] },
+  ] };
+  const out = processRequest("anthropic.messages", JSON.stringify(body), "balanced", new PrefixLru());
+  const sent = JSON.parse(out.outStr).messages[2].content[0].content;
+  for (const name of ["retryUpload", "fn25"]) assert.ok(sent.includes(`function ${name}() {`), name);
+  for (const name of ["fn9", "path"]) assert.ok(!sent.includes(`function ${name}() {`), name);
 });

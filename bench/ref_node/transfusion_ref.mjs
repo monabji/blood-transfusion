@@ -25,10 +25,16 @@ export const PIPELINE_PASS_VER = 1;
 const MYERS_MAX_D = 256;
 const DIFF_CONTEXT = 3;
 const TOOLS_POLICY_KEY = "__session_tools_policy__";
+const MAX_USER_PROMPT_BYTES = 16384;
+const MAX_ERROR_TEXT_BYTES = 8192;
+const MAX_TOOL_ARGS_BYTES = 4096;
+const MAX_PERSIST_BLOCK_BYTES = 4194304;
+const REMINDER_OPEN = "<system-reminder>";
+const REMINDER_CLOSE = "</system-reminder>";
 const MAX_CANON_JSON_DEPTH = 64;
 const MAX_TOOLS_JSON_DEPTH = 64;
-const TOOL_TOP_DESC_CAP = 240;
-const TOOL_PROP_DESC_CAP = 140;
+const TOOL_TOP_DESC_CAP = 100;
+const TOOL_PROP_DESC_CAP = 50;
 const MAX_TEMPLATE_DEPTH = 64;
 const DEFAULT_LRU_CAP = 16384;
 const BILLING_HEADER_PREFIX = Buffer.from("x-anthropic-billing-header:");
@@ -773,6 +779,7 @@ const LogKind = {
   JsBuildLint: 5,
   Git: 6,
   PyUnittest: 7,
+  NodeTest: 8,
 };
 
 function stripAnsiAndCr(input, preserveCrlf) {
@@ -922,6 +929,20 @@ function isGitProgressLine(tr) {
   );
 }
 
+/** Lines only Node's `spec` reporter prints; its `✔ ` lines alone are shared with other runners. */
+function isNodeSpecMarker(ts) {
+  return ts.startsWith("ℹ tests ") || ts.startsWith("ℹ pass ") || ts.startsWith("ℹ fail ") || isNodeFailHeading(ts);
+}
+
+function isNodeFailHeading(ts) {
+  return ts.startsWith("✖ failing tests:");
+}
+
+/** Node spec lines that must survive untouched: failing tests and run totals. */
+function isNodeVerbatimLine(ts) {
+  return ts.startsWith("✖ ") || ts.startsWith("ℹ ");
+}
+
 function isUnittestPass(t) {
   return t.includes(" (") &&
     (t.endsWith(") ... ok") || t.includes(") ... skipped") || t.endsWith(") ... expected failure"));
@@ -933,6 +954,8 @@ function isUnittestSummary(t) {
 
 function detectLogKind(buf, spans) {
   let unittestHits = 0;
+  let nodeMarkers = 0;
+  let nodeChecks = 0;
   let pytestHits = 0;
   let jestHits = 0;
   let cargoHits = 0;
@@ -994,6 +1017,8 @@ function detectLogKind(buf, spans) {
           ts.endsWith(") ... unexpected success")))) {
       unittestHits++;
     }
+    if (isNodeSpecMarker(ts)) nodeMarkers++;
+    else if (ts.startsWith("✔ ")) nodeChecks++;
     if (
       ts.startsWith("PASS ") ||
       ts.startsWith("FAIL ") ||
@@ -1051,6 +1076,7 @@ function detectLogKind(buf, spans) {
   let kind = LogKind.GenericCli;
   if (pytestHits >= 2) kind = LogKind.Pytest;
   else if (unittestHits >= 2) kind = LogKind.PyUnittest;
+  else if (nodeMarkers >= 1 && nodeMarkers + nodeChecks >= 2) kind = LogKind.NodeTest;
   else if (jestHits >= 2) kind = LogKind.JestVitest;
   else if (cargoHits >= 2) kind = LogKind.CargoOrBlood;
   else if (goHits >= 2) kind = LogKind.GoTest;
@@ -1068,6 +1094,9 @@ function shouldCollapsePassingOrProgress(kind, tr, inPytestFail, inGitDiff) {
       return ts.includes(" PASSED") || ts.includes(" SKIPPED") || ts.includes(" XFAIL") || isPytestDotProgressLine(tr);
     case LogKind.PyUnittest:
       return !inPytestFail && isUnittestPass(ts);
+    case LogKind.NodeTest:
+      // `✖ ` / `ℹ ` lines and the failure-details section are handled before this runs.
+      return ts.startsWith("✔ ");
     case LogKind.JestVitest:
       if (
         ts.startsWith("FAIL ") ||
@@ -1220,6 +1249,7 @@ export function compactLogsOpt(inp) {
   const warnTexts = [];
   const warnCounts = [];
   let inPytestFail = false;
+  let inNodeFail = false;
   let inDiffHunk = false;
   let diffBlankKeepUntil = 0;
 
@@ -1276,6 +1306,9 @@ export function compactLogsOpt(inp) {
       } else if (isUnittestSummary(ts)) {
         inPytestFail = false;
       }
+    } else if (kind === LogKind.NodeTest && isNodeFailHeading(ts)) {
+      // Failure details run to the end of the output; nothing after the heading is collapsed.
+      inNodeFail = true;
     }
 
     const startsDiff =
@@ -1311,6 +1344,19 @@ export function compactLogsOpt(inp) {
       flushTpFrames();
       flushConsecDup();
       parts.push(work.subarray(sp.start, sp.end));
+      continue;
+    }
+
+    // Node spec failures and totals, and failure details other than stdlib frames, are verbatim.
+    if (
+      kind === LogKind.NodeTest &&
+      (isNodeVerbatimLine(ts) || (inNodeFail && !isThirdPartyStackFrame(raw, tr)))
+    ) {
+      flushOmittedPass();
+      flushTpFrames();
+      flushConsecDup();
+      parts.push(raw);
+      parts.push(Buffer.from("\n"));
       continue;
     }
 
@@ -2307,6 +2353,21 @@ function detectSliceLang(filePath, buf) {
   return SliceLang.Unsupported;
 }
 
+/** Score at which a symbol is relevant to the query and kept verbatim. */
+const RELEVANT_SCORE = 35;
+/** Leading / trailing code lines that are always kept verbatim. */
+const HEADER_KEEP_LINES = 35;
+const TAIL_KEEP_LINES = 15;
+/** Symbols starting inside the header window are kept whole up to this many lines. */
+const HEADER_SYMBOL_MAX_LINES = 60;
+/** Symbols this short are always kept: a marker would not save anything. */
+const SMALL_SYMBOL_MAX_LINES = 6;
+/** Shortest run of adjacent omitted symbols that collapses into a single marker. */
+const MIN_COALESCED_SYMBOLS = 3;
+const MAX_PROMOTED_CALLEES = 8;
+const CALLEE_SCORE = 40;
+const MAX_TEST_LABEL_LEN = 40;
+
 const STOPWORDS = new Set([
   "the", "and", "for", "with", "this", "that", "from", "into", "file", "files",
   "line", "lines", "function", "class", "struct", "enum", "const", "let", "var",
@@ -2441,6 +2502,60 @@ function isCppRawPrefixOk(code, rPos) {
   if (prev === 117 || prev === 85 || prev === 76) return rPos === 1 || !isIdentByte(code[rPos - 2]);
   if (prev === 56 && rPos >= 2 && code[rPos - 2] === 117) return rPos === 2 || !isIdentByte(code[rPos - 3]);
   return false;
+}
+
+/**
+ * Identifier-style label for a JS/TS test title. `rest` starts at the title's opening quote; every
+ * run of non-alphanumeric characters (escapes included) becomes one `_`. Null when unclosed.
+ */
+function jsTestLabel(rest) {
+  const quote = rest[0];
+  if (quote !== '"' && quote !== "'") return null;
+  let label = "";
+  let pendingSep = false;
+  let full = false;
+  for (let i = 1; i < rest.length; i++) {
+    const c = rest.charCodeAt(i);
+    if (rest[i] === quote) return label || "untitled";
+    if (c === 92) {
+      pendingSep = true;
+      i++;
+    } else if (c === 95 || !isIdentByte(c)) {
+      pendingSep = true;
+    } else if (!full) {
+      const sep = pendingSep && label ? "_" : "";
+      if (label.length + sep.length + 1 > MAX_TEST_LABEL_LEN) {
+        full = true;
+      } else {
+        label += sep + rest[i];
+        pendingSep = false;
+      }
+    }
+  }
+  return null;
+}
+
+function parseTsJsTestDecl(cur) {
+  for (const [prefix, kind, isContainer] of [["test(", "test", false], ["it(", "test", false], ["describe(", "describe", true]]) {
+    if (cur.startsWith(prefix)) {
+      const label = jsTestLabel(cur.slice(prefix.length).trimStart());
+      return label === null ? null : [kind, label, isContainer];
+    }
+  }
+  return null;
+}
+
+function isDocOrAttrLine(lang, s) {
+  if (lang === SliceLang.Python) return s.startsWith("@") || s.startsWith("#");
+  return (
+    s.startsWith("//") ||
+    s.startsWith("/*") ||
+    s.startsWith("* ") ||
+    s === "*" ||
+    s.startsWith("*/") ||
+    s.startsWith("#[") ||
+    s.startsWith("@")
+  );
 }
 
 function scanBraceSymbols(lang, buf, spans, firstCodeIdx, codeEndIdx, stripGutter) {
@@ -2825,14 +2940,14 @@ function scanBraceSymbols(lang, buf, spans, firstCodeIdx, codeEndIdx, stripGutte
         const afterAr = cur.slice(arIdx + 2).trimStart();
         if (!afterAr || afterAr[0] === "{") return ["fn", vm[1], false];
       }
-      if (insideClass) {
-        let mc = cur;
-        if (mc.startsWith("get ") || mc.startsWith("set ")) mc = mc.slice(4).trimStart();
-        const [name, after] = readIdent(mc);
-        if (name && !CONTROL_KEYWORDS.has(name)) {
-          const rest = mc.slice(after).trimStart();
-          if (rest.startsWith("(") || rest.startsWith("<")) return ["method", name, false];
-        }
+      // test("...") / it("...") / describe("...") blocks (the caller requires an opening '{')
+      if (!insideClass) return parseTsJsTestDecl(cur);
+      let mc = cur;
+      if (mc.startsWith("get ") || mc.startsWith("set ")) mc = mc.slice(4).trimStart();
+      const [name, after] = readIdent(mc);
+      if (name && !CONTROL_KEYWORDS.has(name)) {
+        const rest = mc.slice(after).trimStart();
+        if (rest.startsWith("(") || rest.startsWith("<")) return ["method", name, false];
       }
       return null;
     }
@@ -2869,23 +2984,14 @@ function scanBraceSymbols(lang, buf, spans, firstCodeIdx, codeEndIdx, stripGutte
       }
       const lp = trStr.indexOf("(");
       if (lp > 0 && trStr.indexOf(")", lp) !== -1 && !trStr.startsWith("#") && !trStr.startsWith("typedef ")) {
-        const m = trStr.slice(0, lp).match(/([A-Za-z_][A-Za-z0-9_]*)\s*$/);
-        if (m && !CONTROL_KEYWORDS.has(m[1])) return ["fn", m[1], false];
+        const m = trStr.slice(0, lp).match(/([A-Za-z0-9_]+) *$/);
+        if (m && m.index > 0 && !CONTROL_KEYWORDS.has(m[1])) return ["fn", m[1], false];
       }
     }
     return null;
   };
 
-  const isDocOrAttr = (s) =>
-    s.startsWith("///") ||
-    s.startsWith("//!") ||
-    s.startsWith("/**") ||
-    s.startsWith("/*") ||
-    s.startsWith("//") ||
-    s.startsWith("* ") ||
-    s.startsWith("*/") ||
-    s.startsWith("#[") ||
-    s.startsWith("@");
+  const isDocOrAttr = (s) => isDocOrAttrLine(lang, s);
 
   const looksLikeDeclStart = (s) => {
     if (lang === SliceLang.Rust || lang === SliceLang.Blood) {
@@ -3183,10 +3289,20 @@ function scanPythonSymbols(buf, spans, firstCodeIdx, codeEndIdx, stripGutter) {
   return [symbols, true];
 }
 
+/** `exactPts` when the whole name is a query term, plus `subPts` per snake/camel segment that is one. */
+function scoreNameTerms(name, q, exactPts, subPts) {
+  if (q.termSet.size === 0 || !name) return 0;
+  let score = q.termSet.has(asciiLowerStr(name)) ? exactPts : 0;
+  for (const sub of splitIdentSubtokens(name)) {
+    if (q.termSet.has(sub)) score += subPts;
+  }
+  return score;
+}
+
 function scoreSymbol(sym, buf, spans, lineNums, q) {
   if (sym.isContainer) return 0;
-  let score = 0;
-  if (q.termSet.has(asciiLowerStr(sym.name))) score += 100;
+  // A query naming a class/impl is about its methods too, at a lower weight than their own names.
+  let score = scoreNameTerms(sym.name, q, 100, 35) + scoreNameTerms(sym.containerName, q, 50, 20);
   const sLn = lineNums[sym.sigStart];
   const eLn = lineNums[sym.bodyEnd];
   for (const rl of q.refLines) {
@@ -3195,18 +3311,13 @@ function scoreSymbol(sym, buf, spans, lineNums, q) {
       break;
     }
   }
-  if (q.termSet.size > 0) {
-    for (const sub of splitIdentSubtokens(sym.name)) {
-      if (q.termSet.has(sub)) score += 35;
-    }
-  }
-  if (score < 35 && q.termSet.size > 0 && sym.bodyEnd > sym.bodyStart) {
+  if (score < RELEVANT_SCORE && q.termSet.size > 0 && sym.bodyEnd > sym.bodyStart) {
     let bodyScore = 0;
     const seen = new Set();
     const startByte = spans[sym.bodyStart].start;
     const endByte = spans[sym.bodyEnd].contentEnd;
     let i = startByte;
-    while (i < endByte && bodyScore < 60) {
+    while (i < endByte && score + bodyScore < RELEVANT_SCORE) {
       if (isIdentStartByte(buf[i])) {
         const st = i++;
         while (i < endByte && isIdentByte(buf[i])) i++;
@@ -3224,6 +3335,77 @@ function scoreSymbol(sym, buf, spans, lineNums, q) {
   return score;
 }
 
+function symbolLineCount(sym) {
+  return sym.bodyEnd - sym.sigStart + 1;
+}
+
+/**
+ * True when the symbol is kept whatever its score: too short to be worth a marker, or starting
+ * inside the header window and small enough to keep whole rather than bisect.
+ */
+function isAlwaysKeptSymbol(sym, hdrKeepEnd) {
+  const n = symbolLineCount(sym);
+  return (
+    n <= SMALL_SYMBOL_MAX_LINES ||
+    sym.bodyEnd <= sym.sigEnd ||
+    (sym.sigStart < hdrKeepEnd && n <= HEADER_SYMBOL_MAX_LINES)
+  );
+}
+
+/**
+ * Promotes would-be-omitted symbols that a relevant symbol's body names. One hop only (promoted
+ * symbols are not scanned), and only the first `MAX_PROMOTED_CALLEES` in declaration order.
+ * Identifiers match exactly, or ignoring ASCII case from 4 bytes up.
+ */
+function promoteLocalCallees(symbols, buf, spans, hdrKeepEnd) {
+  const candidates = [];
+  const byLowerName = new Map();
+  for (const sym of symbols) {
+    // Test titles are labels, not names that code can call.
+    if (
+      !sym.isContainer &&
+      sym.score < RELEVANT_SCORE &&
+      sym.name.length >= 3 &&
+      sym.kindLabel !== "test" &&
+      !isAlwaysKeptSymbol(sym, hdrKeepEnd)
+    ) {
+      candidates.push(sym);
+      const low = asciiLowerStr(sym.name);
+      if (!byLowerName.has(low)) byLowerName.set(low, []);
+      byLowerName.get(low).push(sym);
+    }
+  }
+  if (candidates.length === 0) return;
+
+  const called = new Set();
+  for (const sym of symbols) {
+    if (sym.isContainer || sym.score < RELEVANT_SCORE) continue;
+    const endByte = spans[sym.bodyEnd].contentEnd;
+    let i = spans[sym.bodyStart].start;
+    while (i < endByte) {
+      if (!isIdentStartByte(buf[i])) {
+        i++;
+        continue;
+      }
+      const st = i++;
+      while (i < endByte && isIdentByte(buf[i])) i++;
+      const tok = buf.toString("latin1", st, i);
+      for (const cand of byLowerName.get(asciiLowerStr(tok)) || []) {
+        if (cand.name === tok || cand.name.length >= 4) called.add(cand);
+      }
+    }
+  }
+
+  let promoted = 0;
+  for (const cand of candidates) {
+    if (promoted >= MAX_PROMOTED_CALLEES) break;
+    if (called.has(cand)) {
+      cand.score += CALLEE_SCORE;
+      promoted++;
+    }
+  }
+}
+
 export function sliceCodeQueryAwareOpt(inp, ctx) {
   if (inp.hasExplicitRange || inp.isError || inp.isMultiPart) return null;
   const buf = Buffer.isBuffer(inp.content) ? inp.content : Buffer.from(inp.content, "utf8");
@@ -3238,10 +3420,13 @@ export function sliceCodeQueryAwareOpt(inp, ctx) {
   if (codeCount <= 250) return null;
 
   const lineNums = new Int32Array(spans.length);
+  const codeStarts = new Int32Array(spans.length);
   const baseLn = gutter.hasGutter ? gutter.startLine : 1;
   for (let li = 0; li < spans.length; li++) {
+    codeStarts[li] = spans[li].start;
     if (gutter.hasGutter && li >= firstCodeIdx && li < codeEndIdx) {
-      const [ln] = stripLineGutter(buf.subarray(spans[li].start, spans[li].contentEnd));
+      const [ln, off] = stripLineGutter(buf.subarray(spans[li].start, spans[li].contentEnd));
+      if (ln !== null) codeStarts[li] += off;
       lineNums[li] = ln !== null ? ln : baseLn + (li - firstCodeIdx);
     } else if (gutter.hasGutter && li < firstCodeIdx) {
       lineNums[li] = baseLn;
@@ -3260,63 +3445,97 @@ export function sliceCodeQueryAwareOpt(inp, ctx) {
   let anyRelevant = false;
   for (const sym of symbols) {
     sym.score = scoreSymbol(sym, buf, spans, lineNums, q);
-    if (!sym.isContainer && sym.score >= 35) anyRelevant = true;
+    if (!sym.isContainer && sym.score >= RELEVANT_SCORE) anyRelevant = true;
   }
+
+  // Always-kept windows: top header/imports and the file footer (exports, `main` guards).
+  const hdrKeepEnd = Math.min(firstCodeIdx + HEADER_KEEP_LINES, codeEndIdx);
+  const tailKeepStart = Math.max(codeEndIdx - TAIL_KEEP_LINES, firstCodeIdx);
+  if (anyRelevant) promoteLocalCallees(symbols, buf, spans, hdrKeepEnd);
 
   const keep = new Uint8Array(spans.length);
   keep.fill(1);
-  const nonContainerIndices = [];
-  for (let sj = 0; sj < symbols.length; sj++) {
-    const sym = symbols[sj];
-    if (!sym.isContainer) {
-      nonContainerIndices.push(sj);
-      const spanLen = sym.bodyEnd - sym.sigStart + 1;
-      const keepFull = spanLen <= 6 || (anyRelevant && sym.score >= 35);
-      if (!keepFull && sym.bodyEnd > sym.sigEnd) {
-        const firstOmit = sym.sigEnd + 1;
-        const lastOmit = lang === SliceLang.Python ? sym.bodyEnd + 1 : sym.bodyEnd;
-        for (let oi = firstOmit; oi < lastOmit && oi < codeEndIdx; oi++) keep[oi] = 0;
-      }
-    }
-  }
+  const nonContainer = symbols.filter((sym) => !sym.isContainer);
+  const ncLen = nonContainer.length;
+  // `dropped[k]`: the k-th non-container symbol is irrelevant and loses its body.
+  const dropped = nonContainer.map(
+    (sym) => !isAlwaysKeptSymbol(sym, hdrKeepEnd) && !(anyRelevant && sym.score >= RELEVANT_SCORE),
+  );
 
   if (!anyRelevant) {
+    // Nothing matched: keep short type definitions plus the first two and the last function.
+    const typeKinds = ["struct", "enum", "type", "interface"];
+    const fnKinds = ["fn", "function", "func", "def", "method"];
     let keptFnHead = 0;
-    let lastFnIdx = -1;
-    for (const idx of nonContainerIndices) {
-      const sym = symbols[idx];
-      const isTypeDef =
-        sym.kindLabel === "struct" ||
-        sym.kindLabel === "enum" ||
-        sym.kindLabel === "type" ||
-        sym.kindLabel === "interface";
-      const spanLen = sym.bodyEnd - sym.sigStart + 1;
-      if (isTypeDef && spanLen <= 25) {
-        for (let k = sym.sigStart; k <= sym.bodyEnd && k < codeEndIdx; k++) keep[k] = 1;
-      } else if (
-        sym.kindLabel === "fn" ||
-        sym.kindLabel === "function" ||
-        sym.kindLabel === "func" ||
-        sym.kindLabel === "def" ||
-        sym.kindLabel === "method"
-      ) {
+    let lastFn = -1;
+    for (let fi = 0; fi < ncLen; fi++) {
+      const sym = nonContainer[fi];
+      if (typeKinds.includes(sym.kindLabel) && symbolLineCount(sym) <= 25) {
+        dropped[fi] = false;
+      } else if (fnKinds.includes(sym.kindLabel)) {
         if (keptFnHead < 2) {
-          for (let k = sym.sigStart; k <= sym.bodyEnd && k < codeEndIdx; k++) keep[k] = 1;
+          dropped[fi] = false;
           keptFnHead++;
         }
-        lastFnIdx = idx;
+        lastFn = fi;
       }
     }
-    if (lastFnIdx !== -1) {
-      const sym = symbols[lastFnIdx];
-      for (let k = sym.sigStart; k <= sym.bodyEnd && k < codeEndIdx; k++) keep[k] = 1;
-    }
+    if (lastFn !== -1) dropped[lastFn] = false;
   }
 
-  const hdrKeepEnd = Math.min(firstCodeIdx + 35, codeEndIdx);
-  for (let hi = 0; hi < hdrKeepEnd; hi++) keep[hi] = 1;
-  for (let ti = codeEndIdx; ti < spans.length; ti++) keep[ti] = 1;
+  // Dropped symbols keep their signature (and closing brace line).
+  for (let di = 0; di < ncLen; di++) {
+    if (!dropped[di]) continue;
+    const sym = nonContainer[di];
+    const lastOmit = lang === SliceLang.Python ? sym.bodyEnd + 1 : sym.bodyEnd;
+    for (let oi = sym.sigEnd + 1; oi < lastOmit; oi++) keep[oi] = 0;
+  }
+  // Leading wrapper lines precede the header window; trailing metadata follows the tail window.
+  keep.fill(1, 0, hdrKeepEnd);
+  keep.fill(1, tailKeepStart);
 
+  const codeLine = (i) => trimAsciiSlice(buf.subarray(codeStarts[i], spans[i].contentEnd)).toString("utf8");
+  const isTriviaGap = (from, to) => {
+    for (let i = from; i < to; i++) {
+      const tr = codeLine(i);
+      if (tr && !isDocOrAttrLine(lang, tr)) return false;
+    }
+    return true;
+  };
+
+  // Collapse each run of adjacent dropped symbols, signatures included, into one omission.
+  for (let ra = 0; ra < ncLen; ) {
+    const first = nonContainer[ra];
+    if (!dropped[ra] || first.sigStart < hdrKeepEnd || first.bodyEnd >= tailKeepStart) {
+      ra++;
+      continue;
+    }
+    let runLastLine = first.bodyEnd;
+    let rb = ra + 1;
+    while (rb < ncLen && dropped[rb]) {
+      const nxt = nonContainer[rb];
+      if (
+        nxt.bodyEnd >= tailKeepStart ||
+        nxt.containerName !== first.containerName ||
+        !isTriviaGap(runLastLine + 1, nxt.sigStart)
+      ) {
+        break;
+      }
+      runLastLine = nxt.bodyEnd;
+      rb++;
+    }
+    if (rb - ra >= MIN_COALESCED_SYMBOLS) {
+      // Docs picked up mid block comment keep their `*` lines so the comment opened above stays closed.
+      let from = first.sigStart;
+      if (lang !== SliceLang.Python) {
+        while (from < first.sigEnd && codeLine(from).startsWith("*")) from++;
+      }
+      keep.fill(0, from, runLastLine + 1);
+    }
+    ra = rb;
+  }
+
+  // Never omit tiny gaps (< 4 contiguous lines).
   for (let gi = firstCodeIdx; gi < codeEndIdx; ) {
     if (!keep[gi]) {
       let ge = gi;
@@ -3335,8 +3554,8 @@ export function sliceCodeQueryAwareOpt(inp, ctx) {
   const parts = [];
   let keptCode = 0;
   let omittedCode = 0;
+  let omissionMarkers = 0;
   let symCursor = 0;
-  const ncLen = nonContainerIndices.length;
 
   for (let ei = 0; ei < spans.length; ) {
     if (keep[ei]) {
@@ -3348,11 +3567,12 @@ export function sliceCodeQueryAwareOpt(inp, ctx) {
       while (runEnd < spans.length && !keep[runEnd]) runEnd++;
       const lastIdx = runEnd - 1;
       omittedCode += runEnd - ei;
-      while (symCursor < ncLen && symbols[nonContainerIndices[symCursor]].bodyEnd < ei) symCursor++;
+      omissionMarkers++;
+      while (symCursor < ncLen && nonContainer[symCursor].bodyEnd < ei) symCursor++;
       const labels = [];
       let totalLabels = 0;
       for (let scI = symCursor; scI < ncLen; scI++) {
-        const sym = symbols[nonContainerIndices[scI]];
+        const sym = nonContainer[scI];
         if (sym.sigStart > lastIdx) break;
         if (sym.bodyEnd >= ei) {
           const lbl = sym.containerName
@@ -3382,7 +3602,12 @@ export function sliceCodeQueryAwareOpt(inp, ctx) {
   );
   const outBuf = Buffer.concat([prevOut, footer]);
   const compText = outBuf.toString("utf8");
-  if (omittedCode >= 30 && outBuf.length * 100 < buf.length * 80 && !isWsOnlyStr(compText)) {
+  if (
+    omittedCode >= 30 &&
+    omissionMarkers * 4 <= omittedCode &&
+    outBuf.length * 100 < buf.length * 80 &&
+    !isWsOnlyStr(compText)
+  ) {
     return { compText, passName: "slicer", passVer: PIPELINE_PASS_VER, changed: true };
   }
   return null;
@@ -3395,36 +3620,59 @@ export function sliceCodeQueryAwareOpt(inp, ctx) {
 function isMarkdownHrLine(tr) {
   if (tr.length < 3) return false;
   const ch = tr[0];
-  if (ch !== "-" && ch !== "*" && ch !== "_") return false;
+  if (ch !== 45 && ch !== 42 && ch !== 95) return false;
   for (let i = 0; i < tr.length; i++) {
-    if (tr[i] !== ch && tr[i] !== " ") return false;
+    if (tr[i] !== ch && tr[i] !== 32) return false;
   }
   return true;
 }
 
+/**
+ * Replaces every closed `<example>...</example>` span with one space. Returns `text` unchanged when
+ * there is no closed span or fewer than 24 bytes of substantive text would remain.
+ */
+function stripInlineExamples(text) {
+  const lower = asciiLowerStr(text);
+  let out = "";
+  let pos = 0;
+  for (;;) {
+    const open = lower.indexOf("<example>", pos);
+    if (open === -1) break;
+    const close = lower.indexOf("</example>", open);
+    if (close === -1) break;
+    out += `${text.slice(pos, open)} `;
+    pos = close + 10;
+  }
+  if (pos === 0) return text;
+  out += text.slice(pos);
+  return trimAsciiSlice(Buffer.from(out, "utf8")).length < 24 ? text : out;
+}
+
 function compactDescriptionText(raw, maxLen) {
-  const lines = raw.split(/\r?\n/);
+  const source = Buffer.from(stripInlineExamples(raw), "utf8");
   const normLines = [];
-  for (const line of lines) {
-    let tr = line.trim();
-    if (!tr || isMarkdownHrLine(tr)) continue;
+  for (const sp of splitLineSpans(source)) {
+    let tr = trimAsciiSlice(source.subarray(sp.start, sp.contentEnd));
+    if (tr.length === 0 || isMarkdownHrLine(tr)) continue;
     let h = 0;
-    while (h < tr.length && h < 6 && tr[h] === "#") h++;
-    if (h > 0 && h < tr.length && tr[h] === " ") tr = tr.slice(h + 1);
-    normLines.push(tr.replace(/[ \t]+/g, " "));
+    while (h < tr.length && h < 6 && tr[h] === 35) h++;
+    if (h > 0 && h < tr.length && tr[h] === 32) tr = tr.subarray(h + 1);
+    normLines.push(tr.toString("utf8").replace(/[ \t]+/g, " "));
   }
   const norm = normLines.join("\n");
   if (!norm) return raw;
-  if (Buffer.byteLength(norm, "utf8") <= maxLen) return norm;
+  const normBuf = Buffer.from(norm, "utf8");
+  if (normBuf.length <= maxLen) return norm;
 
-  const lower = asciiLowerStr(norm);
-  let cut = norm.length;
+  // latin1 keeps one character per byte, so indices are byte offsets.
+  const lower = asciiLowerStr(normBuf.toString("latin1"));
+  let cut = normBuf.length;
   for (const pat of ["\nexamples:", "\nexample:", "<example>"]) {
     const idx = lower.indexOf(pat);
     if (idx >= 24 && idx < cut) cut = idx;
   }
-  const work = norm.slice(0, cut).trim();
-  const workBuf = Buffer.from(work, "utf8");
+  const workBuf = trimAsciiSlice(normBuf.subarray(0, cut));
+  const work = workBuf.toString("utf8");
   if (workBuf.length <= maxLen && workBuf.length > 0) return work;
 
   const limit = maxLen > 3 ? maxLen - 3 : maxLen;
@@ -3467,6 +3715,11 @@ const PROPERTIES_MAP_KEYS = new Set(["properties", "patternProperties", "$defs",
 const NESTED_SCHEMA_KEYS = new Set(["items", "additionalProperties", "not", "if", "then", "else"]);
 const SCHEMA_ARRAY_KEYS = new Set(["anyOf", "oneOf", "allOf", "prefixItems"]);
 
+/** Schema annotations with no validation semantics; only consulted for keys of a schema object. */
+function isDroppableSchemaKey(k, val) {
+  return k === "$comment" || k === "x-google-enum-descriptions" || k === "examples" || (k === "title" && typeof val === "string");
+}
+
 function minifyToolValue(val, depth, ctx, descCap) {
   if (depth > MAX_TOOLS_JSON_DEPTH) throw new Error("depth");
   if (Array.isArray(val)) {
@@ -3474,8 +3727,13 @@ function minifyToolValue(val, depth, ctx, descCap) {
     return val.map((item) => minifyToolValue(item, depth + 1, elemCtx, 0));
   }
   if (val !== null && typeof val === "object") {
-    const out = {};
+    const out = [];
     for (const [k, v] of Object.entries(val)) {
+      if (ctx === "schema" && isDroppableSchemaKey(k, v)) {
+        // Walk the dropped value with the same depth strictness.
+        minifyToolValue(v, depth + 1, "literal", 0);
+        continue;
+      }
       let childCtx = "literal";
       let childDescCap = 0;
       if (ctx === "literal" || LITERAL_SUBTREE_KEYS.has(k)) {
@@ -3494,9 +3752,9 @@ function minifyToolValue(val, depth, ctx, descCap) {
         else if (NESTED_SCHEMA_KEYS.has(k) || SCHEMA_ARRAY_KEYS.has(k)) childCtx = "schema";
         else if (k === "description") childDescCap = depth <= 2 ? TOOL_TOP_DESC_CAP : TOOL_PROP_DESC_CAP;
       }
-      out[k] = minifyToolValue(v, depth + 1, childCtx, childDescCap);
+      out.push([k, minifyToolValue(v, depth + 1, childCtx, childDescCap)]);
     }
-    return out;
+    return Object.fromEntries(out);
   }
   if (typeof val === "string" && descCap > 0) {
     return compactDescriptionText(val, descCap);
@@ -3504,14 +3762,52 @@ function minifyToolValue(val, depth, ctx, descCap) {
   return val;
 }
 
+function jsonByteLength(val) {
+  return Buffer.byteLength(JSON.stringify(val), "utf8");
+}
+
+function isPlainObject(val) {
+  return val !== null && typeof val === "object" && !Array.isArray(val);
+}
+
+/** Minifies a `tools[]` array with the `aggressive` rules; null when nothing shrinks. */
 export function minifyToolsArray(tools) {
   if (!Array.isArray(tools) || tools.length === 0) return null;
   try {
-    const origBytes = Buffer.byteLength(JSON.stringify(tools), "utf8");
     const min = minifyToolValue(tools, 0, "root", 0);
-    const minBytes = Buffer.byteLength(JSON.stringify(min), "utf8");
-    if (minBytes < origBytes) return min;
+    return jsonByteLength(min) < jsonByteLength(tools) ? min : null;
+  } catch {
     return null;
+  }
+}
+
+/** One envelope level of a `tool_addition` block: 0 is the block itself, 1 its `tool` object. */
+function minifyToolAdditionLevel(val, level) {
+  const childKey = level === 0 ? "tool" : "definition";
+  if (!isPlainObject(val) || val.type !== (level === 0 ? "tool_addition" : "tool_definition")) return null;
+  if (!isPlainObject(val[childKey])) return null;
+  const out = [];
+  for (const [k, v] of Object.entries(val)) {
+    if (k === childKey) {
+      // Depth 1 matches a `tools[]` element, so both paths apply identical caps.
+      const child = level === 0 ? minifyToolAdditionLevel(v, 1) : minifyToolValue(v, 1, "tool", 0);
+      if (child === null) return null;
+      out.push([k, child]);
+    } else {
+      out.push([k, minifyToolValue(v, level + 1, "literal", 0)]);
+    }
+  }
+  return Object.fromEntries(out);
+}
+
+/**
+ * Minifies the inline tool definition of one `tool_addition` content block with the `tools[]` rules.
+ * Null for tool references, any other shape, or when nothing shrinks.
+ */
+export function minifyToolAddition(block) {
+  try {
+    const min = minifyToolAdditionLevel(block, 0);
+    return min !== null && jsonByteLength(min) < jsonByteLength(block) ? min : null;
   } catch {
     return null;
   }
@@ -3702,6 +3998,10 @@ export function computeSessionFingerprint(route, body, clientSessionId = "") {
     hasUser = true;
   } else if (Array.isArray(msgs)) {
     for (const m of msgs) {
+      if (typeof m === "string" && route === "openai.responses" && !hasUser) {
+        updateFramed(userH, "usr_t", m);
+        hasUser = true;
+      }
       if (!m || typeof m !== "object") continue;
       if (m.role === "system" || m.role === "developer") {
         if (!hasUser && m.content !== undefined && hashSystemContent(m.content, sysH)) hasSys = true;
@@ -3744,6 +4044,12 @@ export class PrefixLru {
     this.capacity = capacity;
     this.map = new Map();
     this.evictions = 0;
+    // Pass 5 `tool_addition` memo; its evictions only cost a recompute and never change output.
+    this.toolAdditionMemo = new Map();
+  }
+  setToolAdditionMemo(key, val) {
+    if (this.toolAdditionMemo.size >= this.capacity) this.toolAdditionMemo.delete(this.toolAdditionMemo.keys().next().value);
+    this.toolAdditionMemo.set(key, val);
   }
   get(key) {
     if (!this.map.has(key)) return undefined;
@@ -3763,6 +4069,7 @@ export class PrefixLru {
   }
   clear() {
     this.map.clear();
+    this.toolAdditionMemo.clear();
     this.evictions = 0;
   }
 }
@@ -3807,21 +4114,133 @@ function makeCacheKey(sessionId, blockKey, contentHash) {
   return `${sessionId}|${blockKey}|${contentHash}`;
 }
 
-function pushCapped(arr, item, cap = 4) {
-  if (!item) return;
+function pushCapped(arr, item, cap) {
   if (arr.length >= cap) arr.shift();
   arr.push(item);
 }
 
-function extractTextFromContent(val) {
-  if (typeof val === "string") return val;
-  if (Array.isArray(val)) {
-    return val
-      .map((el) => (typeof el === "string" ? el : el && typeof el === "object" && typeof el.text === "string" ? el.text : ""))
-      .filter(Boolean)
-      .join("\n");
+/**
+ * Genuine task text of a user text block: the text itself when it opens with no reminder, otherwise
+ * what follows every leading `<system-reminder>` envelope. Null when nothing genuine is left.
+ */
+function genuineText(text) {
+  const skipWs = (i) => {
+    while (i < text.length && " \t\r\n".includes(text[i])) i++;
+    return i;
+  };
+  let at = skipWs(0);
+  let stripped = false;
+  while (text.startsWith(REMINDER_OPEN, at)) {
+    const close = text.indexOf(REMINDER_CLOSE, at + REMINDER_OPEN.length);
+    if (close === -1) return null;
+    at = skipWs(close + REMINDER_CLOSE.length);
+    stripped = true;
   }
-  return "";
+  if (at >= text.length) return null;
+  return stripped ? text.slice(at) : text;
+}
+
+/** Byte-bounded accumulator for query-context text. */
+class BoundedText {
+  constructor(maxBytes) {
+    this.maxBytes = maxBytes;
+    this.parts = [];
+    this.length = 0;
+  }
+  get full() {
+    return this.length >= this.maxBytes;
+  }
+  /** Appends `text` on a new line, truncated to the remaining budget. */
+  pushLine(text) {
+    if (this.length > 0 && !this.full) {
+      this.parts.push(Buffer.from("\n"));
+      this.length++;
+    }
+    const b = Buffer.from(text, "utf8");
+    const part = b.subarray(0, utf8FloorBoundary(b, Math.max(0, this.maxBytes - this.length)));
+    this.parts.push(part);
+    this.length += part.length;
+  }
+  toString() {
+    return Buffer.concat(this.parts).toString("utf8");
+  }
+}
+
+/** Appends the genuine text of one user content value in order, skipping reminders and non-text. */
+function pushPromptParts(val, out) {
+  if (typeof val === "string") {
+    const text = genuineText(val);
+    if (text !== null) out.pushLine(text);
+  } else if (Array.isArray(val)) {
+    for (const el of val) {
+      if (out.full) break;
+      if (typeof el === "string") pushPromptParts(el, out);
+      else if (isPlainObject(el) && typeof el.text === "string") pushPromptParts(el.text, out);
+    }
+  }
+}
+
+/** Prompt of an OpenAI content array; a reminder-only turn falls back to the previous real prompt. */
+function openaiArrayPrompt(body, content) {
+  const own = new BoundedText(MAX_USER_PROMPT_BYTES);
+  pushPromptParts(content, own);
+  if (own.length > 0) return own.toString();
+  let last = "";
+  for (const [key, msgs] of Object.entries(body)) {
+    if ((key !== "messages" && key !== "input") || !Array.isArray(msgs)) continue;
+    for (const msg of msgs) {
+      const out = new BoundedText(MAX_USER_PROMPT_BYTES);
+      if (typeof msg === "string") pushPromptParts(msg, out);
+      else if (isPlainObject(msg) && msg.role === "user") pushPromptParts(msg.content, out);
+      if (out.length > 0) last = out.toString();
+    }
+  }
+  return last;
+}
+
+/** Appends every string value nested in `val`, one per line. */
+function appendJsonStrings(val, out, depth = 0) {
+  if (out.full || depth > 16) return;
+  if (typeof val === "string") {
+    if (val) out.pushLine(val);
+  } else if (val !== null && typeof val === "object") {
+    for (const v of Object.values(val)) appendJsonStrings(v, out, depth + 1);
+  }
+}
+
+function extractCompressContext(body, latestUser, recentErrors, recentToolArgs) {
+  const prompt = new BoundedText(MAX_USER_PROMPT_BYTES);
+  for (const val of latestUser) {
+    if (prompt.full) break;
+    if (Array.isArray(val)) prompt.pushLine(openaiArrayPrompt(body, val));
+    else pushPromptParts(val, prompt);
+  }
+  const joinStrings = (vals, maxBytes) =>
+    vals
+      .map((val) => {
+        const out = new BoundedText(maxBytes);
+        appendJsonStrings(val, out);
+        return out.toString();
+      })
+      .join("\n");
+  return {
+    latestUserPrompt: prompt.toString(),
+    recentErrorText: joinStrings(recentErrors, MAX_ERROR_TEXT_BYTES),
+    recentToolArgs: joinStrings(recentToolArgs, MAX_TOOL_ARGS_BYTES),
+  };
+}
+
+/** Minifies one `tool_addition` block, memoized per session; credential-bearing blocks stay verbatim. */
+function resolveToolAddition(block, sessionId, lru) {
+  const raw = JSON.stringify(block);
+  const key = `${sessionId}|${sha256Hex(Buffer.from(raw, "utf8"))}`;
+  const memo = lru.toolAdditionMemo.get(key);
+  if (memo !== undefined) return { ...memo, known: true };
+  let comp = containsCredentialPattern(raw) ? null : minifyToolAddition(block);
+  if (comp !== null && containsCredentialPattern(JSON.stringify(comp))) comp = null;
+  const entry = { comp, saved: comp === null ? 0 : jsonByteLength(block) - jsonByteLength(comp) };
+  lru.setToolAdditionMemo(key, entry);
+  return { ...entry, known: false };
 }
 
 function passBucketForName(name) {
@@ -3863,12 +4282,28 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
     return result;
   }
 
-  const fp = computeSessionFingerprint(route, body, clientSessionId);
+  // Chat Completions sends its schemas as `tools` or legacy `functions`; both at once is ambiguous.
+  const isChat = route === "openai.chat_completions";
+  if (isChat && body.tools !== undefined && body.functions !== undefined) {
+    result.failOpen = true;
+    return result;
+  }
+  let fp;
+  try {
+    fp = computeSessionFingerprint(route, body, clientSessionId);
+  } catch {
+    result.failOpen = true;
+    return result;
+  }
   if (!fp.valid) return result;
 
   const toolCalls = new Map();
   const targets = [];
-  let latestUserPrompt = "";
+  // Genuine content of the latest real user message: texts, or one OpenAI content array.
+  let latestUser = [];
+  // `at` is the message index that decides whether a block is new.
+  const toolAdditions = [];
+  let lastAssistantAt = -1;
   const recentErrors = [];
   const recentToolArgs = [];
 
@@ -3896,31 +4331,55 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
       contentHash,
       setter,
     });
-    if (isError) pushCapped(recentErrors, text);
   };
 
+  const recordToolAddition = (arr, idx, at) => {
+    toolAdditions.push({
+      at,
+      val: arr[idx],
+      setter: (v) => {
+        arr[idx] = v;
+      },
+    });
+  };
+  const isGenuineUserContent = (content) =>
+    content !== undefined && (typeof content !== "string" || genuineText(content) !== null);
+
+
   if (route === "anthropic.messages" && Array.isArray(body.messages)) {
+    let latestUserTurn = -1;
     for (let ti = 0; ti < body.messages.length; ti++) {
       const m = body.messages[ti];
       if (!m || typeof m !== "object") continue;
-      if (m.role === "assistant" && Array.isArray(m.content)) {
+      if (m.role === "assistant") lastAssistantAt = ti;
+      if ((m.role === "system" || m.role === "developer") && Array.isArray(m.content)) {
+        for (let bi = 0; bi < m.content.length; bi++) {
+          if (isPlainObject(m.content[bi]) && m.content[bi].type === "tool_addition") recordToolAddition(m.content, bi, ti);
+        }
+      } else if (m.role === "assistant" && Array.isArray(m.content)) {
         for (const blk of m.content) {
-          if (blk && blk.type === "tool_use" && blk.id) {
-            const meta = extractToolInputMeta(blk.input);
-            toolCalls.set(blk.id, { name: blk.name || "", metaKnown: true, ...meta });
-            if (blk.input) pushCapped(recentToolArgs, JSON.stringify(blk.input));
+          if (blk && blk.type === "tool_use") {
+            if (blk.input !== undefined) pushCapped(recentToolArgs, blk.input, 4);
+            if (blk.id) {
+              const meta = extractToolInputMeta(blk.input);
+              toolCalls.set(blk.id, { name: blk.name || "", metaKnown: true, ...meta });
+            }
           }
         }
       } else if (m.role === "user") {
-        if (typeof m.content === "string") {
-          const ts = m.content.trimStart();
-          if (ts && !ts.startsWith("<system-reminder>")) latestUserPrompt = m.content;
-        } else if (Array.isArray(m.content)) {
-          for (const blk of m.content) {
+        if (Array.isArray(m.content)) {
+          for (let bi = 0; bi < m.content.length; bi++) {
+            const blk = m.content[bi];
             if (!blk || typeof blk !== "object") continue;
-            if (blk.type === "text" && typeof blk.text === "string") {
-              const ts = blk.text.trimStart();
-              if (ts && !ts.startsWith("<system-reminder>")) latestUserPrompt = blk.text;
+            if (blk.type === "tool_addition") {
+              recordToolAddition(m.content, bi, ti);
+            } else if ((blk.type === "text" || blk.type === "input_text") && typeof blk.text === "string") {
+              if (genuineText(blk.text) !== null) {
+                // One message can carry several genuine text blocks; only a later message replaces them.
+                if (latestUserTurn !== ti) latestUser = [];
+                latestUserTurn = ti;
+                latestUser.push(blk.text);
+              }
             } else if (blk.type === "tool_result" && blk.tool_use_id) {
               const tm = toolCalls.get(blk.tool_use_id) || {
                 name: "",
@@ -3931,6 +4390,7 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
                 ambiguousPath: false,
               };
               const isErr = blk.is_error === true;
+              if (isErr && blk.content !== undefined) pushCapped(recentErrors, blk.content, 2);
               if (typeof blk.content === "string") {
                 registerTarget(blk.tool_use_id, tm, isErr, false, ti, null, blk.content, (v) => {
                   blk.content = v;
@@ -3948,6 +4408,9 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
               }
             }
           }
+        } else if (isGenuineUserContent(m.content)) {
+          latestUser = [m.content];
+          latestUserTurn = ti;
         }
       }
     }
@@ -3956,7 +4419,11 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
     let ti = 0;
     let previousTool = false;
     for (const m of body.messages) {
-      if (!m || typeof m !== "object") continue;
+      if (!isPlainObject(m)) {
+        ti++;
+        previousTool = false;
+        continue;
+      }
       const tool = m.role === "tool" || m.role === "function";
       if (!tool || !previousTool) ti++;
       previousTool = tool;
@@ -3965,23 +4432,23 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
           if (tc && tc.id && tc.function) {
             let parsedArgs = {};
             if (typeof tc.function.arguments === "string") {
-              pushCapped(recentToolArgs, tc.function.arguments);
+              pushCapped(recentToolArgs, tc.function.arguments, 4);
               try {
                 parsedArgs = JSON.parse(tc.function.arguments);
               } catch {
-                parsedArgs = {};
+                result.failOpen = true;
+                return result;
               }
             } else if (tc.function.arguments && typeof tc.function.arguments === "object") {
               parsedArgs = tc.function.arguments;
-              pushCapped(recentToolArgs, JSON.stringify(parsedArgs));
+              pushCapped(recentToolArgs, parsedArgs, 4);
             }
             const meta = extractToolInputMeta(parsedArgs);
             toolCalls.set(tc.id, { name: tc.function.name || "", metaKnown: true, ...meta });
           }
         }
       } else if (m.role === "user") {
-        const ut = extractTextFromContent(m.content);
-        if (ut && !ut.trimStart().startsWith("<system-reminder>")) latestUserPrompt = ut;
+        if (isGenuineUserContent(m.content)) latestUser = [m.content];
       } else if (m.role === "tool" && m.tool_call_id) {
         const tm = toolCalls.get(m.tool_call_id) || {
           name: "",
@@ -4008,23 +4475,31 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
         }
       }
     }
+  } else if (route === "openai.responses" && typeof body.input === "string") {
+    if (genuineText(body.input) !== null) latestUser = [body.input];
   } else if (route === "openai.responses" && Array.isArray(body.input)) {
     // OpenAI groups consecutive tool outputs into a single one-based turn.
     let ti = 0;
     let previousTool = false;
     for (const item of body.input) {
-      if (!item || typeof item !== "object") continue;
+      if (!isPlainObject(item)) {
+        ti++;
+        previousTool = false;
+        if (typeof item === "string" && genuineText(item) !== null) latestUser = [item];
+        continue;
+      }
       const tool = item.type === "function_call_output";
       if (!tool || !previousTool) ti++;
       previousTool = tool;
       if (item.type === "function_call" && item.call_id) {
         let parsedArgs = {};
         if (typeof item.arguments === "string") {
-          pushCapped(recentToolArgs, item.arguments);
+          pushCapped(recentToolArgs, item.arguments, 4);
           try {
             parsedArgs = JSON.parse(item.arguments);
           } catch {
-            parsedArgs = {};
+            result.failOpen = true;
+            return result;
           }
         }
         const meta = extractToolInputMeta(parsedArgs);
@@ -4053,22 +4528,47 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
             }
           }
         }
-      } else if (item.role === "user") {
-        const ut = extractTextFromContent(item.content);
-        if (ut && !ut.trimStart().startsWith("<system-reminder>")) latestUserPrompt = ut;
+      } else if (item.role === "user" && isGenuineUserContent(item.content)) {
+        latestUser = [item.content];
       }
     }
   }
 
-  const ctx = {
-    latestUserPrompt,
-    recentErrorText: recentErrors.join("\n"),
-    recentToolArgs: recentToolArgs.join("\n"),
-  };
+  const ctx = extractCompressContext(body, latestUser, recentErrors, recentToolArgs);
+
+  // Entries evicted from the LRU are never recomputed: the session may have sent other bytes.
+  const evicted = lru.evictions > 0;
+
+  // Pin the Pass 5 policy per session so a mode change never alters bytes already sent.
+  const toolsKey = isChat && body.functions !== undefined ? "functions" : "tools";
+  const hasTools = Array.isArray(body[toolsKey]) && body[toolsKey].length > 0;
+  let minifyTools = false;
+  let toolsPolicyInserted = false;
+  if (hasTools || toolAdditions.length > 0) {
+    const polKey = makeCacheKey(fp.sessionId, TOOLS_POLICY_KEY, hasTools ? fp.toolsHash : sha256Hex(Buffer.alloc(0)));
+    let pol = lru.get(polKey);
+    if (pol === undefined && !evicted) {
+      const apply = mode === "aggressive";
+      pol = { passName: apply ? "tools_agg_v2" : "tools_raw", unchanged: !apply };
+      lru.set(polKey, pol);
+      toolsPolicyInserted = true;
+    }
+    minifyTools = pol?.passName === "tools_agg_v2";
+  }
 
   // Transcript-local snapshot tracking + `:b<hash8>` base-hash binding
   const candBaseByPath = new Map();
+  // Latest read per path whose full text the agent can still see (never a sliced or summarized one).
+  const transcriptBases = new Map();
   const seenPasses = new Set();
+  let edited = false;
+  const credit = (bucket, saved) => {
+    result.newStrippedBytes += saved;
+    if (bucket) {
+      result.passBytes[bucket] += saved;
+      seenPasses.add(bucket);
+    }
+  };
 
   for (let i = 0; i < targets.length; i++) {
     const t = targets[i];
@@ -4085,17 +4585,13 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
       !t.isMultiPart;
 
     let effKey = t.blockKey;
-    let prevSnap = null;
+    let boundIdx;
     if (snapElig) {
       const pidx = candBaseByPath.get(t.filePath);
       if (pidx !== undefined) {
         const pt = targets[pidx];
         if (pt.turnIndex < t.turnIndex) {
-          prevSnap = {
-            contentHash: pt.contentHash,
-            turnSeen: pt.turnIndex,
-            content: pt.contentBuf,
-          };
+          boundIdx = pidx;
           const btag = sha256Hex(`${pt.blockKey}:${pt.contentHash}`).slice(0, 8);
           effKey = `${t.blockKey}:b${btag}`;
         }
@@ -4107,75 +4603,84 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
       }
     }
 
+    const updateTranscriptBase = (passName) => {
+      if (!snapElig || passName === "slicer" || passName === "junk" || passName === "dedup_unchanged") return;
+      const prev = targets[transcriptBases.get(t.filePath)];
+      if (prev === undefined || (prev.contentHash !== t.contentHash && prev.turnIndex < t.turnIndex)) {
+        transcriptBases.set(t.filePath, i);
+      }
+    };
+
     const cacheKey = makeCacheKey(fp.sessionId, effKey, t.contentHash);
     const cached = lru.get(cacheKey);
     if (cached !== undefined) {
-      if (!cached.unchanged && cached.compText.length < t.text.length) {
+      updateTranscriptBase(cached.passName);
+      if (!cached.unchanged) {
         t.setter(cached.compText);
-        const saved = t.contentBuf.length - cached.compBytes;
-        if (saved > 0) {
-          result.replayedStrippedBytes += saved;
-          const bkt = passBucketForName(cached.passName);
-          if (bkt) seenPasses.add(bkt);
-        }
+        edited = true;
+        result.replayedStrippedBytes += t.contentBuf.length - cached.compBytes;
       }
       continue;
     }
+    if (evicted || containsCredentialPattern(t.contentBuf)) continue;
 
+    let prevSnap = null;
+    if (boundIdx !== undefined && transcriptBases.get(t.filePath) === boundIdx) {
+      const pt = targets[boundIdx];
+      prevSnap = { contentHash: pt.contentHash, turnSeen: pt.turnIndex, content: pt.contentBuf };
+    }
     const outcome = runCompressionPipeline(
       mode,
       { ...t, content: t.contentBuf },
       prevSnap,
       ctx,
     );
+    if (outcome.changed && containsCredentialPattern(outcome.compText)) continue;
+    updateTranscriptBase(outcome.passName);
+
     const compBytes = Buffer.byteLength(outcome.compText, "utf8");
-    const entry = {
+    const unchanged = !outcome.changed || compBytes >= t.contentBuf.length || compBytes > MAX_PERSIST_BLOCK_BYTES;
+    lru.set(cacheKey, {
       passVer: PIPELINE_PASS_VER,
       origBytes: t.contentBuf.length,
       compBytes,
       compText: outcome.compText,
       passName: outcome.passName,
-      unchanged: !outcome.changed,
-    };
-    lru.set(cacheKey, entry);
-
-    if (outcome.changed && compBytes < t.contentBuf.length) {
+      unchanged,
+    });
+    if (!unchanged) {
       t.setter(outcome.compText);
-      const saved = t.contentBuf.length - compBytes;
-      result.newStrippedBytes += saved;
-      const bkt = passBucketForName(outcome.passName);
-      if (bkt) {
-        result.passBytes[bkt] += saved;
-        seenPasses.add(bkt);
-      }
+      edited = true;
+      credit(passBucketForName(outcome.passName), t.contentBuf.length - compBytes);
     }
   }
 
-  // Pass 5 — tools[] minification pinned per session via __session_tools_policy__
-  if (fp.toolsHash && Array.isArray(body.tools) && body.tools.length > 0) {
-    const polKey = makeCacheKey(fp.sessionId, TOOLS_POLICY_KEY, fp.toolsHash);
-    let pol = lru.get(polKey);
-    if (pol === undefined) {
-      const apply = mode === "aggressive";
-      pol = { passName: apply ? "tools_minified_v1" : "tools_raw", unchanged: !apply };
-      lru.set(polKey, pol);
-    }
-    if (pol.passName === "tools_minified_v1") {
-      const origToolsBytes = Buffer.byteLength(JSON.stringify(body.tools), "utf8");
-      const minTools = minifyToolsArray(body.tools);
-      if (minTools !== null) {
-        const minToolsBytes = Buffer.byteLength(JSON.stringify(minTools), "utf8");
-        const saved = origToolsBytes - minToolsBytes;
-        if (saved > 0) {
-          body.tools = minTools;
-          result.newStrippedBytes += saved;
-          result.passBytes.tools += saved;
-          seenPasses.add("tools");
-        }
-      }
+  // Pass 5 — tools[] minification under the pinned policy.
+  if (minifyTools && hasTools) {
+    const minTools = minifyToolsArray(body[toolsKey]);
+    if (minTools !== null) {
+      const saved = jsonByteLength(body[toolsKey]) - jsonByteLength(minTools);
+      body[toolsKey] = minTools;
+      edited = true;
+      if (toolsPolicyInserted) credit("tools", saved);
+      else result.replayedStrippedBytes += saved;
     }
   }
 
+  // Pass 5 on `tool_addition` blocks, under the same pinned policy.
+  if (minifyTools) {
+    for (const part of toolAdditions) {
+      const min = resolveToolAddition(part.val, fp.sessionId, lru);
+      if (min.comp === null) continue;
+      part.setter(min.comp);
+      edited = true;
+      // Blocks appended after the last assistant output are credited once, then count as replayed.
+      if (!min.known && (toolsPolicyInserted || part.at > lastAssistantAt)) credit("tools", min.saved);
+      else result.replayedStrippedBytes += min.saved;
+    }
+  }
+
+  if (!edited) return result;
   result.outStr = JSON.stringify(body);
   result.sentBytes = Buffer.byteLength(result.outStr, "utf8");
   result.passes = Array.from(seenPasses).sort();
