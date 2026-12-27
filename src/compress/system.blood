@@ -74,7 +74,61 @@ priv fn sys_classify_lines(bytes: [u8], spans: [LineSpan]) -> Vec<SysLineKind> {
     kinds
 }
 
-/// Emits one unfenced line: indentation kept, trailing blanks stripped, internal runs collapsed.
+/// True when a trimmed line is three or more dashes and nothing else.
+priv fn sys_is_dash_rule(tr: [u8]) -> bool {
+    tr.len >= 3u64 && sys_run_len(tr, 45u8) == tr.len
+}
+
+/// Trimmed text of line `at`, or an empty slice for a line before the start.
+priv fn sys_prev_trimmed(bytes: [u8], spans: [LineSpan], at: u64) -> [u8] {
+    if at == 0u64 {
+        return bytes[0u64..0u64]
+    }
+    trim_ascii_slice(bytes[spans[at - 1u64].start..spans[at - 1u64].content_end])
+}
+
+/// True when dash rule `at` underlines the unfenced text line above it (a Setext H2 heading), so
+/// dropping it would silently demote that heading to a paragraph.
+priv fn sys_is_setext_underline(bytes: [u8], spans: [LineSpan], kinds: [SysLineKind], at: u64) -> bool {
+    let tr = trim_ascii_slice(bytes[spans[at].start..spans[at].content_end])
+    if at == 0u64 || !sys_is_dash_rule(tr) || kinds[at - 1u64] != SysLineKind.Text {
+        return false
+    }
+    let prev = sys_prev_trimmed(bytes, spans, at)
+    prev.len > 0u64 && prev[0] != 35u8 && !is_markdown_hr_line(prev)
+}
+
+/// True when line `at` ends the MCP server list: a `<system-reminder>` opener, or a dash rule set off
+/// by a blank line above it. Whatever follows belongs to the prompt, not to the last server.
+priv fn sys_is_mcp_boundary(bytes: [u8], spans: [LineSpan], at: u64) -> bool {
+    let tr = trim_ascii_slice(bytes[spans[at].start..spans[at].content_end])
+    if bytes_starts_with(tr, b"<system-reminder>") {
+        return true
+    }
+    sys_is_dash_rule(tr) && sys_prev_trimmed(bytes, spans, at).len == 0u64
+}
+
+/// End of the inline code span opening at `at` (just past its closing backtick run), or `at` when no
+/// run of the same length closes it before `end`.
+priv fn sys_code_span_end(line: [u8], at: u64, end: u64) -> u64 {
+    let open_run = sys_run_len(line[at..end], 96u8)
+    let i: u64 = at + open_run
+    while i < end {
+        i = std.bytes.find_byte(line, i, end, 96u8)
+        if i >= end {
+            return at
+        }
+        let run = sys_run_len(line[i..end], 96u8)
+        i += run
+        if run == open_run {
+            return i
+        }
+    }
+    at
+}
+
+/// Emits one unfenced line: indentation and inline code spans kept, trailing blanks stripped, other
+/// internal blank runs collapsed.
 priv fn sys_push_normalized(mut out: std.bytes.Bytes, line: [u8]) {
     let end: u64 = line.len
     while end > 0u64 && (line[end - 1u64] == 32u8 || line[end - 1u64] == 9u8) {
@@ -87,6 +141,13 @@ priv fn sys_push_normalized(mut out: std.bytes.Bytes, line: [u8]) {
     out.push_bytes(line[0..i])
     while i < end {
         let c: u8 = line[i]
+        if c == 96u8 {
+            let span_end = sys_code_span_end(line, i, end)
+            let stop: u64 = if span_end > i { span_end } else { i + sys_run_len(line[i..end], 96u8) }
+            out.push_bytes(line[i..stop])
+            i = stop
+            continue
+        }
         // `end` is a non-blank boundary, so `i + 1` is in range whenever `c` is blank.
         if (c == 32u8 || c == 9u8) && (line[i + 1u64] == 32u8 || line[i + 1u64] == 9u8) {
             while line[i] == 32u8 || line[i] == 9u8 {
@@ -184,7 +245,8 @@ priv fn sys_compact_mcp_section(
         if kinds[i] == SysLineKind.Fenced {
             // A server's text can be cut off mid-fence, which would swallow the headings after it.
             // Never delete a possible core section: leave the whole subsection alone.
-            if bytes_starts_with(line, b"# ") || bytes_starts_with(line, b"## ") {
+            if bytes_starts_with(line, b"# ") || bytes_starts_with(line, b"## ")
+                || sys_is_mcp_boundary(bytes, spans, i) {
                 return .None
             }
             i += 1u64
@@ -271,7 +333,7 @@ priv fn sys_example_block_end(bytes: [u8], spans: [LineSpan], kinds: [SysLineKin
 
 /// Pass 6 — Deterministic System-Prompt Compactor.
 /// Pure function of `(raw, mode)`, so output is byte-identical from Turn 1 onward. Normalizes
-/// Markdown whitespace outside code fences, compacts oversized server subsections under an
+/// Markdown whitespace outside code fences and inline code spans, compacts oversized server subsections under an
 /// `MCP ... Instructions` H1, and (`Aggressive` only) strips large multi-line example blocks.
 pub fn compact_system_text(raw: str, mode: CompressionMode) -> Option<CompressOutcome> {
     let bytes: [u8] = raw
@@ -285,6 +347,7 @@ pub fn compact_system_text(raw: str, mode: CompressionMode) -> Option<CompressOu
     let kinds = sys_classify_lines(bytes, spans)
     let out = std.bytes.Bytes.with_capacity(bytes.len)
     let in_mcp_instructions: bool = false
+    let seen_mcp_server: bool = false
     let prev_blank: bool = false
 
     let i: u64 = 0u64
@@ -300,9 +363,12 @@ pub fn compact_system_text(raw: str, mode: CompressionMode) -> Option<CompressOu
         }
         if kind == SysLineKind.H1 {
             in_mcp_instructions = bytes_contains_ci(line, b"mcp") && bytes_contains_ci(line, b"instruction")
+            seen_mcp_server = false
         } else if kind == SysLineKind.H2 && in_mcp_instructions {
+            seen_mcp_server = true
             let end: u64 = i + 1u64
-            while end < spans.len() && kinds[end] != SysLineKind.H1 && kinds[end] != SysLineKind.H2 {
+            while end < spans.len() && kinds[end] != SysLineKind.H1 && kinds[end] != SysLineKind.H2
+                && (kinds[end] == SysLineKind.Fenced || !sys_is_mcp_boundary(bytes, spans, end)) {
                 end += 1u64
             }
             if sys_compact_mcp_section(bytes, spans, kinds, i, end, mode) is .Some(section) {
@@ -316,16 +382,19 @@ pub fn compact_system_text(raw: str, mode: CompressionMode) -> Option<CompressOu
                 i = end
                 continue
             }
+        } else if seen_mcp_server && in_mcp_instructions && sys_is_mcp_boundary(bytes, spans, i) {
+            in_mcp_instructions = false
         } else if mode == CompressionMode.Aggressive {
             if sys_example_block_end(bytes, spans, kinds, i) is .Some(after) {
                 i = after
                 continue
             }
         }
+        let is_setext: bool = sys_is_setext_underline(bytes, spans, kinds, i)
         i += 1u64
 
         let tr = trim_ascii_slice(line)
-        if is_markdown_hr_line(tr) || (tr.len == 0u64 && prev_blank) {
+        if (is_markdown_hr_line(tr) && !is_setext) || (tr.len == 0u64 && prev_blank) {
             continue
         }
         prev_blank = tr.len == 0u64
