@@ -1,0 +1,1569 @@
+namespace transfusion
+
+priv const REPORT_MS_PER_DAY: i64 = 86_400_000i64
+priv const REPORT_MAX_SAFE_TS_MS: i64 = 9_000_000_000_000i64
+priv const REPORT_MIN_SAFE_TS_MS: i64 = -9_000_000_000_000i64
+
+/// Display and filtering options for `transfusion stats`.
+@derive(std.Eq, std.Show, Copy)
+pub struct StatsOptions {
+    pub days: u64 = 7,
+    pub color: bool = true,
+    pub json: bool = false,
+    pub width: u16 = 96,
+}
+
+/// Display and filtering options for `transfusion receipt`.
+@derive(std.Eq, std.Show, Copy)
+pub struct ReceiptOptions {
+    pub markdown: bool = false,
+    pub color: bool = true,
+    pub since_days: u64 = 0, // 0 = all-time
+    pub last_session_only: bool = false,
+}
+
+/// Aggregated metrics for one stats breakdown bucket (day, week, project, or model).
+@derive(std.Eq, std.Show)
+pub struct StatsBucket {
+    pub label: str = "",
+    pub requests: u64 = 0,
+    pub sessions: u64 = 0,
+    pub api_input: u64 = 0,
+    pub api_cache_read: u64 = 0,
+    pub api_cache_write: u64 = 0,
+    pub api_output: u64 = 0,
+    pub orig_est_tokens: u64 = 0,
+    pub sent_est_tokens: u64 = 0,
+    pub new_stripped_bytes: u64 = 0,
+    pub replayed_stripped_bytes: u64 = 0,
+    pub cost_usd: f64 = 0.0,
+    pub saved_usd: f64 = 0.0,
+    pub pass_savings: PassSavingsBytes = PassSavingsBytes {},
+}
+
+/// Aggregated summary totals with latency percentiles and fail-open count.
+@derive(std.Eq, std.Show)
+pub struct StatsTotals {
+    pub requests: u64 = 0,
+    pub sessions: u64 = 0,
+    pub api_input: u64 = 0,
+    pub api_cache_read: u64 = 0,
+    pub api_cache_write: u64 = 0,
+    pub api_output: u64 = 0,
+    pub orig_est_tokens: u64 = 0,
+    pub sent_est_tokens: u64 = 0,
+    pub new_stripped_bytes: u64 = 0,
+    pub replayed_stripped_bytes: u64 = 0,
+    pub cost_usd: f64 = 0.0,
+    pub saved_usd: f64 = 0.0,
+    pub pass_savings: PassSavingsBytes = PassSavingsBytes {},
+    pub proxy_p50_us: u64 = 0,
+    pub proxy_p95_us: u64 = 0,
+    pub ttft_med_ms: u64 = 0,
+    pub fail_open_count: u64 = 0,
+}
+
+/// Full structured report produced by `aggregate_stats`.
+@derive(std.Eq, std.Show)
+pub struct StatsReport {
+    pub window_days: u64 = 7,
+    pub project_filter: str = "",
+    pub today: StatsTotals = StatsTotals {},
+    pub last_7d: StatsTotals = StatsTotals {},
+    pub window: StatsTotals = StatsTotals {},
+    pub all_time: StatsTotals = StatsTotals {},
+    pub daily: Vec<StatsBucket> = [],
+    pub weekly: Vec<StatsBucket> = [],
+    pub by_project: Vec<StatsBucket> = [],
+    pub by_model: Vec<StatsBucket> = [],
+}
+
+/// Integer per-pass attribution percentages summing to 100 when total saved bytes > 0.
+@derive(std.Eq, std.Show, Copy)
+pub struct ReceiptPassPct {
+    pub logs: u64 = 0,
+    pub dedup: u64 = 0,
+    pub slicer: u64 = 0,
+    pub junk: u64 = 0,
+    pub tools: u64 = 0,
+}
+
+/// Strictly anonymized aggregate receipt summary.
+/// Contains ZERO project names, file paths, session IDs, hostnames, API keys, or payloads.
+@derive(std.Eq, std.Show)
+pub struct ReceiptSummary {
+    pub period_label: str = "All time",
+    pub requests: u64 = 0,
+    pub sessions: u64 = 0,
+    pub stripped_bytes: u64 = 0,
+    pub new_stripped_bytes: u64 = 0,
+    pub replayed_stripped_bytes: u64 = 0,
+    pub api_input: u64 = 0,
+    pub api_cache_read: u64 = 0,
+    pub api_cache_write: u64 = 0,
+    pub api_output: u64 = 0,
+    pub orig_est_tokens: u64 = 0,
+    pub sent_est_tokens: u64 = 0,
+    pub proxy_p50_us: u64 = 0,
+    pub proxy_p95_us: u64 = 0,
+    pub ttft_med_ms: u64 = 0,
+    pub cost_usd: f64 = 0.0,
+    pub saved_usd: f64 = 0.0,
+    pub pass_savings: PassSavingsBytes = PassSavingsBytes {},
+    pub models: Vec<str> = [],
+}
+
+// ---------------------------------------------------------------------------
+// Pure internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn clamp_pos_u64(v: i64) -> u64 {
+    if v > 0i64 { v.to_u64() } else { 0u64 }
+}
+
+priv fn safe_f64(v: f64) -> f64 {
+    if std.f64.is_nan(v) || std.f64.is_infinite(v) || v < 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+priv fn is_llm_inference_route(route: str) -> bool {
+    route != "anthropic.count_tokens" && route != "passthrough"
+}
+
+priv fn is_counted_llm_row(row: RequestRow) -> bool {
+    row.status >= 200i64 && row.status < 300i64 && is_llm_inference_route(row.route)
+}
+
+priv fn matches_project_filter(row: RequestRow, project_filter: str) -> bool {
+    if project_filter.len() == 0u64 {
+        return true
+    }
+    if project_filter == "(default)" {
+        return row.project.len() == 0u64 || row.project == "(default)"
+    }
+    row.project == project_filter
+}
+
+priv fn utc_day_start_ms(ts_ms: i64) -> i64 {
+    let day_idx: i64 = if ts_ms >= 0i64 {
+        ts_ms / REPORT_MS_PER_DAY
+    } else {
+        (ts_ms - REPORT_MS_PER_DAY + 1i64) / REPORT_MS_PER_DAY
+    }
+    day_idx * REPORT_MS_PER_DAY
+}
+
+priv fn format_utc_date_ms(ts_ms: i64) -> str {
+    let clamped: i64 = if ts_ms > REPORT_MAX_SAFE_TS_MS {
+        REPORT_MAX_SAFE_TS_MS
+    } else if ts_ms < REPORT_MIN_SAFE_TS_MS {
+        REPORT_MIN_SAFE_TS_MS
+    } else {
+        ts_ms
+    }
+    let dt = std.time.utc(std.time.Timestamp { ns: clamped * 1_000_000i64 })
+    std.time.format_date(dt.date)
+}
+
+priv fn effective_ref_ms(rows: [RequestRow], now_ms: i64) -> i64 {
+    if now_ms > 0i64 {
+        return now_ms
+    }
+    let best: i64 = 0i64
+    let i: u64 = 0u64
+    while i < rows.len {
+        if rows[i].ts > best {
+            best = rows[i].ts
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn window_cutoff_ms(today_start: i64, days: u64) -> i64 {
+    if days == 0u64 {
+        return REPORT_MIN_SAFE_TS_MS
+    }
+    let back_days: i64 = if days > 36500u64 { 36500i64 } else { (days - 1u64).to_i64() }
+    today_start - back_days * REPORT_MS_PER_DAY
+}
+
+priv fn percentile_u64(sorted: [u64], pct: u64) -> u64 {
+    if sorted.len == 0u64 {
+        return 0u64
+    }
+    let rank: u64 = (sorted.len * pct + 99u64) / 100u64
+    let idx: u64 = if rank == 0u64 { 0u64 } else { rank - 1u64 }
+    if idx >= sorted.len {
+        sorted[sorted.len - 1u64]
+    } else {
+        sorted[idx]
+    }
+}
+
+priv fn row_pass_savings(r: RequestRow) -> PassSavingsBytes {
+    PassSavingsBytes {
+        logs: clamp_pos_u64(r.saved_logs_bytes),
+        dedup: clamp_pos_u64(r.saved_dedup_bytes),
+        junk: clamp_pos_u64(r.saved_junk_bytes),
+        slicer: clamp_pos_u64(r.saved_slicer_bytes),
+        tools: clamp_pos_u64(r.saved_tools_bytes),
+    }
+}
+
+priv struct BucketAcc {
+    pub bucket: StatsBucket,
+    pub seen_sessions: std.Map<str, bool>,
+}
+
+priv fn bucket_acc_new(label: str) -> BucketAcc {
+    BucketAcc {
+        bucket: StatsBucket { label: label.clone() },
+        seen_sessions: std.Map.new<str, bool>(),
+    }
+}
+
+priv fn bucket_acc_add(mut acc: BucketAcc, r: RequestRow) {
+    acc.bucket.requests += 1u64
+    if r.session_id.len() > 0u64 && !acc.seen_sessions.contains_str(r.session_id) {
+        acc.seen_sessions.insert(r.session_id.clone(), true)
+        acc.bucket.sessions += 1u64
+    }
+    acc.bucket.api_input += clamp_pos_u64(r.api_input)
+    acc.bucket.api_cache_read += clamp_pos_u64(r.api_cache_read)
+    acc.bucket.api_cache_write += clamp_pos_u64(r.api_cache_write)
+    acc.bucket.api_output += clamp_pos_u64(r.api_output)
+    acc.bucket.orig_est_tokens += clamp_pos_u64(r.orig_est_tokens)
+    acc.bucket.sent_est_tokens += clamp_pos_u64(r.sent_est_tokens)
+    acc.bucket.new_stripped_bytes += clamp_pos_u64(r.new_stripped_bytes)
+    acc.bucket.replayed_stripped_bytes += clamp_pos_u64(r.replayed_stripped_bytes)
+    acc.bucket.cost_usd += safe_f64(r.cost_usd)
+    acc.bucket.saved_usd += safe_f64(r.saved_usd)
+    acc.bucket.pass_savings = acc.bucket.pass_savings.add(row_pass_savings(r))
+}
+
+priv struct TotalsAcc {
+    pub totals: StatsTotals,
+    pub seen_sessions: std.Map<str, bool>,
+    pub proxy_samples: Vec<u64>,
+    pub ttft_samples: Vec<u64>,
+}
+
+priv fn totals_acc_new() -> TotalsAcc {
+    TotalsAcc {
+        totals: StatsTotals {},
+        seen_sessions: std.Map.new<str, bool>(),
+        proxy_samples: [],
+        ttft_samples: [],
+    }
+}
+
+priv fn totals_acc_add(mut acc: TotalsAcc, r: RequestRow) {
+    acc.totals.requests += 1u64
+    if r.session_id.len() > 0u64 && !acc.seen_sessions.contains_str(r.session_id) {
+        acc.seen_sessions.insert(r.session_id.clone(), true)
+        acc.totals.sessions += 1u64
+    }
+    acc.totals.api_input += clamp_pos_u64(r.api_input)
+    acc.totals.api_cache_read += clamp_pos_u64(r.api_cache_read)
+    acc.totals.api_cache_write += clamp_pos_u64(r.api_cache_write)
+    acc.totals.api_output += clamp_pos_u64(r.api_output)
+    acc.totals.orig_est_tokens += clamp_pos_u64(r.orig_est_tokens)
+    acc.totals.sent_est_tokens += clamp_pos_u64(r.sent_est_tokens)
+    acc.totals.new_stripped_bytes += clamp_pos_u64(r.new_stripped_bytes)
+    acc.totals.replayed_stripped_bytes += clamp_pos_u64(r.replayed_stripped_bytes)
+    acc.totals.cost_usd += safe_f64(r.cost_usd)
+    acc.totals.saved_usd += safe_f64(r.saved_usd)
+    acc.totals.pass_savings = acc.totals.pass_savings.add(row_pass_savings(r))
+    if r.fail_open != 0i64 {
+        acc.totals.fail_open_count += 1u64
+    }
+    acc.proxy_samples.push(clamp_pos_u64(r.proxy_us))
+    if r.ttft_ms > 0i64 {
+        acc.ttft_samples.push(r.ttft_ms.to_u64())
+    }
+}
+
+priv fn totals_acc_finish(mut acc: TotalsAcc) -> StatsTotals {
+    acc.proxy_samples.sort_u64()
+    acc.ttft_samples.sort_u64()
+    acc.totals.proxy_p50_us = percentile_u64(acc.proxy_samples.view_of(), 50u64)
+    acc.totals.proxy_p95_us = percentile_u64(acc.proxy_samples.view_of(), 95u64)
+    acc.totals.ttft_med_ms = percentile_u64(acc.ttft_samples.view_of(), 50u64)
+    acc.totals
+}
+
+priv fn add_to_grouped_buckets(
+    mut labels: Vec<str>,
+    mut index_by_label: std.Map<str, u64>,
+    mut accs: Vec<BucketAcc>,
+    key: str,
+    r: RequestRow,
+) {
+    if index_by_label.get_cloned_str(key) is .Some(idx) {
+        bucket_acc_add(mut accs[idx], r)
+        return
+    }
+    let idx: u64 = accs.len()
+    let acc = bucket_acc_new(key)
+    bucket_acc_add(mut acc, r)
+    labels.push(key.clone())
+    index_by_label.insert(key.clone(), idx)
+    accs.push(move acc)
+}
+
+priv fn cmp_f64_desc(a: f64, b: f64) -> std.Ordering {
+    if a > b {
+        std.Ordering.Less
+    } else if a < b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn cmp_u64_desc(a: u64, b: u64) -> std.Ordering {
+    if a > b {
+        std.Ordering.Less
+    } else if a < b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn cmp_str_asc(a: str, b: str) -> std.Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n: u64 = if ab.len < bb.len { ab.len } else { bb.len }
+    let i: u64 = 0u64
+    while i < n {
+        if ab[i] < bb[i] { return std.Ordering.Less }
+        if ab[i] > bb[i] { return std.Ordering.Greater }
+        i += 1u64
+    }
+    if ab.len < bb.len {
+        std.Ordering.Less
+    } else if ab.len > bb.len {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn sort_daily_asc(mut items: Vec<StatsBucket>) {
+    items.sort_by { a, b => cmp_str_asc(a.label, b.label) }
+}
+
+priv fn sort_projects_desc(mut items: Vec<StatsBucket>) {
+    items.sort_by { a, b =>
+        let c1 = cmp_f64_desc(a.saved_usd, b.saved_usd)
+        if c1 != std.Ordering.Equal { return c1 }
+        let c2 = cmp_u64_desc(a.requests, b.requests)
+        if c2 != std.Ordering.Equal { return c2 }
+        cmp_str_asc(a.label, b.label)
+    }
+}
+
+priv fn sort_models_desc(mut items: Vec<StatsBucket>) {
+    items.sort_by { a, b =>
+        let c1 = cmp_f64_desc(a.cost_usd + a.saved_usd, b.cost_usd + b.saved_usd)
+        if c1 != std.Ordering.Equal { return c1 }
+        let c2 = cmp_u64_desc(a.requests, b.requests)
+        if c2 != std.Ordering.Equal { return c2 }
+        cmp_str_asc(a.label, b.label)
+    }
+}
+
+/// Computes integer per-pass percentages summing to 100 when total > 0 (largest-remainder method).
+pub fn compute_pass_pcts(p: PassSavingsBytes) -> ReceiptPassPct {
+    let total: u64 = p.total()
+    if total == 0u64 {
+        return ReceiptPassPct {}
+    }
+    let vals: [u64; 5] = [p.logs, p.dedup, p.slicer, p.junk, p.tools]
+    let floors: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let rems: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let used: [bool; 5] = [false, false, false, false, false]
+    let sum_floor: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let num: u64 = vals[i] * 100u64
+        floors[i] = num / total
+        rems[i] = num % total
+        sum_floor += floors[i]
+        i += 1u64
+    }
+    let rem_units: u64 = if sum_floor < 100u64 { 100u64 - sum_floor } else { 0u64 }
+    let r: u64 = 0u64
+    while r < rem_units {
+        let best_idx: u64 = 0u64
+        let best_rem: u64 = 0u64
+        let found: bool = false
+        let j: u64 = 0u64
+        while j < 5u64 {
+            if !used[j] && (!found || rems[j] > best_rem) {
+                best_idx = j
+                best_rem = rems[j]
+                found = true
+            }
+            j += 1u64
+        }
+        if found {
+            floors[best_idx] += 1u64
+            used[best_idx] = true
+        }
+        r += 1u64
+    }
+    ReceiptPassPct {
+        logs: floors[0],
+        dedup: floors[1],
+        slicer: floors[2],
+        junk: floors[3],
+        tools: floors[4],
+    }
+}
+
+priv fn stripped_pct_pair(
+    api_input: u64,
+    api_cache_read: u64,
+    api_cache_write: u64,
+    orig_est_tokens: u64,
+    sent_est_tokens: u64,
+    new_stripped_bytes: u64,
+    replayed_stripped_bytes: u64,
+) -> (u64, u64) {
+    let stripped_tok: u64 = (new_stripped_bytes + replayed_stripped_bytes) / 4u64
+    let total_prompt_tok: u64 = api_input + api_cache_write + api_cache_read
+    if total_prompt_tok > 0u64 {
+        return (stripped_tok, total_prompt_tok + stripped_tok)
+    }
+    if orig_est_tokens > sent_est_tokens && orig_est_tokens > 0u64 {
+        return (orig_est_tokens - sent_est_tokens, orig_est_tokens)
+    }
+    if stripped_tok > 0u64 && sent_est_tokens > 0u64 {
+        return (stripped_tok, sent_est_tokens + stripped_tok)
+    }
+    (0u64, 0u64)
+}
+
+priv fn pct_f64(num: u64, denom: u64) -> f64 {
+    if denom == 0u64 {
+        return 0.0
+    }
+    let tenths: u64 = (num.to_f64() * 1000.0 / denom.to_f64() + 0.5).to_u64()
+    tenths.to_f64() / 10.0
+}
+
+priv fn sanitize_generic_model_name(raw: str) -> str {
+    let trimmed = raw
+    if trimmed.len() == 0u64 || trimmed.len() > 80u64 {
+        return ""
+    }
+    let s: str = if trimmed.starts_with("anthropic/") {
+        let b: [u8] = trimmed
+        std.text.from_utf8_lossy(b[10..b.len])
+    } else if trimmed.starts_with("openai/") {
+        let b: [u8] = trimmed
+        std.text.from_utf8_lossy(b[7..b.len])
+    } else {
+        trimmed.clone()
+    }
+    let sb: [u8] = s
+    if sb.len == 0u64 {
+        return ""
+    }
+    // Only allow generic model identifier bytes: [A-Za-z0-9._:-]
+    let i: u64 = 0u64
+    while i < sb.len {
+        let c: u8 = sb[i]
+        let ok: bool =
+            (c >= 97u8 && c <= 122u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 45u8 // '-'
+            || c == 46u8 // '.'
+            || c == 95u8 // '_'
+            || c == 58u8 // ':'
+        if !ok {
+            return ""
+        }
+        if c == 46u8 && i + 1u64 < sb.len && sb[i + 1u64] == 46u8 {
+            return ""
+        }
+        i += 1u64
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Pure stats aggregation (ZERO effects)
+// ---------------------------------------------------------------------------
+
+/// Aggregates `RequestRow` slices into today, 7d, window, all-time, daily, weekly,
+/// per-project, and per-model breakdowns. Pure (zero effects).
+pub fn aggregate_stats(rows: [RequestRow], now_ms: i64, days: u64, project_filter: str) -> StatsReport {
+    let filtered: Vec<RequestRow> = []
+    let i: u64 = 0u64
+    while i < rows.len {
+        let r = rows[i]
+        if is_counted_llm_row(r) && matches_project_filter(r, project_filter) {
+            filtered.push(r.clone())
+        }
+        i += 1u64
+    }
+
+    let ref_ms: i64 = effective_ref_ms(filtered.view_of(), now_ms)
+    let today_start: i64 = utc_day_start_ms(ref_ms)
+    let last_7d_start: i64 = today_start - 6i64 * REPORT_MS_PER_DAY
+    let win_start: i64 = window_cutoff_ms(today_start, days)
+
+    let wk3_start: i64 = today_start - 27i64 * REPORT_MS_PER_DAY
+    let wk2_start: i64 = today_start - 20i64 * REPORT_MS_PER_DAY
+    let wk1_start: i64 = today_start - 13i64 * REPORT_MS_PER_DAY
+    let wk0_start: i64 = last_7d_start
+
+    let today_acc = totals_acc_new()
+    let last7_acc = totals_acc_new()
+    let win_acc = totals_acc_new()
+    let all_acc = totals_acc_new()
+
+    let daily_labels: Vec<str> = []
+    let daily_idx = std.Map.new<str, u64>()
+    let daily_accs: Vec<BucketAcc> = []
+
+    let proj_labels: Vec<str> = []
+    let proj_idx = std.Map.new<str, u64>()
+    let proj_accs: Vec<BucketAcc> = []
+
+    let model_labels: Vec<str> = []
+    let model_idx = std.Map.new<str, u64>()
+    let model_accs: Vec<BucketAcc> = []
+
+    let wk_accs: Vec<BucketAcc> = [
+        bucket_acc_new("Wk -3"),
+        bucket_acc_new("Wk -2"),
+        bucket_acc_new("Wk -1"),
+        bucket_acc_new("This wk"),
+    ]
+
+    let fi: u64 = 0u64
+    while fi < filtered.len() {
+        let r = filtered[fi]
+        totals_acc_add(mut all_acc, r)
+
+        if r.ts >= today_start {
+            totals_acc_add(mut today_acc, r)
+        }
+        if r.ts >= last_7d_start {
+            totals_acc_add(mut last7_acc, r)
+        }
+        if r.ts >= win_start {
+            totals_acc_add(mut win_acc, r)
+            let day_label = format_utc_date_ms(r.ts)
+            add_to_grouped_buckets(mut daily_labels, mut daily_idx, mut daily_accs, day_label, r)
+
+            let proj_label: str = if r.project.len() > 0u64 { r.project.clone() } else { "(default)" }
+            add_to_grouped_buckets(mut proj_labels, mut proj_idx, mut proj_accs, proj_label, r)
+
+            let model_label: str = if r.model.len() > 0u64 { r.model.clone() } else { "(unknown)" }
+            add_to_grouped_buckets(mut model_labels, mut model_idx, mut model_accs, model_label, r)
+        }
+
+        if r.ts >= wk0_start {
+            bucket_acc_add(mut wk_accs[3], r)
+        } else if r.ts >= wk1_start {
+            bucket_acc_add(mut wk_accs[2], r)
+        } else if r.ts >= wk2_start {
+            bucket_acc_add(mut wk_accs[1], r)
+        } else if r.ts >= wk3_start {
+            bucket_acc_add(mut wk_accs[0], r)
+        }
+
+        fi += 1u64
+    }
+
+    let daily: Vec<StatsBucket> = []
+    let di: u64 = 0u64
+    while di < daily_accs.len() {
+        daily.push(daily_accs[di].bucket.clone())
+        di += 1u64
+    }
+    sort_daily_asc(mut daily)
+
+    let weekly: Vec<StatsBucket> = []
+    let wi: u64 = 0u64
+    while wi < wk_accs.len() {
+        weekly.push(wk_accs[wi].bucket.clone())
+        wi += 1u64
+    }
+
+    let by_project: Vec<StatsBucket> = []
+    let pi: u64 = 0u64
+    while pi < proj_accs.len() {
+        by_project.push(proj_accs[pi].bucket.clone())
+        pi += 1u64
+    }
+    sort_projects_desc(mut by_project)
+
+    let by_model: Vec<StatsBucket> = []
+    let mi: u64 = 0u64
+    while mi < model_accs.len() {
+        by_model.push(model_accs[mi].bucket.clone())
+        mi += 1u64
+    }
+    sort_models_desc(mut by_model)
+
+    StatsReport {
+        window_days: days,
+        project_filter: project_filter.clone(),
+        today: totals_acc_finish(mut today_acc),
+        last_7d: totals_acc_finish(mut last7_acc),
+        window: totals_acc_finish(mut win_acc),
+        all_time: totals_acc_finish(mut all_acc),
+        daily,
+        weekly,
+        by_project,
+        by_model,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Terminal formatting & ANSI helpers (ZERO ESC bytes when color == false)
+// ---------------------------------------------------------------------------
+
+priv fn esc_code(enabled: bool, params: str) -> str {
+    if !enabled {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(params.len() + 3u64)
+    b.push_byte(27u8) // ESC
+    b.push_byte(91u8) // '['
+    b.push_str(params)
+    b.push_byte(109u8) // 'm'
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn c_reset(color: bool) -> str { esc_code(color, "0") }
+priv fn c_bold(color: bool) -> str { esc_code(color, "1") }
+priv fn c_dim(color: bool) -> str { esc_code(color, "2") }
+priv fn c_green(color: bool) -> str { esc_code(color, "32") }
+priv fn c_cyan(color: bool) -> str { esc_code(color, "36") }
+priv fn c_yellow(color: bool) -> str { esc_code(color, "33") }
+priv fn c_bold_green(color: bool) -> str { esc_code(color, "1;32") }
+priv fn c_bold_cyan(color: bool) -> str { esc_code(color, "1;36") }
+
+/// Counts visible Unicode scalar characters in `s`, skipping ANSI CSI sequences (`ESC [ ... m`).
+priv fn visible_char_count(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len {
+        let ch: u8 = b[i]
+        if ch == 27u8 && i + 1u64 < b.len && b[i + 1u64] == 91u8 {
+            i += 2u64
+            while i < b.len && b[i] != 109u8 {
+                i += 1u64
+            }
+            if i < b.len {
+                i += 1u64
+            }
+            continue
+        }
+        // Count UTF-8 leading bytes (not continuation bytes 0x80..0xBF)
+        if (ch & 0xC0u8) != 0x80u8 {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn rep_push_repeat_str(mut out: std.bytes.Bytes, s: str, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        out.push_str(s)
+        i += 1u64
+    }
+}
+
+priv fn pad_right_vis(s: str, width: u64) -> str {
+    let vis: u64 = visible_char_count(s)
+    if vis >= width {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + (width - vis))
+    out.push_str(s)
+    rep_push_repeat_str(mut out, " ", width - vis)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pad_left_vis(s: str, width: u64) -> str {
+    let vis: u64 = visible_char_count(s)
+    if vis >= width {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + (width - vis))
+    rep_push_repeat_str(mut out, " ", width - vis)
+    out.push_str(s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn truncate_vis(s: str, max_chars: u64) -> str {
+    if max_chars == 0u64 {
+        return ""
+    }
+    if visible_char_count(s) <= max_chars {
+        return s.clone()
+    }
+    let keep: u64 = if max_chars > 1u64 { max_chars - 1u64 } else { 0u64 }
+    let b: [u8] = s
+    let count: u64 = 0u64
+    let byte_end: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len {
+        let ch: u8 = b[i]
+        if (ch & 0xC0u8) != 0x80u8 {
+            if count == keep {
+                byte_end = i
+                break
+            }
+            count += 1u64
+        }
+        i += 1u64
+        byte_end = i
+    }
+    let out = std.bytes.Bytes.with_capacity(byte_end + 4u64)
+    out.push_bytes(b[0..byte_end])
+    out.push_str("…")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn format_pass_split_line(p: PassSavingsBytes) -> str {
+    if p.total() == 0u64 {
+        return "none"
+    }
+    let pct = compute_pass_pcts(p)
+    let out = std.bytes.Bytes.new()
+    let sep: bool = false
+    let items: [(str, u64); 5] = [
+        ("Logs", pct.logs),
+        ("Dedup", pct.dedup),
+        ("Slicer", pct.slicer),
+        ("Junk", pct.junk),
+        ("Tools", pct.tools),
+    ]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let (name, v) = items[i]
+        if v > 0u64 {
+            if sep {
+                out.push_str(" | ")
+            }
+            out.push_str("$name $v%")
+            sep = true
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn rep_format_pass_bar(p: PassSavingsBytes, width: u64, color: bool) -> str {
+    if p.total() == 0u64 || width == 0u64 {
+        let out = std.bytes.Bytes.new()
+        rep_push_repeat_str(mut out, "·", width)
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    let pct = compute_pass_pcts(p)
+    let pcts: [u64; 5] = [pct.logs, pct.dedup, pct.slicer, pct.junk, pct.tools]
+    let glyphs: [str; 5] = ["█", "▓", "▒", "░", "▪"]
+    let colors: [str; 5] = [
+        c_green(color),
+        c_cyan(color),
+        c_yellow(color),
+        c_dim(color),
+        c_bold(color),
+    ]
+    let out = std.bytes.Bytes.new()
+    let used: u64 = 0u64
+    let last_nonzero: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 5u64 {
+        if pcts[k] > 0u64 { last_nonzero = k }
+        k += 1u64
+    }
+    let i: u64 = 0u64
+    while i < 5u64 {
+        if pcts[i] > 0u64 {
+            let cells: u64 = if i == last_nonzero {
+                if width > used { width - used } else { 0u64 }
+            } else {
+                let raw: u64 = (pcts[i] * width + 50u64) / 100u64
+                if raw == 0u64 && used < width {
+                    1u64
+                } else if used + raw > width {
+                    width - used
+                } else {
+                    raw
+                }
+            }
+            if cells > 0u64 {
+                out.push_str(colors[i])
+                rep_push_repeat_str(mut out, glyphs[i], cells)
+                out.push_str(c_reset(color))
+                used += cells
+            }
+        }
+        i += 1u64
+    }
+    if used < width {
+        rep_push_repeat_str(mut out, "·", width - used)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn format_mini_bar(value: f64, max_value: f64, width: u64, color: bool) -> str {
+    if width == 0u64 {
+        return ""
+    }
+    let filled: u64 = if max_value > 0.0 && value > 0.0 {
+        let f = (value / max_value * width.to_f64() + 0.5).to_u64()
+        if f == 0u64 { 1u64 } else if f > width { width } else { f }
+    } else {
+        0u64
+    }
+    let out = std.bytes.Bytes.new()
+    if filled > 0u64 {
+        out.push_str(c_green(color))
+        rep_push_repeat_str(mut out, "█", filled)
+        out.push_str(c_reset(color))
+    }
+    if filled < width {
+        out.push_str(c_dim(color))
+        rep_push_repeat_str(mut out, "░", width - filled)
+        out.push_str(c_reset(color))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_summary_row(mut out: std.bytes.Bytes, label: str, t: StatsTotals, color: bool) {
+    let (s_num, s_den) = stripped_pct_pair(
+        t.api_input, t.api_cache_read, t.api_cache_write,
+        t.orig_est_tokens, t.sent_est_tokens,
+        t.new_stripped_bytes, t.replayed_stripped_bytes,
+    )
+    let stripped_pct = format_pct_tenths(s_num, s_den)
+    let cache_pct = format_pct_tenths(t.api_cache_read, t.api_input + t.api_cache_write + t.api_cache_read)
+    let proxy_str = "${t.proxy_p50_us}/${t.proxy_p95_us}µs"
+    let ttft_str = format_duration_ms(t.ttft_med_ms)
+    let billed_str = format_usd_compact(t.cost_usd)
+    let saved_str = format_usd_compact(t.saved_usd)
+
+    out.push_str("  ")
+    out.push_str(pad_right_vis(label, 10u64))
+    out.push_str(pad_left_vis("${t.requests}", 6u64))
+    out.push_str(pad_left_vis("${t.sessions}", 6u64))
+    out.push_str(pad_left_vis(stripped_pct, 9u64))
+    out.push_str(pad_left_vis(cache_pct, 9u64))
+    out.push_str(pad_left_vis(proxy_str, 13u64))
+    out.push_str(pad_left_vis(ttft_str, 9u64))
+    out.push_str(pad_left_vis(billed_str, 10u64))
+    out.push_str("  ")
+    out.push_str(c_bold_green(color))
+    out.push_str(pad_left_vis(saved_str, 10u64))
+    out.push_str(c_reset(color))
+    out.push_str("\n")
+}
+
+priv fn push_bucket_table(
+    mut out: std.bytes.Bytes,
+    title: str,
+    col_header: str,
+    buckets: [StatsBucket],
+    with_bar: bool,
+    color: bool,
+) {
+    out.push_str("\n")
+    out.push_str(c_bold(color))
+    out.push_str(title)
+    out.push_str(c_reset(color))
+    out.push_str("\n")
+    if buckets.len == 0u64 {
+        out.push_str("  (no data)\n")
+        return
+    }
+    let max_saved: f64 = 0.0
+    let mi: u64 = 0u64
+    while mi < buckets.len {
+        let metric: f64 = if buckets[mi].saved_usd > 0.0 {
+            buckets[mi].saved_usd
+        } else {
+            buckets[mi].cost_usd
+        }
+        if metric > max_saved {
+            max_saved = metric
+        }
+        mi += 1u64
+    }
+
+    out.push_str(c_dim(color))
+    out.push_str("  ")
+    out.push_str(pad_right_vis(col_header, 22u64))
+    out.push_str(pad_left_vis("Reqs", 6u64))
+    out.push_str(pad_left_vis("Sess", 6u64))
+    out.push_str(pad_left_vis("Strip%", 8u64))
+    out.push_str(pad_left_vis("Cache%", 8u64))
+    out.push_str(pad_left_vis("Billed", 10u64))
+    out.push_str(pad_left_vis("Saved", 10u64))
+    if with_bar {
+        out.push_str("  Savings")
+    }
+    out.push_str(c_reset(color))
+    out.push_str("\n")
+
+    let i: u64 = 0u64
+    while i < buckets.len {
+        let b = buckets[i]
+        let (s_num, s_den) = stripped_pct_pair(
+            b.api_input, b.api_cache_read, b.api_cache_write,
+            b.orig_est_tokens, b.sent_est_tokens,
+            b.new_stripped_bytes, b.replayed_stripped_bytes,
+        )
+        let stripped_pct = format_pct_tenths(s_num, s_den)
+        let cache_pct = format_pct_tenths(b.api_cache_read, b.api_input + b.api_cache_write + b.api_cache_read)
+        out.push_str("  ")
+        out.push_str(pad_right_vis(truncate_vis(b.label, 21u64), 22u64))
+        out.push_str(pad_left_vis("${b.requests}", 6u64))
+        out.push_str(pad_left_vis("${b.sessions}", 6u64))
+        out.push_str(pad_left_vis(stripped_pct, 8u64))
+        out.push_str(pad_left_vis(cache_pct, 8u64))
+        out.push_str(pad_left_vis(format_usd_compact(b.cost_usd), 10u64))
+        out.push_str(c_green(color))
+        out.push_str(pad_left_vis(format_usd_compact(b.saved_usd), 10u64))
+        out.push_str(c_reset(color))
+        if with_bar {
+            let metric: f64 = if b.saved_usd > 0.0 { b.saved_usd } else { b.cost_usd }
+            out.push_str("  ")
+            out.push_str(format_mini_bar(metric, max_saved, 12u64, color))
+        }
+        out.push_str("\n")
+        i += 1u64
+    }
+}
+
+/// Renders a human-readable terminal stats report. Pure (zero effects).
+/// Emits ZERO `\x1b` ESC bytes when `opts.color == false`.
+pub fn render_stats_text(rep: StatsReport, opts: StatsOptions) -> str {
+    let color: bool = opts.color
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+
+    let win_label: str = if rep.window_days == 0u64 {
+        "all-time"
+    } else if rep.window_days == 1u64 {
+        "today"
+    } else {
+        "last ${rep.window_days}d"
+    }
+
+    out.push_str(c_bold_cyan(color))
+    out.push_str("TRANSFUSION · Telemetry & Savings Stats")
+    out.push_str(c_reset(color))
+    out.push_str("  ")
+    out.push_str(c_dim(color))
+    out.push_str("($win_label")
+    if rep.project_filter.len() > 0u64 {
+        out.push_str(" · project=${rep.project_filter}")
+    }
+    out.push_str(")")
+    out.push_str(c_reset(color))
+    out.push_str("\n")
+
+    if rep.all_time.requests == 0u64 {
+        out.push_str("\n  No LLM requests recorded yet")
+        if rep.project_filter.len() > 0u64 {
+            out.push_str(" for project \"${rep.project_filter}\"")
+        }
+        out.push_str(".\n  Start proxying traffic with: transfusion run -- claude\n")
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+
+    out.push_str("\n")
+    out.push_str(c_bold(color))
+    out.push_str("Summary")
+    out.push_str(c_reset(color))
+    out.push_str("\n")
+    out.push_str(c_dim(color))
+    out.push_str("  ")
+    out.push_str(pad_right_vis("Window", 10u64))
+    out.push_str(pad_left_vis("Reqs", 6u64))
+    out.push_str(pad_left_vis("Sess", 6u64))
+    out.push_str(pad_left_vis("Strip%", 9u64))
+    out.push_str(pad_left_vis("Cache%", 9u64))
+    out.push_str(pad_left_vis("Proxy p50/95", 13u64))
+    out.push_str(pad_left_vis("TTFT med", 9u64))
+    out.push_str(pad_left_vis("Billed", 10u64))
+    out.push_str("  ")
+    out.push_str(pad_left_vis("Saved", 10u64))
+    out.push_str(c_reset(color))
+    out.push_str("\n")
+
+    push_summary_row(mut out, "Today", rep.today, color)
+    push_summary_row(mut out, "Last 7d", rep.last_7d, color)
+    if rep.window_days != 1u64 && rep.window_days != 7u64 && rep.window_days != 0u64 {
+        push_summary_row(mut out, "Last ${rep.window_days}d", rep.window, color)
+    }
+    push_summary_row(mut out, "All-Time", rep.all_time, color)
+
+    if rep.all_time.fail_open_count > 0u64 {
+        out.push_str("  ")
+        out.push_str(c_yellow(color))
+        out.push_str("Fail-open fallbacks (all-time): ${rep.all_time.fail_open_count}")
+        out.push_str(c_reset(color))
+        out.push_str("\n")
+    }
+
+    // Per-pass attribution bar
+    let pass_src = if rep.window.pass_savings.total() > 0u64 {
+        rep.window.pass_savings
+    } else {
+        rep.all_time.pass_savings
+    }
+    out.push_str("\n")
+    out.push_str(c_bold(color))
+    out.push_str("Pass Attribution")
+    out.push_str(c_reset(color))
+    out.push_str("  (")
+    out.push_str(format_bytes_short(pass_src.total()))
+    out.push_str(" stripped)\n  ")
+    out.push_str(format_pass_split_line(pass_src))
+    out.push_str("\n  ")
+    let bar_w: u64 = if opts.width >= 60u16 { 40u64 } else { 24u64 }
+    out.push_str(rep_format_pass_bar(pass_src, bar_w, color))
+    out.push_str("\n")
+
+    push_bucket_table(mut out, "Daily Breakdown (UTC)", "Date", rep.daily.view_of(), true, color)
+    push_bucket_table(mut out, "Weekly Trend (4 rolling 7d windows)", "Week", rep.weekly.view_of(), true, color)
+    push_bucket_table(mut out, "By Project", "Project", rep.by_project.view_of(), false, color)
+    push_bucket_table(mut out, "By Model", "Model", rep.by_model.view_of(), false, color)
+
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Pure JSON rendering (ZERO effects)
+// ---------------------------------------------------------------------------
+
+priv fn write_pass_savings_json(mut w: std.json.Writer, p: PassSavingsBytes) {
+    w.begin_object()
+    w.field_u64("logs", p.logs)
+    w.field_u64("dedup", p.dedup)
+    w.field_u64("junk", p.junk)
+    w.field_u64("slicer", p.slicer)
+    w.field_u64("tools", p.tools)
+    w.field_u64("total", p.total())
+    w.end_object()
+}
+
+priv fn write_totals_json(mut w: std.json.Writer, t: StatsTotals) {
+    let (s_num, s_den) = stripped_pct_pair(
+        t.api_input, t.api_cache_read, t.api_cache_write,
+        t.orig_est_tokens, t.sent_est_tokens,
+        t.new_stripped_bytes, t.replayed_stripped_bytes,
+    )
+    let cache_den: u64 = t.api_input + t.api_cache_write + t.api_cache_read
+    w.begin_object()
+    w.field_u64("requests", t.requests)
+    w.field_u64("sessions", t.sessions)
+    w.field_u64("api_input", t.api_input)
+    w.field_u64("api_cache_read", t.api_cache_read)
+    w.field_u64("api_cache_write", t.api_cache_write)
+    w.field_u64("api_output", t.api_output)
+    w.field_u64("new_stripped_bytes", t.new_stripped_bytes)
+    w.field_u64("replayed_stripped_bytes", t.replayed_stripped_bytes)
+    w.field_u64("stripped_tokens", (t.new_stripped_bytes + t.replayed_stripped_bytes) / 4u64)
+    w.field_f64("stripped_pct", pct_f64(s_num, s_den))
+    w.field_f64("cache_hit_pct", pct_f64(t.api_cache_read, cache_den))
+    w.field_u64("proxy_p50_us", t.proxy_p50_us)
+    w.field_u64("proxy_p95_us", t.proxy_p95_us)
+    w.field_u64("ttft_med_ms", t.ttft_med_ms)
+    w.field_u64("fail_open_count", t.fail_open_count)
+    w.field_f64("cost_usd", safe_f64(t.cost_usd))
+    w.field_f64("saved_usd", safe_f64(t.saved_usd))
+    w.key("pass_savings")
+    write_pass_savings_json(mut w, t.pass_savings)
+    w.end_object()
+}
+
+priv fn write_buckets_json(mut w: std.json.Writer, buckets: [StatsBucket]) {
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < buckets.len {
+        let b = buckets[i]
+        let (s_num, s_den) = stripped_pct_pair(
+            b.api_input, b.api_cache_read, b.api_cache_write,
+            b.orig_est_tokens, b.sent_est_tokens,
+            b.new_stripped_bytes, b.replayed_stripped_bytes,
+        )
+        let cache_den: u64 = b.api_input + b.api_cache_write + b.api_cache_read
+        w.begin_object()
+        w.field_str("label", b.label)
+        w.field_u64("requests", b.requests)
+        w.field_u64("sessions", b.sessions)
+        w.field_u64("api_input", b.api_input)
+        w.field_u64("api_cache_read", b.api_cache_read)
+        w.field_u64("api_cache_write", b.api_cache_write)
+        w.field_u64("api_output", b.api_output)
+        w.field_u64("new_stripped_bytes", b.new_stripped_bytes)
+        w.field_u64("replayed_stripped_bytes", b.replayed_stripped_bytes)
+        w.field_f64("stripped_pct", pct_f64(s_num, s_den))
+        w.field_f64("cache_hit_pct", pct_f64(b.api_cache_read, cache_den))
+        w.field_f64("cost_usd", safe_f64(b.cost_usd))
+        w.field_f64("saved_usd", safe_f64(b.saved_usd))
+        w.key("pass_savings")
+        write_pass_savings_json(mut w, b.pass_savings)
+        w.end_object()
+        i += 1u64
+    }
+    w.end_array()
+}
+
+/// Renders a `StatsReport` as valid RFC 8259 JSON via `std.json.Writer`. Pure (zero effects).
+pub fn render_stats_json(rep: StatsReport) -> str {
+    let w = std.json.Writer.with_capacity(2048u64)
+    w.begin_object()
+    w.field_u64("window_days", rep.window_days)
+    w.field_str("project_filter", rep.project_filter)
+    w.key("today")
+    write_totals_json(mut w, rep.today)
+    w.key("last_7d")
+    write_totals_json(mut w, rep.last_7d)
+    w.key("window")
+    write_totals_json(mut w, rep.window)
+    w.key("all_time")
+    write_totals_json(mut w, rep.all_time)
+    w.key("pass_savings")
+    write_pass_savings_json(mut w, rep.window.pass_savings)
+    w.key("daily")
+    write_buckets_json(mut w, rep.daily.view_of())
+    w.key("weekly")
+    write_buckets_json(mut w, rep.weekly.view_of())
+    w.key("by_project")
+    write_buckets_json(mut w, rep.by_project.view_of())
+    w.key("by_model")
+    write_buckets_json(mut w, rep.by_model.view_of())
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Pure anonymized receipt aggregation & rendering (ZERO effects)
+// ---------------------------------------------------------------------------
+
+priv fn receipt_period_label(opts: ReceiptOptions) -> str {
+    if opts.last_session_only {
+        return "Last session"
+    }
+    if opts.since_days == 0u64 {
+        return "All time"
+    }
+    if opts.since_days == 1u64 {
+        return "Today"
+    }
+    if opts.since_days == 7u64 {
+        return "Last 7 days"
+    }
+    if opts.since_days == 30u64 {
+        return "Last 30 days"
+    }
+    "Last ${opts.since_days} days"
+}
+
+/// Builds a strictly anonymized `ReceiptSummary` from telemetry rows. Pure (zero effects).
+/// Never carries project names, file paths, session IDs, hostnames, API keys, or payloads.
+pub fn build_receipt_summary(rows: [RequestRow], now_ms: i64, opts: ReceiptOptions) -> ReceiptSummary {
+    let label = receipt_period_label(opts)
+    let counted: Vec<RequestRow> = []
+    let i: u64 = 0u64
+    while i < rows.len {
+        if is_counted_llm_row(rows[i]) {
+            counted.push(rows[i].clone())
+        }
+        i += 1u64
+    }
+
+    let selected: Vec<RequestRow> = []
+    if opts.last_session_only {
+        // Select the latest row's session_id internally, filter, then discard session_id.
+        let target_sess: str = ""
+        let best_ts: i64 = REPORT_MIN_SAFE_TS_MS
+        let found: bool = false
+        let ci: u64 = 0u64
+        while ci < counted.len() {
+            let r = counted[ci]
+            if r.session_id.len() > 0u64 && (!found || r.ts >= best_ts) {
+                best_ts = r.ts
+                target_sess = r.session_id.clone()
+                found = true
+            }
+            ci += 1u64
+        }
+        if found {
+            let si: u64 = 0u64
+            while si < counted.len() {
+                if counted[si].session_id == target_sess {
+                    selected.push(counted[si].clone())
+                }
+                si += 1u64
+            }
+        }
+    } else if opts.since_days == 0u64 {
+        let ci: u64 = 0u64
+        while ci < counted.len() {
+            selected.push(counted[ci].clone())
+            ci += 1u64
+        }
+    } else {
+        let ref_ms: i64 = effective_ref_ms(counted.view_of(), now_ms)
+        let today_start: i64 = utc_day_start_ms(ref_ms)
+        let cutoff: i64 = window_cutoff_ms(today_start, opts.since_days)
+        let ci: u64 = 0u64
+        while ci < counted.len() {
+            if counted[ci].ts >= cutoff {
+                selected.push(counted[ci].clone())
+            }
+            ci += 1u64
+        }
+    }
+
+    let acc = totals_acc_new()
+    let model_labels: Vec<str> = []
+    let model_idx = std.Map.new<str, u64>()
+    let model_accs: Vec<BucketAcc> = []
+
+    let si: u64 = 0u64
+    while si < selected.len() {
+        let r = selected[si]
+        totals_acc_add(mut acc, r)
+        let clean_model = sanitize_generic_model_name(r.model)
+        if clean_model.len() > 0u64 {
+            add_to_grouped_buckets(mut model_labels, mut model_idx, mut model_accs, clean_model, r)
+        }
+        si += 1u64
+    }
+
+    let totals = totals_acc_finish(mut acc)
+    let model_buckets: Vec<StatsBucket> = []
+    let mi: u64 = 0u64
+    while mi < model_accs.len() {
+        model_buckets.push(model_accs[mi].bucket.clone())
+        mi += 1u64
+    }
+    sort_models_desc(mut model_buckets)
+
+    let top_models: Vec<str> = []
+    let cap: u64 = if model_buckets.len() < 3u64 { model_buckets.len() } else { 3u64 }
+    let ti: u64 = 0u64
+    while ti < cap {
+        top_models.push(model_buckets[ti].label.clone())
+        ti += 1u64
+    }
+
+    ReceiptSummary {
+        period_label: label,
+        requests: totals.requests,
+        sessions: totals.sessions,
+        stripped_bytes: totals.new_stripped_bytes + totals.replayed_stripped_bytes,
+        new_stripped_bytes: totals.new_stripped_bytes,
+        replayed_stripped_bytes: totals.replayed_stripped_bytes,
+        api_input: totals.api_input,
+        api_cache_read: totals.api_cache_read,
+        api_cache_write: totals.api_cache_write,
+        api_output: totals.api_output,
+        orig_est_tokens: totals.orig_est_tokens,
+        sent_est_tokens: totals.sent_est_tokens,
+        proxy_p50_us: totals.proxy_p50_us,
+        proxy_p95_us: totals.proxy_p95_us,
+        ttft_med_ms: totals.ttft_med_ms,
+        cost_usd: totals.cost_usd,
+        saved_usd: totals.saved_usd,
+        pass_savings: totals.pass_savings,
+        models: top_models,
+    }
+}
+
+priv fn format_models_csv(models: [str], backticks: bool) -> str {
+    if models.len == 0u64 {
+        return "—"
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < models.len {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        if backticks { out.push_byte(96u8) }
+        out.push_str(models[i])
+        if backticks { out.push_byte(96u8) }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn format_billed_saved_line(cost_usd: f64, saved_usd: f64) -> str {
+    let billed = format_usd_compact(cost_usd)
+    let saved = format_usd_compact(saved_usd)
+    let pre = safe_f64(cost_usd) + safe_f64(saved_usd)
+    if pre > 0.0 && saved_usd > 0.0 {
+        let pct_tenths: u64 = (safe_f64(saved_usd) * 1000.0 / pre + 0.5).to_u64()
+        let pct_str = "${pct_tenths / 10u64}.${pct_tenths % 10u64}%"
+        return "$billed billed · $saved saved ($pct_str)"
+    }
+    "$billed billed · $saved saved"
+}
+
+priv fn rep_push_box_line(mut out: std.bytes.Bytes, inner: str, inner_width: u64, color: bool) {
+    out.push_str(c_dim(color))
+    out.push_str("│")
+    out.push_str(c_reset(color))
+    out.push_str(" ")
+    out.push_str(pad_right_vis(inner, inner_width))
+    out.push_str(" ")
+    out.push_str(c_dim(color))
+    out.push_str("│")
+    out.push_str(c_reset(color))
+    out.push_str("\n")
+}
+
+priv fn rep_push_box_rule(mut out: std.bytes.Bytes, left: str, right: str, inner_width: u64, color: bool) {
+    out.push_str(c_dim(color))
+    out.push_str(left)
+    rep_push_repeat_str(mut out, "─", inner_width + 2u64)
+    out.push_str(right)
+    out.push_str(c_reset(color))
+    out.push_str("\n")
+}
+
+/// Renders a shareable, strictly anonymized rounded-box ASCII/Unicode receipt card.
+/// Pure (zero effects). Emits ZERO `\x1b` ESC bytes when `opts.color == false`.
+pub fn render_receipt_ascii(sum: ReceiptSummary, opts: ReceiptOptions) -> str {
+    let color: bool = opts.color
+    let inner_w: u64 = 58u64
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+
+    rep_push_box_rule(mut out, "╭", "╮", inner_w, color)
+
+    // Title row: left-aligned title + right-aligned period label
+    let title_plain = "TRANSFUSION · Savings Receipt"
+    let gap: u64 = {
+        let used = visible_char_count(title_plain) + visible_char_count(sum.period_label)
+        if inner_w > used { inner_w - used } else { 1u64 }
+    }
+    let header_b = std.bytes.Bytes.new()
+    header_b.push_str(c_bold_cyan(color))
+    header_b.push_str(title_plain)
+    header_b.push_str(c_reset(color))
+    rep_push_repeat_str(mut header_b, " ", gap)
+    header_b.push_str(c_dim(color))
+    header_b.push_str(sum.period_label)
+    header_b.push_str(c_reset(color))
+    rep_push_box_line(mut out, std.text.from_utf8_lossy(header_b.view_of()), inner_w, color)
+
+    rep_push_box_rule(mut out, "├", "┤", inner_w, color)
+
+    if sum.requests == 0u64 {
+        rep_push_box_line(mut out, "No LLM requests recorded yet for ${sum.period_label}.", inner_w, color)
+        rep_push_box_line(mut out, "Run: transfusion run -- claude", inner_w, color)
+        rep_push_box_rule(mut out, "├", "┤", inner_w, color)
+        rep_push_box_line(mut out, "${c_dim(color)}blood-transfusion · anonymized provider-billed receipt${c_reset(color)}", inner_w, color)
+        rep_push_box_rule(mut out, "╰", "╯", inner_w, color)
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+
+    let (s_num, s_den) = stripped_pct_pair(
+        sum.api_input, sum.api_cache_read, sum.api_cache_write,
+        sum.orig_est_tokens, sum.sent_est_tokens,
+        sum.new_stripped_bytes, sum.replayed_stripped_bytes,
+    )
+    let stripped_pct = format_pct_tenths(s_num, s_den)
+    let stripped_tok = format_tokens_short(sum.stripped_bytes / 4u64)
+    let stripped_sz = format_bytes_short(sum.stripped_bytes)
+    let cache_pct = format_pct_tenths(sum.api_cache_read, sum.api_input + sum.api_cache_write + sum.api_cache_read)
+    let billed_saved = format_billed_saved_line(sum.cost_usd, sum.saved_usd)
+
+    let sess_word: str = if sum.sessions == 1u64 { "session" } else { "sessions" }
+    let req_word: str = if sum.requests == 1u64 { "request" } else { "requests" }
+
+    let r1 = "${pad_right_vis("Sessions / Requests", 21u64)} ${sum.sessions} $sess_word · ${sum.requests} $req_word"
+    let r2 = "${pad_right_vis("Tokens Stripped", 21u64)} ${c_bold_green(color)}-$stripped_pct${c_reset(color)} · $stripped_tok tok ($stripped_sz)"
+    let r3 = "${pad_right_vis("Prompt Cache Hit", 21u64)} ${c_cyan(color)}$cache_pct${c_reset(color)}"
+    let r4 = "${pad_right_vis("Proxy Overhead", 21u64)} p95 ${sum.proxy_p95_us}µs (p50 ${sum.proxy_p50_us}µs)"
+    let r5 = "${pad_right_vis("TTFT", 21u64)} med ${format_duration_ms(sum.ttft_med_ms)}"
+    let r6 = "${pad_right_vis("Billed / Saved", 21u64)} ${c_green(color)}$billed_saved${c_reset(color)}"
+
+    rep_push_box_line(mut out, r1, inner_w, color)
+    rep_push_box_line(mut out, r2, inner_w, color)
+    rep_push_box_line(mut out, r3, inner_w, color)
+    rep_push_box_line(mut out, r4, inner_w, color)
+    rep_push_box_line(mut out, r5, inner_w, color)
+    rep_push_box_line(mut out, r6, inner_w, color)
+
+    rep_push_box_rule(mut out, "├", "┤", inner_w, color)
+
+    let pass_line = truncate_vis(format_pass_split_line(sum.pass_savings), inner_w - 12u64)
+    rep_push_box_line(mut out, "${pad_right_vis("Pass Split", 11u64)} $pass_line", inner_w, color)
+    rep_push_box_line(mut out, "${pad_right_vis("", 11u64)} ${rep_format_pass_bar(sum.pass_savings, 34u64, color)}", inner_w, color)
+
+    let models_line = truncate_vis(format_models_csv(sum.models.view_of(), false), inner_w - 12u64)
+    rep_push_box_line(mut out, "${pad_right_vis("Models", 11u64)} $models_line", inner_w, color)
+
+    rep_push_box_rule(mut out, "├", "┤", inner_w, color)
+    rep_push_box_line(mut out, "${c_dim(color)}blood-transfusion · anonymized provider-billed receipt${c_reset(color)}", inner_w, color)
+    rep_push_box_rule(mut out, "╰", "╯", inner_w, color)
+
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Renders a shareable, strictly anonymized Markdown receipt card. Pure (zero effects).
+pub fn render_receipt_markdown(sum: ReceiptSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("### Transfusion · Savings Receipt (`${sum.period_label}`)\n\n")
+    if sum.requests == 0u64 {
+        out.push_str("_No LLM requests recorded yet for ${sum.period_label}._\n\n")
+        out.push_str("_blood-transfusion · anonymized provider-billed receipt_\n")
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+
+    let (s_num, s_den) = stripped_pct_pair(
+        sum.api_input, sum.api_cache_read, sum.api_cache_write,
+        sum.orig_est_tokens, sum.sent_est_tokens,
+        sum.new_stripped_bytes, sum.replayed_stripped_bytes,
+    )
+    let stripped_pct = format_pct_tenths(s_num, s_den)
+    let stripped_tok = format_tokens_short(sum.stripped_bytes / 4u64)
+    let stripped_sz = format_bytes_short(sum.stripped_bytes)
+    let cache_pct = format_pct_tenths(sum.api_cache_read, sum.api_input + sum.api_cache_write + sum.api_cache_read)
+    let billed_saved = format_billed_saved_line(sum.cost_usd, sum.saved_usd)
+    let sess_word: str = if sum.sessions == 1u64 { "session" } else { "sessions" }
+    let req_word: str = if sum.requests == 1u64 { "request" } else { "requests" }
+
+    // Escape '|' inside markdown table cell for pass split
+    let pass_raw = format_pass_split_line(sum.pass_savings)
+    let pass_md = escape_md_pipes(pass_raw)
+    let models_md = format_models_csv(sum.models.view_of(), true)
+
+    out.push_str("| Metric | Value |\n")
+    out.push_str("| --- | --- |\n")
+    out.push_str("| Sessions / Requests | ${sum.sessions} $sess_word · ${sum.requests} $req_word |\n")
+    out.push_str("| Tokens Stripped | -$stripped_pct · $stripped_tok tok ($stripped_sz) |\n")
+    out.push_str("| Prompt Cache Hit | $cache_pct |\n")
+    out.push_str("| Proxy Overhead | p95 ${sum.proxy_p95_us}µs (p50 ${sum.proxy_p50_us}µs) |\n")
+    out.push_str("| TTFT | med ${format_duration_ms(sum.ttft_med_ms)} |\n")
+    out.push_str("| Billed / Saved | $billed_saved |\n")
+    out.push_str("| Pass Split | $pass_md |\n")
+    out.push_str("| Models | $models_md |\n\n")
+    out.push_str("_blood-transfusion · anonymized provider-billed receipt_\n")
+
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn escape_md_pipes(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len + 8u64)
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == 124u8 { // '|'
+            out.push_byte(92u8) // '\'
+        }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// DB entrypoints (never create an empty DB file when `db_path` does not exist)
+// ---------------------------------------------------------------------------
+
+priv fn db_file_exists(db_path: str) -> bool needs { std.sys.Fs } {
+    if db_path.len() == 0u64 {
+        return false
+    }
+    try {
+        std.sys.Fs.exists(db_path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn load_all_requests_from_db(db_path: str) -> Result<Vec<RequestRow>, str> needs { std.sys.Fs, std.sys.Clock } {
+    if !db_file_exists(db_path) {
+        let empty: Vec<RequestRow> = []
+        return .Ok(move empty)
+    }
+    try {
+        let rows: Vec<RequestRow> = provide { sql.sqlite.Open(db_path, .{}) } {
+            init_telemetry_schema()?
+            query_requests_since(REPORT_MIN_SAFE_TS_MS)?
+        }
+        .Ok(move rows)
+    } catch {
+        e => .Err("failed to read telemetry DB ($db_path): $e")
+    }
+}
+
+/// CLI entrypoint for `transfusion stats`.
+/// Prints empty-state output (or valid empty JSON) and returns `0` when `db_path` does not exist,
+/// without creating an empty database file.
+pub fn run_stats_command(
+    db_path: str,
+    project_filter: str,
+    opts: StatsOptions,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let now_ms: i64 = std.time.wall_ns() / 1_000_000i64
+    match load_all_requests_from_db(db_path) {
+        .Ok(rows) => {
+            let rep = aggregate_stats(rows.view_of(), now_ms, opts.days, project_filter)
+            let body: str = if opts.json {
+                "${render_stats_json(rep)}\n"
+            } else {
+                render_stats_text(rep, opts)
+            }
+            let wrote: bool = try {
+                std.sys.Stdio.write_out(body)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if wrote { 0u8 } else { 1u8 }
+        },
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[transfusion] $msg")
+            1u8
+        },
+    }
+}
+
+/// DB entrypoint for `transfusion receipt`.
+/// Returns `Ok(rendered_card)` so callers can print and optionally `--copy` to clipboard.
+/// Never creates an empty DB file when `db_path` is missing.
+pub fn render_receipt_from_db(
+    db_path: str,
+    opts: ReceiptOptions,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms: i64 = std.time.wall_ns() / 1_000_000i64
+    match load_all_requests_from_db(db_path) {
+        .Ok(rows) => {
+            let sum = build_receipt_summary(rows.view_of(), now_ms, opts)
+            let rendered: str = if opts.markdown {
+                render_receipt_markdown(sum)
+            } else {
+                render_receipt_ascii(sum, opts)
+            }
+            .Ok(rendered)
+        },
+        .Err(msg) => .Err(msg),
+    }
+}

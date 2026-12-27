@@ -1,0 +1,502 @@
+namespace transfusion
+
+priv const TEST_MS_DAY: i64 = 86_400_000i64
+// 2026-12-27T12:00:00Z in epoch milliseconds
+priv const TEST_NOW_MS: i64 = 1_798_372_800_000i64
+
+priv fn has_esc_byte(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == 27u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mk_row(
+    id: str,
+    ts: i64,
+    session_id: str,
+    route: str,
+    status: i64,
+    model: str,
+    project: str,
+    api_input: i64,
+    api_cache_read: i64,
+    api_cache_write: i64,
+    api_output: i64,
+    proxy_us: i64,
+    ttft_ms: i64,
+    cost_usd: f64,
+    saved_usd: f64,
+    new_stripped: i64,
+    replayed_stripped: i64,
+    pass_logs: i64,
+    pass_dedup: i64,
+    pass_junk: i64,
+    pass_slicer: i64,
+    pass_tools: i64,
+) -> RequestRow {
+    RequestRow {
+        id: id.clone(),
+        ts,
+        session_id: session_id.clone(),
+        provider: "anthropic",
+        route: route.clone(),
+        method: "POST",
+        path: "/v1/messages",
+        status,
+        model: model.clone(),
+        stream: 1,
+        req_bytes: 8192,
+        resp_bytes: 2048,
+        sse_events: 10,
+        orig_est_tokens: 2000,
+        sent_est_tokens: 1200,
+        api_input,
+        api_cache_read,
+        api_cache_write,
+        api_output,
+        proxy_us,
+        ttft_ms,
+        total_ms: ttft_ms + 400,
+        cost_usd,
+        saved_usd,
+        tap_ok: 1,
+        fail_open: 0,
+        project: project.clone(),
+        mode: "balanced",
+        new_stripped_bytes: new_stripped,
+        replayed_stripped_bytes: replayed_stripped,
+        saved_logs_bytes: pass_logs,
+        saved_dedup_bytes: pass_dedup,
+        saved_junk_bytes: pass_junk,
+        saved_slicer_bytes: pass_slicer,
+        saved_tools_bytes: pass_tools,
+    }
+}
+
+priv fn test_approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    let diff: f64 = if a >= b { a - b } else { b - a }
+    diff <= eps
+}
+
+test "aggregate_stats computes multi-day, multi-week, multi-project, multi-model, and project_filter accurately" {
+    let rows: Vec<RequestRow> = [
+        // Today (2026-12-27), project alpha, claude-sonnet-4
+        mk_row("r1", TEST_NOW_MS - 3_600_000i64, "s1", "anthropic.messages", 200, "claude-sonnet-4-20250514", "alpha",
+            1000, 9000, 0, 500, 100, 300, 0.05, 0.03, 4000, 4000, 3000, 2000, 1000, 1500, 500),
+        // Today (2026-12-27), project beta, gpt-4.1
+        mk_row("r2", TEST_NOW_MS - 1_800_000i64, "s2", "openai.responses", 200, "gpt-4.1", "beta",
+            2000, 8000, 0, 400, 200, 500, 0.04, 0.01, 2000, 0, 2000, 0, 0, 0, 0),
+        // 3 days ago (2026-12-24), project alpha, claude-sonnet-4 (within 7d)
+        mk_row("r3", TEST_NOW_MS - 3i64 * TEST_MS_DAY, "s3", "anthropic.messages", 200, "claude-sonnet-4-20250514", "alpha",
+            500, 4500, 0, 200, 150, 400, 0.02, 0.02, 2000, 2000, 1000, 1000, 0, 2000, 0),
+        // 10 days ago (2026-12-17), project "" -> (default), model "" -> (unknown), Wk -1
+        mk_row("r4", TEST_NOW_MS - 10i64 * TEST_MS_DAY, "s4", "anthropic.messages", 200, "", "",
+            1000, 0, 1000, 100, 400, 700, 0.03, 0.005, 800, 0, 800, 0, 0, 0, 0),
+        // 22 days ago (2026-12-05), project alpha, Wk -3
+        mk_row("r5", TEST_NOW_MS - 22i64 * TEST_MS_DAY, "s5", "anthropic.messages", 200, "claude-sonnet-4-20250514", "alpha",
+            1000, 3000, 0, 100, 80, 250, 0.01, 0.005, 400, 400, 400, 400, 0, 0, 0),
+        // Excluded rows: count_tokens, passthrough, non-2xx
+        mk_row("r_ct", TEST_NOW_MS - 60_000i64, "s1", "anthropic.count_tokens", 200, "claude-sonnet-4-20250514", "alpha",
+            9999, 0, 0, 0, 10, 50, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 0),
+        mk_row("r_pt", TEST_NOW_MS - 60_000i64, "s1", "passthrough", 200, "", "alpha",
+            0, 0, 0, 0, 5, 10, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 0),
+        mk_row("r_err", TEST_NOW_MS - 60_000i64, "s1", "anthropic.messages", 500, "claude-sonnet-4-20250514", "alpha",
+            500, 0, 0, 0, 9999, 9999, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 0),
+    ]
+
+    let rep = aggregate_stats(rows.view_of(), TEST_NOW_MS, 7u64, "")
+    assert rep.today.requests == 2u64
+    assert rep.today.sessions == 2u64
+    assert rep.last_7d.requests == 3u64
+    assert rep.window.requests == 3u64
+    assert rep.all_time.requests == 5u64
+    assert rep.all_time.sessions == 5u64
+
+    // Daily buckets in 7d window sorted ascending: 2026-12-24 then 2026-12-27
+    assert rep.daily.len() == 2u64
+    assert rep.daily[0].label == "2026-12-24"
+    assert rep.daily[0].requests == 1u64
+    assert rep.daily[1].label == "2026-12-27"
+    assert rep.daily[1].requests == 2u64
+
+    // Weekly buckets: 4 rolling 7d windows
+    assert rep.weekly.len() == 4u64
+    assert rep.weekly[0].label == "Wk -3" && rep.weekly[0].requests == 1u64
+    assert rep.weekly[1].label == "Wk -2" && rep.weekly[1].requests == 0u64
+    assert rep.weekly[2].label == "Wk -1" && rep.weekly[2].requests == 1u64
+    assert rep.weekly[3].label == "This wk" && rep.weekly[3].requests == 3u64
+
+    // By project sorted by saved_usd desc: alpha ($0.05) before beta ($0.01)
+    assert rep.by_project.len() == 2u64
+    assert rep.by_project[0].label == "alpha"
+    assert test_approx_eq(rep.by_project[0].saved_usd, 0.05, 1e-9)
+    assert rep.by_project[1].label == "beta"
+
+    // By model sorted by cost_usd + saved_usd desc: claude-sonnet-4 ($0.12) before gpt-4.1 ($0.05)
+    assert rep.by_model.len() == 2u64
+    assert rep.by_model[0].label == "claude-sonnet-4-20250514"
+    assert rep.by_model[1].label == "gpt-4.1"
+
+    // All-time (days=0) includes "(default)" project and "(unknown)" model
+    let rep_all = aggregate_stats(rows.view_of(), TEST_NOW_MS, 0u64, "")
+    assert rep_all.window.requests == 5u64
+    assert rep_all.by_project.len() == 3u64
+    assert rep_all.by_project[2].label == "(default)"
+    assert rep_all.by_model.len() == 3u64
+    assert rep_all.by_model[2].label == "(unknown)"
+
+    // Project filter applies across all sections
+    let rep_alpha = aggregate_stats(rows.view_of(), TEST_NOW_MS, 7u64, "alpha")
+    assert rep_alpha.project_filter == "alpha"
+    assert rep_alpha.today.requests == 1u64
+    assert rep_alpha.last_7d.requests == 2u64
+    assert rep_alpha.all_time.requests == 3u64
+    assert rep_alpha.by_project.len() == 1u64
+    assert rep_alpha.by_project[0].label == "alpha"
+
+    // Graceful now_ms == 0 fallback
+    let rep_zero_now = aggregate_stats(rows.view_of(), 0i64, 7u64, "")
+    assert rep_zero_now.all_time.requests == 5u64
+    assert rep_zero_now.today.requests == 2u64
+}
+
+test "honest cache hit %, pass pcts sum to 100, and zero-row handling" {
+    // Cache hit % = api_cache_read / (api_input + api_cache_write + api_cache_read)
+    // = 9000 / (1000 + 2000 + 9000) = 9000 / 12000 = 75.0%
+    let rows: Vec<RequestRow> = [
+        mk_row("h1", TEST_NOW_MS, "s1", "anthropic.messages", 200, "claude-sonnet-4-20250514", "p1",
+            1000, 9000, 2000, 300, 120, 410, 0.02, 0.01, 4000, 8000, 333, 333, 334, 0, 0),
+    ]
+    let rep = aggregate_stats(rows.view_of(), TEST_NOW_MS, 7u64, "")
+    let json_s = render_stats_json(rep)
+    let cur = std.json.Cursor.new(json_s)
+    let all_obj = cur.field("all_time")?
+    assert test_approx_eq(all_obj.field("cache_hit_pct")?.as_f64()?, 75.0, 0.05)
+    // stripped_tok = (4000 + 8000) / 4 = 3000; total_prompt_tok = 12000; 3000 / 15000 = 20.0%
+    assert test_approx_eq(all_obj.field("stripped_pct")?.as_f64()?, 20.0, 0.05)
+    assert all_obj.field("stripped_tokens")?.as_u64()? == 3000u64
+
+    // Pass percentages must sum to exact 100
+    let p = compute_pass_pcts(PassSavingsBytes { logs: 1, dedup: 1, slicer: 1, junk: 0, tools: 0 })
+    assert p.logs + p.dedup + p.slicer + p.junk + p.tools == 100u64
+    let p_zero = compute_pass_pcts(PassSavingsBytes {})
+    assert p_zero.logs == 0u64 && p_zero.dedup == 0u64 && p_zero.slicer == 0u64
+
+    // Zero-row handling
+    let empty: Vec<RequestRow> = []
+    let rep_empty = aggregate_stats(empty.view_of(), TEST_NOW_MS, 7u64, "")
+    assert rep_empty.all_time.requests == 0u64
+    let text_empty = render_stats_text(rep_empty, StatsOptions { color: false })
+    assert text_empty.contains("No LLM requests recorded yet")
+    assert !has_esc_byte(text_empty)
+
+    let empty_json = render_stats_json(rep_empty)
+    let c_empty = std.json.Cursor.new(empty_json)
+    assert c_empty.field("all_time")?.field("requests")?.as_u64()? == 0u64
+    assert c_empty.field("all_time")?.field("cache_hit_pct")?.as_f64()? == 0.0
+}
+
+test "render_stats_json produces valid JSON parseable by std.json.Cursor with exact fields" {
+    let rows: Vec<RequestRow> = [
+        mk_row("j1", TEST_NOW_MS, "sess_a", "anthropic.messages", 200, "claude-opus-4-6", "myproj",
+            500, 4500, 0, 250, 95, 320, 0.015, 0.008, 1600, 2400, 2000, 1000, 500, 500, 0),
+        mk_row("j2", TEST_NOW_MS - TEST_MS_DAY, "sess_b", "anthropic.messages", 200, "claude-opus-4-6", "myproj",
+            1000, 4000, 0, 300, 180, 480, 0.025, 0.012, 2000, 2000, 1500, 1500, 0, 1000, 0),
+    ]
+    let rep = aggregate_stats(rows.view_of(), TEST_NOW_MS, 7u64, "myproj")
+    let json1 = render_stats_json(rep)
+    let json2 = render_stats_json(rep)
+    assert json1 == json2 // determinism
+
+    let cur = std.json.Cursor.new(json1)
+    assert cur.field("window_days")?.as_u64()? == 7u64
+    assert cur.field("project_filter")?.as_str()? == "myproj"
+
+    let today = cur.field("today")?
+    assert today.field("requests")?.as_u64()? == 1u64
+    assert today.field("sessions")?.as_u64()? == 1u64
+    assert today.field("proxy_p50_us")?.as_u64()? == 95u64
+    assert today.field("proxy_p95_us")?.as_u64()? == 95u64
+    assert today.field("ttft_med_ms")?.as_u64()? == 320u64
+
+    let last7 = cur.field("last_7d")?
+    assert last7.field("requests")?.as_u64()? == 2u64
+    assert last7.field("sessions")?.as_u64()? == 2u64
+    assert last7.field("api_input")?.as_u64()? == 1500u64
+    assert last7.field("api_cache_read")?.as_u64()? == 8500u64
+    assert test_approx_eq(last7.field("cost_usd")?.as_f64()?, 0.04, 1e-9)
+    assert test_approx_eq(last7.field("saved_usd")?.as_f64()?, 0.02, 1e-9)
+
+    let ps = cur.field("pass_savings")?
+    assert ps.field("logs")?.as_u64()? == 3500u64
+    assert ps.field("dedup")?.as_u64()? == 2500u64
+    assert ps.field("junk")?.as_u64()? == 500u64
+    assert ps.field("slicer")?.as_u64()? == 1500u64
+    assert ps.field("total")?.as_u64()? == 8000u64
+
+    let daily = cur.field("daily")?
+    assert daily.index(0)?.field("label")?.as_str()? == "2026-12-26"
+    assert daily.index(1)?.field("label")?.as_str()? == "2026-12-27"
+
+    let weekly = cur.field("weekly")?
+    assert weekly.index(3)?.field("label")?.as_str()? == "This wk"
+    assert weekly.index(3)?.field("requests")?.as_u64()? == 2u64
+
+    let by_proj = cur.field("by_project")?
+    assert by_proj.index(0)?.field("label")?.as_str()? == "myproj"
+
+    let by_model = cur.field("by_model")?
+    assert by_model.index(0)?.field("label")?.as_str()? == "claude-opus-4-6"
+}
+
+test "color=false produces ZERO ESC bytes across stats and receipt while color=true styles output" {
+    let rows: Vec<RequestRow> = [
+        mk_row("c1", TEST_NOW_MS, "s1", "anthropic.messages", 200, "claude-sonnet-4-20250514", "demo",
+            1000, 9000, 0, 500, 110, 350, 0.05, 0.025, 4000, 4000, 4000, 2000, 1000, 1000, 0),
+    ]
+    let rep = aggregate_stats(rows.view_of(), TEST_NOW_MS, 7u64, "")
+    let stats_plain = render_stats_text(rep, StatsOptions { color: false })
+    let stats_color = render_stats_text(rep, StatsOptions { color: true })
+    assert !has_esc_byte(stats_plain)
+    assert has_esc_byte(stats_color)
+    assert stats_plain.contains("TRANSFUSION")
+    assert stats_plain.contains("Pass Attribution")
+    assert stats_plain.contains("Daily Breakdown")
+    assert stats_plain.contains("Weekly Trend")
+    assert stats_plain.contains("By Project")
+    assert stats_plain.contains("By Model")
+
+    let sum = build_receipt_summary(rows.view_of(), TEST_NOW_MS, ReceiptOptions { color: false })
+    let card_plain = render_receipt_ascii(sum, ReceiptOptions { color: false })
+    let card_color = render_receipt_ascii(sum, ReceiptOptions { color: true })
+    let card_md = render_receipt_markdown(sum)
+    assert !has_esc_byte(card_plain)
+    assert has_esc_byte(card_color)
+    assert !has_esc_byte(card_md)
+    assert card_plain.contains("╭") && card_plain.contains("╰")
+    assert card_md.contains("### Transfusion · Savings Receipt")
+}
+
+test "receipt is strictly anonymized: zero project, session_id, path, or secret leakage" {
+    let r1 = mk_row(
+        "req_secret_id_987",
+        TEST_NOW_MS,
+        "sess_private_xyz",
+        "anthropic.messages",
+        200,
+        "claude-sonnet-4-20250514",
+        "SECRET_CORP_REPO",
+        1000,
+        9000,
+        0,
+        400,
+        130,
+        420,
+        0.04,
+        0.02,
+        4000,
+        4000,
+        3000,
+        3000,
+        1000,
+        1000,
+        0,
+    )
+    r1.path = "/v1/messages?key=sk-secret-999"
+
+    let r2 = mk_row(
+        "req_secret_id_988",
+        TEST_NOW_MS - 10_000i64,
+        "sess_private_xyz",
+        "anthropic.messages",
+        200,
+        "/Users/alice/SECRET_PATH?token=sk-leak-777",
+        "SECRET_CORP_REPO",
+        500,
+        2500,
+        0,
+        200,
+        90,
+        310,
+        0.01,
+        0.005,
+        1000,
+        1000,
+        1000,
+        1000,
+        0,
+        0,
+        0,
+    )
+    r2.path = "/v1/messages?key=sk-secret-999"
+
+    let rows: Vec<RequestRow> = [r1, r2]
+    let opts = ReceiptOptions { color: false }
+    let sum = build_receipt_summary(rows.view_of(), TEST_NOW_MS, opts)
+    let ascii = render_receipt_ascii(sum, opts)
+    let md = render_receipt_markdown(sum)
+
+    // Determinism check
+    assert ascii == render_receipt_ascii(sum, opts)
+    assert md == render_receipt_markdown(sum)
+
+    // Allowed generic model is present; adversarial path-like model is rejected
+    assert sum.models.len() == 1u64
+    assert sum.models[0] == "claude-sonnet-4-20250514"
+    assert ascii.contains("claude-sonnet-4-20250514")
+    assert md.contains("`claude-sonnet-4-20250514`")
+
+    // Strict anonymization assertions
+    let forbidden: [str; 8] = [
+        "SECRET_CORP_REPO",
+        "sess_private_xyz",
+        "sk-secret-999",
+        "/v1/messages",
+        "req_secret_id",
+        "SECRET_PATH",
+        "sk-leak-777",
+        "alice",
+    ]
+    let i: u64 = 0u64
+    while i < forbidden.len {
+        let needle = forbidden[i]
+        assert !ascii.contains(needle)
+        assert !md.contains(needle)
+        i += 1u64
+    }
+}
+
+test "receipt last_session_only and since_days filtering" {
+    let rows: Vec<RequestRow> = [
+        // 40 days ago, sess_old
+        mk_row("a1", TEST_NOW_MS - 40i64 * TEST_MS_DAY, "sess_old", "anthropic.messages", 200, "gpt-4.1", "p",
+            1000, 0, 0, 100, 100, 200, 0.01, 0.005, 800, 0, 800, 0, 0, 0, 0),
+        // 5 days ago, sess_mid
+        mk_row("a2", TEST_NOW_MS - 5i64 * TEST_MS_DAY, "sess_mid", "anthropic.messages", 200, "claude-sonnet-4", "p",
+            1000, 4000, 0, 200, 120, 300, 0.02, 0.01, 1600, 0, 1600, 0, 0, 0, 0),
+        // Today, sess_latest (2 requests)
+        mk_row("a3", TEST_NOW_MS - 120_000i64, "sess_latest", "anthropic.messages", 200, "claude-opus-4-6", "p",
+            1000, 9000, 0, 300, 90, 250, 0.03, 0.015, 2000, 2000, 2000, 2000, 0, 0, 0),
+        mk_row("a4", TEST_NOW_MS - 60_000i64, "sess_latest", "anthropic.messages", 200, "claude-opus-4-6", "p",
+            1000, 9000, 0, 300, 110, 350, 0.03, 0.015, 2000, 2000, 2000, 2000, 0, 0, 0),
+    ]
+
+    let sum_all = build_receipt_summary(rows.view_of(), TEST_NOW_MS, ReceiptOptions { since_days: 0 })
+    assert sum_all.period_label == "All time"
+    assert sum_all.requests == 4u64
+    assert sum_all.sessions == 3u64
+
+    let sum_7d = build_receipt_summary(rows.view_of(), TEST_NOW_MS, ReceiptOptions { since_days: 7 })
+    assert sum_7d.period_label == "Last 7 days"
+    assert sum_7d.requests == 3u64
+    assert sum_7d.sessions == 2u64
+
+    let sum_today = build_receipt_summary(rows.view_of(), TEST_NOW_MS, ReceiptOptions { since_days: 1 })
+    assert sum_today.period_label == "Today"
+    assert sum_today.requests == 2u64
+    assert sum_today.sessions == 1u64
+
+    let sum_last = build_receipt_summary(rows.view_of(), TEST_NOW_MS, ReceiptOptions { last_session_only: true })
+    assert sum_last.period_label == "Last session"
+    assert sum_last.requests == 2u64
+    assert sum_last.sessions == 1u64
+    assert sum_last.models.len() == 1u64
+    assert sum_last.models[0] == "claude-opus-4-6"
+    let card = render_receipt_ascii(sum_last, ReceiptOptions { last_session_only: true, color: false })
+    assert !card.contains("sess_latest")
+}
+
+test "DB entrypoints handle missing DB without creating file and roundtrip SQLite data" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-report-")?
+        defer std.r#test.TempDir.close(move dir)?
+
+        let missing_db = dir.join("does_not_exist.sqlite")?
+        assert !std.sys.Fs.exists(missing_db)?
+
+        // Missing DB: run_stats_command returns 0 and MUST NOT create the file
+        let rc_text = run_stats_command(missing_db, "", StatsOptions { color: false, json: false })
+        assert rc_text == 0u8
+        assert !std.sys.Fs.exists(missing_db)?
+
+        let rc_json = run_stats_command(missing_db, "", StatsOptions { color: false, json: true })
+        assert rc_json == 0u8
+        assert !std.sys.Fs.exists(missing_db)?
+
+        // Missing DB: render_receipt_from_db returns Ok empty card and MUST NOT create the file
+        let rec_missing = render_receipt_from_db(missing_db, ReceiptOptions { color: false })
+        match rec_missing {
+            .Ok(card) => {
+                assert card.contains("No LLM requests recorded yet")
+                assert !has_esc_byte(card)
+            },
+            .Err(_) => assert false,
+        }
+        assert !std.sys.Fs.exists(missing_db)?
+
+        // Populate a real temp SQLite DB and roundtrip both commands
+        let real_db = dir.join("telemetry.sqlite")?
+        provide { sql.sqlite.Open(real_db, .{}) } {
+            init_telemetry_schema()?
+            insert_telemetry_event(TelemetryEvent {
+                id: "db_req_1",
+                ts_ms: std.time.wall_ns() / 1_000_000i64,
+                session_id: "db_sess_secret_42",
+                provider: "anthropic",
+                route: "anthropic.messages",
+                method: "POST",
+                path: "/v1/messages?api_key=sk-nope",
+                status: 200,
+                model: "claude-sonnet-4-20250514",
+                stream: true,
+                req_bytes: 12000,
+                resp_bytes: 3000,
+                sse_events: 15,
+                orig_est_tokens: 3000,
+                sent_est_tokens: 1800,
+                api_input: 500,
+                api_cache_read: 4500,
+                api_cache_write: 0,
+                api_output: 250,
+                proxy_us: 140,
+                ttft_ms: 380,
+                total_ms: 950,
+                cost_usd: 0.015,
+                saved_usd: 0.010,
+                tap_ok: true,
+                fail_open: false,
+                trace: Option.None,
+                project: "PRIVATE_DB_PROJECT",
+                mode: "balanced",
+                new_stripped_bytes: 2400,
+                replayed_stripped_bytes: 2400,
+                saved_logs_bytes: 2400,
+                saved_dedup_bytes: 1200,
+                saved_junk_bytes: 600,
+                saved_slicer_bytes: 600,
+                saved_tools_bytes: 0,
+                inspections: [],
+            })?
+        }
+
+        let rc_ok = run_stats_command(real_db, "", StatsOptions { color: false, json: true })
+        assert rc_ok == 0u8
+
+        match render_receipt_from_db(real_db, ReceiptOptions { color: false, markdown: true }) {
+            .Ok(md) => {
+                assert md.contains("claude-sonnet-4-20250514")
+                assert md.contains("90.0%") // 4500 / 5000 cache hit
+                assert !md.contains("PRIVATE_DB_PROJECT")
+                assert !md.contains("db_sess_secret_42")
+                assert !md.contains("sk-nope")
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
