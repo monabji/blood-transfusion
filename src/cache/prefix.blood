@@ -93,35 +93,43 @@ pub struct ScannedRequest {
     pub fail_open: bool = false,
 }
 
+/// Everything the conversation scan learns beside `tool_result` targets. Span lists only ever grow, so
+/// a `MessageMark` of plain lengths is enough to rewind them to an earlier message.
 priv struct ScanContextMeta {
-    // Genuine text of the latest real user message: string literals, or one OpenAI content array.
-    latest_user_spans: Vec<(u64, u64)> = [],
+    // `user_spans[latest_user_from..]` is the genuine text of the latest real user message: string
+    // literals, or one OpenAI content array.
+    user_spans: Vec<(u64, u64)> = [],
+    latest_user_from: u64 = 0,
     latest_user_turn: u64 = 0,
     top_system_spans: Vec<(u64, u64)> = [],
     msg_system_spans: Vec<(u64, u64)> = [],
     tool_addition_spans: Vec<(u64, u64)> = [],
     last_assistant_end: u64 = 0,
-    recent_error_spans: Vec<(u64, u64)> = [],
-    recent_tool_arg_spans: Vec<(u64, u64)> = [],
+    error_spans: Vec<(u64, u64)> = [],
+    tool_arg_spans: Vec<(u64, u64)> = [],
     last_decoded_tidx: Option<u64> = Option.None,
     last_decoded_span_start: u64 = 0,
     last_decoded_span_end: u64 = 0,
 }
 
-priv fn push_capped_span(mut spans: Vec<(u64, u64)>, s: u64, e: u64, cap: u64) {
-    if e <= s || cap == 0u64 {
-        return
-    }
-    if spans.len() >= cap {
-        let i: u64 = 0u64
-        while i + 1u64 < spans.len() {
-            spans[i] = spans[i + 1u64]
-            i += 1u64
-        }
-        spans[spans.len() - 1u64] = (s, e)
-    } else {
+/// Most recent `is_error` results and tool-call arguments offered to the slicer as query context.
+priv const RECENT_ERROR_SPANS: u64 = 2u64
+priv const RECENT_TOOL_ARG_SPANS: u64 = 4u64
+
+priv fn push_span(mut spans: Vec<(u64, u64)>, s: u64, e: u64) {
+    if e > s {
         spans.push((s, e))
     }
+}
+
+priv fn spans_from(spans: Vec<(u64, u64)>, from: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = from
+    while i < spans.len() {
+        out.push(spans[i])
+        i += 1u64
+    }
+    out
 }
 
 /// One validated byte-range replacement for a quoted JSON string literal (`"..."`).
@@ -184,6 +192,44 @@ priv struct ToolCallMeta {
     has_explicit_range: bool = false,
     has_sensitive_path: bool = false,
     ambiguous_path: bool = false,
+}
+
+priv struct ToolCallRecord {
+    id: str,
+    meta: ToolCallMeta,
+    shadowed: Option<u64>,
+}
+
+/// Tool calls by id, latest definition first. Insertions are logged so the table can be rewound.
+priv struct ToolCallTable {
+    log: Vec<ToolCallRecord> = [],
+    index: std.Map<str, u64>,
+}
+
+priv fn ToolCallTable.insert(mut t: ToolCallTable, id: str, move meta: ToolCallMeta) {
+    let shadowed = t.index.get_cloned_str(id)
+    t.index.insert(id.clone(), t.log.len())
+    t.log.push(ToolCallRecord { id: id.clone(), meta: move meta, shadowed })
+}
+
+priv fn ToolCallTable.lookup(t: ToolCallTable, id: str) -> ToolCallMeta {
+    match t.index.get_cloned_str(id) {
+        .Some(at) => t.log[at].meta.clone(),
+        .None => ToolCallMeta {},
+    }
+}
+
+/// Forgets every call logged after the first `len`, restoring the definitions they shadowed.
+priv fn ToolCallTable.rewind(mut t: ToolCallTable, len: u64) {
+    while t.log.len() > len {
+        let last: u64 = t.log.len() - 1u64
+        let id: str = t.log[last].id.clone()
+        match t.log[last].shadowed {
+            .Some(at) => t.index.insert(id, at),
+            .None => { let _ = t.index.remove(id) },
+        }
+        t.log.truncate(last)
+    }
 }
 
 /// Phase 2 default pass-through compressor (replaced by Phase 3 passes in safe/balanced modes).
@@ -619,8 +665,8 @@ priv fn genuine_text_offset(text: [u8]) -> Option<u64> {
 
 /// Records one span as the whole latest genuine user prompt.
 priv fn ScanContextMeta.set_user_span(mut m: ScanContextMeta, s: u64, e: u64) {
-    m.latest_user_spans.clear()
-    m.latest_user_spans.push((s, e))
+    m.latest_user_from = m.user_spans.len()
+    m.user_spans.push((s, e))
 }
 
 /// Records every text literal of a `system` / `developer` content value (`raw` starts at `base` in the
@@ -897,7 +943,7 @@ priv fn scan_anthropic_assistant_block_pull(
     base_off: u64,
     buf: [u8],
     mut p: std.json.Pull,
-    mut tool_calls: std.Map<str, ToolCallMeta>,
+    mut tool_calls: ToolCallTable,
     mut ctx_meta: ScanContextMeta,
 ) -> bool fails { std.json.Bad } {
     p.enter_object()?
@@ -945,7 +991,7 @@ priv fn scan_anthropic_assistant_block_pull(
     }
     if type_count == 1u64 && btype == "tool_use" {
         if input_end > input_start && input_end <= buf.len {
-            push_capped_span(mut ctx_meta.recent_tool_arg_spans, base_off + input_start, base_off + input_end, 4u64)
+            push_span(mut ctx_meta.tool_arg_spans, base_off + input_start, base_off + input_end)
         }
         if id.len() > 0u64 {
             if input_end > input_start && input_end <= buf.len {
@@ -963,7 +1009,7 @@ priv fn scan_anthropic_user_block_pull(
     buf: [u8],
     mut p: std.json.Pull,
     turn_index: u64,
-    tool_calls: std.Map<str, ToolCallMeta>,
+    tool_calls: ToolCallTable,
     mut fp_scratch: std.bytes.Bytes,
     mut target_scratch: std.bytes.Bytes,
     mut targets: Vec<ToolResultTarget>,
@@ -1063,12 +1109,9 @@ priv fn scan_anthropic_user_block_pull(
         if id_count != 1u64 || tool_use_id.len() == 0u64 || content_count != 1u64 {
             return true
         }
-        let meta: ToolCallMeta = match tool_calls.get_cloned_str(tool_use_id) {
-            .Some(m) => m,
-            .None => ToolCallMeta {},
-        }
+        let meta: ToolCallMeta = tool_calls.lookup(tool_use_id)
         if is_error && c_local_end > c_local_start && c_local_end <= buf.len {
-            push_capped_span(mut ctx_meta.recent_error_spans, base_off + c_local_start, base_off + c_local_end, 2u64)
+            push_span(mut ctx_meta.error_spans, base_off + c_local_start, base_off + c_local_end)
         }
         if content_is_str {
             let abs_start = base_off + c_local_start
@@ -1118,10 +1161,10 @@ priv fn scan_anthropic_user_block_pull(
     if type_count == 1u64 && (btype == "text" || btype == "input_text") && has_non_reminder_text {
         // One message can carry several genuine text blocks; only a later message replaces them.
         if ctx_meta.latest_user_turn != turn_index {
-            ctx_meta.latest_user_spans.clear()
+            ctx_meta.latest_user_from = ctx_meta.user_spans.len()
         }
         ctx_meta.latest_user_turn = turn_index
-        ctx_meta.latest_user_spans.push((base_off + text_start, base_off + text_end))
+        ctx_meta.user_spans.push((base_off + text_start, base_off + text_end))
     }
     true
 }
@@ -1131,7 +1174,7 @@ priv fn scan_anthropic_message(
     mut p: std.json.Pull,
     turn_index: u64,
     mut acc: FingerprintAccumulator,
-    mut tool_calls: std.Map<str, ToolCallMeta>,
+    mut tool_calls: ToolCallTable,
     mut fp_scratch: std.bytes.Bytes,
     mut target_scratch: std.bytes.Bytes,
     mut targets: Vec<ToolResultTarget>,
@@ -1274,7 +1317,7 @@ priv fn scan_anthropic_message(
 priv fn record_openai_chat_tool_calls(
     arr_base: u64,
     arr_raw: [u8],
-    mut tool_calls: std.Map<str, ToolCallMeta>,
+    mut tool_calls: ToolCallTable,
     mut ctx_meta: ScanContextMeta,
 ) fails { std.json.Bad } {
     let scratch = std.bytes.Bytes.with_capacity(128)
@@ -1319,7 +1362,7 @@ priv fn record_openai_chat_tool_calls(
                                 let as_off = skip_json_ws(arr_raw[bs..be], tp.offset())
                                 let args_bytes = tp.read_str_bytes(mut scratch)?
                                 let ae_off = tp.offset()
-                                push_capped_span(mut ctx_meta.recent_tool_arg_spans, arr_base + bs + as_off, arr_base + bs + ae_off, 4u64)
+                                push_span(mut ctx_meta.tool_arg_spans, arr_base + bs + as_off, arr_base + bs + ae_off)
                                 parse_tool_input_meta(args_bytes, mut meta)?
                             } else {
                                 tp.skip_value()?
@@ -1363,7 +1406,7 @@ priv fn scan_openai_chat_message(
     mut p: std.json.Pull,
     mut group: ToolTurnGroup,
     mut acc: FingerprintAccumulator,
-    mut tool_calls: std.Map<str, ToolCallMeta>,
+    mut tool_calls: ToolCallTable,
     mut fp_scratch: std.bytes.Bytes,
     mut target_scratch: std.bytes.Bytes,
     mut targets: Vec<ToolResultTarget>,
@@ -1461,10 +1504,7 @@ priv fn scan_openai_chat_message(
         }
     }
     if role == "tool" && id_count == 1u64 && tool_call_id.len() > 0u64 && content_count == 1u64 {
-        let meta: ToolCallMeta = match tool_calls.get_cloned_str(tool_call_id) {
-            .Some(m) => m,
-            .None => ToolCallMeta {},
-        }
+        let meta: ToolCallMeta = tool_calls.lookup(tool_call_id)
         if c_is_str {
             let abs_start = c_local_start
             let abs_end = c_local_end
@@ -1516,7 +1556,7 @@ priv fn scan_openai_responses_item(
     mut p: std.json.Pull,
     mut group: ToolTurnGroup,
     mut acc: FingerprintAccumulator,
-    mut tool_calls: std.Map<str, ToolCallMeta>,
+    mut tool_calls: ToolCallTable,
     mut fp_scratch: std.bytes.Bytes,
     mut target_scratch: std.bytes.Bytes,
     mut targets: Vec<ToolResultTarget>,
@@ -1634,17 +1674,14 @@ priv fn scan_openai_responses_item(
     if item_type == "function_call" && call_id.len() > 0u64 {
         let meta = ToolCallMeta { name, meta_known: true }
         if has_args {
-            push_capped_span(mut ctx_meta.recent_tool_arg_spans, a_local_start, a_local_end, 4u64)
+            push_span(mut ctx_meta.tool_arg_spans, a_local_start, a_local_end)
             parse_tool_input_meta(args_bytes_buf.view_of(), mut meta)?
         }
         tool_calls.insert(call_id, move meta)
         return true
     }
     if item_type == "function_call_output" && call_id_count == 1u64 && call_id.len() > 0u64 && output_count == 1u64 {
-        let meta: ToolCallMeta = match tool_calls.get_cloned_str(call_id) {
-            .Some(m) => m,
-            .None => ToolCallMeta {},
-        }
+        let meta: ToolCallMeta = tool_calls.lookup(call_id)
         if o_is_str {
             let abs_start = o_local_start
             let abs_end = o_local_end
@@ -1706,10 +1743,89 @@ priv fn scan_openai_responses_item(
     true
 }
 
+/// Top-level request state: everything outside the conversation array.
+priv struct TopFields {
+    model: str = "",
+    stream: bool = false,
+    seen_model: bool = false,
+    seen_stream: bool = false,
+    sys_count: u64 = 0,
+    tools_count: u64 = 0,
+    items_count: u64 = 0,
+    tools_span_start: u64 = 0,
+    tools_span_end: u64 = 0,
+    system_spans: Vec<(u64, u64)> = [],
+    acc: FingerprintAccumulator,
+}
+
+/// Scan position just past one element of the conversation array, as lengths of the `ScanState` logs.
+priv struct MessageMark {
+    end: u64,
+    turn: u64,
+    prev_was_tool: bool,
+    targets: u64,
+    calls: u64,
+    user_spans: u64,
+    latest_user_from: u64,
+    latest_user_turn: u64,
+    msg_system_spans: u64,
+    tool_additions: u64,
+    errors: u64,
+    tool_args: u64,
+    last_assistant_end: u64,
+}
+
+/// Accumulated state of one request scan, resumable at any `MessageMark`.
+priv struct ScanState {
+    top: TopFields,
+    /// `top` as it was right before the conversation array.
+    head: Option<TopFields> = Option.None,
+    /// Offset of the conversation array's `[`.
+    items_start: u64 = 0,
+    group: ToolTurnGroup = ToolTurnGroup {},
+    calls: ToolCallTable,
+    ctx: ScanContextMeta = ScanContextMeta {},
+    targets: Vec<ToolResultTarget> = [],
+    /// Recorded only once the first user message is hashed, from where on messages never touch `top.acc`.
+    marks: Vec<MessageMark> = [],
+    items_acc: FingerprintAccumulator,
+    fp_scratch: std.bytes.Bytes,
+    target_scratch: std.bytes.Bytes,
+}
+
+priv fn ScanState.new() -> ScanState {
+    ScanState {
+        top: TopFields { acc: FingerprintAccumulator.new() },
+        calls: ToolCallTable { index: std.Map.new<str, u64>() },
+        items_acc: FingerprintAccumulator.new(),
+        fp_scratch: std.bytes.Bytes.with_capacity(256),
+        target_scratch: std.bytes.Bytes.with_capacity(1024),
+    }
+}
+
+priv fn ScanState.mark(mut st: ScanState, end: u64) {
+    if !st.top.acc.has_user() { return }
+    st.marks.push(MessageMark {
+        end,
+        turn: st.group.turn,
+        prev_was_tool: st.group.prev_was_tool,
+        targets: st.targets.len(),
+        calls: st.calls.log.len(),
+        user_spans: st.ctx.user_spans.len(),
+        latest_user_from: st.ctx.latest_user_from,
+        latest_user_turn: st.ctx.latest_user_turn,
+        msg_system_spans: st.ctx.msg_system_spans.len(),
+        tool_additions: st.ctx.tool_addition_spans.len(),
+        errors: st.ctx.error_spans.len(),
+        tool_args: st.ctx.tool_arg_spans.len(),
+        last_assistant_end: st.ctx.last_assistant_end,
+    })
+}
+
 /// Pure, single-pass `std.json.Pull` scanner extracting `model`, `stream`, `SessionFingerprint`,
 /// and every compressible `tool_result` string literal byte span from `body`.
 /// Strictly fail-open: enforces `p.at_end()` and rejects duplicate structural keys.
-pub fn scan_llm_request(
+priv fn scan_llm_request(
     route: RouteKind,
     body: [u8],
     client_session_id: str,
@@ -1725,247 +1841,252 @@ priv fn scan_llm_request_with_memo(
     client_session_id: str,
     tools_memo: Option<view ToolsDigestMemo>,
 ) -> ScannedRequest {
-    let out = ScannedRequest {}
     if route == RouteKind.Passthrough || body.len == 0u64 {
-        return out
+        return ScannedRequest {}
     }
-    let acc = FingerprintAccumulator.new()
-    let tool_calls: std.Map<str, ToolCallMeta> = std.Map.new<str, ToolCallMeta>()
-    let ctx_meta = ScanContextMeta {}
-    let fp_scratch = std.bytes.Bytes.with_capacity(256)
-    let target_scratch = std.bytes.Bytes.with_capacity(1024)
-    let seen_model: bool = false
-    let seen_stream: bool = false
-    let sys_count: u64 = 0u64
-    let tools_count: u64 = 0u64
-    let msgs_count: u64 = 0u64
-    let input_count: u64 = 0u64
+    let st = ScanState.new()
+    if !scan_whole_body(route, body, tools_memo, mut st) {
+        return ScannedRequest { fail_open: true }
+    }
+    finish_scan(route, client_session_id, mut st)
+}
 
-    let ok: bool = try {
+priv fn scan_whole_body(
+    route: RouteKind,
+    body: [u8],
+    tools_memo: Option<view ToolsDigestMemo>,
+    mut st: ScanState,
+) -> bool {
+    try {
         let p = std.json.Pull.with_surrogates(body, std.json.Surrogates.Reject)
         if !(p.peek_kind()? is .Object) {
-            return ScannedRequest { fail_open: true }
+            return false
         }
         p.enter_object()?
-        while true {
-            let k_opt = p.next_field_key()?
-            let .Some(k) = k_opt else { break }
-            if std.json.key_eq(k, "model") && !seen_model {
-                if p.peek_kind()? is .Str {
-                    out.model = p.read_str()?
-                    seen_model = true
-                } else {
-                    p.skip_value()?
+        scan_remaining_fields(route, body, mut p, tools_memo, mut st)?
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+/// Runs `p` from inside the top-level object to the end of the document.
+priv fn scan_remaining_fields(
+    route: RouteKind,
+    body: [u8],
+    mut p: std.json.Pull,
+    tools_memo: Option<view ToolsDigestMemo>,
+    mut st: ScanState,
+) -> bool fails { std.json.Bad } {
+    while true {
+        match scan_top_fields(route, body, mut p, tools_memo, mut st)? {
+            .End => return p.at_end(),
+            .Rejected => return false,
+            .Items => {
+                st.head = Option.Some(st.top.clone())
+                p.enter_array()?
+                if !scan_items(route, body, mut p, mut st)? {
+                    return false
                 }
-            } else if std.json.key_eq(k, "stream") && !seen_stream {
-                if p.peek_kind()? is .Bool {
-                    out.stream = p.read_bool()?
-                    seen_stream = true
-                } else {
-                    p.skip_value()?
+                st.items_acc = st.top.acc.clone()
+            },
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv enum FieldScan {
+    /// The top-level object closed.
+    End,
+    /// `p` sits on the `[` of the conversation array (`messages` or `input`).
+    Items,
+    /// A duplicate structural key.
+    Rejected,
+}
+
+/// Consumes top-level fields until the object closes or the conversation array starts.
+priv fn scan_top_fields(
+    route: RouteKind,
+    body: [u8],
+    mut p: std.json.Pull,
+    tools_memo: Option<view ToolsDigestMemo>,
+    mut st: ScanState,
+) -> FieldScan fails { std.json.Bad } {
+    let anthropic: bool = route == RouteKind.AnthropicMessages || route == RouteKind.AnthropicCountTokens
+    let chat: bool = route == RouteKind.OpenAiChatCompletions
+    let responses: bool = route == RouteKind.OpenAiResponses
+    while true {
+        let k_opt = p.next_field_key()?
+        let .Some(k) = k_opt else { break }
+        if std.json.key_eq(k, "model") && !st.top.seen_model {
+            if p.peek_kind()? is .Str {
+                st.top.model = p.read_str()?
+                st.top.seen_model = true
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(k, "stream") && !st.top.seen_stream {
+            if p.peek_kind()? is .Bool {
+                st.top.stream = p.read_bool()?
+                st.top.seen_stream = true
+            } else {
+                p.skip_value()?
+            }
+        } else if (anthropic && std.json.key_eq(k, "system")) || (responses && std.json.key_eq(k, "instructions")) {
+            st.top.sys_count += 1u64
+            if st.top.sys_count > 1u64 { return .Rejected }
+            let ss = skip_json_ws(body, p.offset())
+            let recordable: bool = anthropic || p.peek_kind()? is .Str
+            st.top.acc.feed_system_pull(mut p, mut st.fp_scratch)?
+            if recordable {
+                record_system_spans(ss, body[ss..p.offset()], mut st.top.system_spans)?
+            }
+        } else if std.json.key_eq(k, "tools") || (chat && std.json.key_eq(k, "functions")) {
+            st.top.tools_count += 1u64
+            if st.top.tools_count > 1u64 { return .Rejected }
+            let ts_off = skip_json_ws(body, p.offset())
+            let tk = p.peek_kind()?
+            feed_tools_pull_memo(mut st.top.acc, mut p, mut st.fp_scratch, tools_memo)?
+            let te_off = p.offset()
+            if tk is .Array && te_off > ts_off && te_off <= body.len {
+                st.top.tools_span_start = ts_off
+                st.top.tools_span_end = te_off
+            }
+        } else if std.json.key_eq(k, items_key(route)) {
+            st.top.items_count += 1u64
+            if st.top.items_count > 1u64 { return .Rejected }
+            let kind = p.peek_kind()?
+            if kind is .Array {
+                st.items_start = skip_json_ws(body, p.offset())
+                return .Items
+            }
+            if responses && (kind is .Str) {
+                let ls = skip_json_ws(body, p.offset())
+                let text = p.read_str_bytes(mut st.fp_scratch)?
+                if genuine_text_offset(text) is .Some(_) {
+                    st.ctx.set_user_span(ls, p.offset())
                 }
-            } else if route == RouteKind.AnthropicMessages || route == RouteKind.AnthropicCountTokens {
-                if std.json.key_eq(k, "system") {
-                    sys_count += 1u64
-                    if sys_count > 1u64 { return ScannedRequest { fail_open: true } }
-                    let ss = skip_json_ws(body, p.offset())
-                    acc.feed_system_pull(mut p, mut fp_scratch)?
-                    record_system_spans(ss, body[ss..p.offset()], mut ctx_meta.top_system_spans)?
-                } else if std.json.key_eq(k, "tools") {
-                    tools_count += 1u64
-                    if tools_count > 1u64 { return ScannedRequest { fail_open: true } }
-                    let ts_off = skip_json_ws(body, p.offset())
-                    let tk = p.peek_kind()?
-                    feed_tools_pull_memo(mut acc, mut p, mut fp_scratch, tools_memo)?
-                    let te_off = p.offset()
-                    if tk is .Array && te_off > ts_off && te_off <= body.len {
-                        out.tools_span_start = ts_off
-                        out.tools_span_end = te_off
-                    }
-                } else if std.json.key_eq(k, "messages") {
-                    msgs_count += 1u64
-                    if msgs_count > 1u64 { return ScannedRequest { fail_open: true } }
-                    if p.peek_kind()? is .Array {
-                        p.enter_array()?
-                        let turn_idx: u64 = 0u64
-                        while true {
-                            let ek_opt = p.next_elem_kind()?
-                            let .Some(ek) = ek_opt else { break }
-                            if ek is .Object {
-                                if !scan_anthropic_message(
-                                    body,
-                                    mut p,
-                                    turn_idx,
-                                    mut acc,
-                                    mut tool_calls,
-                                    mut fp_scratch,
-                                    mut target_scratch,
-                                    mut out.targets,
-                                    mut ctx_meta,
-                                )? {
-                                    return ScannedRequest { fail_open: true }
-                                }
-                            } else {
-                                p.skip_value()?
-                            }
-                            turn_idx += 1u64
-                        }
-                    } else {
-                        p.skip_value()?
-                    }
-                } else {
-                    p.skip_value()?
+                st.top.acc.feed_user_str(text)
+            } else {
+                p.skip_value()?
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    .End
+}
+
+/// Top-level key of the conversation array.
+priv fn items_key(route: RouteKind) -> str {
+    if route == RouteKind.OpenAiResponses { "input" } else { "messages" }
+}
+
+/// Consumes the rest of the conversation array `p` is inside of, marking every element boundary.
+priv fn scan_items(
+    route: RouteKind,
+    body: [u8],
+    mut p: std.json.Pull,
+    mut st: ScanState,
+) -> bool fails { std.json.Bad } {
+    while true {
+        let ek_opt = p.next_elem_kind()?
+        let .Some(ek) = ek_opt else { break }
+        let is_object: bool = ek is .Object
+        let is_str: bool = ek is .Str
+        if is_object {
+            let kept: bool = match route {
+                .OpenAiChatCompletions => scan_openai_chat_message(
+                    body,
+                    mut p,
+                    mut st.group,
+                    mut st.top.acc,
+                    mut st.calls,
+                    mut st.fp_scratch,
+                    mut st.target_scratch,
+                    mut st.targets,
+                    mut st.ctx,
+                )?,
+                .OpenAiResponses => scan_openai_responses_item(
+                    body,
+                    mut p,
+                    mut st.group,
+                    mut st.top.acc,
+                    mut st.calls,
+                    mut st.fp_scratch,
+                    mut st.target_scratch,
+                    mut st.targets,
+                    mut st.ctx,
+                )?,
+                _ => {
+                    let turn: u64 = st.group.turn
+                    st.group.turn += 1u64
+                    scan_anthropic_message(
+                        body,
+                        mut p,
+                        turn,
+                        mut st.top.acc,
+                        mut st.calls,
+                        mut st.fp_scratch,
+                        mut st.target_scratch,
+                        mut st.targets,
+                        mut st.ctx,
+                    )?
+                },
+            }
+            if !kept { return false }
+        } else {
+            // Anthropic turns count every element, exactly like a non-tool OpenAI item.
+            let _ = st.group.next(false)
+            if is_str && route == RouteKind.OpenAiResponses {
+                let ls = skip_json_ws(body, p.offset())
+                let text = p.read_str_bytes(mut st.fp_scratch)?
+                if genuine_text_offset(text) is .Some(_) {
+                    st.ctx.set_user_span(ls, p.offset())
                 }
-            } else if route == RouteKind.OpenAiChatCompletions {
-                if std.json.key_eq(k, "tools") || std.json.key_eq(k, "functions") {
-                    tools_count += 1u64
-                    if tools_count > 1u64 { return ScannedRequest { fail_open: true } }
-                    let ts_off = skip_json_ws(body, p.offset())
-                    let tk = p.peek_kind()?
-                    feed_tools_pull_memo(mut acc, mut p, mut fp_scratch, tools_memo)?
-                    let te_off = p.offset()
-                    if tk is .Array && te_off > ts_off && te_off <= body.len {
-                        out.tools_span_start = ts_off
-                        out.tools_span_end = te_off
-                    }
-                } else if std.json.key_eq(k, "messages") {
-                    msgs_count += 1u64
-                    if msgs_count > 1u64 { return ScannedRequest { fail_open: true } }
-                    if p.peek_kind()? is .Array {
-                        p.enter_array()?
-                        let group = ToolTurnGroup {}
-                        while true {
-                            let ek_opt = p.next_elem_kind()?
-                            let .Some(ek) = ek_opt else { break }
-                            if ek is .Object {
-                                if !scan_openai_chat_message(
-                                    body,
-                                    mut p,
-                                    mut group,
-                                    mut acc,
-                                    mut tool_calls,
-                                    mut fp_scratch,
-                                    mut target_scratch,
-                                    mut out.targets,
-                                    mut ctx_meta,
-                                )? {
-                                    return ScannedRequest { fail_open: true }
-                                }
-                            } else {
-                                let _ = group.next(false)
-                                p.skip_value()?
-                            }
-                        }
-                    } else {
-                        p.skip_value()?
-                    }
-                } else {
-                    p.skip_value()?
-                }
-            } else if route == RouteKind.OpenAiResponses {
-                if std.json.key_eq(k, "instructions") {
-                    sys_count += 1u64
-                    if sys_count > 1u64 { return ScannedRequest { fail_open: true } }
-                    let ss = skip_json_ws(body, p.offset())
-                    let is_str: bool = p.peek_kind()? is .Str
-                    acc.feed_system_pull(mut p, mut fp_scratch)?
-                    if is_str {
-                        record_system_spans(ss, body[ss..p.offset()], mut ctx_meta.top_system_spans)?
-                    }
-                } else if std.json.key_eq(k, "tools") {
-                    tools_count += 1u64
-                    if tools_count > 1u64 { return ScannedRequest { fail_open: true } }
-                    let ts_off = skip_json_ws(body, p.offset())
-                    let tk = p.peek_kind()?
-                    feed_tools_pull_memo(mut acc, mut p, mut fp_scratch, tools_memo)?
-                    let te_off = p.offset()
-                    if tk is .Array && te_off > ts_off && te_off <= body.len {
-                        out.tools_span_start = ts_off
-                        out.tools_span_end = te_off
-                    }
-                } else if std.json.key_eq(k, "input") {
-                    input_count += 1u64
-                    if input_count > 1u64 { return ScannedRequest { fail_open: true } }
-                    let ik = p.peek_kind()?
-                    if ik is .Str {
-                        let ls = skip_json_ws(body, p.offset())
-                        let text = p.read_str_bytes(mut fp_scratch)?
-                        if genuine_text_offset(text) is .Some(_) {
-                            ctx_meta.set_user_span(ls, p.offset())
-                        }
-                        acc.feed_user_str(text)
-                    } else if ik is .Array {
-                        p.enter_array()?
-                        let group = ToolTurnGroup {}
-                        while true {
-                            let ek_opt = p.next_elem_kind()?
-                            let .Some(ek) = ek_opt else { break }
-                            if ek is .Str {
-                                let _ = group.next(false)
-                                let ls = skip_json_ws(body, p.offset())
-                                let text = p.read_str_bytes(mut fp_scratch)?
-                                if genuine_text_offset(text) is .Some(_) {
-                                    ctx_meta.set_user_span(ls, p.offset())
-                                }
-                                acc.feed_user_str(text)
-                            } else if ek is .Object {
-                                if !scan_openai_responses_item(
-                                    body,
-                                    mut p,
-                                    mut group,
-                                    mut acc,
-                                    mut tool_calls,
-                                    mut fp_scratch,
-                                    mut target_scratch,
-                                    mut out.targets,
-                                    mut ctx_meta,
-                                )? {
-                                    return ScannedRequest { fail_open: true }
-                                }
-                            } else {
-                                let _ = group.next(false)
-                                p.skip_value()?
-                            }
-                        }
-                    } else {
-                        p.skip_value()?
-                    }
-                } else {
-                    p.skip_value()?
-                }
+                st.top.acc.feed_user_str(text)
             } else {
                 p.skip_value()?
             }
         }
-        p.at_end()
-    } catch {
-        std.json.Bad { .. } => false
+        // A number may continue past any byte-identical prefix, so only self-delimiting elements are marked.
+        if is_object || is_str {
+            st.mark(p.offset())
+        }
     }
+    true
+}
 
-    if !ok {
-        return ScannedRequest { fail_open: true }
+/// Assembles the public scan result and keeps the resumable state beside it.
+priv fn finish_scan(route: RouteKind, client_session_id: str, mut st: ScanState) -> ScannedRequest {
+    let out = ScannedRequest {
+        model: st.top.model.clone(),
+        stream: st.top.stream,
+        tools_span_start: st.top.tools_span_start,
+        tools_span_end: st.top.tools_span_end,
+        targets: std.mem.replace(mut st.targets, []),
     }
     // Top-level spans are fresh only when this request pins the session policy.
-    for (ss, se) in ctx_meta.top_system_spans.view_of() {
+    for (ss, se) in st.top.system_spans.view_of() {
         out.system_spans.push(PromptSpan { start: ss, end: se, is_new: false })
     }
-    for (ss, se) in ctx_meta.msg_system_spans.view_of() {
-        out.system_spans.push(PromptSpan { start: ss, end: se, is_new: ss >= ctx_meta.last_assistant_end })
+    for (ss, se) in st.ctx.msg_system_spans.view_of() {
+        out.system_spans.push(PromptSpan { start: ss, end: se, is_new: ss >= st.ctx.last_assistant_end })
     }
-    for (ts, te) in ctx_meta.tool_addition_spans.view_of() {
-        out.tool_addition_spans.push(PromptSpan { start: ts, end: te, is_new: ts >= ctx_meta.last_assistant_end })
+    for (ts, te) in st.ctx.tool_addition_spans.view_of() {
+        out.tool_addition_spans.push(PromptSpan { start: ts, end: te, is_new: ts >= st.ctx.last_assistant_end })
     }
-    out.latest_user_spans = ctx_meta.latest_user_spans
-    out.recent_error_spans = ctx_meta.recent_error_spans
-    out.recent_tool_arg_spans = ctx_meta.recent_tool_arg_spans
-    out.last_decoded_tidx = ctx_meta.last_decoded_tidx
-    out.last_decoded_span_start = ctx_meta.last_decoded_span_start
-    out.last_decoded_span_end = ctx_meta.last_decoded_span_end
-    if ctx_meta.last_decoded_tidx is .Some(_) {
-        out.last_decoded_bytes = move target_scratch
+    out.latest_user_spans = spans_from(st.ctx.user_spans, st.ctx.latest_user_from)
+    out.recent_error_spans = spans_from(st.ctx.error_spans, st.ctx.error_spans.len().saturating_sub(RECENT_ERROR_SPANS))
+    out.recent_tool_arg_spans = spans_from(st.ctx.tool_arg_spans, st.ctx.tool_arg_spans.len().saturating_sub(RECENT_TOOL_ARG_SPANS))
+    out.last_decoded_tidx = st.ctx.last_decoded_tidx
+    out.last_decoded_span_start = st.ctx.last_decoded_span_start
+    out.last_decoded_span_end = st.ctx.last_decoded_span_end
+    if st.ctx.last_decoded_tidx is .Some(_) {
+        out.last_decoded_bytes = std.mem.replace(mut st.target_scratch, std.bytes.Bytes.new())
     }
-    out.tools_learned = acc.tools_learned()
-    out.fingerprint = acc.finish(route, client_session_id)
+    out.tools_learned = st.top.acc.tools_learned()
+    out.fingerprint = st.top.acc.finish(route, client_session_id)
     out
 }
 
