@@ -102,11 +102,86 @@ Package {
   - `empty_catch_swallow` / `silent_catch`: never swallow failures with `()`; return a typed fallback or status `bool` and name expected failure variants explicitly.
   - `unwired_export`: every `pub fn` tested must also be reachable from production code (e.g., `is_sensitive_header` wired through `safe_header_for_log`).
 
+- **Inherent methods & `match` bindings (`v0.0.24`):**
+  - `impl` is only for traits; write inherent methods standalone as `pub fn Type.method(...)` (no `impl Type { ... }` block).
+  - Pattern bindings inside `match` / `is` cannot be marked `mut`; bind immutably (e.g. `.Ok(p0) => { let produced = p0; ... }`).
+- **Multi-error `catch` & linear handles in tests:**
+  - A catch-all arm covering multiple error types cannot inspect/format the error; list expected error variants explicitly (e.g. `std.compress.gzip.Error.*`, `std.compress.zstd.Error.*`, `std.Malformed { .. }`, `std.sys.IoError { .. }`) and place any remaining catch-all (`err => ...`) **last**.
+  - Inside `scope { fork { ... } }`, avoid early `?` exits while linear `Task` or `HttpStream` handles are live; extract fallible client sequences into helper functions using `defer http.HttpStream.close(move s)` so `scope` always joins every task cleanly.
+- **`std.compress.gzip.Decoder` & `std.compress.zstd.Decoder` streaming drain:**
+  - `Decoder.push_bounded(chunk, max_step_out, mut out)` consumes the entire input chunk on the first call even when output hits `max_step_out`. Pass `chunk` **once**, then loop with `b""` while `produced >= max_step_out` to drain remaining output. Both single-member sliced streams and multi-member concatenated gzip SSE frames decode cleanly (including live Anthropic `Z_SYNC_FLUSH` streams).
+  - Call `gzip_dec.finish(mut out)` / `zstd_dec.finish_reuse(mut out)` at stream end to flush trailers and verify checksums.
+- **Async SQLite single-writer channel (`sql.sqlite.Open`):**
+  - Run one dedicated `fork` consumer owning `provide { sql.sqlite.Open(db_path, .{}) }` fed by a bounded `std.sync.Channel<TelemetryEvent>`. Proxy workers emit via non-blocking `try_send`.
+  - Graceful shutdown order: close `fd_ch` → join all worker tasks → close `tel_ch` → join DB writer task (flushing every row cleanly).
+  - Files written by `sql.sqlite.Open` / `bsqlite` are 100% compatible with the system `sqlite3` CLI.
+- **Provider usage & pricing normalization (Phase 1):**
+  - Uniform `UsageTokens` invariant: `input` is always uncached input tokens. OpenAI `input_tokens` / `prompt_tokens` include `cached_tokens`, so `tap.blood` subtracts `cached_tokens` (`saturating_sub`).
+  - Live Anthropic `claude-haiku-5-5` responses emit `cache_creation.ephemeral_1h_input_tokens` in `message_start` (with partial `usage` in `message_delta`, so never overwrite omitted fields with `0`). Verified list rates matching Claude Code `modelUsage` to `1.73e-18`: input `$0.10`, 5m CW `$0.125`, 1h CW `$0.20`, CR `$0.01`, output `$0.50` per MTok.
+- **Note on `std.sys.Net.connect`:** Takes `(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>)` (use `std.sys.SocketAddr.localhost(port)` for loopback tests).
+- **Phase 2 verified `v0.0.24` idioms & quirks:**
+  - `std.json.Pull.next_field_key()` consumes the closing `}` without validating trailing bytes; always call `p.at_end()` after finishing the root object. Use `std.json.Pull.with_surrogates(slice, std.json.Surrogates.Reject)` when decoding rewrite candidates so lone UTF-16 surrogates aren't silently turned into `U+FFFD`.
+  - `std.json.Bad` fields are `{ at, field = .None, expected, found: std.json.Token }`; `std.json.Kind` uses `.Number` (not `.Num`).
+  - `std.sys.Poll` is the service name; the handle type is `std.sys.Poller` (`Poll.open()?` -> `Poller`).
+  - Non-linear structs derive `Clone` automatically — remove `std.Clone` from `@derive(...)`. `std.Vec.pop()` fails `std.NotFound` instead of returning `Option<T>`.
+  - `Option<view std.sync.Channel<T>>` allows passing an optional linear channel without moving it; drain channels holding linear enums (e.g. `linear enum StoreCommand` containing `std.sync.Sink`) via `std.sync.Channel.close_drain(move ch) { move item => release_store_command(move item) }`.
+  - Non-capturing `Copy` function pointer syntax is `fn(A) -> B` (preferred inside loops over stack closure `|A| -> B`, avoiding BIR `UseUninit` on loop `continue` paths and `block_expand` inside `Mutex.with`).
+  - `std.sys.Fs.create_dir_mode(path, 448u32)` (`0o700`) and `std.sys.Fs.open_mode_os(OsPath.from_str(p), .ReadWriteCreateNoFollow, 384u32)` (`0o600`) harden SQLite directory/file creation (masked by umask).
+  - `sql.Error` is an enum (`Syntax { .. }`, `Busy`, `Timeout`, `NotFound`, etc.) — cannot use struct wildcard `sql.Error { .. }`. `bsqlite` supports `ORDER BY rowid DESC LIMIT ? OFFSET ?` on ordinary rowid tables with composite primary keys.
+  - **`--record` note:** Header values and query-string secrets are redacted/stripped, and `--record` additionally runs `redact_credentials_in_text` over persisted `req_body`/`resp_body` traces (Phase 3), covering multi-escaped JSON headers, whitespace before `:`, bearer/API-key patterns, and PEM blocks. Still treat recorded SQLite trace files as sensitive local data.
+- **Phase 3 verified `v0.0.24` idioms & quirks:**
+  - `namespace transfusion.compress` enforces compile-time isolation with zero `needs {}` effects across pure compression passes.
+  - Multi-statement atomic SQLite transactions use `sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { ... } }?` (do **not** issue raw `sql.exec("BEGIN IMMEDIATE", [])`).
+  - Zero-copy UTF-8-validated `std.bytes.Bytes` → `str` conversion uses `std.text.Builder.from_bytes(move bytes)?.finish()`.
+  - Wrapping hash mixers (e.g., `fnv1a_64`, `mix_line_hash`) require `@overflow(wrap)` to match wrapping semantics under checked arithmetic.
+  - Double-quoted strings interpolate `$ident`, and `$$` does **not** unescape to a literal `$` — use raw strings `r#"$defs"#` (or `r####"..."####` when the body contains `"###`).
+  - Remove `@derive(Copy)` from structs larger than 64 bytes (e.g., `BraceLexState`) to satisfy the `large_copy_struct` lint.
+  - Avoid `let f = |...|` closure bindings (extract `priv fn` helpers), and return tuples from `Mutex.with` instead of mutating outer locals.
+  - Returning `Option` values via `accept_opt(orig_len, move out_opt)` and `Option.Some(move out)` avoids `view_escapes` borrow errors.
+
 ---
 
-## 5. Phase 0 Benchmark & Verification Summary
+## 5. Phase 0–3 Benchmark & Verification Summary
 
-- **Release binary size:** `1.8 MB` (`blood build --release -o ./transfusion`)
-- **200 KB local parse + header + chunk prep microbench (`./transfusion bench-spike`, n=500):** `p50=2us`, `p95=2us`, `p99=2us` (`< 0.003 ms`, target `< 1 ms`)
-- **Live Claude Code streaming turn (`POST /v1/messages?beta=true`, 89.9 KB req, `text/event-stream` + `gzip`):** `200 OK`, `local=78us`, `ttft=711ms`, zero dropped SSE frames, exact output verified
-- **Loopback E2E SSE streaming (20 frames × 20 ms):** `20/20` frames delivered incrementally (`first=3.0ms`, `spread=387.4ms`, `sse=20`, `local=101us`), keep-alive reuse, chunked request body, fail-open on malformed JSON / binary blob / empty body, and zero secret leakage in logs.
+### Phase 0 (Spike)
+- **Release binary size:** `1.8 MB` (minimal HTTP/TLS spike without compression/DB wired into `main`)
+- **200 KB local parse + header + chunk prep microbench (`n=500`):** `p50=2us`, `p95=2us`, `p99=2us` (`< 0.003 ms`, target `< 1 ms`)
+- **Live Claude Code streaming turn (`POST /v1/messages?beta=true`, 89.9 KB req, `text/event-stream` + `gzip`):** `200 OK`, `local=78us`, `ttft=711ms`, zero dropped SSE frames
+- **Loopback E2E SSE streaming (20 frames × 20 ms):** `20/20` frames delivered incrementally (`first=3.0ms`, `spread=387.4ms`, `sse=20`, `local=101us`)
+
+### Phase 1 (Transparent Passthrough Proxy & Telemetry Recorder)
+- **Static & test gates:** `ok: check`, `ok: 0 lint findings`, `28/28` tests passing (including loopback E2E verifying gzip multi-chunk SSE, `count_tokens`, OpenAI Responses/Chat `cached_tokens` normalization, query secret redaction, fail-open on broken JSON/binary/empty, corrupt gzip `tap_ok=0`, `413` >20 MiB rejection, and zero secret leakage in SQLite).
+- **Release binary size:** `6.9 MB` (stripped native ELF executable linking pure-Blood HTTP/1.1+2, TLS 1.3, `gzip`, `zstd`, `sql.sqlite`, and `bsqlite` with zero external TLS/SQLite/compression C runtime deps).
+- **200 KB full Phase 1 hot-path microbench (`./transfusion bench-spike`, `"stream":true` at end of JSON body, `n=500`):** `p50=2us`, `p95=2us`, `p99=2us`.
+- **Live TLS 1.3 probes (`./transfusion probe`):** `anthropic -> 401 tls=true ttft=289ms`, `openai -> 401 tls=true ttft=289ms`.
+- **Live 5-session multi-turn Claude Code E2E (`--record`, `claude-haiku-5-5`, gzip SSE):**
+  - 5 distinct sessions (`s1_qa_http`, `s2_qa_wal`, `s3_qa_cache`, `s4_tool_pkg`, `s5_tool_agents`) — 13 `anthropic.messages` calls + 11 `HEAD /api/hello` passthroughs, `failures=0`, `tap_ok=13/13`, `fail_open=0`.
+  - Exact `db_cost == claude_total_cost_usd` (`diff = $0.000000000`) on all 5 sessions (`$0.0007983`, `$0.0023467`, `$0.0008934`, `$0.0008496`, `$0.0014951`).
+  - Live `local_us` (including gzip inflation + SSE parse + trace recording): `252–473us` avg, `871us` max.
+  - Decoded UTF-8 SSE traces (`message_start` + `message_delta`): `13/13`.
+  - Secret-leak audit (`req_headers_json`, `resp_headers_json`, `requests.path`, proxy stderr log): **0** matches.
+
+### Phase 2 (Deterministic Prefix-Stable Store & Cross-Model Hardening)
+- **Static & test gates:** `ok: check`, `ok: 0 lint findings`, `43/43` tests passing (including 15-turn Anthropic replay, mid-session `v1 -> v2` upgrade across `max_entries=2` LRU eviction & simulated restart, stalled-store single 5 ms deadline fail-open, full-queue LRU rollback, array-vs-scalar key collision isolation, explicit-range escape hatch + `view_range`/`filePath` + reused `call_id`, trailing/duplicate JSON fail-open, `A -> B -> A` snapshot reversion, tool-name whitelist, percent-decoded query redaction, and idle keep-alive shutdown).
+- **Release binary size:** `7.2 MB` (`+0.3 MB` vs Phase 1).
+- **200 KB release microbench (`./transfusion bench-spike`, `n=500/500` enforced):**
+  - Framing (`bench-spike`): `p50=2us`, `p95=2us`, `p99=2us`
+  - Full Phase 2 hot path (`bench-phase2`, 10-block warm LRU + recursive canonical JSON tool hashing + `p.at_end()` + dup-key checks + collision-free keys): `p50=180us`, `p95=191us`, `p99=206us` (`< 0.2 ms`, >5× below `< 1 ms` target).
+- **Cross-model reviews completed:** **GPT-6.3 Astra** (systems/concurrency/`bsqlite`/fail-open) and **Claude Opus 5.6** (prompt-cache/API/privacy). All confirmed P0/P1/P2 findings fixed with regression tests (note: `claudeAgent` subsequently hit quota; future Opus routing moves to `antigravity`).
+
+### Phase 3 (Pure Sub-Millisecond Compression Pipeline & Hardening)
+- **Static & test gates:** `ok: check`, `ok: 0 lint findings`, `83/83` tests passing, `src/compress/` verified pure (zero `Fs`/`Net`/`Clock`/`proxy/`/`cache/` imports, zero stray `$$` interpolations).
+- **Release binary size:** `7.5 MB` (`7,883,224` bytes, `+0.3 MB` vs Phase 2).
+- **200 KB release microbench (`./transfusion bench-spike`, all `< 1ms` p95):**
+  - `bench-spike` (framing, `n=500`): `p50=2us`, `p95=2us`, `p99=6us`
+  - `bench-phase2` (warm LRU, `n=500/500`): `p50=98us`, `p95=100us`, `p99=114us`
+  - `bench-phase3-logs` (`n=200/200`): `p50=84us`, `p95=87us`, `p99=89us`
+  - `bench-phase3-dedup` (`n=200/200`): `p50=232us`, `p95=237us`, `p99=241us`
+  - `bench-phase3-junk` (`n=200/200`): `p50=92us`, `p95=93us`, `p99=95us`
+  - `bench-phase3-slicer` (`n=200/200`): `p50=398us`, `p95=416us`, `p99=423us`
+  - `bench-phase3-tools` (`n=200/200`): `p50=556us`, `p95=561us`, `p99=573us`
+  - `bench-phase3-e2e` (warm 200 KB, `n=200/200`): `p50=97us`, `p95=99us`, `p99=100us`
+  - `bench-phase3-slicer-4500fn` (200 KB, 4,500 short fns, `n=50/50`): `p50=631us`, `p95=640us`, `p99=821us`
+  - `bench-phase3-cold-safe` (cold 200 KB pytest, `n=50/50`): `p50=513us`, `p95=518us`, `p99=543us`
+  - `bench-phase3-cold-bal` (cold 200 KB Rust, `n=50/50`): `p50=931us`, `p95=938us`, `p99=961us`
+- **Reviews & audits completed:** Round 1 **GPT-6.3 Astra** (2 P0, 9 P1, 3 P2 + cold/adversarial latency) and **Claude Opus 5.5** (edit-safety) findings resolved; Round 2 **GPT-6.3 Astra** follow-up hit OpenAI usage limit and was skipped per user instruction until reset; three **Gemini Helium** audits completed, culminating in **APPROVE** (all 8 edit-safety P1s and all 3 `--record` redaction P2s resolved and live-probed; zero P0/P1 remaining).
