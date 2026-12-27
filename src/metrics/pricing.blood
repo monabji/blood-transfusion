@@ -283,3 +283,148 @@ pub fn format_usd(cost: f64) -> str {
         std.Malformed { .. } => "$0.0000"
     }
 }
+
+@derive(std.Eq, std.Show, Copy)
+pub struct PassSavingsBytes {
+    pub logs: u64 = 0,
+    pub dedup: u64 = 0,
+    pub junk: u64 = 0,
+    pub slicer: u64 = 0,
+    pub tools: u64 = 0,
+}
+
+pub fn PassSavingsBytes.total(p: PassSavingsBytes) -> u64 {
+    p.logs + p.dedup + p.junk + p.slicer + p.tools
+}
+
+pub fn PassSavingsBytes.add(a: PassSavingsBytes, b: PassSavingsBytes) -> PassSavingsBytes {
+    PassSavingsBytes {
+        logs: a.logs + b.logs,
+        dedup: a.dedup + b.dedup,
+        junk: a.junk + b.junk,
+        slicer: a.slicer + b.slicer,
+        tools: a.tools + b.tools,
+    }
+}
+
+@derive(Copy)
+pub struct BaselineTotals {
+    pub today_saved_usd: f64 = 0.0,
+    pub all_time_saved_usd: f64 = 0.0,
+    pub today_cost_usd: f64 = 0.0,
+    pub all_time_cost_usd: f64 = 0.0,
+}
+
+pub struct LiveRequestUpdate {
+    pub ts_ms: i64 = 0,
+    pub session_id: str = "",
+    pub provider: str = "",
+    pub route: str = "",
+    pub method: str = "",
+    pub path: str = "",
+    pub status: u16 = 0,
+    pub model: str = "",
+    pub mode: str = "",
+    pub orig_est_tokens: u64 = 0,
+    pub sent_est_tokens: u64 = 0,
+    pub new_stripped_bytes: u64 = 0,
+    pub replayed_stripped_bytes: u64 = 0,
+    pub api_input: u64 = 0,
+    pub api_cache_read: u64 = 0,
+    pub api_cache_write: u64 = 0,
+    pub api_output: u64 = 0,
+    pub proxy_us: u64 = 0,
+    pub ttft_ms: u64 = 0,
+    pub total_ms: u64 = 0,
+    pub cost_usd: f64 = 0.0,
+    pub saved_usd: f64 = 0.0,
+    pub pass_savings: PassSavingsBytes = PassSavingsBytes {},
+    pub fail_open: bool = false,
+    pub tap_ok: bool = true,
+}
+
+pub struct LiveMetricsState {
+    pub baseline: BaselineTotals = BaselineTotals {},
+    pub pending: Vec<LiveRequestUpdate> = [],
+    pub max_pending: u64 = 512,
+    pub dropped_updates: u64 = 0,
+}
+
+pub fn LiveMetricsState.new(baseline: BaselineTotals) -> LiveMetricsState {
+    LiveMetricsState { baseline }
+}
+
+pub fn LiveMetricsState.push(mut s: LiveMetricsState, move u: LiveRequestUpdate) {
+    if s.pending.len() >= s.max_pending {
+        s.dropped_updates += 1u64
+        return
+    }
+    s.pending.push(move u)
+}
+
+pub fn LiveMetricsState.drain(mut s: LiveMetricsState) -> Vec<LiveRequestUpdate> {
+    std.mem.take(mut s.pending)
+}
+
+/// Estimate the avoided prompt charge at the observed mix of provider rates.
+/// The missing token counts are byte estimates, never reported as billed usage.
+pub fn compute_saved_usd(route: RouteKind, status: u16, model: str, u: UsageTokens, new_stripped_bytes: u64, replayed_stripped_bytes: u64) -> f64 {
+    if status < 200 || status >= 300 || route == RouteKind.AnthropicCountTokens {
+        return 0.0
+    }
+    let fresh = u.input.to_f64() + u.cache_write.to_f64()
+    if fresh == 0.0 && u.cache_read == 0u64 { return 0.0 }
+    let .Some(p) = lookup_model_pricing(model) else { return 0.0 }
+    let new_rate = if fresh > 0.0 {
+        (u.input.to_f64() * p.input_per_mtok
+            + u.cache_write.saturating_sub(u.cache_write_1h).to_f64() * p.cache_write_5m_per_mtok
+            + u.cache_write_1h.to_f64() * p.cache_write_1h_per_mtok) / fresh
+    } else { p.input_per_mtok }
+    let replay_rate = if u.cache_read > 0u64 { p.cache_read_per_mtok } else { p.input_per_mtok }
+    ((new_stripped_bytes / 4u64).to_f64() * new_rate
+        + (replayed_stripped_bytes / 4u64).to_f64() * replay_rate) / 1_000_000.0
+}
+
+priv fn show_tenths(n: u64) -> str {
+    "${n / 10u64}.${n % 10u64}"
+}
+
+priv fn show_hundredths(n: u64) -> str {
+    let pad = if n % 100u64 < 10u64 { "0" } else { "" }
+    "${n / 100u64}.$pad${n % 100u64}"
+}
+
+pub fn format_usd_compact(cost: f64) -> str {
+    if std.f64.is_nan(cost) || std.f64.is_infinite(cost) || cost <= 0.0 { return "$0.00" }
+    if cost < 0.01 { return format_usd(cost) }
+    let cents = (cost * 100.0 + 0.5).to_u64()
+    let out = std.bytes.Bytes.new()
+    out.push_byte(36u8)
+    out.push_str(show_hundredths(cents))
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn format_tokens_short(n: u64) -> str {
+    if n < 1000u64 { return "$n" }
+    if n < 999_950u64 { return "${show_tenths((n + 50u64) / 100u64)}K" }
+    "${show_hundredths((n / 1000u64 + 5u64) / 10u64)}M"
+}
+
+pub fn format_bytes_short(n: u64) -> str {
+    if n < 1000u64 { return "$n B" }
+    if n < 999_950u64 { return "${show_tenths((n + 50u64) / 100u64)} KB" }
+    "${show_tenths((n / 1000u64 + 50u64) / 100u64)} MB"
+}
+
+pub fn format_pct_tenths(num: u64, denom: u64) -> str {
+    if denom == 0u64 { return "0.0%" }
+    let n = (num.to_f64() * 1000.0 / denom.to_f64() + 0.5).to_u64()
+    "${show_tenths(n)}%"
+}
+
+pub fn format_duration_ms(ms: u64) -> str {
+    if ms < 1000u64 { return "${ms}ms" }
+    if ms < 59_950u64 { return "${show_tenths((ms + 50u64) / 100u64)}s" }
+    let seconds = ms / 1000u64 + (ms % 1000u64 + 500u64) / 1000u64
+    "${seconds / 60u64}m ${seconds % 60u64}s"
+}

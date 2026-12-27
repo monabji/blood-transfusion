@@ -97,3 +97,49 @@ test "format_usd handles zero, rounding, negative, and NaN" {
     assert format_usd(0.00426) == "$0.0043"
     assert format_usd(12.3456) == "$12.3456"
 }
+
+test "estimated savings weight fresh tokens and charge replays at observed cache rates" {
+    let route = RouteKind.AnthropicMessages
+    let m = "claude-sonnet-4"
+    let u = UsageTokens { input: 100, cache_write: 200, cache_write_1h: 100, cache_read: 20 }
+    assert approx_eq(compute_saved_usd(route, 200, m, u, 403, 800), 0.000485, 1e-12)
+    assert approx_eq(compute_saved_usd(RouteKind.OpenAiResponses, 200, "gpt-4.1", UsageTokens { input: 400, cache_read: 600 }, 400, 800), 0.0003, 1e-12)
+    assert approx_eq(compute_saved_usd(route, 200, m, UsageTokens { cache_read: 1 }, 400, 400), 0.00033, 1e-12)
+    assert approx_eq(compute_saved_usd(route, 200, m, UsageTokens { input: 1 }, 400, 400), 0.0006, 1e-12)
+    assert compute_saved_usd(route, 199, m, u, 400, 400) == 0.0
+    assert compute_saved_usd(route, 300, m, u, 400, 400) == 0.0
+    assert compute_saved_usd(RouteKind.AnthropicCountTokens, 200, m, u, 400, 400) == 0.0
+    assert compute_saved_usd(route, 200, m, UsageTokens { output: 10 }, 400, 400) == 0.0
+    assert compute_saved_usd(route, 200, "unknown", u, 400, 400) == 0.0
+}
+
+test "live queue bounds pending updates and drains in order" {
+    let p = PassSavingsBytes { logs: 1, dedup: 2, junk: 3, slicer: 4, tools: 5 }
+    assert p.add(p).total() == 30u64
+    let s = LiveMetricsState.new(BaselineTotals { today_cost_usd: 2.0 })
+    s.max_pending = 2u64
+    s.push(LiveRequestUpdate { status: 200, pass_savings: p })
+    s.push(LiveRequestUpdate { status: 502 })
+    s.push(LiveRequestUpdate {})
+    let updates = s.drain()
+    assert updates.len() == 2u64 && updates[0].pass_savings == p && updates[1].status == 502
+    assert s.drain().len() == 0u64 && s.dropped_updates == 1u64 && s.baseline.today_cost_usd == 2.0
+}
+
+test "compact metric formatting rounds at display precision" {
+    assert format_usd_compact(0.0) == "$0.00"
+    assert format_usd_compact(1.236) == "$1.24"
+    assert format_usd_compact(0.0042) == "$0.0042"
+    assert format_tokens_short(842) == "842"
+    assert format_tokens_short(14200) == "14.2K"
+    assert format_tokens_short(1840000) == "1.84M"
+    assert format_bytes_short(512) == "512 B"
+    assert format_bytes_short(14200) == "14.2 KB"
+    assert format_bytes_short(1840000) == "1.8 MB"
+    assert format_pct_tenths(0, 0) == "0.0%"
+    assert format_pct_tenths(27, 28) == "96.4%"
+    assert format_pct_tenths(1, 1) == "100.0%"
+    assert format_duration_ms(420) == "420ms"
+    assert format_duration_ms(1400) == "1.4s"
+    assert format_duration_ms(134000) == "2m 14s"
+}
