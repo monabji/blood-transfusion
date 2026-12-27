@@ -116,8 +116,29 @@ pub struct RawSpanEdit {
     pub raw_bytes: Vec<u8>,
 }
 
+pub const MAX_INSPECTION_TEXT_BYTES: u64 = 65_536
+
+pub struct BlockInspection {
+    pub block_idx: u64,
+    pub tool_use_id: str,
+    pub tool_name: str,
+    pub file_path: str,
+    pub pass_name: str,
+    pub orig_bytes: u64,
+    pub comp_bytes: u64,
+    pub orig_est_tokens: u64,
+    pub comp_est_tokens: u64,
+    pub orig_text: str,
+    pub comp_text: str,
+    pub truncated: bool,
+}
+
 /// Outcome of running the prefix-stability engine on one request body.
 pub struct PrefixProcessResult {
+    pub new_stripped_bytes: u64 = 0,
+    pub replayed_stripped_bytes: u64 = 0,
+    pub pass_savings: PassSavingsBytes = PassSavingsBytes {},
+    pub inspections: Vec<BlockInspection> = [],
     pub session_id: str = "",
     pub model: str = "",
     pub stream: bool = false,
@@ -402,8 +423,9 @@ priv fn has_awk_nr_filter(lower: str) -> bool {
     let i: u64 = 0u64
     while i + 3u64 <= b.len {
         if b[i] == 110u8 && b[i + 1u64] == 114u8 {
-            let boundary_ok: bool = i == 0u64 || {
-                let p = b[i - 1u64]
+            let start = if i > 0u64 && b[i - 1u64] == 102u8 { i - 1u64 } else { i }
+            let boundary_ok: bool = start == 0u64 || {
+                let p = b[start - 1u64]
                 !((p >= 97u8 && p <= 122u8) || (p >= 48u8 && p <= 57u8) || p == 95u8)
             }
             if boundary_ok {
@@ -1920,8 +1942,81 @@ priv fn extract_span_text_decoded(body: [u8], s: u64, e: u64, max_bytes: u64) ->
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn extract_compress_context(body: [u8], scan: ScannedRequest) -> transfusion.compress.CompressContext {
-    let user_prompt = extract_span_text_decoded(body, scan.latest_user_span_start, scan.latest_user_span_end, 16_384u64)
+// Only on a confirmed context-aware miss. Read text parts, excluding type
+// tags, image URLs, and reminder text. Preserve the order of genuine parts.
+priv fn openai_prompt_parts(raw: [u8], mut out: std.bytes.Bytes, mut scratch: std.bytes.Bytes) fails { std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(raw, std.json.Surrogates.Reject)
+    if p.peek_kind()? is .Str {
+        let text = p.read_str_bytes(mut scratch)?
+        let trimmed = std.text.from_utf8_lossy(std.text.trim_start_view(std.text.from_utf8_lossy(text)))
+        if trimmed.len() == 0u64 || trimmed.starts_with("<system-reminder>") { return }
+        if out.len() > 0u64 { out.push_byte(10u8) }
+        let take = transfusion.compress.utf8_floor_boundary(text, 16_384u64.saturating_sub(out.len()))
+        out.push_bytes(text[0..take])
+    } else if p.peek_kind()? is .Array {
+        p.enter_array()?
+        while out.len() < 16_384u64 {
+            let .Some(kind) = p.next_elem_kind()? else { break }
+            if kind is .Object {
+                p.enter_object()?
+                while out.len() < 16_384u64 {
+                    let .Some(key) = p.next_field_key()? else { break }
+                    if std.json.key_eq(key, "text") && p.peek_kind()? is .Str {
+                        openai_prompt_parts(p.read_raw()?, mut out, mut scratch)?
+                    } else { p.skip_value()? }
+                }
+            } else if kind is .Str {
+                openai_prompt_parts(p.read_raw()?, mut out, mut scratch)?
+            } else { p.skip_value()? }
+        }
+    }
+}
+
+priv fn openai_array_prompt(body: [u8], raw: [u8]) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.new()
+    openai_prompt_parts(raw, mut out, mut scratch)?
+    if out.len() > 0u64 { return std.text.from_utf8_lossy(out.view_of()) }
+
+    // A reminder-only turn must not displace the previous real user prompt.
+    let last = ""
+    let p = std.json.Pull.with_surrogates(body, std.json.Surrogates.Reject)
+    p.enter_object()?
+    while true {
+        let .Some(key) = p.next_field_key()? else { break }
+        if !(std.json.key_eq(key, "messages") || std.json.key_eq(key, "input")) || !(p.peek_kind()? is .Array) {
+            p.skip_value()?
+            continue
+        }
+        p.enter_array()?
+        while true {
+            let .Some(kind) = p.next_elem_kind()? else { break }
+            let msg = p.read_raw()?
+            out.clear()
+            if kind is .Str {
+                openai_prompt_parts(msg, mut out, mut scratch)?
+            } else if kind is .Object && peek_object_str_eq(msg, "role", "user") {
+                let item = std.json.Pull.with_surrogates(msg, std.json.Surrogates.Reject)
+                item.enter_object()?
+                while true {
+                    let .Some(field) = item.next_field_key()? else { break }
+                    if std.json.key_eq(field, "content") {
+                        openai_prompt_parts(item.read_raw()?, mut out, mut scratch)?
+                    } else { item.skip_value()? }
+                }
+            }
+            if out.len() > 0u64 { last = std.text.from_utf8_lossy(out.view_of()) }
+        }
+    }
+    last
+}
+
+priv fn extract_compress_context(body: [u8], scan: ScannedRequest) -> transfusion.compress.CompressContext fails { std.json.Bad } {
+    let s = scan.latest_user_span_start
+    let e = scan.latest_user_span_end
+    let user_prompt = if e > s && e <= body.len && body[s] == 91u8 {
+        openai_array_prompt(body, body[s..e])?
+    } else { extract_span_text_decoded(body, s, e, 16_384u64) }
     let err_b = std.bytes.Bytes.new()
     let ei: u64 = 0u64
     while ei < scan.recent_error_spans.len() {
@@ -2345,7 +2440,83 @@ priv fn short_hash8_str(hex: str) -> str {
     std.text.from_utf8_lossy(b[0..8u64])
 }
 
+priv fn inspection_excerpt(value: str) -> str {
+    if value.len() <= MAX_INSPECTION_TEXT_BYTES { return value.clone() }
+    let b: [u8] = value
+    let end = transfusion.compress.utf8_floor_boundary(b, MAX_INSPECTION_TEXT_BYTES)
+    std.text.from_utf8_lossy(b[0..end])
+}
+
+// Fast additional guard for HTTP header names, including short values
+// and cookies the pipeline's generic credential detector may not classify.
+priv fn has_private_header(b: [u8]) -> bool {
+    let i = 0u64
+    while i < b.len {
+        i = std.bytes.find_byte2(b, i, b.len, 107u8, 75u8)
+        if i == b.len { break }
+        if i >= 3u64 && i + 3u64 <= b.len && std.bytes.eq_ignore_ascii_case(b, i - 3u64, i + 3u64, "cookie") { return true }
+        if i >= 6u64 && i + 3u64 <= b.len && std.bytes.eq_ignore_ascii_case(b, i - 6u64, i + 3u64, "x-api-key") { return true }
+        i += 1u64
+    }
+    i = 0u64
+    while i < b.len {
+        i = std.bytes.find_byte2(b, i, b.len, 122u8, 90u8)
+        if i == b.len { break }
+        if i >= 7u64 && i + 6u64 <= b.len && std.bytes.eq_ignore_ascii_case(b, i - 7u64, i + 6u64, "authorization") { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn unsafe_inspection_text(value: str) -> bool {
+    transfusion.compress.contains_credential_pattern(value) || has_private_header(value)
+}
+
+priv struct InspectionSource {
+    idx: u64,
+    id: view str,
+    name: view str,
+    path: view str,
+    pass: view str,
+    screened: bool,
+}
+
+// Pipeline outputs were already screened before staging. Tools and concurrent
+// winners need the same full-text checks before either excerpt is taken.
+priv fn credit_block(mut res: PrefixProcessResult, source: InspectionSource, orig: str, comp: str) {
+    let pass = source.pass
+    let saved = orig.len().saturating_sub(comp.len())
+    if saved == 0u64 { return }
+    let delta = match pass {
+        "logs" => PassSavingsBytes { logs: saved },
+        "dedup_unchanged" | "dedup_diff" => PassSavingsBytes { dedup: saved },
+        "junk" => PassSavingsBytes { junk: saved },
+        "slicer" => PassSavingsBytes { slicer: saved },
+        "tools" => PassSavingsBytes { tools: saved },
+        _ => PassSavingsBytes {},
+    }
+    res.pass_savings = res.pass_savings.add(delta)
+    res.new_stripped_bytes += saved
+    if !source.screened && (transfusion.compress.contains_credential_pattern(orig)
+        || transfusion.compress.contains_credential_pattern(comp)) {
+        return
+    }
+    if has_private_header(orig) || has_private_header(comp) || unsafe_inspection_text(source.id)
+        || unsafe_inspection_text(source.name) || unsafe_inspection_text(source.path) || unsafe_inspection_text(pass) {
+        return
+    }
+    res.inspections.push(BlockInspection {
+        block_idx: source.idx, tool_use_id: source.id.to_owned(), tool_name: source.name.to_owned(), file_path: source.path.to_owned(),
+        pass_name: pass.to_owned(), orig_bytes: orig.len(), comp_bytes: comp.len(),
+        orig_est_tokens: orig.len() / 4u64, comp_est_tokens: comp.len() / 4u64,
+        orig_text: inspection_excerpt(orig), comp_text: inspection_excerpt(comp),
+        truncated: orig.len() > MAX_INSPECTION_TEXT_BYTES || comp.len() > MAX_INSPECTION_TEXT_BYTES,
+    })
+}
+
 priv struct StagedBlock {
+    target_idx: u64 = 0,
+    original: str = "",
     key: str,
     tool_use_id: str,
     content_hash: str,
@@ -2603,6 +2774,7 @@ pub fn process_request_prefix_mode_with_policy(
     // Resolve session-pinned Pass 5 tools[] policy (never shifts mid-session across mode changes).
     let staged_blocks: Vec<StagedBlock> = []
     let staged_snaps: Vec<FileSnapshotEntry> = []
+    let tools_inserted = false
     let apply_pass5: bool = false
     let pol_entry_opt: Option<BlockCacheEntry> = match tools_pol_cached {
         .Some(e) => Option.Some(e),
@@ -2666,7 +2838,14 @@ pub fn process_request_prefix_mode_with_policy(
         && (mode == transfusion.compress.CompressionMode.Balanced
             || mode == transfusion.compress.CompressionMode.Aggressive)
     let comp_ctx: transfusion.compress.CompressContext = if need_ctx {
-        extract_compress_context(body, scan)
+        try {
+            extract_compress_context(body, scan)?
+        } catch {
+            std.json.Bad { .. } => {
+                res.fail_open = true
+                return res
+            }
+        }
     } else {
         transfusion.compress.CompressContext {}
     }
@@ -2714,6 +2893,7 @@ pub fn process_request_prefix_mode_with_policy(
                     }
                 }
                 if !hit.unchanged {
+                    res.replayed_stripped_bytes += hit.orig_bytes.saturating_sub(hit.comp_bytes)
                     block_edits_count += 1u64
                     edits.push(RawSpanEdit {
                         start: t.span_start,
@@ -2872,6 +3052,8 @@ pub fn process_request_prefix_mode_with_policy(
                         unchanged,
                     }
                     staged_blocks.push(StagedBlock {
+                        target_idx: i,
+                        original: move comp_inp.content,
                         key: keys[i].clone(),
                         tool_use_id: eff_block_keys[i].clone(),
                         content_hash: t.content_hash.clone(),
@@ -2894,13 +3076,10 @@ pub fn process_request_prefix_mode_with_policy(
 
     // Step 4: ATOMIC request-wide publish (skipped for read-only count_tokens).
     if !is_readonly_route && (staged_blocks.len() > 0u64 || staged_snaps.len() > 0u64) {
-        let final_pass5_init: bool = apply_pass5
-        let (publish_failed, next_pass5, edit_overrides, new_edits): (bool, bool, Vec<(u64, str)>, Vec<(u64, u64, str)>) = cache_mu.with { mut st =>
+        let (publish_failed, winners): (bool, Vec<(u64, BlockCacheEntry)>) = cache_mu.with { mut st =>
             let inserted_keys: Vec<str> = []
             let batch_blocks: Vec<CompressedBlockRow> = []
-            let winning_pass5: bool = final_pass5_init
-            let overrides: Vec<(u64, str)> = []
-            let added_edits: Vec<(u64, u64, str)> = []
+            let conflicts: Vec<(u64, BlockCacheEntry)> = []
             let bi: u64 = 0u64
             while bi < staged_blocks.len() {
                 let sb = staged_blocks[bi]
@@ -2920,12 +3099,8 @@ pub fn process_request_prefix_mode_with_policy(
                             unchanged: if sb.unchanged { 1 } else { 0 },
                         })
                     }
-                } else if sb.is_tools_policy {
-                    winning_pass5 = win.pass_name == "tools_minified_v1"
-                } else if sb.edit_idx is .Some(eidx) {
-                    overrides.push((eidx, if win.unchanged { "" } else { win.comp_text }))
-                } else if !win.unchanged && win.comp_text.len() > 0u64 && sb.span_end > sb.span_start {
-                    added_edits.push((sb.span_start, sb.span_end, win.comp_text))
+                } else {
+                    conflicts.push((bi, win))
                 }
                 bi += 1u64
             }
@@ -2957,7 +3132,7 @@ pub fn process_request_prefix_mode_with_policy(
                                 let _ = st.blocks.remove(inserted_keys[rk])
                                 rk += 1u64
                             }
-                            return (true, winning_pass5, [], [])
+                            return (true, [])
                         }
                     } else {
                         let rk: u64 = 0u64
@@ -2965,7 +3140,7 @@ pub fn process_request_prefix_mode_with_policy(
                             let _ = st.blocks.remove(inserted_keys[rk])
                             rk += 1u64
                         }
-                        return (true, winning_pass5, [], [])
+                        return (true, [])
                     }
                 }
             }
@@ -2978,38 +3153,65 @@ pub fn process_request_prefix_mode_with_policy(
                 let _ = st.snapshots.put_latest(skey, sn.clone())
                 su += 1u64
             }
-            (false, winning_pass5, overrides, added_edits)
+            (false, conflicts)
         }
         if publish_failed {
+            res.replayed_stripped_bytes = 0u64
             res.fail_open = true
             res.rewritten = Option.None
             res.sent_bytes = body.len
             return res
         }
-        apply_pass5 = next_pass5
-        let ovi: u64 = 0u64
-        while ovi < edit_overrides.len() {
-            let (eidx, txt) = edit_overrides[ovi]
-            edits[eidx].text = txt.clone()
-            ovi += 1u64
-        }
-        let nei: u64 = 0u64
-        while nei < new_edits.len() {
-            let (es, ee, etxt) = new_edits[nei]
-            edits.push(RawSpanEdit {
-                start: es,
-                end: ee,
-                is_raw_json: false,
-                text: etxt.clone(),
-                raw_bytes: [],
-            })
-            nei += 1u64
+        // Conflicts arrive in staging order. Reconcile both the wire edit and
+        // its inspection outside the lock, including unchanged -> changed races.
+        let wi = 0u64
+        let bi = 0u64
+        while bi < staged_blocks.len() {
+            let sb = staged_blocks[bi]
+            let lost = wi < winners.len() && winners[wi].0 == bi
+            let win = if lost { winners[wi].1.clone() } else { sb.entry.clone() }
+            if lost { wi += 1u64 }
+            if sb.is_tools_policy {
+                tools_inserted = !lost
+                apply_pass5 = win.pass_name == "tools_minified_v1"
+            } else {
+                if lost {
+                    if sb.edit_idx is .Some(eidx) {
+                        edits[eidx].text = if win.unchanged { "" } else { win.comp_text.clone() }
+                    } else if !win.unchanged && win.comp_text.len() > 0u64 {
+                        edits.push(RawSpanEdit {
+                            start: sb.span_start, end: sb.span_end, is_raw_json: false,
+                            text: win.comp_text.clone(), raw_bytes: [],
+                        })
+                    }
+                }
+                if !win.unchanged && win.comp_text.len() > 0u64 {
+                    let t = scan.targets[sb.target_idx]
+                    if !t.has_sensitive_path {
+                        credit_block(mut res, InspectionSource {
+                            idx: sb.target_idx, id: t.tool_use_id, name: t.tool_name, path: t.file_path,
+                            pass: win.pass_name, screened: !lost,
+                        }, sb.original, win.comp_text)
+                    }
+                }
+            }
+            bi += 1u64
         }
     }
 
     // Apply Pass 5 ONLY after session policy is finalized (handles concurrent winner cleanly).
     if apply_pass5 && scan.tools_span_end > scan.tools_span_start {
         if transfusion.compress.minify_tools_json(body[scan.tools_span_start..scan.tools_span_end]) is .Some(min_tools) {
+            let raw = body[scan.tools_span_start..scan.tools_span_end]
+            if raw.len > min_tools.len() {
+                if tools_inserted {
+                    credit_block(mut res, InspectionSource {
+                        idx: n_targets, id: "tools", name: "tools[]", path: "", pass: "tools", screened: false,
+                    }, std.text.from_utf8_lossy(raw), std.text.from_utf8_lossy(min_tools.view_of()))
+                } else if !is_readonly_route {
+                    res.replayed_stripped_bytes += raw.len - min_tools.len()
+                }
+            }
             edits.push(RawSpanEdit {
                 start: scan.tools_span_start,
                 end: scan.tools_span_end,
@@ -3043,6 +3245,10 @@ pub fn process_request_prefix_mode_with_policy(
                 res.rewritten = Option.Some(move new_body)
             },
             .None => {
+                res.new_stripped_bytes = 0u64
+                res.replayed_stripped_bytes = 0u64
+                res.pass_savings = PassSavingsBytes {}
+                res.inspections.clear()
                 res.fail_open = true
                 res.rewritten = Option.None
                 res.sent_bytes = body.len

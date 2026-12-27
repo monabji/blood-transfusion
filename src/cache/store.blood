@@ -43,6 +43,16 @@ pub struct TelemetryEvent {
     pub tap_ok: bool,
     pub fail_open: bool,
     pub trace: Option<TraceRecord>,
+    pub project: str = "",
+    pub mode: str = "",
+    pub new_stripped_bytes: u64 = 0,
+    pub replayed_stripped_bytes: u64 = 0,
+    pub saved_logs_bytes: u64 = 0,
+    pub saved_dedup_bytes: u64 = 0,
+    pub saved_junk_bytes: u64 = 0,
+    pub saved_slicer_bytes: u64 = 0,
+    pub saved_tools_bytes: u64 = 0,
+    pub inspections: Vec<BlockInspection> = [],
 }
 
 /// Typed row mapping for `requests` queries.
@@ -74,6 +84,35 @@ pub struct RequestRow {
     pub saved_usd: f64,
     pub tap_ok: i64,
     pub fail_open: i64,
+    pub project: str = "",
+    pub mode: str = "",
+    pub new_stripped_bytes: i64 = 0,
+    pub replayed_stripped_bytes: i64 = 0,
+    pub saved_logs_bytes: i64 = 0,
+    pub saved_dedup_bytes: i64 = 0,
+    pub saved_junk_bytes: i64 = 0,
+    pub saved_slicer_bytes: i64 = 0,
+    pub saved_tools_bytes: i64 = 0,
+}
+
+@derive(sql.Row, std.Eq, std.Show)
+pub struct InspectionRow {
+    pub id: i64,
+    pub request_id: str,
+    pub ts: i64,
+    pub session_id: str,
+    pub block_idx: i64,
+    pub tool_use_id: str,
+    pub tool_name: str,
+    pub file_path: str,
+    pub pass_name: str,
+    pub orig_bytes: i64,
+    pub comp_bytes: i64,
+    pub orig_est_tokens: i64,
+    pub comp_est_tokens: i64,
+    pub orig_text: str,
+    pub comp_text: str,
+    pub truncated: i64,
 }
 
 /// Typed row mapping for `traces` queries.
@@ -205,7 +244,7 @@ priv fn prepare_private_db_path(db_path: str) needs { std.sys.Fs } {
     }
 }
 
-/// Creates the Phase 1/2 `requests`, `traces`, `compressed_blocks`, and `file_snapshots` tables idempotently.
+/// Creates the telemetry, inspection, trace and cache tables and upgrades older stores.
 pub fn init_telemetry_schema() needs { sql.Db } fails { sql.Error } {
     sql.exec_script("""
         CREATE TABLE IF NOT EXISTS requests (
@@ -234,11 +273,41 @@ pub fn init_telemetry_schema() needs { sql.Db } fails { sql.Error } {
             cost_usd REAL NOT NULL DEFAULT 0.0,
             saved_usd REAL NOT NULL DEFAULT 0.0,
             tap_ok INTEGER NOT NULL DEFAULT 1,
-            fail_open INTEGER NOT NULL DEFAULT 0
+            fail_open INTEGER NOT NULL DEFAULT 0,
+            project TEXT NOT NULL DEFAULT '',
+            mode TEXT NOT NULL DEFAULT '',
+            new_stripped_bytes INTEGER NOT NULL DEFAULT 0,
+            replayed_stripped_bytes INTEGER NOT NULL DEFAULT 0,
+            saved_logs_bytes INTEGER NOT NULL DEFAULT 0,
+            saved_dedup_bytes INTEGER NOT NULL DEFAULT 0,
+            saved_junk_bytes INTEGER NOT NULL DEFAULT 0,
+            saved_slicer_bytes INTEGER NOT NULL DEFAULT 0,
+            saved_tools_bytes INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);
         CREATE INDEX IF NOT EXISTS idx_requests_provider_model ON requests(provider, model);
         CREATE INDEX IF NOT EXISTS idx_requests_session ON requests(session_id);
+
+        CREATE TABLE IF NOT EXISTS request_inspections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id TEXT NOT NULL,
+            ts INTEGER NOT NULL,
+            session_id TEXT NOT NULL,
+            block_idx INTEGER NOT NULL,
+            tool_use_id TEXT NOT NULL,
+            tool_name TEXT NOT NULL DEFAULT '',
+            file_path TEXT NOT NULL DEFAULT '',
+            pass_name TEXT NOT NULL,
+            orig_bytes INTEGER NOT NULL,
+            comp_bytes INTEGER NOT NULL,
+            orig_est_tokens INTEGER NOT NULL,
+            comp_est_tokens INTEGER NOT NULL,
+            orig_text TEXT NOT NULL,
+            comp_text TEXT NOT NULL,
+            truncated INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_request_inspections_req ON request_inspections(request_id, block_idx);
+        CREATE INDEX IF NOT EXISTS idx_request_inspections_ts ON request_inspections(ts DESC);
 
         CREATE TABLE IF NOT EXISTS traces (
             request_id TEXT PRIMARY KEY,
@@ -283,6 +352,19 @@ pub fn init_telemetry_schema() needs { sql.Db } fails { sql.Error } {
         CREATE INDEX IF NOT EXISTS idx_file_snapshots_session_path ON file_snapshots(session_id, file_path, turn_seen);
     """)?
 
+    // Probe the current schema once on restart. Avoid nine prepared statements
+    // before the first time-bounded cache read on an already upgraded database.
+    let current = try {
+        let _ = sql.query_as<StoreCountRow>(
+            "SELECT 1 AS n FROM requests WHERE project IS NULL OR mode IS NULL OR new_stripped_bytes IS NULL OR replayed_stripped_bytes IS NULL OR saved_logs_bytes IS NULL OR saved_dedup_bytes IS NULL OR saved_junk_bytes IS NULL OR saved_slicer_bytes IS NULL OR saved_tools_bytes IS NULL LIMIT 0", [],
+        )?
+        true
+    } catch {
+        sql.Error.Syntax { .. } | sql.Error.NotFound => false,
+        _ => ?
+    }
+    if !current { migrate_request_columns()? }
+
     // Idempotent migration for pre-existing Phase 2 DBs missing `unchanged`.
     let _ = try {
         let _ = sql.exec(
@@ -307,6 +389,36 @@ pub fn init_telemetry_schema() needs { sql.Db } fails { sql.Error } {
     }
 }
 
+priv fn migrate_request_columns() needs { sql.Db } fails { sql.Error } {
+    // Only migrate absent columns. Propagate failures on a required ALTER.
+    let columns: [(str, str); 9] = [
+        ("project", "project TEXT NOT NULL DEFAULT ''"),
+        ("mode", "mode TEXT NOT NULL DEFAULT ''"),
+        ("new_stripped_bytes", "new_stripped_bytes INTEGER NOT NULL DEFAULT 0"),
+        ("replayed_stripped_bytes", "replayed_stripped_bytes INTEGER NOT NULL DEFAULT 0"),
+        ("saved_logs_bytes", "saved_logs_bytes INTEGER NOT NULL DEFAULT 0"),
+        ("saved_dedup_bytes", "saved_dedup_bytes INTEGER NOT NULL DEFAULT 0"),
+        ("saved_junk_bytes", "saved_junk_bytes INTEGER NOT NULL DEFAULT 0"),
+        ("saved_slicer_bytes", "saved_slicer_bytes INTEGER NOT NULL DEFAULT 0"),
+        ("saved_tools_bytes", "saved_tools_bytes INTEGER NOT NULL DEFAULT 0"),
+    ]
+    let i = 0u64
+    while i < columns.len {
+        let (name, definition) = columns[i]
+        let present = try {
+            let _ = sql.query_as<StoreCountRow>("SELECT $name AS n FROM requests LIMIT 0", [])?
+            true
+        } catch {
+            sql.Error.Syntax { .. } | sql.Error.NotFound => false,
+            _ => ?
+        }
+        if !present {
+            let _ = sql.exec("ALTER TABLE requests ADD COLUMN $definition", [])?
+        }
+        i += 1u64
+    }
+}
+
 priv fn u64_to_i64_clamped(v: u64) -> i64 {
     if v > 9_223_372_036_854_775_807u64 {
         9_223_372_036_854_775_807i64
@@ -315,10 +427,48 @@ priv fn u64_to_i64_clamped(v: u64) -> i64 {
     }
 }
 
-/// Inserts a telemetry row (and optional sanitized trace row) into the active `sql.Db`.
+/// Commit the request and screened inspection excerpts atomically when present.
 pub fn insert_telemetry_event(ev: TelemetryEvent) needs { sql.Db } fails { sql.Error } {
+    if ev.inspections.len() == 0u64 {
+        insert_request_and_trace(ev)?
+        return
+    }
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            insert_request_and_trace(ev)?
+            let i = 0u64
+            while i < ev.inspections.len() {
+                let b = ev.inspections[i]
+                i += 1u64
+                if is_sensitive_file_path(b.file_path) || unsafe_inspection_text(b.orig_text)
+                    || unsafe_inspection_text(b.comp_text) || unsafe_inspection_text(b.tool_use_id)
+                    || unsafe_inspection_text(b.tool_name) || unsafe_inspection_text(b.file_path)
+                    || unsafe_inspection_text(b.pass_name) {
+                    continue
+                }
+                let _ = sql.exec(
+                    "INSERT INTO request_inspections(request_id, ts, session_id, block_idx, tool_use_id, tool_name, file_path, pass_name, orig_bytes, comp_bytes, orig_est_tokens, comp_est_tokens, orig_text, comp_text, truncated) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        sql.text(ev.id), sql.int(ev.ts_ms), sql.text(ev.session_id),
+                        sql.int(u64_to_i64_clamped(b.block_idx)), sql.text(b.tool_use_id),
+                        sql.text(b.tool_name), sql.text(b.file_path), sql.text(b.pass_name),
+                        sql.int(u64_to_i64_clamped(b.orig_bytes)), sql.int(u64_to_i64_clamped(b.comp_bytes)),
+                        sql.int(u64_to_i64_clamped(b.orig_est_tokens)), sql.int(u64_to_i64_clamped(b.comp_est_tokens)),
+                        sql.text(b.orig_text), sql.text(b.comp_text), sql.int(if b.truncated { 1 } else { 0 }),
+                    ],
+                )?
+            }
+            let _ = sql.exec(
+                "DELETE FROM request_inspections WHERE id NOT IN (SELECT id FROM request_inspections ORDER BY ts DESC, id DESC LIMIT 500)",
+                [],
+            )?
+        }
+    }?
+}
+
+priv fn insert_request_and_trace(ev: TelemetryEvent) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec(
-        "INSERT OR REPLACE INTO requests(id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO requests(id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open, project, mode, new_stripped_bytes, replayed_stripped_bytes, saved_logs_bytes, saved_dedup_bytes, saved_junk_bytes, saved_slicer_bytes, saved_tools_bytes) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             sql.text(ev.id),
             sql.int(ev.ts_ms),
@@ -346,6 +496,16 @@ pub fn insert_telemetry_event(ev: TelemetryEvent) needs { sql.Db } fails { sql.E
             sql.real(ev.saved_usd),
             sql.int(if ev.tap_ok { 1 } else { 0 }),
             sql.int(if ev.fail_open { 1 } else { 0 }),
+            sql.text(ev.project),
+            sql.text(ev.mode),
+            sql.int(u64_to_i64_clamped(ev.new_stripped_bytes)),
+            sql.int(u64_to_i64_clamped(ev.replayed_stripped_bytes)),
+            sql.int(u64_to_i64_clamped(ev.saved_logs_bytes)),
+            sql.int(u64_to_i64_clamped(ev.saved_dedup_bytes)),
+            sql.int(u64_to_i64_clamped(ev.saved_junk_bytes)),
+            sql.int(u64_to_i64_clamped(ev.saved_slicer_bytes)),
+            sql.int(u64_to_i64_clamped(ev.saved_tools_bytes)),
+
         ],
     )?
 
@@ -942,5 +1102,78 @@ pub fn run_store_worker(
     }
     if !opened_ok {
         drain_store_channel_on_db_error(ch)
+    }
+}
+
+pub fn query_requests_since(since_ts_ms: i64) -> Vec<RequestRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<RequestRow>("SELECT * FROM requests WHERE ts >= ? ORDER BY ts ASC, rowid ASC", [sql.int(since_ts_ms)])?
+}
+
+pub fn query_request_by_id_or_prefix(id_or_prefix: str) -> Option<RequestRow> needs { sql.Db } fails { sql.Error } {
+    if id_or_prefix.len() == 0u64 { return .None }
+    let exact = sql.query_opt<RequestRow>("SELECT * FROM requests WHERE id = ?", [sql.text(id_or_prefix)])?
+    if exact is .Some(_) { return exact }
+    let matches = sql.query_as<RequestRow>(
+        "SELECT * FROM requests WHERE substr(id, 1, length(?)) = ? LIMIT 2",
+        [sql.text(id_or_prefix), sql.text(id_or_prefix)],
+    )?
+    if matches.len() == 1u64 { return .Some(matches[0].clone()) }
+    .None
+}
+
+pub fn query_latest_request() -> Option<RequestRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<RequestRow>("SELECT * FROM requests ORDER BY ts DESC, rowid DESC LIMIT 1", [])?
+}
+
+pub fn query_latest_compressed_request() -> Option<RequestRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<RequestRow>(
+        "SELECT * FROM requests WHERE id IN (SELECT request_id FROM request_inspections) ORDER BY ts DESC, rowid DESC LIMIT 1", [],
+    )?
+}
+
+pub fn query_inspections_for_request(request_id: str) -> Vec<InspectionRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<InspectionRow>(
+        "SELECT * FROM request_inspections WHERE request_id = ? ORDER BY block_idx ASC", [sql.text(request_id)],
+    )?
+}
+
+pub fn query_trace_for_request(request_id: str) -> Option<TraceRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<TraceRow>("SELECT * FROM traces WHERE request_id = ?", [sql.text(request_id)])?
+}
+
+priv fn baseline_amount(rows: bsqlite.RowSet, col: u64) -> f64 {
+    if rows.cell(0, col) is .Some(v) {
+        match v {
+            .Real(x) => x,
+            .Int(n) => n.to_f64(),
+            _ => 0.0,
+        }
+    } else { 0.0 }
+}
+
+// The sql.sqlite.Open layer creates a writer. Use a read-only handle here so
+// starting the HUD cannot create an absent database or race its creation.
+pub fn load_baseline_totals(db_path: str, today_start_ms: i64) -> BaselineTotals needs { std.sys.Fs } {
+    if db_path.len() == 0u64 { return BaselineTotals {} }
+    try {
+        let db = bsqlite.Database.open(db_path)?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query_params(
+            "SELECT SUM(saved_usd), SUM(cost_usd), SUM(CASE WHEN ts >= ? THEN saved_usd ELSE 0 END), SUM(CASE WHEN ts >= ? THEN cost_usd ELSE 0 END) FROM requests",
+            [bsqlite.OwnedVal.Int(today_start_ms), bsqlite.OwnedVal.Int(today_start_ms)],
+        )?
+        BaselineTotals {
+            all_time_saved_usd: baseline_amount(rows, 0),
+            all_time_cost_usd: baseline_amount(rows, 1),
+            today_saved_usd: baseline_amount(rows, 2),
+            today_cost_usd: baseline_amount(rows, 3),
+        }
+    } catch {
+        bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt
+        | bsqlite.Error.InvalidHeader | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. }
+        | bsqlite.Error.NotFound | bsqlite.Error.Usage | bsqlite.Error.Ambiguous
+        | bsqlite.Error.IntegerOverflow | bsqlite.Error.ResourceLimit | bsqlite.Error.Full
+        | bsqlite.Error.BrokenPipe | bsqlite.Error.Busy | bsqlite.Error.Constraint
+        | bsqlite.Error.Mismatch | bsqlite.Error.Transaction => BaselineTotals {}
     }
 }

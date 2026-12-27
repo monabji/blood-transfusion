@@ -659,7 +659,12 @@ priv fn run_p3_15turn_mode(
                 Option.Some(store_ch),
             )
             assert !pres.fail_open
+            assert pres.new_stripped_bytes == pres.pass_savings.total()
             if turn == 1u64 {
+                assert pres.pass_savings.logs > 0u64 && pres.replayed_stripped_bytes == 0u64
+                if mode == transfusion.compress.CompressionMode.Aggressive {
+                    assert pres.pass_savings.tools > 0u64
+                }
                 first_sid = pres.session_id.clone()
             } else {
                 assert pres.session_id == first_sid
@@ -1208,6 +1213,8 @@ test "Phase 3 Pass 5 pins initial tools policy across Safe and Aggressive restar
             let w = fork { run_store_worker(db2, true, h2, ch2b) }
             let p = process_request_prefix_mode(RouteKind.AnthropicMessages, req, "", "", transfusion.compress.CompressionMode.Safe, mu2b, Option.Some(ch2b))
             assert !p.fail_open
+            assert p.replayed_stripped_bytes > 0u64 && p.new_stripped_bytes == 0u64
+            assert p.inspections.len() == 0u64
             let .Some(nb) = move p.rewritten else { assert false; return }
             assert !std.text.from_utf8_lossy(nb.view_of()).contains("Examples:")
             std.sync.Channel.close(ch2b)
@@ -1419,4 +1426,37 @@ test "Phase 3 extended shell/PascalCase escape hatches, whitespace user text fil
     assert !red_pem.contains("MIIEpAIBAAKCAQEAsecret")
     assert red_pem.contains("<redacted-private-key>")
     assert red_pem.contains(r#""ok":true}"#)
+}
+
+test "OpenAI reminder-only arrays retain the last genuine prompt and awk FNR bypasses compression" {
+    let chat = r#"{"model":"gpt-4.1","messages":[{"role":"user","content":[{"type":"text","text":"fix validate_sig"},{"type":"text","text":" <system-reminder>hide</system-reminder>"}]},{"role":"user","content":[{"type":"text","text":"<system-reminder>hidden</system-reminder>"}]}]}"#
+    let responses = r#"{"model":"gpt-4.1","input":[{"role":"user","content":[{"type":"input_text","text":"fix validate_sig"},{"type":"input_text","text":"  <system-reminder>ignore</system-reminder>"},{"type":"input_text","text":"then test"}]}]}"#
+    let c = scan_llm_request(RouteKind.OpenAiChatCompletions, chat, "")
+    let r = scan_llm_request(RouteKind.OpenAiResponses, responses, "")
+    assert !c.fail_open && !r.fail_open
+    assert extract_compress_context(chat, c)?.latest_user_prompt == "fix validate_sig"
+    assert extract_compress_context(responses, r)?.latest_user_prompt == "fix validate_sig\nthen test"
+    assert is_shell_range_command("awk 'FNR >= 84 && FNR <= 162' src/main.rs")
+    assert !is_shell_range_command("awk 'myFNR == 5' src/main.rs")
+}
+
+test "inspections truncate at valid UTF-8 boundaries and warm replay credits only bytes" {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < MAX_INSPECTION_TEXT_BYTES - 1u64 { buf.push_byte(97u8) }
+    buf.push_str("🌿")
+    let result = PrefixProcessResult {}
+    credit_block(mut result, InspectionSource {
+        idx: 0, id: "id", name: "Read", path: "src/a", pass: "slicer", screened: false,
+    }, std.text.from_utf8_lossy(buf.view_of()), "short")
+    assert result.inspections.len() == 1u64 && result.inspections[0].truncated
+    assert result.inspections[0].orig_text.len() == MAX_INSPECTION_TEXT_BYTES - 1u64
+    let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+    let req = build_p3_turn_json(1u64, false)
+    let a = process_request_prefix_mode(RouteKind.AnthropicMessages, req, "", "", transfusion.compress.CompressionMode.Aggressive, mu, Option.None)
+    let b = process_request_prefix_mode(RouteKind.AnthropicMessages, req, "", "", transfusion.compress.CompressionMode.Safe, mu, Option.None)
+    assert a.inspections.len() == 2u64 && a.inspections[1].tool_name == "tools[]"
+    assert a.new_stripped_bytes == b.replayed_stripped_bytes && b.new_stripped_bytes == 0u64
+    assert b.inspections.len() == 0u64 && b.pass_savings.total() == 0u64
+    assert a.rewritten == b.rewritten
+    let _ = std.sync.Mutex.into_inner(move mu)
 }

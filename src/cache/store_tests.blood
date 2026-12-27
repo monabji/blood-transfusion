@@ -53,7 +53,7 @@ test "in-memory schema init is idempotent and roundtrips requests, traces, block
         insert_telemetry_event(sample_event("req_1", true))?
 
         let req = sql.query_one<RequestRow>(
-            "SELECT id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open FROM requests WHERE id = ?",
+            "SELECT * FROM requests WHERE id = ?",
             [sql.text("req_1")],
         )?
         assert req.id == "req_1"
@@ -429,5 +429,147 @@ test "tied-turn snapshot reversion A@2 -> B@4 -> A@4 returns A in both SnapshotL
                 assert false
             }
         }
+    }
+}
+
+test "legacy requests migrate with zero savings and empty project" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script("""
+        CREATE TABLE IF NOT EXISTS requests (
+            id TEXT PRIMARY KEY,
+            ts INTEGER NOT NULL,
+            session_id TEXT NOT NULL DEFAULT '',
+            provider TEXT NOT NULL,
+            route TEXT NOT NULL,
+            method TEXT NOT NULL,
+            path TEXT NOT NULL,
+            status INTEGER NOT NULL,
+            model TEXT NOT NULL DEFAULT '',
+            stream INTEGER NOT NULL DEFAULT 0,
+            req_bytes INTEGER NOT NULL DEFAULT 0,
+            resp_bytes INTEGER NOT NULL DEFAULT 0,
+            sse_events INTEGER NOT NULL DEFAULT 0,
+            orig_est_tokens INTEGER NOT NULL DEFAULT 0,
+            sent_est_tokens INTEGER NOT NULL DEFAULT 0,
+            api_input INTEGER NOT NULL DEFAULT 0,
+            api_cache_read INTEGER NOT NULL DEFAULT 0,
+            api_cache_write INTEGER NOT NULL DEFAULT 0,
+            api_output INTEGER NOT NULL DEFAULT 0,
+            proxy_us INTEGER NOT NULL DEFAULT 0,
+            ttft_ms INTEGER NOT NULL DEFAULT 0,
+            total_ms INTEGER NOT NULL DEFAULT 0,
+            cost_usd REAL NOT NULL DEFAULT 0.0,
+            saved_usd REAL NOT NULL DEFAULT 0.0,
+            tap_ok INTEGER NOT NULL DEFAULT 1,
+            fail_open INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO requests(id, ts, provider, route, method, path, status) VALUES('old', 1, 'a', 'b', 'POST', '/', 200);
+        """)?
+        init_telemetry_schema()?
+        init_telemetry_schema()?
+        let row = sql.query_one<RequestRow>("SELECT * FROM requests WHERE id = 'old'", [])?
+        assert row.project == "" && row.mode == "" && row.saved_logs_bytes == 0
+        insert_telemetry_event(sample_event("new", false))?
+    }
+}
+
+test "request lookup handles literal prefixes, latest inspection, and rolling retention" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_telemetry_schema()?
+        let ev = sample_event("a", true)
+        ev.ts_ms = 5
+        ev.project = "test"
+        ev.mode = "safe"
+        ev.saved_logs_bytes = 42u64
+        let i = 0u64
+        while i < 503u64 {
+            ev.inspections.push(BlockInspection {
+                block_idx: i, tool_use_id: "call", tool_name: "Bash", file_path: "",
+                pass_name: "logs", orig_bytes: 64, comp_bytes: 22, orig_est_tokens: 16,
+                comp_est_tokens: 5, orig_text: "original", comp_text: "short", truncated: false,
+            })
+            i += 1u64
+        }
+        insert_telemetry_event(ev)?
+        let others: [str; 4] = ["a%one", "a_two", "abb", "abc"]
+        let j = 0u64
+        while j < others.len {
+            let other = sample_event(others[j], false)
+            other.ts_ms = j.to_i64() + 6
+            insert_telemetry_event(other)?
+            j += 1u64
+        }
+        let since = query_requests_since(8)?
+        assert since.len() == 2u64 && since[0].id == "abb" && since[1].id == "abc"
+        assert query_request_by_id_or_prefix("ab")? is .None
+        assert query_request_by_id_or_prefix("z")? is .None
+        let .Some(exact) = query_request_by_id_or_prefix("a")? else { assert false; return }
+        assert exact.project == "test" && exact.mode == "safe" && exact.saved_logs_bytes == 42
+        let .Some(percent) = query_request_by_id_or_prefix("a%")? else { assert false; return }
+        let .Some(under) = query_request_by_id_or_prefix("a_")? else { assert false; return }
+        assert percent.id == "a%one" && under.id == "a_two"
+        let .Some(last) = query_latest_request()? else { assert false; return }
+        let .Some(comp) = query_latest_compressed_request()? else { assert false; return }
+        assert last.id == "abc" && comp.id == "a"
+        assert query_trace_for_request("a")? is .Some(_)
+        assert query_trace_for_request("abc")? is .None
+        let rows = query_inspections_for_request("a")?
+        assert rows.len() == 500u64 && rows[0].block_idx == 3 && rows[499].block_idx == 502
+        assert rows[0].orig_text == "original" && rows[0].comp_text == "short"
+    }
+}
+
+test "read-only baseline never creates a missing DB and splits today from history" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-baseline-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("baseline.sqlite")?
+        assert load_baseline_totals(path, 5).all_time_cost_usd == 0.0
+        assert !std.sys.Fs.exists(path)?
+        let broken = dir.join("corrupt.sqlite")?
+        std.sys.Fs.write_atomic(broken, "invalid database")?
+        assert load_baseline_totals(broken, 5).all_time_saved_usd == 0.0
+        provide { sql.sqlite.Open(path, .{}) } {
+            init_telemetry_schema()?
+            let a = sample_event("a", false)
+            a.saved_usd = 0.5
+            a.ts_ms = 4
+            insert_telemetry_event(a)?
+            let b = sample_event("b", false)
+            b.saved_usd = 0.25
+            b.ts_ms = 5
+            insert_telemetry_event(b)?
+        }
+        let t = load_baseline_totals(path, 5)
+        assert t.today_saved_usd == 0.25 && t.all_time_saved_usd == 0.75
+        assert t.today_cost_usd == 0.0014 && t.all_time_cost_usd == 0.0028
+    }
+}
+
+test "inspection writer screens both excerpts, metadata and sensitive file paths" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_telemetry_schema()?
+        let ev = sample_event("screen", false)
+        let b = BlockInspection {
+            block_idx: 0, tool_use_id: "a", tool_name: "Read", file_path: "src/a",
+            pass_name: "logs", orig_bytes: 20, comp_bytes: 4, orig_est_tokens: 5,
+            comp_est_tokens: 1, orig_text: "Cookie: test", comp_text: "safe", truncated: false,
+        }
+        ev.inspections.push(b.clone())
+        b.orig_text = "original"
+        b.comp_text = "authorization: short"
+        ev.inspections.push(b.clone())
+        b.comp_text = "safe"
+        b.file_path = ".env.secret"
+        ev.inspections.push(b.clone())
+        b.file_path = "src/a"
+        b.tool_name = "X-API-KEY: short"
+        ev.inspections.push(b.clone())
+        b.tool_name = "Read"
+        b.orig_text = "password=ultra_secret_p3_value_0123456789abcdef"
+        ev.inspections.push(move b)
+        insert_telemetry_event(ev)?
+        assert query_inspections_for_request("screen")?.len() == 0u64
+        assert query_latest_compressed_request()? is .None
     }
 }
