@@ -1,0 +1,136 @@
+namespace transfusion
+
+priv fn inspect_fixture_request() -> RequestRow {
+    RequestRow {
+        id: "req-1", ts: 1000, session_id: "s", provider: "anthropic", route: "messages",
+        method: "POST", path: "/", status: 200, model: "sonnet", stream: 1,
+        req_bytes: 100, resp_bytes: 100, sse_events: 2, orig_est_tokens: 100, sent_est_tokens: 50,
+        api_input: 50, api_cache_read: 0, api_cache_write: 0, api_output: 8, proxy_us: 60,
+        ttft_ms: 21, total_ms: 42, cost_usd: 0.002, saved_usd: 0.001, tap_ok: 1, fail_open: 0,
+        mode: "safe",
+    }
+}
+
+priv fn inspect_fixture_block(before: str, after: str) -> InspectionRow {
+    InspectionRow {
+        id: 1, request_id: "req-1", ts: 1000, session_id: "s", block_idx: 3, tool_use_id: "call",
+        tool_name: "Read", file_path: "main.c", pass_name: "slicer", orig_bytes: 400, comp_bytes: 200,
+        orig_est_tokens: 100, comp_est_tokens: 50, orig_text: before.clone(), comp_text: after.clone(),
+        truncated: 0,
+    }
+}
+
+test "inspect aligns Unicode columns, folds context and filters blocks" {
+    let run = "a\nb\nc\nd\nhidden\nf\ng\nh\n"
+    let a = inspect_fixture_block("旧\r\n${run}end", "new\n${run}last")
+    let b = inspect_fixture_block("extra", "small")
+    b.block_idx = 4
+    b.truncated = 1
+    let opts = InspectOptions { width: 99, color: false, block_filter: .Some(3) }
+    let req = inspect_fixture_request()
+    let report = render_inspect_report(req, [a.clone(), b.clone()], "note", opts)
+    assert report == render_inspect_report(req, [a.clone(), b.clone()], "note", opts)
+    assert report.contains("1970-01-01T00:00:01") && report.contains("50.0%")
+    assert report.contains("4 unchanged lines") && !report.contains("hidden")
+    assert report.contains("1 - 旧") && report.contains("1 + new")
+    assert report.contains("[slicer] #3 Read main.c") && !report.contains("extra")
+    assert !report.contains("\x1b") && !report.contains("\r")
+    let rows = 0u64
+    for line in std.text.lines(report) {
+        if line.contains(" │ ") {
+            assert std.text.str_width(line) == 99u64
+            assert std.text.str_width(std.text.split(line, " │ ")[0]) == 48u64
+            rows += 1u64
+        }
+    }
+    assert rows == 7u64
+    let full = render_inspect_report(req, [a.clone(), b], "", .{ full: true })
+    assert full.contains("hidden") && full.contains("extra") && full.contains("truncated")
+    assert !full.contains("unchanged lines")
+    assert render_inspect_report(req, [a], "", .{ block_filter: .Some(7) }).contains("--block 7")
+}
+
+test "inspect unified layout, insertion, deletion and marker colors" {
+    let block = inspect_fixture_block("a\nx\nb\nc", "a\nb\ny\nc")
+    let req = inspect_fixture_request()
+    let narrow = render_inspect_report(req, [block.clone()], "", .{ width: 72, color: false })
+    assert narrow == render_inspect_report(req, [block.clone()], "", .{ unified: true, color: false })
+    assert narrow.contains("--- Original\n+++ Compressed") && !narrow.contains("│")
+    assert narrow.contains("2 - x") && narrow.contains("3 + y")
+    let colored = render_inspect_report(req, [block, inspect_fixture_block("", "[transfusion: omitted]")], "", .{})
+    assert colored.contains("\x1b[31m") && colored.contains("\x1b[32m")
+    assert colored.contains("\x1b[36m") && colored.contains("~ [transfusion:")
+    assert render_inspect_report(req, [inspect_fixture_block("x\nx", "x")], "", .{}).contains("- x")
+    assert render_inspect_report(req, [inspect_fixture_block("", "")], "", .{}).contains("Original")
+}
+
+test "inspect redacts both captures and neutralizes terminal controls" {
+    let block = inspect_fixture_block("x-api-key: secret-original\n\x1b[2Jold", "Authorization: Bearer secret-after\n\x1b]0;title\x07")
+    block.file_path = "\x1b[2J"
+    let plain = render_inspect_report(inspect_fixture_request(), [block.clone()], "\x1b[2J", .{ color: false })
+    assert !plain.contains("\x1b") && !plain.contains("\x07")
+    assert !plain.contains("secret-original") && !plain.contains("secret-after")
+    assert plain.contains("redacted")
+    let color = render_inspect_report(inspect_fixture_request(), [block], "", .{})
+    assert !color.contains("\x1b[2J") && !color.contains("\x1b]")
+}
+
+test "inspect bounds 64 KiB disjoint lines and clips huge grapheme runs" {
+    let a = std.text.repeat("abcdefghijklmno\n", 4096u64)
+    let b = std.text.repeat("123456789abcdef\n", 4096u64)
+    let req = inspect_fixture_request()
+    let report = render_inspect_report(req, [inspect_fixture_block(a, b)], "", .{ color: false })
+    assert report.contains("4096 - abc") && report.contains("4096 + 123")
+    assert report.len() < 500_000u64
+    let huge = inspect_fixture_block(std.text.repeat("界", 22000u64), "")
+    let clipped = render_inspect_report(req, [huge], "", .{ color: false })
+    assert clipped.contains("界…") && clipped.len() < 1000u64
+}
+
+test "inspect command missing, corrupt, empty, warm and compressed databases" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-inspect-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("events.sqlite")?
+        provide { std.sys.Stdio.Capture } {
+            let opts = InspectOptions { color: false }
+            assert run_inspect_command(path, "", opts) == 0u8
+            assert !std.sys.Fs.exists(path)?
+            let bad = dir.join("bad.sqlite")?
+            std.sys.Fs.write_atomic(bad, "broken")?
+            assert run_inspect_command(bad, "", opts) == 1u8
+            provide { sql.sqlite.Open(path.clone(), .{}) } { init_telemetry_schema()? }
+            assert run_inspect_command(path, "last", opts) == 0u8
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("No requests")
+            provide { sql.sqlite.Open(path.clone(), .{}) } {
+                let warm = sample_event("req-warm", true)
+                warm.ts_ms = 20
+                insert_telemetry_event(warm)?
+            }
+            assert run_inspect_command(path, "", opts) == 0u8
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("No newly compressed")
+            assert run_inspect_command(path, "req-warm", opts) == 0u8
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("--record")
+            provide { sql.sqlite.Open(path.clone(), .{}) } {
+                let ev = sample_event("req-cold", false)
+                ev.ts_ms = 10
+                ev.inspections.push(BlockInspection {
+                    block_idx: 0, tool_use_id: "call", tool_name: "Bash", file_path: "",
+                    pass_name: "logs", orig_bytes: 8, comp_bytes: 4, orig_est_tokens: 2,
+                    comp_est_tokens: 1, orig_text: "original", comp_text: "tiny", truncated: false,
+                })
+                insert_telemetry_event(ev)?
+            }
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_inspect_command(path, "last", opts) == 0u8
+            let report = std.sys.Stdio.Capture.stdout_text()?
+            assert report.contains("Request req-cold") && report.contains("newer request req-warm")
+            assert report.contains("original") && report.contains("tiny")
+            assert run_inspect_command(path, "req-cold", opts) == 0u8
+            assert run_inspect_command(path, "req-c", opts) == 0u8
+            assert run_inspect_command(path, "req-", opts) == 1u8
+            assert run_inspect_command(path, "absent", opts) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("ambiguous")
+        }
+    }
+}

@@ -1,0 +1,218 @@
+namespace transfusion
+
+@derive(std.Eq, std.Show, Copy)
+pub struct InspectOptions {
+    pub width: u16 = 100,
+    pub color: bool = true,
+    pub unified: bool = false,
+    pub full: bool = false,
+    pub block_filter: Option<u64> = Option.None,
+}
+
+// Replace terminal controls, including C1 and bidi overrides, even in metadata.
+priv fn inspect_clean(s: str) -> str {
+    let out = std.text.Builder.new()
+    let i = 0u64
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        if c < 32u32 || (c >= 127u32 && c <= 159u32)
+            || (c >= 8232u32 && c <= 8238u32) || (c >= 8294u32 && c <= 8297u32) {
+            out.push_str(if c == 9u32 { "    " } else { "�" })
+        } else { out.push_char(c) }
+        i += d.len
+    }
+    out.finish()
+}
+
+priv fn inspect_fit(s: str, width: u64, pad: bool) -> str {
+    if width == 0u64 { return "" }
+    let end = 0u64
+    let used = 0u64
+    while end < s.len() {
+        let next = std.text.next_grapheme(s, end)
+        let cells = std.text.str_width_range(s, end, next)
+        if used + cells > width || (next < s.len() && used + cells == width) {
+            let tail = if pad { std.text.repeat(" ", width - used - 1u64) } else { "" }
+            return "${s[0..end]}…$tail"
+        }
+        used += cells
+        end = next
+    }
+    if pad { "$s${std.text.repeat(" ", width - used)}" } else { s.clone() }
+}
+
+priv fn inspect_cell(line: str, number: u64, sign: str, width: u64, opts: InspectOptions) -> str {
+    let marker = line.contains("[transfusion:") || line.contains("// ... [lines ")
+    let flag = if marker { "~" } else { sign.clone() }
+    let digits = "$number"
+    let spaces = std.text.repeat(" ", 5u64.saturating_sub(digits.len()))
+    let cell = inspect_fit("$spaces$digits $flag ${inspect_clean(line)}", width, !opts.unified)
+    if !opts.color || flag == " " { return cell }
+    let code = if marker { "36" } else if flag == "-" { "31" } else { "32" }
+    "\x1b[${code}m$cell\x1b[0m"
+}
+
+@derive(Copy)
+priv enum InspectOp { Same, Remove, Add, Replace }
+
+// Only compare lines a bounded distance from the cursors. Each step consumes
+// at least one line. Reserve a common suffix even across very long deletions.
+priv fn inspect_change(a: [str], b: [str], i: u64, j: u64, ae: u64, be: u64) -> InspectOp {
+    if i >= ae { return .Add }
+    if j >= be { return .Remove }
+    let k = 1u64
+    while k <= 64u64 && (i + k < ae || j + k < be) {
+        if i + k < ae && a[i + k] == b[j] { return .Remove }
+        if j + k < be && b[j + k] == a[i] { return .Add }
+        k += 1u64
+    }
+    .Replace
+}
+
+priv fn inspect_diff(mut out: std.text.Builder, block: InspectionRow, opts: InspectOptions) {
+    let a = std.text.lines(transfusion.compress.redact_credentials_in_text(block.orig_text))
+    let b = std.text.lines(transfusion.compress.redact_credentials_in_text(block.comp_text))
+    let width = opts.width.to_u64()
+    let left = if opts.unified { width } else { (width - 3u64) / 2u64 }
+    let right = if opts.unified { width } else { width - left - 3u64 }
+    if opts.unified {
+        out.push_str("--- Original\n+++ Compressed\n")
+    } else {
+        out.push_line("${inspect_fit("Original", left, true)} │ ${inspect_fit("Compressed", right, true)}")
+    }
+    let ae = a.len()
+    let be = b.len()
+    while ae > 0u64 && be > 0u64 && a[ae - 1u64] == b[be - 1u64] {
+        ae -= 1u64
+        be -= 1u64
+    }
+    let i = 0u64
+    let j = 0u64
+    let same = 0u64
+    let skip = 0u64
+    while i < a.len() || j < b.len() {
+        if same == 0u64 {
+            let suffix = i == ae && j == be
+            while i + same < a.len() && j + same < b.len()
+                && (suffix || (i + same < ae && j + same < be))
+                && a[i + same] == b[j + same] {
+                same += 1u64
+            }
+            if !opts.full && same > 4u64 { skip = same - 4u64 }
+        }
+        if skip > 0u64 && same == skip + 2u64 {
+            out.push_line("... $skip unchanged lines ...")
+            i += skip
+            j += skip
+            same = 2u64
+            skip = 0u64
+        }
+        let op: InspectOp = if same > 0u64 { .Same } else { inspect_change(a, b, i, j, ae, be) }
+        let equal = op is .Same
+        if op is .Add {
+            if !opts.unified { out.push_str(std.text.repeat(" ", left)) }
+        } else {
+            out.push_str(inspect_cell(a[i], i + 1u64, if equal { " " } else { "-" }, left, opts))
+            i += 1u64
+        }
+        if !opts.unified { out.push_str(" │ ") }
+        else if op is .Replace { out.push_str("\n") }
+        if op is .Remove {
+            if !opts.unified { out.push_str(std.text.repeat(" ", right)) }
+        } else {
+            if !equal || !opts.unified {
+                out.push_str(inspect_cell(b[j], j + 1u64, if equal { " " } else { "+" }, right, opts))
+            }
+            j += 1u64
+        }
+        if equal { same -= 1u64 }
+        out.push_str("\n")
+    }
+}
+
+priv fn inspect_delta(before: i64, after: i64) -> str {
+    if after > before { return "+${format_pct_tenths((after - before).to_u64(), before.to_u64())}" }
+    "${format_pct_tenths((before - after).to_u64(), before.to_u64())} saved"
+}
+
+pub fn render_inspect_report(req: RequestRow, blocks: [InspectionRow], note: str, opts: InspectOptions) -> str {
+    let out = std.text.Builder.new()
+    let stamp = std.time.format_datetime_utc(std.time.utc(std.time.Timestamp { ns: req.ts * 1_000_000i64 }))
+    out.push_line(inspect_clean("Request ${req.id}  $stamp  ${req.provider}  ${req.model}"))
+    out.push_line(inspect_clean("Mode ${req.mode}  ${req.route}  HTTP ${req.status}  proxy ${req.proxy_us} µs  TTFT ${req.ttft_ms} ms"))
+    out.push_line("Est. tokens ${req.orig_est_tokens} → ${req.sent_est_tokens} (${inspect_delta(req.orig_est_tokens, req.sent_est_tokens)})")
+    out.push_line("Billed ${format_usd(req.cost_usd)}  Estimated savings ${format_usd(req.saved_usd)}")
+    if note.len() > 0u64 { out.push_line("Info  ${inspect_clean(note)}") }
+    let layout = opts
+    layout.unified = opts.unified || opts.width < 88
+    let shown = false
+    for block in blocks {
+        if opts.block_filter is .Some(idx) {
+            if block.block_idx.to_u64() != idx { continue }
+        }
+        shown = true
+        let path = if block.file_path.len() > 0u64 { " ${block.file_path}" } else { "" }
+        out.push_str("\n")
+        out.push_line(inspect_clean("[${block.pass_name}] #${block.block_idx} ${block.tool_name}$path  ${block.tool_use_id}"))
+        out.push_line("${format_bytes_short(block.orig_bytes.to_u64())} → ${format_bytes_short(block.comp_bytes.to_u64())} (${inspect_delta(block.orig_bytes, block.comp_bytes)})")
+        out.push_line("Est. tokens ${format_tokens_short(block.orig_est_tokens.to_u64())} → ${format_tokens_short(block.comp_est_tokens.to_u64())} (${inspect_delta(block.orig_est_tokens, block.comp_est_tokens)})")
+        if block.truncated != 0 { out.push_line("Warning: captured text was truncated.") }
+        inspect_diff(mut out, block, layout)
+    }
+    if !shown {
+        if opts.block_filter is .Some(idx) { out.push_line("No inspection matches --block $idx.") }
+        else { out.push_line("No stored blocks. This request may be passthrough or a warm-cache replay.") }
+    }
+    out.finish()
+}
+
+priv fn inspect_lookup(target: str, opts: InspectOptions) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let latest = target == "" || target == "last"
+    let selected = if latest { query_latest_compressed_request()? } else { query_request_by_id_or_prefix(target)? }
+    let .Some(req) = selected else {
+        if !latest { return .None }
+        if query_latest_request()? is .None { return .Some("No requests recorded yet. Run transfusion run -- claude first.\n") }
+        return .Some("No newly compressed blocks recorded. Requests may be passthrough or warm-cache replays.\n")
+    }
+    let note = ""
+    if latest {
+        if query_latest_request()? is .Some(newest) {
+            if newest.id != req.id {
+                note = "Showing latest request with newly compressed blocks (newer request ${newest.id} had no new compressions)."
+            }
+        }
+    }
+    let blocks = query_inspections_for_request(req.id)?
+    if blocks.len() == 0u64 && query_trace_for_request(req.id)? is .Some(_) {
+        note = "A trace exists for this request (--record)."
+    }
+    .Some(render_inspect_report(req, blocks, note, opts))
+}
+
+pub fn run_inspect_command(db_path: str, target: str, opts: InspectOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    try {
+        if !std.sys.Fs.exists(db_path)? {
+            let _ = std.sys.Stdio.write_out_or_broken_pipe("No telemetry database yet. Start transfusion or run transfusion run -- claude first.\n")?
+            return 0u8
+        }
+        let result = provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            inspect_lookup(target, opts)?
+        }
+        let .Some(report) = result else {
+            std.sys.Stdio.eprintln("transfusion inspect: request not found or ambiguous prefix. Try a longer ID.")
+            return 1u8
+        }
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(report)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("transfusion inspect: check database permissions and output stream.")
+            1u8
+        }
+        e => {
+            std.sys.Stdio.eprintln("transfusion inspect: cannot read telemetry. Check the database or start the latest transfusion to update its schema.")
+            1u8
+        }
+    }
+}
