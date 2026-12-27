@@ -1,5 +1,9 @@
 namespace transfusion
 
+// Functional tests assert replay semantics, not the 5 ms production deadline (covered by the stalled-store test).
+priv const FUNCTIONAL_DB_TIMEOUT_NS: u64 = 500_000_000u64
+priv const STORE_READY_TIMEOUT_NS: u64 = 10_000_000_000u64
+
 priv fn shrinking_v1_compressor(inp: ToolResultInput) -> BlockCompression {
     let tag: str = "[v1:${inp.tool_use_id} l=${inp.content.len()}]"
     BlockCompression {
@@ -51,6 +55,15 @@ priv fn find_subslice(haystack: [u8], from: u64, needle: [u8]) -> Option<u64> {
         i += 1u64
     }
     .None
+}
+
+/// Blocks until the store worker answers a benign lookup, so SQLite cold start is never charged
+/// to a request's read-through deadline.
+priv fn await_store_ready(store_ch: std.sync.Channel<StoreCommand>) -> bool {
+    let probe: Vec<BlockLookupKey> = [
+        BlockLookupKey { session_id: "sess_ready_probe", tool_use_id: "tu_ready_probe", content_hash: "none" },
+    ]
+    lookup_blocks_read_through(store_ch, move probe, STORE_READY_TIMEOUT_NS) is .Some(_)
 }
 
 /// Returns byte offset immediately after the closing `}` of the `cache_control` object
@@ -122,11 +135,12 @@ test "15-turn Anthropic replay preserves 100% byte-identical prefixes, range esc
 
         scope {
             let worker = fork { run_store_worker(db_path, true, healthy, store_ch) }
+            assert await_store_ready(store_ch)
 
             let turn: u64 = 1u64
             while turn <= 15u64 {
                 let req = build_anthropic_turn(turn)
-                let pres = process_request_prefix_with(
+                let pres = process_request_prefix_with_timeout(
                     RouteKind.AnthropicMessages,
                     req,
                     "",
@@ -134,6 +148,7 @@ test "15-turn Anthropic replay preserves 100% byte-identical prefixes, range esc
                     cache_mu,
                     Option.Some(store_ch),
                     shrinking_v1_compressor,
+                    FUNCTIONAL_DB_TIMEOUT_NS,
                 )
                 assert !pres.fail_open
                 assert pres.session_id.starts_with("sess_")
@@ -228,12 +243,13 @@ test "mid-session pass_ver upgrade keeps historical turns byte-identical across 
 
         scope {
             let worker = fork { run_store_worker(db_path, true, healthy, store_ch) }
+            assert await_store_ready(store_ch)
 
             let turn: u64 = 1u64
             while turn <= 15u64 {
                 let req = build_anthropic_turn(turn)
                 let pres = if turn <= 7u64 {
-                    process_request_prefix_with(
+                    process_request_prefix_with_timeout(
                         RouteKind.AnthropicMessages,
                         req,
                         "",
@@ -241,9 +257,10 @@ test "mid-session pass_ver upgrade keeps historical turns byte-identical across 
                         cache_mu,
                         Option.Some(store_ch),
                         shrinking_v1_compressor,
+                        FUNCTIONAL_DB_TIMEOUT_NS,
                     )
                 } else {
-                    process_request_prefix_with(
+                    process_request_prefix_with_timeout(
                         RouteKind.AnthropicMessages,
                         req,
                         "",
@@ -251,6 +268,7 @@ test "mid-session pass_ver upgrade keeps historical turns byte-identical across 
                         cache_mu,
                         Option.Some(store_ch),
                         shrinking_v2_compressor,
+                        FUNCTIONAL_DB_TIMEOUT_NS,
                     )
                 }
                 assert !pres.fail_open
@@ -283,7 +301,7 @@ test "mid-session pass_ver upgrade keeps historical turns byte-identical across 
         warm_load_prefix_cache(db_path, mut restarted_state, 64u64, 64u64, true)
         let restarted_mu = std.sync.Mutex.new(move restarted_state)
         let req15 = build_anthropic_turn(15u64)
-        let pres_after = process_request_prefix_with(
+        let pres_after = process_request_prefix_with_timeout(
             RouteKind.AnthropicMessages,
             req15,
             "",
@@ -291,6 +309,7 @@ test "mid-session pass_ver upgrade keeps historical turns byte-identical across 
             restarted_mu,
             Option.None,
             shrinking_v2_compressor,
+            FUNCTIONAL_DB_TIMEOUT_NS,
         )
         assert !pres_after.fail_open
         assert pres_after.cache_misses == 0u64
@@ -646,6 +665,7 @@ priv fn run_p3_15turn_mode(
 
     scope {
         let worker = fork { run_store_worker(db_path, true, healthy, store_ch) }
+        assert await_store_ready(store_ch)
         let turn: u64 = 1u64
         while turn <= 15u64 {
             let req = build_p3_turn_json(turn, tools_after)
@@ -820,6 +840,7 @@ test "Phase 3 Pass 4 slicer never seeds file_snapshots so re-read with new query
         let sid: str = ""
         scope {
             let worker = fork { run_store_worker(db_path, true, healthy, store_ch) }
+            assert await_store_ready(store_ch)
             let p1 = process_request_prefix_mode(
                 RouteKind.AnthropicMessages,
                 b1.view_of(),
@@ -886,6 +907,7 @@ test "Phase 3 restart replays compressed blocks and stalled GetBlocks DB fails o
         let ch1: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
         scope {
             let w1 = fork { run_store_worker(db_path, true, healthy, ch1) }
+            assert await_store_ready(ch1)
             let p1 = process_request_prefix_mode(
                 RouteKind.AnthropicMessages,
                 req_t1.view_of(),
@@ -913,6 +935,7 @@ test "Phase 3 restart replays compressed blocks and stalled GetBlocks DB fails o
         let ch2: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
         scope {
             let w2 = fork { run_store_worker(db_path, true, healthy, ch2) }
+            assert await_store_ready(ch2)
             let p2 = process_request_prefix_mode(
                 RouteKind.AnthropicMessages,
                 req_t2.view_of(),
@@ -1043,6 +1066,7 @@ test "Phase 3 cross-conversation isolation, orphan diff prevention, and count_to
 
         scope {
             let worker = fork { run_store_worker(db_path, true, healthy, store_ch) }
+            assert await_store_ready(store_ch)
             let p1 = process_request_prefix_mode(RouteKind.AnthropicMessages, r1.view_of(), "", "", transfusion.compress.CompressionMode.Safe, cache_mu, Option.Some(store_ch))
             assert !p1.fail_open
 
@@ -1130,6 +1154,7 @@ test "Phase 3 credential screening and conflicting path guard block persistence 
 
         scope {
             let worker = fork { run_store_worker(db_path, true, healthy, store_ch) }
+            assert await_store_ready(store_ch)
             let p1 = process_request_prefix_mode(RouteKind.AnthropicMessages, r_bearer.view_of(), "", "", transfusion.compress.CompressionMode.Safe, cache_mu, Option.Some(store_ch))
             assert !p1.fail_open && (p1.rewritten is .None)
             let p2 = process_request_prefix_mode(RouteKind.AnthropicMessages, r_sk.view_of(), "", "", transfusion.compress.CompressionMode.Safe, cache_mu, Option.Some(store_ch))
@@ -1164,6 +1189,7 @@ test "Phase 3 Pass 5 pins initial tools policy across Safe and Aggressive restar
         let ch1a: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
         scope {
             let w = fork { run_store_worker(db1, true, h1, ch1a) }
+            assert await_store_ready(ch1a)
             let p = process_request_prefix_mode(RouteKind.AnthropicMessages, req, "", "", transfusion.compress.CompressionMode.Safe, mu1a, Option.Some(ch1a))
             assert !p.fail_open
             let .Some(nb) = move p.rewritten else { assert false; return }
@@ -1179,6 +1205,7 @@ test "Phase 3 Pass 5 pins initial tools policy across Safe and Aggressive restar
         let ch1b: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
         scope {
             let w = fork { run_store_worker(db1, true, h1, ch1b) }
+            assert await_store_ready(ch1b)
             let p = process_request_prefix_mode(RouteKind.AnthropicMessages, req, "", "", transfusion.compress.CompressionMode.Aggressive, mu1b, Option.Some(ch1b))
             assert !p.fail_open
             let .Some(nb) = move p.rewritten else { assert false; return }
@@ -1196,6 +1223,7 @@ test "Phase 3 Pass 5 pins initial tools policy across Safe and Aggressive restar
         let ch2a: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
         scope {
             let w = fork { run_store_worker(db2, true, h2, ch2a) }
+            assert await_store_ready(ch2a)
             let p = process_request_prefix_mode(RouteKind.AnthropicMessages, req, "", "", transfusion.compress.CompressionMode.Aggressive, mu2a, Option.Some(ch2a))
             assert !p.fail_open
             let .Some(nb) = move p.rewritten else { assert false; return }
@@ -1211,6 +1239,7 @@ test "Phase 3 Pass 5 pins initial tools policy across Safe and Aggressive restar
         let ch2b: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
         scope {
             let w = fork { run_store_worker(db2, true, h2, ch2b) }
+            assert await_store_ready(ch2b)
             let p = process_request_prefix_mode(RouteKind.AnthropicMessages, req, "", "", transfusion.compress.CompressionMode.Safe, mu2b, Option.Some(ch2b))
             assert !p.fail_open
             assert p.replayed_stripped_bytes > 0u64 && p.new_stripped_bytes == 0u64
@@ -1489,4 +1518,52 @@ test "warm AnthropicCountTokens hit reports zero replayed_stripped_bytes" {
     assert ct.new_stripped_bytes == 0u64
     assert ct.rewritten == cold.rewritten
     let _ = std.sync.Mutex.into_inner(move mu)
+}
+
+test "Pass 5 memo re-minifies when raw tools[] differ under one canonical tools_hash" {
+    let desc = "Reads a file from disk and returns its content with line numbers for the caller. Long enough to stay."
+    let head = "{\"model\":\"claude-sonnet-4-20250514\",\"tools\":"
+    let tail = ",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}]}"
+    let plain = "[{\"name\": \"Read\", \"description\": \"$desc\", \"input_schema\": {\"type\": \"object\"}}]"
+    let cached = "[{\"description\": \"$desc\", \"name\": \"Read\", \"input_schema\": {\"type\": \"object\"}, \"cache_control\": {\"type\": \"ephemeral\"}}]"
+    let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+    let session = ""
+    // plain, warm plain, cache_control added + keys reordered, warm again, back to plain.
+    for raw in [plain.clone(), plain.clone(), cached.clone(), cached.clone(), plain.clone()] {
+        let p = process_request_prefix_mode_with_policy(RouteKind.AnthropicMessages, "$head$raw$tail", "", "", transfusion.compress.CompressionMode.Aggressive, StorePolicy.MemoryOnly, mu, Option.None)
+        assert !p.fail_open
+        if session == "" { session = p.session_id.clone() }
+        assert p.session_id == session
+        let .Some(want) = transfusion.compress.minify_tools_json(raw) else { assert false; return }
+        let .Some(got) = move p.rewritten else { assert false; return }
+        assert std.text.from_utf8_lossy(got.view_of()) == "$head${std.text.from_utf8_lossy(want.view_of())}$tail"
+    }
+    let st = std.sync.Mutex.into_inner(move mu)
+    assert st.blocks.len() == 1u64 // only the pinned policy: the memo never competes for block slots
+    assert st.snapshots.len() == 1u64
+}
+
+test "Pass 5 memo never retains credential-bearing tools[] yet replays them byte-identically" {
+    let raw = "[{\"name\": \"Read\", \"description\": \"Use api_key=sk-ant-REDACTED here\", \"input_schema\": {\"type\": \"object\"}}]"
+    let req = "{\"model\":\"claude-sonnet-4-20250514\",\"tools\":$raw,\"messages\":[{\"role\":\"user\",\"content\":\"go\"}]}"
+    let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+    let key = ""
+    let first_sent = ""
+    let turn: u64 = 0u64
+    while turn < 3u64 {
+        let p = process_request_prefix_mode_with_policy(RouteKind.AnthropicMessages, req, "", "", transfusion.compress.CompressionMode.Aggressive, StorePolicy.MemoryOnly, mu, Option.None)
+        assert !p.fail_open && p.inspections.len() == 0u64
+        let .Some(got) = move p.rewritten else { assert false; return }
+        let sent = std.text.from_utf8_lossy(got.view_of())
+        if turn == 0u64 {
+            first_sent = sent.clone()
+            let tools_hash = scan_llm_request(RouteKind.AnthropicMessages, req, "").fingerprint.tools_hash
+            key = make_snapshot_cache_key(p.session_id, "$TOOLS_MIN_MEMO_KEY:$tools_hash")
+        }
+        assert sent == first_sent && sent.len() < req.len()
+        turn += 1u64
+    }
+    let st = std.sync.Mutex.into_inner(move mu)
+    let .Some(memo) = snapshot_lru_get_latest(mut st.snapshots, key) else { assert false; return }
+    assert memo.content == ""
 }
