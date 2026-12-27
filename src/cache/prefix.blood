@@ -2440,13 +2440,6 @@ priv fn short_hash8_str(hex: str) -> str {
     std.text.from_utf8_lossy(b[0..8u64])
 }
 
-priv fn inspection_excerpt(value: str) -> str {
-    if value.len() <= MAX_INSPECTION_TEXT_BYTES { return value.clone() }
-    let b: [u8] = value
-    let end = transfusion.compress.utf8_floor_boundary(b, MAX_INSPECTION_TEXT_BYTES)
-    std.text.from_utf8_lossy(b[0..end])
-}
-
 // Fast additional guard for HTTP header names, including short values
 // and cookies the pipeline's generic credential detector may not classify.
 priv fn has_private_header(b: [u8]) -> bool {
@@ -2501,15 +2494,30 @@ priv fn credit_block(mut res: PrefixProcessResult, source: InspectionSource, ori
         || transfusion.compress.contains_credential_pattern(comp)) {
         return
     }
-    if has_private_header(orig) || has_private_header(comp) || unsafe_inspection_text(source.id)
-        || unsafe_inspection_text(source.name) || unsafe_inspection_text(source.path) || unsafe_inspection_text(pass) {
+    let orig_b: [u8] = orig
+    let comp_b: [u8] = comp
+    let orig_lim: u64 = if orig_b.len > MAX_INSPECTION_TEXT_BYTES {
+        transfusion.compress.utf8_floor_boundary(orig_b, MAX_INSPECTION_TEXT_BYTES)
+    } else {
+        orig_b.len
+    }
+    let comp_lim: u64 = if comp_b.len > MAX_INSPECTION_TEXT_BYTES {
+        transfusion.compress.utf8_floor_boundary(comp_b, MAX_INSPECTION_TEXT_BYTES)
+    } else {
+        comp_b.len
+    }
+    if has_private_header(orig_b[0..orig_lim]) || has_private_header(comp_b[0..comp_lim])
+        || unsafe_inspection_text(source.id) || unsafe_inspection_text(source.name)
+        || unsafe_inspection_text(source.path) || unsafe_inspection_text(pass) {
         return
     }
+    let orig_text: str = if orig_lim == orig_b.len { orig.clone() } else { std.text.from_utf8_lossy(orig_b[0..orig_lim]) }
+    let comp_text: str = if comp_lim == comp_b.len { comp.clone() } else { std.text.from_utf8_lossy(comp_b[0..comp_lim]) }
     res.inspections.push(BlockInspection {
         block_idx: source.idx, tool_use_id: source.id.to_owned(), tool_name: source.name.to_owned(), file_path: source.path.to_owned(),
         pass_name: pass.to_owned(), orig_bytes: orig.len(), comp_bytes: comp.len(),
         orig_est_tokens: orig.len() / 4u64, comp_est_tokens: comp.len() / 4u64,
-        orig_text: inspection_excerpt(orig), comp_text: inspection_excerpt(comp),
+        orig_text, comp_text,
         truncated: orig.len() > MAX_INSPECTION_TEXT_BYTES || comp.len() > MAX_INSPECTION_TEXT_BYTES,
     })
 }
@@ -2893,7 +2901,9 @@ pub fn process_request_prefix_mode_with_policy(
                     }
                 }
                 if !hit.unchanged {
-                    res.replayed_stripped_bytes += hit.orig_bytes.saturating_sub(hit.comp_bytes)
+                    if !is_readonly_route {
+                        res.replayed_stripped_bytes += hit.orig_bytes.saturating_sub(hit.comp_bytes)
+                    }
                     block_edits_count += 1u64
                     edits.push(RawSpanEdit {
                         start: t.span_start,

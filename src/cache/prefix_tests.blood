@@ -1460,3 +1460,20 @@ test "inspections truncate at valid UTF-8 boundaries and warm replay credits onl
     assert a.rewritten == b.rewritten
     let _ = std.sync.Mutex.into_inner(move mu)
 }
+
+test "warm AnthropicCountTokens hit reports zero replayed_stripped_bytes" {
+    let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+    let req = build_p3_turn_json(1u64, false)
+    let cold = process_request_prefix_mode(
+        RouteKind.AnthropicMessages, req, "", "", transfusion.compress.CompressionMode.Aggressive, mu, Option.None,
+    )
+    assert cold.new_stripped_bytes > 0u64 && cold.rewritten is .Some(_)
+    let ct = process_request_prefix_mode(
+        RouteKind.AnthropicCountTokens, req, "", "", transfusion.compress.CompressionMode.Aggressive, mu, Option.None,
+    )
+    assert ct.cache_hits > 0u64
+    assert ct.replayed_stripped_bytes == 0u64
+    assert ct.new_stripped_bytes == 0u64
+    assert ct.rewritten == cold.rewritten
+    let _ = std.sync.Mutex.into_inner(move mu)
+}
