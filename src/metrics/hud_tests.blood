@@ -1,0 +1,312 @@
+namespace transfusion
+
+priv fn sample_populated_snapshot() -> HudSnapshot {
+    HudSnapshot {
+        port: 7777,
+        mode: "safe",
+        copied_tool: "wl-copy",
+        uptime_ms: 134_000,
+        requests: 28,
+        sessions: 2,
+        fail_open_count: 1,
+        orig_est_tokens: 120_000,
+        sent_est_tokens: 72_000,
+        new_stripped_bytes: 80_000,
+        replayed_stripped_bytes: 120_000,
+        api_input: 5_000,
+        api_cache_read: 95_000,
+        api_cache_write: 0,
+        api_output: 4_200,
+        cost_usd: 0.1425,
+        session_saved_usd: 0.38,
+        today_saved_usd: 1.42,
+        all_time_saved_usd: 18.75,
+        pass_savings: PassSavingsBytes {
+            logs: 4400,
+            dedup: 3100,
+            junk: 700,
+            slicer: 1800,
+            tools: 0,
+        },
+        proxy_p95_us: 184,
+        ttft_med_ms: 612,
+        last_event_line: "POST /v1/messages · claude-sonnet-4 · 200 · 142µs · -4.2K tok",
+    }
+}
+
+priv fn contains_byte(s: str, target: u8) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] == target { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn split_lines_nonempty(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let n = b.len
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.bytes.find_byte(b, pos, n, 10u8)
+        if nl > pos {
+            out.push(std.text.from_utf8_lossy(b[pos..nl]))
+        }
+        if nl >= n { break }
+        pos = nl + 1u64
+    }
+    out
+}
+
+priv fn assert_box_aligned(rendered: str, expected_width: u64) {
+    let lines = split_lines_nonempty(rendered)
+    assert lines.len() >= 8u64
+    let i: u64 = 0
+    while i < lines.len() {
+        let w = visible_width(lines[i])
+        assert w == expected_width
+        i += 1u64
+    }
+}
+
+test "hud renderers are deterministic and emit zero ESC bytes when color is false" {
+    let snap = sample_populated_snapshot()
+    let opts_color = HudRenderOpts { width: 88, color: true, tick: 3 }
+    let opts_plain = HudRenderOpts { width: 88, color: false, tick: 3 }
+
+    // Determinism
+    assert render_hud_full(snap, opts_color) == render_hud_full(snap, opts_color)
+    assert render_hud_compact(snap, opts_color) == render_hud_compact(snap, opts_color)
+    assert render_post_run_summary(snap, opts_color) == render_post_run_summary(snap, opts_color)
+
+    // Color enabled actually includes ESC
+    assert contains_byte(render_hud_full(snap, opts_color), 27u8)
+    assert contains_byte(render_hud_compact(snap, opts_color), 27u8)
+    assert contains_byte(render_post_run_summary(snap, opts_color), 27u8)
+
+    // Color disabled emits zero ESC bytes even if dynamic fields try to smuggle ESC
+    let hostile = sample_populated_snapshot()
+    hostile.last_event_line = "POST /v1/\x1b[31mmessages\x1b[0m\ninjected"
+    hostile.mode = "safe\x1b[1m"
+    hostile.copied_tool = "pbcopy\x1b[0m"
+    assert !contains_byte(render_hud_full(hostile, opts_plain), 27u8)
+    assert !contains_byte(render_hud_compact(hostile, opts_plain), 27u8)
+    assert !contains_byte(render_post_run_summary(hostile, opts_plain), 27u8)
+}
+
+test "render_hud_full aligns box borders exactly at widths 60, 88, and 120 clamped to 110" {
+    let snap = sample_populated_snapshot()
+
+    assert_box_aligned(render_hud_full(snap, HudRenderOpts { width: 60, color: true, tick: 0 }), 60u64)
+    assert_box_aligned(render_hud_full(snap, HudRenderOpts { width: 60, color: false, tick: 1 }), 60u64)
+    assert_box_aligned(render_hud_full(snap, HudRenderOpts { width: 88, color: true, tick: 2 }), 88u64)
+    assert_box_aligned(render_hud_full(snap, HudRenderOpts { width: 88, color: false, tick: 3 }), 88u64)
+    // Width > 110 clamps to 110; width < 60 clamps to 60.
+    assert_box_aligned(render_hud_full(snap, HudRenderOpts { width: 120, color: true, tick: 4 }), 110u64)
+    assert_box_aligned(render_hud_full(snap, HudRenderOpts { width: 42, color: false, tick: 5 }), 60u64)
+
+    // With Tools pass included too
+    let with_tools = sample_populated_snapshot()
+    with_tools.pass_savings = PassSavingsBytes { logs: 333, dedup: 333, junk: 1, slicer: 333, tools: 100 }
+    let full = render_hud_full(with_tools, HudRenderOpts { width: 88, color: false, tick: 0 })
+    assert_box_aligned(full, 88u64)
+    assert full.contains("Tools")
+    assert full.contains("copied via wl-copy")
+    assert full.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:7777")
+}
+
+test "render_hud_compact is strictly single-line and respects width budget" {
+    let empty = HudSnapshot { port: 7777, mode: "safe" }
+    let pop = sample_populated_snapshot()
+
+    let c1 = render_hud_compact(empty, HudRenderOpts { width: 60, color: false, tick: 0 })
+    let c2 = render_hud_compact(pop, HudRenderOpts { width: 60, color: true, tick: 1 })
+    let c3 = render_hud_compact(pop, HudRenderOpts { width: 100, color: true, tick: 2 })
+    let c4 = render_hud_compact(pop, HudRenderOpts { width: 100, color: false, tick: 3 })
+
+    assert !contains_byte(c1, 10u8) && !contains_byte(c1, 13u8) && visible_width(c1) <= 60u64
+    assert !contains_byte(c2, 10u8) && !contains_byte(c2, 13u8) && visible_width(c2) <= 60u64
+    assert !contains_byte(c3, 10u8) && !contains_byte(c3, 13u8) && visible_width(c3) <= 100u64
+    assert !contains_byte(c4, 10u8) && !contains_byte(c4, 13u8) && visible_width(c4) <= 100u64
+    assert c4.contains("TRANSFUSION :7777 [safe]")
+    assert c4.contains("Logs")
+}
+
+test "empty hud state renders zero metrics and waiting message without NaN" {
+    let empty = HudSnapshot { port: 7777, mode: "safe" }
+    let full = render_hud_full(empty, HudRenderOpts { width: 88, color: false, tick: 0 })
+    assert_box_aligned(full, 88u64)
+    assert full.contains("0.0%")
+    assert full.contains("$0.00")
+    assert full.contains("waiting for compressible tool results...")
+    assert full.contains("waiting for first request...")
+    assert !full.contains("NaN") && !full.contains("Inf")
+
+    let summary = render_post_run_summary(empty, HudRenderOpts { width: 88, color: false, tick: 0 })
+    assert !contains_byte(summary, 10u8) && !contains_byte(summary, 13u8)
+    assert summary.contains("0 req") && summary.contains("inspect last")
+}
+
+test "pass attribution percentages sum accurately to 100 with largest-remainder" {
+    // 1/3, 1/3, 1/3 -> 34 + 33 + 33 = 100
+    let third = PassSavingsBytes { logs: 100, dedup: 100, slicer: 100, junk: 0, tools: 0 }
+    let snap = HudSnapshot { port: 7777, mode: "balanced", pass_savings: third }
+    let full = render_hud_full(snap, HudRenderOpts { width: 88, color: false, tick: 0 })
+    assert full.contains("Logs 34% | Dedup 33% | Slicer 33% | Junk 0%")
+    assert !full.contains("Tools")
+
+    // Exact 44/31/18/7 split
+    let snap2 = sample_populated_snapshot()
+    let full2 = render_hud_full(snap2, HudRenderOpts { width: 88, color: false, tick: 0 })
+    assert full2.contains("Logs 44% | Dedup 31% | Slicer 18% | Junk 7%")
+}
+
+test "HudState records updates, wraps 256-sample rings, skips zero TTFT, and counts sessions" {
+    let base = BaselineTotals {
+        today_saved_usd: 1.00,
+        all_time_saved_usd: 5.00,
+        today_cost_usd: 2.00,
+        all_time_cost_usd: 10.00,
+    }
+    let st = HudState.new(base, 7777, "safe", "", 1_000_000_000u64)
+
+    // Push 260 samples so the 256-sample ring wraps around (dropping first 4 huge outliers 99999).
+    let i: u64 = 0
+    while i < 260u64 {
+        let proxy_us = if i < 4u64 { 99_999u64 } else { i - 3u64 } // newest 256 are 1..=256
+        let ttft_ms = if i % 2u64 == 0u64 { 0u64 } else { 100u64 } // half are zero (must be skipped)
+        st.record(LiveRequestUpdate {
+            session_id: if i < 10u64 { "sess-a" } else { "sess-b" },
+            method: "POST",
+            path: "/v1/messages",
+            status: 200,
+            model: "claude-sonnet-4",
+            new_stripped_bytes: 400,
+            replayed_stripped_bytes: 0,
+            api_input: 100,
+            api_cache_read: 900,
+            proxy_us,
+            ttft_ms,
+            cost_usd: 0.01,
+            saved_usd: 0.02,
+            pass_savings: PassSavingsBytes { logs: 400 },
+            fail_open: i == 5u64,
+        })
+        i += 1u64
+    }
+
+    let snap = st.snapshot(6_000_000_000u64)
+    assert snap.uptime_ms == 5_000u64
+    assert snap.requests == 260u64
+    assert snap.sessions == 2u64
+    assert snap.fail_open_count == 1u64
+    // After wrap, ring holds 1..=256; nearest-rank p95 (244th of 256) == 244.
+    assert snap.proxy_p95_us == 244u64
+    // Zero TTFT skipped, so median is 100 (never skewed down by zeros).
+    assert snap.ttft_med_ms == 100u64
+    assert snap.today_saved_usd >= 6.19 && snap.today_saved_usd <= 6.21
+    assert snap.all_time_saved_usd >= 10.19 && snap.all_time_saved_usd <= 10.21
+    assert snap.last_event_line.contains("POST /v1/messages")
+    assert snap.last_event_line.contains("claude-sonnet-4")
+    assert snap.last_event_line.contains("-100 tok")
+}
+
+test "HudState.drain_from drains shared Mutex queue outside lock" {
+    let base = BaselineTotals { today_saved_usd: 0.50, all_time_saved_usd: 1.50 }
+    let live = std.sync.Shared.new_mutex<LiveMetricsState>(LiveMetricsState.new(base))
+    let st = HudState.new(base, 0, "balanced", "", 0u64)
+    st.set_port(8888)
+    let (drained, second) = live.with { mu =>
+        mu.with { mut m =>
+            m.push(LiveRequestUpdate {
+                session_id: "s1",
+                method: "POST",
+                path: "/v1/responses",
+                status: 502,
+                model: "gpt-5",
+                proxy_us: 320,
+                fail_open: true,
+            })
+            m.push(LiveRequestUpdate {
+                session_id: "s2",
+                method: "POST",
+                path: "/v1/messages",
+                status: 200,
+                model: "claude-opus-4-6",
+                proxy_us: 150,
+                ttft_ms: 450,
+                saved_usd: 0.25,
+            })
+        }
+        let d1 = st.drain_from(mu)
+        let d2 = st.drain_from(mu)
+        (d1, d2)
+    }
+    std.sync.Shared.release_mutex(move live)
+    assert drained == 2u64
+    assert second == 0u64
+    let snap = st.snapshot(1_000_000_000u64)
+    assert snap.port == 8888u16
+    assert snap.requests == 2u64
+    assert snap.sessions == 2u64
+    assert snap.fail_open_count == 1u64
+    assert snap.ttft_med_ms == 450u64
+    assert snap.today_saved_usd >= 0.74 && snap.today_saved_usd <= 0.76
+}
+
+test "resolve_color_enabled honors Never, Always, NO_COLOR, FORCE_COLOR, and TERM=dumb" {
+    let empty_map = std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move empty_map), std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        assert !resolve_color_enabled(ColorChoice.Never, 2)
+        assert resolve_color_enabled(ColorChoice.Always, 2)
+        assert resolve_color_enabled(ColorChoice.Auto, 2)
+        std.sys.Stdio.Capture.set_tty(false)
+        assert !resolve_color_enabled(ColorChoice.Auto, 2)
+    }
+
+    let no_color_map = std.sys.EnvMap.from([("NO_COLOR", "1"), ("FORCE_COLOR", "1")])?
+    provide { std.sys.Env.Fixed(move no_color_map), std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        assert !resolve_color_enabled(ColorChoice.Auto, 2)
+        assert resolve_color_enabled(ColorChoice.Always, 2)
+    }
+
+    let force_map = std.sys.EnvMap.from([("FORCE_COLOR", "1")])?
+    provide { std.sys.Env.Fixed(move force_map), std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(false)
+        assert resolve_color_enabled(ColorChoice.Auto, 2)
+    }
+
+    let dumb_map = std.sys.EnvMap.from([("TERM", "dumb")])?
+    provide { std.sys.Env.Fixed(move dumb_map), std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        assert !resolve_color_enabled(ColorChoice.Auto, 2)
+    }
+}
+
+test "HudTerminal writes flicker-free TTY escapes and restores cursor, plain on non-TTY" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let term = HudTerminal.new(HudTerminalOpts { color: true, is_tty: true, fd: 2 })
+        term.draw_frame("line1\nline2\n", HudDrawMode.Full)
+        term.draw_frame("lineA\nlineB\n", HudDrawMode.Full)
+        term.finish()
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("\x1b[?25l")
+        assert err.contains("\x1b[2A\r")
+        assert err.contains("\x1b[K")
+        assert err.contains("\x1b[J")
+        assert err.contains("\x1b[?25h")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let plain_term = HudTerminal.new(HudTerminalOpts { color: false, is_tty: false, fd: 2 })
+        plain_term.draw_frame("\x1b[1;31mTRANSFUSION\x1b[0m", HudDrawMode.Compact)
+        plain_term.finish()
+        let err2 = std.sys.Stdio.Capture.stderr_text()?
+        assert !contains_byte(err2, 27u8)
+        assert err2 == "TRANSFUSION\n"
+    }
+}

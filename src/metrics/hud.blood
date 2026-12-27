@@ -1,0 +1,1165 @@
+namespace transfusion
+
+priv const HUD_RING_CAP: u64 = 256
+priv const HUD_MAX_SEEN_SESSIONS: u64 = 1024
+priv const HUD_MIN_WIDTH: u16 = 60
+priv const HUD_MAX_WIDTH: u16 = 110
+priv const HUD_DEFAULT_WIDTH: u16 = 80
+priv const HUD_COMPACT_MIN_WIDTH: u16 = 40
+
+/// Immutable point-in-time snapshot passed to pure HUD renderers.
+pub struct HudSnapshot {
+    pub port: u16 = 0,
+    pub mode: str = "safe",
+    pub copied_tool: str = "",
+    pub uptime_ms: u64 = 0,
+    pub requests: u64 = 0,
+    pub sessions: u64 = 0,
+    pub fail_open_count: u64 = 0,
+    pub orig_est_tokens: u64 = 0,
+    pub sent_est_tokens: u64 = 0,
+    pub new_stripped_bytes: u64 = 0,
+    pub replayed_stripped_bytes: u64 = 0,
+    pub api_input: u64 = 0,
+    pub api_cache_read: u64 = 0,
+    pub api_cache_write: u64 = 0,
+    pub api_output: u64 = 0,
+    pub cost_usd: f64 = 0.0,
+    pub session_saved_usd: f64 = 0.0,
+    pub today_saved_usd: f64 = 0.0,
+    pub all_time_saved_usd: f64 = 0.0,
+    pub pass_savings: PassSavingsBytes = PassSavingsBytes {},
+    pub proxy_p95_us: u64 = 0,
+    pub ttft_med_ms: u64 = 0,
+    pub last_event_line: str = "",
+}
+
+/// Pure rendering options for the Live ANSI HUD.
+@derive(std.Eq, std.Show, Copy)
+pub struct HudRenderOpts {
+    pub width: u16 = 88,
+    pub color: bool = true,
+    pub tick: u64 = 0,
+}
+
+/// Draw framing mode for `HudTerminal.draw_frame`.
+@derive(std.Eq, std.Show, Copy)
+pub enum HudDrawMode {
+    Full,
+    Compact,
+}
+
+/// Configuration for `HudTerminal.new` (avoids multi-bool parameters).
+@derive(std.Eq, std.Show, Copy)
+pub struct HudTerminalOpts {
+    pub color: bool = false,
+    pub is_tty: bool = false,
+    pub fd: i32 = 2,
+}
+
+/// Rolling in-memory accumulator for live HUD metrics.
+/// Uses bounded 256-sample ring buffers and a 1024-entry session map so memory stays constant.
+pub struct HudState {
+    pub baseline: BaselineTotals = BaselineTotals {},
+    pub port: u16 = DEFAULT_PORT,
+    pub mode: str = "safe",
+    pub copied_tool: str = "",
+    pub started_ns: u64 = 0,
+    pub requests: u64 = 0,
+    pub sessions: u64 = 0,
+    pub fail_open_count: u64 = 0,
+    pub orig_est_tokens: u64 = 0,
+    pub sent_est_tokens: u64 = 0,
+    pub new_stripped_bytes: u64 = 0,
+    pub replayed_stripped_bytes: u64 = 0,
+    pub api_input: u64 = 0,
+    pub api_cache_read: u64 = 0,
+    pub api_cache_write: u64 = 0,
+    pub api_output: u64 = 0,
+    pub cost_usd: f64 = 0.0,
+    pub session_saved_usd: f64 = 0.0,
+    pub pass_savings: PassSavingsBytes = PassSavingsBytes {},
+    pub last_event_line: str = "",
+    priv seen_sessions: std.Map<str, bool> = std.Map.new(),
+    priv proxy_us_ring: Vec<u64> = [],
+    priv proxy_us_cursor: u64 = 0,
+    priv proxy_us_count: u64 = 0,
+    priv ttft_ms_ring: Vec<u64> = [],
+    priv ttft_ms_cursor: u64 = 0,
+    priv ttft_ms_count: u64 = 0,
+}
+
+pub fn HudState.new(
+    baseline: BaselineTotals,
+    port: u16,
+    mode: str,
+    copied_tool: str,
+    started_ns: u64,
+) -> HudState {
+    HudState {
+        baseline,
+        port,
+        mode: sanitize_single_line(mode),
+        copied_tool: sanitize_single_line(copied_tool),
+        started_ns,
+        seen_sessions: std.Map.new(),
+        proxy_us_ring: Vec.with_capacity(HUD_RING_CAP),
+        ttft_ms_ring: Vec.with_capacity(HUD_RING_CAP),
+    }
+}
+
+pub fn HudState.set_port(mut s: HudState, port: u16) {
+    s.port = port
+}
+
+priv fn ring_push(mut ring: Vec<u64>, cursor: u64, count: u64, val: u64) -> (u64, u64) {
+    if ring.len() < HUD_RING_CAP {
+        ring.push(val)
+        let next_count = ring.len()
+        let next_cursor = if next_count >= HUD_RING_CAP { 0u64 } else { next_count }
+        return (next_cursor, next_count)
+    }
+    ring[cursor] = val
+    let next_cursor = (cursor + 1u64) % HUD_RING_CAP
+    let next_count = if count < HUD_RING_CAP { count + 1u64 } else { HUD_RING_CAP }
+    (next_cursor, next_count)
+}
+
+priv fn format_latency_us(us: u64) -> str {
+    if us < 1000u64 {
+        return "${us}µs"
+    }
+    format_duration_ms((us + 500u64) / 1000u64)
+}
+
+priv fn sanitize_f64_nonneg(v: f64) -> f64 {
+    if std.f64.is_nan(v) || std.f64.is_infinite(v) || v < 0.0 {
+        return 0.0
+    }
+    v
+}
+
+priv fn build_last_event_line(upd: LiveRequestUpdate) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    let method = sanitize_single_line(upd.method)
+    let path = sanitize_single_line(upd.path)
+    let model = sanitize_single_line(upd.model)
+
+    if method.len() > 0u64 {
+        out.push_str(method)
+        out.push_byte(32u8)
+    }
+    if path.len() > 0u64 {
+        out.push_str(truncate_visible(path, 32u64))
+    } else if method.len() == 0u64 {
+        out.push_str("request")
+    }
+    if model.len() > 0u64 {
+        out.push_str(" · ")
+        out.push_str(truncate_visible(model, 24u64))
+    }
+    if upd.status > 0u16 {
+        out.push_str(" · ")
+        out.push_u64(upd.status.to_u64())
+    }
+    if upd.fail_open {
+        out.push_str(" fail-open")
+    }
+    if upd.proxy_us > 0u64 {
+        out.push_str(" · ")
+        out.push_str(format_latency_us(upd.proxy_us))
+    }
+    let stripped_tok = (upd.new_stripped_bytes + upd.replayed_stripped_bytes) / 4u64
+    if stripped_tok > 0u64 {
+        out.push_str(" · -")
+        out.push_str(format_tokens_short(stripped_tok))
+        out.push_str(" tok")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Records one completed request update into the rolling HUD state in O(1) time.
+pub fn HudState.record(mut s: HudState, upd: LiveRequestUpdate) {
+    s.requests += 1u64
+    if upd.fail_open {
+        s.fail_open_count += 1u64
+    }
+    if upd.session_id.len() > 0u64 {
+        let sid = sanitize_single_line(upd.session_id)
+        if sid.len() > 0u64 && !s.seen_sessions.contains_str(sid) {
+            if s.seen_sessions.len() < HUD_MAX_SEEN_SESSIONS {
+                s.seen_sessions.insert(sid, true)
+                s.sessions += 1u64
+            }
+        }
+    }
+    s.orig_est_tokens += upd.orig_est_tokens
+    s.sent_est_tokens += upd.sent_est_tokens
+    s.new_stripped_bytes += upd.new_stripped_bytes
+    s.replayed_stripped_bytes += upd.replayed_stripped_bytes
+    s.api_input += upd.api_input
+    s.api_cache_read += upd.api_cache_read
+    s.api_cache_write += upd.api_cache_write
+    s.api_output += upd.api_output
+    s.cost_usd += sanitize_f64_nonneg(upd.cost_usd)
+    s.session_saved_usd += sanitize_f64_nonneg(upd.saved_usd)
+    s.pass_savings = PassSavingsBytes.add(s.pass_savings, upd.pass_savings)
+
+    let (pc, pn) = ring_push(mut s.proxy_us_ring, s.proxy_us_cursor, s.proxy_us_count, upd.proxy_us)
+    s.proxy_us_cursor = pc
+    s.proxy_us_count = pn
+
+    // Skip non-streaming / failed zero-TTFT samples so they do not skew median TTFT to 0.
+    if upd.ttft_ms > 0u64 {
+        let (tc, tn) = ring_push(mut s.ttft_ms_ring, s.ttft_ms_cursor, s.ttft_ms_count, upd.ttft_ms)
+        s.ttft_ms_cursor = tc
+        s.ttft_ms_count = tn
+    }
+
+    s.last_event_line = build_last_event_line(upd)
+}
+
+/// Drains pending updates from the shared live metrics queue under a brief lock,
+/// then folds them into `s` outside the lock. Returns the number of drained updates.
+pub fn HudState.drain_from(mut s: HudState, live_mu: view std.sync.Mutex<LiveMetricsState>) -> u64 {
+    let batch: Vec<LiveRequestUpdate> = live_mu.with { mut m => m.drain() }
+    let n = batch.len()
+    let i: u64 = 0
+    while i < n {
+        s.record(batch[i].clone())
+        i += 1u64
+    }
+    n
+}
+
+priv fn compute_p95(samples: [u64]) -> u64 {
+    let n = samples.len
+    if n == 0u64 {
+        return 0u64
+    }
+    let copy: Vec<u64> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        copy.push(samples[i])
+        i += 1u64
+    }
+    copy.sort()
+    // Nearest-rank p95: ceil(0.95 * n) - 1
+    let rank = (n * 95u64 + 99u64) / 100u64
+    let idx = if rank > 0u64 { rank - 1u64 } else { 0u64 }
+    let clamped = if idx >= n { n - 1u64 } else { idx }
+    copy[clamped]
+}
+
+priv fn compute_median(samples: [u64]) -> u64 {
+    let n = samples.len
+    if n == 0u64 {
+        return 0u64
+    }
+    let copy: Vec<u64> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        copy.push(samples[i])
+        i += 1u64
+    }
+    copy.sort()
+    if n % 2u64 == 1u64 {
+        return copy[n / 2u64]
+    }
+    let lo = copy[n / 2u64 - 1u64]
+    let hi = copy[n / 2u64]
+    lo + (hi - lo) / 2u64
+}
+
+/// Builds an immutable `HudSnapshot` from the current accumulated state.
+pub fn HudState.snapshot(s: HudState, now_ns: u64) -> HudSnapshot {
+    let uptime_ms = now_ns.saturating_sub(s.started_ns) / 1_000_000u64
+    let proxy_p95_us = compute_p95(s.proxy_us_ring.view_of())
+    let ttft_med_ms = compute_median(s.ttft_ms_ring.view_of())
+    let base_today = sanitize_f64_nonneg(s.baseline.today_saved_usd)
+    let base_all = sanitize_f64_nonneg(s.baseline.all_time_saved_usd)
+    let sess_saved = sanitize_f64_nonneg(s.session_saved_usd)
+    HudSnapshot {
+        port: s.port,
+        mode: s.mode.clone(),
+        copied_tool: s.copied_tool.clone(),
+        uptime_ms,
+        requests: s.requests,
+        sessions: s.sessions,
+        fail_open_count: s.fail_open_count,
+        orig_est_tokens: s.orig_est_tokens,
+        sent_est_tokens: s.sent_est_tokens,
+        new_stripped_bytes: s.new_stripped_bytes,
+        replayed_stripped_bytes: s.replayed_stripped_bytes,
+        api_input: s.api_input,
+        api_cache_read: s.api_cache_read,
+        api_cache_write: s.api_cache_write,
+        api_output: s.api_output,
+        cost_usd: sanitize_f64_nonneg(s.cost_usd),
+        session_saved_usd: sess_saved,
+        today_saved_usd: base_today + sess_saved,
+        all_time_saved_usd: base_all + sess_saved,
+        pass_savings: s.pass_savings,
+        proxy_p95_us,
+        ttft_med_ms,
+        last_event_line: s.last_event_line.clone(),
+    }
+}
+
+// ============================================================================
+// Pure UTF-8 / ANSI Text Helpers (ZERO effects)
+// ============================================================================
+
+priv fn utf8_char_len(lead: u8) -> u64 {
+    if lead < 0x80u8 { return 1u64 }
+    if (lead & 0xE0u8) == 0xC0u8 { return 2u64 }
+    if (lead & 0xF0u8) == 0xE0u8 { return 3u64 }
+    if (lead & 0xF8u8) == 0xF0u8 { return 4u64 }
+    1u64
+}
+
+/// Advances `i` past an ANSI CSI (`ESC [ ... final`) or OSC (`ESC ] ... BEL/ST`) sequence.
+priv fn skip_ansi_escape(b: [u8], start: u64) -> u64 {
+    let n = b.len
+    if start + 1u64 >= n {
+        return n
+    }
+    let next = b[start + 1u64]
+    if next == 91u8 { // '[' CSI
+        let i = start + 2u64
+        while i < n {
+            let c = b[i]
+            if c >= 0x40u8 && c <= 0x7Eu8 {
+                return i + 1u64
+            }
+            i += 1u64
+        }
+        return n
+    }
+    if next == 93u8 { // ']' OSC
+        let i = start + 2u64
+        while i < n {
+            if b[i] == 7u8 { // BEL
+                return i + 1u64
+            }
+            if b[i] == 27u8 && i + 1u64 < n && b[i + 1u64] == 92u8 { // ESC '\'
+                return i + 2u64
+            }
+            i += 1u64
+        }
+        return n
+    }
+    start + 2u64
+}
+
+/// Counts visible terminal columns in `s`, ignoring ANSI CSI/OSC escape sequences and C0 controls.
+pub fn visible_width(s: str) -> u64 {
+    let b: [u8] = s
+    let n = b.len
+    let i: u64 = 0
+    let cols: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c == 27u8 {
+            i = skip_ansi_escape(b, i)
+            continue
+        }
+        if c < 32u8 || c == 127u8 {
+            i += 1u64
+            continue
+        }
+        let step = utf8_char_len(c)
+        if i + step <= n {
+            i += step
+        } else {
+            i += 1u64
+        }
+        cols += 1u64
+    }
+    cols
+}
+
+/// Strips ANSI escape sequences from `s`, preserving newlines and all printable text.
+priv fn strip_ansi(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if b[i] == 27u8 {
+            i = skip_ansi_escape(b, i)
+            continue
+        }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Removes ANSI escape sequences and control bytes (including CR/LF) from untrusted single-line text.
+priv fn sanitize_single_line(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c == 27u8 {
+            i = skip_ansi_escape(b, i)
+            continue
+        }
+        if c < 32u8 || c == 127u8 {
+            if c == 9u8 { out.push_byte(32u8) }
+            i += 1u64
+            continue
+        }
+        let step = utf8_char_len(c)
+        if i + step <= n {
+            out.push_bytes(b[i..i + step])
+            i += step
+        } else {
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Truncates plain sanitized text to at most `max_cols` Unicode scalars, appending `…` if clipped.
+priv fn truncate_visible(s: str, max_cols: u64) -> str {
+    let clean = sanitize_single_line(s)
+    if max_cols == 0u64 {
+        return ""
+    }
+    let total = visible_width(clean)
+    if total <= max_cols {
+        return clean
+    }
+    let b: [u8] = clean
+    let n = b.len
+    let keep = if max_cols > 1u64 { max_cols - 1u64 } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    let cols: u64 = 0
+    while i < n && cols < keep {
+        let step = utf8_char_len(b[i])
+        if i + step <= n {
+            out.push_bytes(b[i..i + step])
+            i += step
+        } else {
+            break
+        }
+        cols += 1u64
+    }
+    out.push_str("…")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_repeat_str(mut out: std.bytes.Bytes, s: str, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        out.push_str(s)
+        i += 1u64
+    }
+}
+
+priv fn push_spaces(mut out: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        out.push_byte(32u8)
+        i += 1u64
+    }
+}
+
+priv fn ansi_code(color: bool, code: str) -> str {
+    if color { code.clone() } else { "" }
+}
+
+priv fn clamp_full_width(width: u16) -> u64 {
+    if width < HUD_MIN_WIDTH { return HUD_MIN_WIDTH.to_u64() }
+    if width > HUD_MAX_WIDTH { return HUD_MAX_WIDTH.to_u64() }
+    width.to_u64()
+}
+
+priv fn clamp_compact_width(width: u16) -> u64 {
+    if width < HUD_COMPACT_MIN_WIDTH { return HUD_COMPACT_MIN_WIDTH.to_u64() }
+    width.to_u64()
+}
+
+// ============================================================================
+// Pure Metric Ratios & Largest-Remainder Attribution
+// ============================================================================
+
+priv fn stripped_pct_parts(snap: HudSnapshot) -> (u64, u64) {
+    let stripped_tok = (snap.new_stripped_bytes + snap.replayed_stripped_bytes) / 4u64
+    let api_prompt = snap.api_input + snap.api_cache_write + snap.api_cache_read
+    if api_prompt > 0u64 {
+        return (stripped_tok, api_prompt + stripped_tok)
+    }
+    let est_saved = snap.orig_est_tokens.saturating_sub(snap.sent_est_tokens)
+    (est_saved, snap.orig_est_tokens)
+}
+
+priv fn api_prompt_tokens(snap: HudSnapshot) -> u64 {
+    snap.api_input + snap.api_cache_write + snap.api_cache_read
+}
+
+priv fn cache_hit_pct_tenths(snap: HudSnapshot) -> u64 {
+    let denom = api_prompt_tokens(snap)
+    if denom == 0u64 { return 0u64 }
+    (snap.api_cache_read.to_f64() * 1000.0 / denom.to_f64() + 0.5).to_u64()
+}
+
+/// Allocates `target_sum` integer units across 5 pass byte counts using the largest-remainder method.
+/// Order: `[logs, dedup, slicer, junk, tools]`. Guarantees sum == `target_sum` when `total > 0`.
+priv fn allocate_shares(vals: [u64; 5], total: u64, target_sum: u64) -> [u64; 5] {
+    let out: [u64; 5] = [0, 0, 0, 0, 0]
+    if total == 0u64 || target_sum == 0u64 {
+        return out
+    }
+    let rems: [f64; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    let used: u64 = 0
+    let target_f = target_sum.to_f64()
+    let total_f = total.to_f64()
+    let i: u64 = 0
+    while i < 5u64 {
+        if vals[i] > 0u64 {
+            let exact = vals[i].to_f64() * target_f / total_f
+            let fl = exact.to_u64()
+            out[i] = fl
+            rems[i] = exact - fl.to_f64()
+            used += fl
+        }
+        i += 1u64
+    }
+    let left = target_sum.saturating_sub(used)
+    let k: u64 = 0
+    while k < left {
+        let best_idx: u64 = 0
+        let found: bool = false
+        let j: u64 = 0
+        while j < 5u64 {
+            if vals[j] > 0u64 {
+                if !found || rems[j] > rems[best_idx]
+                    || (rems[j] == rems[best_idx] && vals[j] > vals[best_idx])
+                {
+                    best_idx = j
+                    found = true
+                }
+            }
+            j += 1u64
+        }
+        if !found { break }
+        out[best_idx] += 1u64
+        rems[best_idx] = -1.0
+        k += 1u64
+    }
+    out
+}
+
+priv fn pass_vals_array(p: PassSavingsBytes) -> [u64; 5] {
+    [p.logs, p.dedup, p.slicer, p.junk, p.tools]
+}
+
+priv fn format_pass_legend(p: PassSavingsBytes, color: bool) -> str {
+    let vals = pass_vals_array(p)
+    let total = PassSavingsBytes.total(p)
+    if total == 0u64 {
+        return ""
+    }
+    let pcts = allocate_shares(vals, total, 100u64)
+    let names: [str; 5] = ["Logs", "Dedup", "Slicer", "Junk", "Tools"]
+    let colors: [str; 5] = ["\x1b[31m", "\x1b[36m", "\x1b[33m", "\x1b[35m", "\x1b[32m"]
+    let reset = ansi_code(color, "\x1b[0m")
+    let out = std.bytes.Bytes.with_capacity(96)
+    let first: bool = true
+    let i: u64 = 0
+    while i < 5u64 {
+        // Always show Logs, Dedup, Slicer, Junk; show Tools when non-zero.
+        if i < 4u64 || vals[i] > 0u64 {
+            if !first {
+                out.push_str(" | ")
+            }
+            first = false
+            if color { out.push_str(colors[i]) }
+            out.push_str(names[i])
+            if color { out.push_str(reset) }
+            out.push_byte(32u8)
+            out.push_u64(pcts[i])
+            out.push_byte(37u8) // '%'
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn format_pass_bar(p: PassSavingsBytes, bar_width: u64, color: bool) -> str {
+    let vals = pass_vals_array(p)
+    let total = PassSavingsBytes.total(p)
+    if total == 0u64 || bar_width == 0u64 {
+        return ""
+    }
+    let segs = allocate_shares(vals, total, bar_width)
+    let glyphs: [str; 5] = ["█", "▓", "▒", "░", "▪"]
+    let colors: [str; 5] = ["\x1b[31m", "\x1b[36m", "\x1b[33m", "\x1b[35m", "\x1b[32m"]
+    let reset = ansi_code(color, "\x1b[0m")
+    let out = std.bytes.Bytes.with_capacity(bar_width * 12u64)
+    let used: u64 = 0
+    let i: u64 = 0
+    while i < 5u64 {
+        if segs[i] > 0u64 {
+            if color { out.push_str(colors[i]) }
+            push_repeat_str(mut out, glyphs[i], segs[i])
+            if color { out.push_str(reset) }
+            used += segs[i]
+        }
+        i += 1u64
+    }
+    if used < bar_width {
+        if color { out.push_str("\x1b[2m") }
+        push_repeat_str(mut out, "·", bar_width - used)
+        if color { out.push_str(reset) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pulse_glyph(tick: u64) -> str {
+    let idx = tick % 4u64
+    if idx == 0u64 { return "●" }
+    if idx == 1u64 { return "◉" }
+    if idx == 2u64 { return "○" }
+    "◉"
+}
+
+priv fn mode_pill(mode_raw: str, color: bool) -> str {
+    let clean = sanitize_single_line(mode_raw)
+    let label = if clean.len() > 0u64 { clean } else { "safe" }
+    if !color {
+        return "[$label]"
+    }
+    let tint = if label == "safe" {
+        "\x1b[32m"
+    } else if label == "balanced" {
+        "\x1b[33m"
+    } else if label == "aggressive" {
+        "\x1b[31m"
+    } else {
+        "\x1b[36m"
+    }
+    "${tint}[$label]\x1b[0m"
+}
+
+priv fn cache_hit_colored(snap: HudSnapshot, color: bool) -> str {
+    let denom = api_prompt_tokens(snap)
+    let text = format_pct_tenths(snap.api_cache_read, denom)
+    if !color || denom == 0u64 {
+        return text
+    }
+    let tenths = cache_hit_pct_tenths(snap)
+    if tenths >= 950u64 {
+        return "\x1b[1;32m$text\x1b[0m"
+    }
+    if tenths >= 800u64 {
+        return "\x1b[33m$text\x1b[0m"
+    }
+    "\x1b[31m$text\x1b[0m"
+}
+
+priv fn push_box_line(mut out: std.bytes.Bytes, content: str, content_w: u64, color: bool) {
+    let border = ansi_code(color, "\x1b[90m")
+    let reset = ansi_code(color, "\x1b[0m")
+    out.push_str(border)
+    out.push_str("│")
+    out.push_str(reset)
+    out.push_byte(32u8)
+    let vis = visible_width(content)
+    if vis > content_w {
+        let plain = truncate_visible(strip_ansi(content), content_w)
+        out.push_str(plain)
+        let pvis = visible_width(plain)
+        if pvis < content_w {
+            push_spaces(mut out, content_w - pvis)
+        }
+    } else {
+        out.push_str(content)
+        if vis < content_w {
+            push_spaces(mut out, content_w - vis)
+        }
+    }
+    out.push_byte(32u8)
+    out.push_str(border)
+    out.push_str("│")
+    out.push_str(reset)
+    out.push_byte(10u8)
+}
+
+priv fn push_box_lr(mut out: std.bytes.Bytes, left: str, right: str, content_w: u64, color: bool) {
+    let lv = visible_width(left)
+    let rv = visible_width(right)
+    if lv + rv + 1u64 <= content_w {
+        let line = std.bytes.Bytes.with_capacity(content_w * 2u64)
+        line.push_str(left)
+        push_spaces(mut line, content_w - lv - rv)
+        line.push_str(right)
+        push_box_line(mut out, std.text.from_utf8_lossy(line.view_of()), content_w, color)
+    } else {
+        push_box_line(mut out, left, content_w, color)
+    }
+}
+
+priv fn push_box_rule(mut out: std.bytes.Bytes, left_ch: str, mid_ch: str, right_ch: str, inner_w: u64, color: bool) {
+    let border = ansi_code(color, "\x1b[90m")
+    let reset = ansi_code(color, "\x1b[0m")
+    out.push_str(border)
+    out.push_str(left_ch)
+    push_repeat_str(mut out, mid_ch, inner_w)
+    out.push_str(right_ch)
+    out.push_str(reset)
+    out.push_byte(10u8)
+}
+
+priv fn pad_cell(text: str, width: u64) -> str {
+    let vis = visible_width(text)
+    if vis >= width {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + (width - vis))
+    out.push_str(text)
+    push_spaces(mut out, width - vis)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ============================================================================
+// Pure Renderers (ZERO effects)
+// ============================================================================
+
+/// Renders the full rounded-box Live ANSI HUD.
+/// Clamps visible width to `60..110` columns and emits zero ESC bytes when `opts.color == false`.
+pub fn render_hud_full(snap: HudSnapshot, opts: HudRenderOpts) -> str {
+    let total_w = clamp_full_width(opts.width)
+    let inner_w = total_w - 2u64
+    let content_w = total_w - 4u64
+    let c = opts.color
+
+    let bold = ansi_code(c, "\x1b[1m")
+    let dim = ansi_code(c, "\x1b[2m")
+    let red_bold = ansi_code(c, "\x1b[1;31m")
+    let green = ansi_code(c, "\x1b[32m")
+    let reset = ansi_code(c, "\x1b[0m")
+
+    let out = std.bytes.Bytes.with_capacity(2048)
+
+    // Top border
+    push_box_rule(mut out, "╭", "─", "╮", inner_w, c)
+
+    // Header row
+    let pulse_col = if opts.tick % 2u64 == 0u64 { ansi_code(c, "\x1b[1;31m") } else { ansi_code(c, "\x1b[31m") }
+    let pulse = "${pulse_col}${pulse_glyph(opts.tick)}${reset}"
+    let left_hdr = "$pulse ${red_bold}TRANSFUSION${reset} ${mode_pill(snap.mode, c)} ${dim}:${snap.port}${reset}"
+    let right_hdr = "${dim}up ${format_duration_ms(snap.uptime_ms)} · ${snap.requests} req${reset}"
+    push_box_lr(mut out, left_hdr, right_hdr, content_w, c)
+
+    // 1-line setup export command (+ copied badge if present)
+    let copied = sanitize_single_line(snap.copied_tool)
+    let export_cmd = "export ANTHROPIC_BASE_URL=http://127.0.0.1:${snap.port} OPENAI_BASE_URL=http://127.0.0.1:${snap.port}"
+    let badge = if copied.len() > 0u64 { " [copied via $copied]" } else { "" }
+    let export_full_plain = "$export_cmd$badge"
+    if visible_width(export_full_plain) <= content_w {
+        let styled_badge = if badge.len() > 0u64 { " ${green}[copied via $copied]${reset}" } else { "" }
+        push_box_line(mut out, "${dim}${export_cmd}${reset}${styled_badge}", content_w, c)
+    } else if content_w >= 56u64 {
+        let l1 = "export ANTHROPIC_BASE_URL=http://127.0.0.1:${snap.port}"
+        let l2_plain = "       OPENAI_BASE_URL=http://127.0.0.1:${snap.port}$badge"
+        push_box_line(mut out, "${dim}${l1}${reset}", content_w, c)
+        if visible_width(l2_plain) <= content_w {
+            let styled_badge = if badge.len() > 0u64 { " ${green}[copied via $copied]${reset}" } else { "" }
+            push_box_line(mut out, "${dim}       OPENAI_BASE_URL=http://127.0.0.1:${snap.port}${reset}${styled_badge}", content_w, c)
+        } else {
+            push_box_line(mut out, "${dim}       OPENAI_BASE_URL=http://127.0.0.1:${snap.port}${reset}", content_w, c)
+        }
+    }
+
+    push_box_rule(mut out, "├", "─", "┤", inner_w, c)
+
+    // Metrics rows
+    let (s_num, s_den) = stripped_pct_parts(snap)
+    let stripped_pct = format_pct_tenths(s_num, s_den)
+    let stripped_bytes = snap.new_stripped_bytes + snap.replayed_stripped_bytes
+    let cache_str = cache_hit_colored(snap, c)
+    let p95_str = if snap.proxy_p95_us > 0u64 { format_latency_us(snap.proxy_p95_us) } else { "0µs" }
+    let ttft_str = if snap.ttft_med_ms > 0u64 { format_duration_ms(snap.ttft_med_ms) } else { "--" }
+    let saved_sess = format_usd_compact(snap.session_saved_usd)
+    let saved_today = format_usd_compact(snap.today_saved_usd)
+    let saved_all = format_usd_compact(snap.all_time_saved_usd)
+    let billed = format_usd(snap.cost_usd)
+
+    if content_w >= 76u64 {
+        let c1_w: u64 = content_w / 3u64
+        let c2_w: u64 = content_w / 3u64
+        let stripped_val = if stripped_bytes > 0u64 {
+            "${bold}-${stripped_pct}${reset} ${dim}(${format_tokens_short(stripped_bytes / 4u64)})${reset}"
+        } else {
+            "${bold}${stripped_pct}${reset}"
+        }
+        let r1 = "${pad_cell("${dim}Stripped${reset}  $stripped_val", c1_w)}${pad_cell("${dim}Cache Hit${reset}  $cache_str", c2_w)}${dim}Proxy p95${reset}  ${bold}${p95_str}${reset}"
+        let r2 = "${pad_cell("${dim}Saved${reset}     ${green}${saved_sess}${reset}", c1_w)}${pad_cell("${dim}Today/All${reset}  $saved_today / $saved_all", c2_w)}${dim}TTFT med${reset}   ${bold}${ttft_str}${reset}"
+        let sess_extra = if snap.fail_open_count > 0u64 { " · ${snap.fail_open_count} fo" } else { "" }
+        let r3 = "${pad_cell("${dim}Billed${reset}    $billed", c1_w)}${pad_cell("${dim}Sessions${reset}   ${snap.sessions}${sess_extra}", c2_w)}${dim}Tokens${reset}     ${format_tokens_short(snap.api_input + snap.api_cache_write)}w/${format_tokens_short(snap.api_cache_read)}r/${format_tokens_short(snap.api_output)}o"
+        push_box_line(mut out, r1, content_w, c)
+        push_box_line(mut out, r2, content_w, c)
+        push_box_line(mut out, r3, content_w, c)
+    } else {
+        // Compact 2-column grid for 60..79 col terminals
+        let half_w: u64 = content_w / 2u64
+        let r1 = "${pad_cell("${dim}Stripped${reset} ${bold}${stripped_pct}${reset}", half_w)}${dim}Cache${reset}     $cache_str"
+        let r2 = "${pad_cell("${dim}Proxy p95${reset} ${bold}${p95_str}${reset}", half_w)}${dim}TTFT med${reset}  ${bold}${ttft_str}${reset}"
+        let r3 = "${pad_cell("${dim}Saved${reset} ${green}${saved_sess}${reset} (${saved_today})", half_w)}${dim}All-time${reset}  $saved_all"
+        let r4 = "${pad_cell("${dim}Billed${reset} $billed", half_w)}${dim}Sessions${reset}  ${snap.sessions}"
+        push_box_line(mut out, r1, content_w, c)
+        push_box_line(mut out, r2, content_w, c)
+        push_box_line(mut out, r3, content_w, c)
+        push_box_line(mut out, r4, content_w, c)
+    }
+
+    push_box_rule(mut out, "├", "─", "┤", inner_w, c)
+
+    // Per-pass attribution bar + legend
+    let pass_total = PassSavingsBytes.total(snap.pass_savings)
+    if pass_total == 0u64 {
+        push_box_line(mut out, "${dim}Passes   waiting for compressible tool results...${reset}", content_w, c)
+    } else {
+        let label = "Passes   "
+        let size_note = "  ${format_bytes_short(pass_total)}"
+        let reserve = visible_width(label) + visible_width(size_note)
+        let max_bar = if content_w > reserve + 4u64 { content_w - reserve } else { 10u64 }
+        let bar_w = if max_bar > 36u64 { 36u64 } else { max_bar }
+        let bar = format_pass_bar(snap.pass_savings, bar_w, c)
+        push_box_line(mut out, "${dim}${label}${reset}${bar}${dim}${size_note}${reset}", content_w, c)
+        let legend = format_pass_legend(snap.pass_savings, c)
+        push_box_line(mut out, "         $legend", content_w, c)
+    }
+
+    // Latest request ticker line
+    let last_clean = sanitize_single_line(snap.last_event_line)
+    let last_body = if last_clean.len() > 0u64 {
+        truncate_visible(last_clean, content_w.saturating_sub(9u64))
+    } else {
+        "waiting for first request..."
+    }
+    push_box_line(mut out, "${dim}Last${reset}     $last_body", content_w, c)
+
+    push_box_rule(mut out, "├", "─", "┤", inner_w, c)
+
+    // Footer hint
+    let hint = if content_w >= 64u64 {
+        "Ctrl+C to stop · transfusion inspect last · transfusion receipt"
+    } else {
+        "Ctrl+C stop · inspect last · receipt"
+    }
+    push_box_line(mut out, "${dim}${hint}${reset}", content_w, c)
+
+    // Bottom border
+    push_box_rule(mut out, "╰", "─", "╯", inner_w, c)
+
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn compact_top_passes(p: PassSavingsBytes) -> str {
+    let vals = pass_vals_array(p)
+    let total = PassSavingsBytes.total(p)
+    if total == 0u64 { return "" }
+    let pcts = allocate_shares(vals, total, 100u64)
+    let names: [str; 5] = ["Logs", "Dedup", "Slicer", "Junk", "Tools"]
+    // Pick top 2 non-zero passes
+    let best1: u64 = 0
+    let found1: bool = false
+    let i: u64 = 0
+    while i < 5u64 {
+        if vals[i] > 0u64 && (!found1 || vals[i] > vals[best1]) {
+            best1 = i
+            found1 = true
+        }
+        i += 1u64
+    }
+    if !found1 { return "" }
+    let best2: u64 = 0
+    let found2: bool = false
+    let j: u64 = 0
+    while j < 5u64 {
+        if j != best1 && vals[j] > 0u64 && (!found2 || vals[j] > vals[best2]) {
+            best2 = j
+            found2 = true
+        }
+        j += 1u64
+    }
+    if found2 {
+        return "${names[best1]} ${pcts[best1]}% ${names[best2]} ${pcts[best2]}%"
+    }
+    "${names[best1]} ${pcts[best1]}%"
+}
+
+/// Renders a strictly single-line compact HUD (zero `\n` or `\r`) fitting within `opts.width`.
+pub fn render_hud_compact(snap: HudSnapshot, opts: HudRenderOpts) -> str {
+    let max_w = clamp_compact_width(opts.width)
+    let c = opts.color
+    let red_bold = ansi_code(c, "\x1b[1;31m")
+    let green = ansi_code(c, "\x1b[32m")
+    let dim = ansi_code(c, "\x1b[2m")
+    let reset = ansi_code(c, "\x1b[0m")
+
+    let (s_num, s_den) = stripped_pct_parts(snap)
+    let stripped_pct = format_pct_tenths(s_num, s_den)
+    let stripped_sign = if s_num > 0u64 { "-" } else { "" }
+    let cache_str = cache_hit_colored(snap, c)
+    let p95_str = format_latency_us(snap.proxy_p95_us)
+    let saved_sess = format_usd_compact(snap.session_saved_usd)
+    let saved_today = format_usd_compact(snap.today_saved_usd)
+
+    let seg_head = "${red_bold}TRANSFUSION${reset} :${snap.port} ${mode_pill(snap.mode, c)}"
+    let seg_tok = " │ ${stripped_sign}${stripped_pct} tok"
+    let seg_cache = " │ cache ${cache_str}"
+    let seg_lat = " │ ${p95_str}"
+    let seg_saved = " │ saved ${green}${saved_sess}${reset}/${saved_today}"
+    let top_passes = compact_top_passes(snap.pass_savings)
+    let seg_passes = if top_passes.len() > 0u64 { " │ ${dim}${top_passes}${reset}" } else { "" }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str(seg_head)
+    let cur_w = visible_width(seg_head)
+
+    let w_tok = visible_width(seg_tok)
+    if cur_w + w_tok <= max_w {
+        out.push_str(seg_tok)
+        cur_w += w_tok
+    }
+    let w_cache = visible_width(seg_cache)
+    if cur_w + w_cache <= max_w {
+        out.push_str(seg_cache)
+        cur_w += w_cache
+    }
+    let w_lat = visible_width(seg_lat)
+    if cur_w + w_lat <= max_w {
+        out.push_str(seg_lat)
+        cur_w += w_lat
+    }
+    let w_saved = visible_width(seg_saved)
+    if cur_w + w_saved <= max_w {
+        out.push_str(seg_saved)
+        cur_w += w_saved
+    }
+    if seg_passes.len() > 0u64 {
+        let w_pass = visible_width(seg_passes)
+        if cur_w + w_pass <= max_w {
+            out.push_str(seg_passes)
+            cur_w += w_pass
+        }
+    }
+
+    let rendered = std.text.from_utf8_lossy(out.view_of())
+    if visible_width(rendered) > max_w {
+        return truncate_visible(strip_ansi(rendered), max_w)
+    }
+    rendered
+}
+
+/// Renders a crisp single-line post-run summary printed after `transfusion run -- <agent>` exits.
+pub fn render_post_run_summary(snap: HudSnapshot, opts: HudRenderOpts) -> str {
+    let c = opts.color
+    let red_bold = ansi_code(c, "\x1b[1;31m")
+    let green = ansi_code(c, "\x1b[32m")
+    let dim = ansi_code(c, "\x1b[2m")
+    let reset = ansi_code(c, "\x1b[0m")
+
+    let (s_num, s_den) = stripped_pct_parts(snap)
+    let stripped_pct = format_pct_tenths(s_num, s_den)
+    let stripped_sign = if s_num > 0u64 { "-" } else { "" }
+    let cache_str = cache_hit_colored(snap, c)
+    let p95_str = format_latency_us(snap.proxy_p95_us)
+    let billed = format_usd(snap.cost_usd)
+    let saved = format_usd_compact(snap.session_saved_usd)
+
+    "${red_bold}TRANSFUSION${reset} summary │ ${snap.requests} req │ ${stripped_sign}${stripped_pct} tok │ cache ${cache_str} │ p95 ${p95_str} │ billed ${billed} │ saved ${green}${saved}${reset} │ ${dim}transfusion inspect last${reset}"
+}
+
+// ============================================================================
+// Terminal Environment & Flicker-Free Frame Writer
+// ============================================================================
+
+/// Resolves whether ANSI color should be emitted on descriptor `fd`.
+pub fn resolve_color_enabled(choice: ColorChoice, fd: i32) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    match choice {
+        .Never => false,
+        .Always => true,
+        .Auto => {
+            if std.sys.Env.var_non_empty("NO_COLOR") is .Some(_) {
+                return false
+            }
+            if std.sys.Env.var_non_empty("FORCE_COLOR") is .Some(v) {
+                if v != "0" {
+                    return true
+                }
+            }
+            if std.sys.Env.var_non_empty("CLICOLOR_FORCE") is .Some(v) {
+                if v != "0" {
+                    return true
+                }
+            }
+            if std.sys.Env.var_non_empty("CLICOLOR") is .Some(v) {
+                if v == "0" {
+                    return false
+                }
+            }
+            if std.sys.Env.var_non_empty("TERM") is .Some(v) {
+                if v == "dumb" {
+                    return false
+                }
+            }
+            std.sys.Stdio.is_tty(fd)
+        },
+    }
+}
+
+/// Queries terminal width on descriptor `fd` without taking ownership or closing `fd`.
+/// Falls back to `80` columns on error or zero width.
+pub fn detect_terminal_width(fd_num: i32) -> u16 needs { std.sys.Tty } {
+    let fd = std.os.from_raw(fd_num)
+    let ws_opt: Option<std.sys.Winsize> = try {
+        Option.Some(std.sys.Tty.winsize(fd)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let _ = std.os.into_raw(move fd)
+    if ws_opt is .Some(ws) {
+        if ws.cols > 0u16 {
+            return ws.cols
+        }
+    }
+    HUD_DEFAULT_WIDTH
+}
+
+/// Stateful terminal writer supporting flicker-free in-place TTY redraws and clean non-TTY output.
+pub struct HudTerminal {
+    pub color: bool = false,
+    pub is_tty: bool = false,
+    pub fd: i32 = 2,
+    pub prev_lines: u64 = 0,
+    pub cursor_hidden: bool = false,
+    pub compact_active: bool = false,
+}
+
+pub fn HudTerminal.new(opts: HudTerminalOpts) -> HudTerminal {
+    HudTerminal {
+        color: opts.color,
+        is_tty: opts.is_tty,
+        fd: opts.fd,
+    }
+}
+
+priv fn write_to_fd(fd: i32, bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    if bytes.len == 0u64 {
+        return true
+    }
+    try {
+        if fd == 1i32 {
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+        } else {
+            std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Draws a rendered HUD frame to `t.fd`.
+/// On TTYs, moves the cursor up over the previous frame, clears each line in place, and hides
+/// the cursor until `finish()` is called. On non-TTYs, emits plain text without ESC sequences.
+pub fn HudTerminal.draw_frame(mut t: HudTerminal, frame: str, draw_mode: HudDrawMode) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(frame.len() + 128u64)
+
+    if !t.is_tty {
+        let plain = strip_ansi(frame)
+        out.push_str(plain)
+        if draw_mode == HudDrawMode.Compact && !plain.ends_with("\n") {
+            out.push_byte(10u8)
+        } else if draw_mode == HudDrawMode.Full && plain.len() > 0u64 && !plain.ends_with("\n") {
+            out.push_byte(10u8)
+        }
+        let _ = write_to_fd(t.fd, out.view_of())
+        t.prev_lines = 0u64
+        t.compact_active = false
+        return
+    }
+
+    // Hide cursor once on first TTY frame.
+    if !t.cursor_hidden {
+        out.push_str("\x1b[?25l")
+        t.cursor_hidden = true
+    }
+
+    // Rewind to the top row of the previous frame.
+    if t.prev_lines > 0u64 {
+        out.push_str("\x1b[${t.prev_lines}A\r")
+    } else if t.compact_active {
+        out.push_byte(13u8) // '\r'
+    }
+
+    if draw_mode == HudDrawMode.Compact {
+        let single = sanitize_single_line(frame)
+        // Re-apply frame preserving ANSI if color is enabled, while stripping CR/LF.
+        if t.color {
+            let fb: [u8] = frame
+            let fi: u64 = 0
+            while fi < fb.len {
+                let ch = fb[fi]
+                if ch != 10u8 && ch != 13u8 {
+                    out.push_byte(ch)
+                }
+                fi += 1u64
+            }
+        } else {
+            out.push_str(single)
+        }
+        out.push_str("\x1b[K\x1b[J")
+        let _ = write_to_fd(t.fd, out.view_of())
+        t.prev_lines = 0u64
+        t.compact_active = true
+        return
+    }
+
+    // Full multi-line redraw: erase each line with `\x1b[K`, then clear below with `\x1b[J`.
+    let src = if t.color { frame.clone() } else { strip_ansi(frame) }
+    let sb: [u8] = src
+    let n = sb.len
+    let pos: u64 = 0
+    let lines_written: u64 = 0
+    while pos < n {
+        let nl = std.bytes.find_byte(sb, pos, n, 10u8)
+        let end = if nl > pos && sb[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        out.push_bytes(sb[pos..end])
+        out.push_str("\x1b[K\n")
+        lines_written += 1u64
+        if nl >= n { break }
+        pos = nl + 1u64
+    }
+    out.push_str("\x1b[J")
+    let _ = write_to_fd(t.fd, out.view_of())
+    t.prev_lines = lines_written
+    t.compact_active = false
+}
+
+/// Restores terminal state (ends any active compact line and unhides the cursor).
+pub fn HudTerminal.finish(mut t: HudTerminal) needs { std.sys.Stdio } {
+    if !t.is_tty {
+        return
+    }
+    let out = std.bytes.Bytes.with_capacity(16)
+    if t.compact_active {
+        out.push_byte(10u8)
+        t.compact_active = false
+    }
+    if t.cursor_hidden {
+        out.push_str("\x1b[?25h")
+        t.cursor_hidden = false
+    }
+    let _ = write_to_fd(t.fd, out.view_of())
+}
