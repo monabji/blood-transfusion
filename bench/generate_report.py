@@ -153,15 +153,17 @@ def _rel_link(target: Path, base_dir: Path) -> str:
 
 def _power_state_str(meta: Dict[str, Any]) -> str:
     bits: List[str] = []
-    for k, label in (
-        ("power_profile", "power profile"),
-        ("cpu_governor", "governor"),
-        ("governor", "governor"),
-    ):
-        if meta.get(k):
-            bits.append(f"{label}: `{md_cell(meta[k])}`")
+    if meta.get("power_profile"):
+        bits.append(f"power profile: `{md_cell(meta['power_profile'])}`")
+    governor = meta.get("cpu_governor") or meta.get("governor")
+    if governor:
+        bits.append(f"governor: `{md_cell(governor)}`")
     if meta.get("cpu_freq_ghz"):
         bits.append(f"freq: `{md_cell(meta['cpu_freq_ghz'])} GHz`")
+    elif meta.get("cpu_freq_khz"):
+        khz = safe_float(meta.get("cpu_freq_khz"), None)
+        if khz is not None:
+            bits.append(f"freq: `{khz / 1_000_000.0:.2f} GHz`")
     elif meta.get("cpu_mhz"):
         mhz = safe_float(meta.get("cpu_mhz"), None)
         if mhz is not None:
