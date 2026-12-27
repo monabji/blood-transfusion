@@ -1138,3 +1138,21 @@ test "Brace scan fast path stops at every lexical delimiter" {
     }
     assert std.bytes.find_stop_nibble(buf.view_of(), start, 256u64, LEX_LO, LEX_HI) == 256u64
 }
+
+test "slicer ignores bare tool paths but honors symbols from searches and user text" {
+    let inp = CompressInput {
+        tool_name: "Read", file_path: "src/helper.rs", meta_known: true,
+        content: make_rust_file(true, false),
+    }
+    let ctx = CompressContext { latest_user_prompt: "Fix validate_sig", recent_tool_args: "parse_headers" }
+    let expected = slice_code_query_aware(inp, ctx)
+    assert expected.changed
+    let actual = slice_code_query_aware(inp, CompressContext {
+        latest_user_prompt: "Fix validate_sig",
+        recent_tool_args: "/project/helper.rs\nparse_headers\nhelper.rs",
+    })
+    assert actual.comp_text == expected.comp_text
+    assert actual.comp_text.contains("pub fn parse_headers")
+    assert actual.comp_text.contains("pub fn validate_sig")
+    assert !slice_code_query_aware(inp, CompressContext { latest_user_prompt: "check helper" }).changed
+}

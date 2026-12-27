@@ -1275,8 +1275,11 @@ def slice_code(s, path, context):
         return
     terms = set()
     refs = []
-    for src in context:
-        for token in IDENT.findall(src):
+    for index, src in enumerate(context):
+        text = src if index != 2 else "\n".join(
+            line for line in src.split("\n") if " " in line or not language(line, "")
+        )
+        for token in IDENT.findall(text):
             for t in [token, *SPLIT.split(token)]:
                 if len(terms) < 128 and len(t) >= 3 and t.lower() not in STOP:
                     terms.add(t.lower())

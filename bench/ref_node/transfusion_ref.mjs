@@ -2586,8 +2586,11 @@ function buildQueryInfo(ctx, filePath) {
   };
   const basename = pathBasenameLower(filePath || "");
   const sources = [ctx?.latestUserPrompt || "", ctx?.recentErrorText || "", ctx?.recentToolArgs || ""];
-  for (const src of sources) {
-    const idents = src.match(/[A-Za-z_][A-Za-z0-9_]*/g);
+  for (const [index, src] of sources.entries()) {
+    const text = index === 2 ? src.split("\n").filter(line =>
+      line.includes(" ") || detectSliceLang(line, Buffer.alloc(0)) === SliceLang.Unsupported
+    ).join("\n") : src;
+    const idents = text.match(/[A-Za-z_][A-Za-z0-9_]*/g);
     if (idents) {
       for (const id of idents) {
         if (terms.length >= 128) break;

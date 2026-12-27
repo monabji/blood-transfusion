@@ -366,6 +366,18 @@ priv fn build_query_info(ctx: CompressContext, file_path: str) -> QueryInfo {
         let sb: [u8] = src
         let i: u64 = 0u64
         while i < sb.len && q.terms.len() < 128u64 {
+            // Tool arguments are decoded one string per line. A bare source path
+            // identifies the file, not every method sharing its directory or stem.
+            // Keep prompts, diagnostics, commands and line references intact.
+            if si == 2u64 && (i == 0u64 || sb[i - 1u64] == 10u8) {
+                let end = std.bytes.find_byte(sb, i, sb.len, 10u8)
+                if std.bytes.find_byte(sb, i, end, 32u8) == end
+                    && std.bytes.find_byte(sb, i, end, 46u8) < end
+                    && detect_slice_lang(std.text.from_utf8_lossy(sb[i..end]), b"") != SliceLang.Unsupported {
+                    i = end + 1u64
+                    continue
+                }
+            }
             if is_ident_start_byte(sb[i]) {
                 let st: u64 = i
                 i += 1u64

@@ -1,6 +1,6 @@
 namespace transfusion.compress
 
-pub const PIPELINE_PASS_VER: i64 = 1
+pub const PIPELINE_PASS_VER: i64 = 2
 
 /// Compression preset controlling which pure passes run on `tool_result` blocks and `tools[]`.
 @derive(std.Eq, std.Show, Copy)
