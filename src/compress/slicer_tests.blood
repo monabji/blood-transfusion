@@ -1111,3 +1111,16 @@ test "slicer recognizes top-level test, it, and describe blocks" {
     assert rout.comp_text.contains("    assert.equal(r4 + 9, 9);\n")
     assert !rout.comp_text.contains("t9 + 9")
 }
+
+test "Body matches cross vector boundaries, skip leading digits and ignore embedded suffixes" {
+    let q = build_query_info(CompressContext { latest_user_prompt: "alpha bravo charlie" }, "x.rs")
+    let hits: Vec<u64> = [0u64, 0u64, 0u64]
+    let pad = ""
+    let i = 1u64
+    while i <= 64u64 {
+        assert score_body("${pad}123AlPhA bravo BRAVO charlie", q, mut hits, i, 35u64) == 45u64
+        assert score_body("${pad}x123alpha _bravo xcharlie", q, mut hits, i + 100u64, 35u64) == 0u64
+        pad = "$pad "
+        i += 1u64
+    }
+}

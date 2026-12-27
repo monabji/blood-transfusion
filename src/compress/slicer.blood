@@ -1836,40 +1836,51 @@ priv fn score_symbol(
         ri += 1u64
     }
 
-    // Single linear zero-allocation identifier scan over body bytes (+15 per distinct match).
-    // Every consumer only tests `score >= 35`, so skip or stop as soon as that is settled.
-    if score < RELEVANT_SCORE && q.terms.len() > 0u64 && sym.body_end > sym.body_start {
-        let body_score: u64 = 0u64
-        let start_byte: u64 = spans[sym.body_start].start
-        let end_byte: u64 = spans[sym.body_end].content_end
-        let i: u64 = start_byte
-        while i < end_byte && score + body_score < RELEVANT_SCORE {
-            let cls: u8 = IDENT_LUT[bytes[i].to_u64()]
-            if cls == 2u8 {
-                let st: u64 = i
-                i += 1u64
-                while i < end_byte && IDENT_LUT[bytes[i].to_u64()] != 0u8 {
-                    i += 1u64
+    // Each distinct body hit contributes at most 15. If even all terms
+    // together cannot change the keep decision, leave the body untouched.
+    if score < RELEVANT_SCORE && score + q.terms.len() * 15u64 >= RELEVANT_SCORE && sym.body_end > sym.body_start {
+        let start = spans[sym.body_start].start
+        let end = spans[sym.body_end].content_end
+        score += score_body(bytes[start..end], q, mut hit_stamp, stamp_id, RELEVANT_SCORE - score)
+    }
+    score
+}
+
+// Find possible identifier starts 32 bytes at a time. The scalar lexer skips
+// leading digits (12foo), but consumes digits inside a name (a12foo).
+@overflow(wrap)
+priv fn score_body(body: [u8], q: QueryInfo, mut hits: Vec<u64>, stamp: u64, needed: u64) -> u64 {
+    let score = 0u64
+    let at = 0u64
+    let carry = 0u32
+    while at < body.len {
+        let v = if body.len - at >= 32u64 { std.simd.u8x32.load(body, at) } else { std.simd.u8x32.load_tail(body, at, 0u8) }
+        let lower = v | std.simd.u8x32.splat(32u8)
+        let alpha = (std.simd.u8x32.in_range(lower, 97u8, 122u8) | (v == 95u8)).bitmask()
+        let starts = alpha & ~((alpha << 1u32) | carry)
+        carry = alpha >> 31u32
+        while starts != 0u32 {
+            let st = at + starts.trailing_zeros().to_u64()
+            starts = starts & (starts - 1u32)
+            if body.len - st < q.min_term_len { return score }
+            if (q.first_char_mask & ident_first_char_bit(body[st])) == 0u64
+                || (q.second_char_mask & ident_char_bit(body[st + 1u64])) == 0u64 { continue }
+            let before = st
+            while before > 0u64 && IDENT_LUT[body[before - 1u64].to_u64()] == 1u8 { before -= 1u64 }
+            if before > 0u64 && IDENT_LUT[body[before - 1u64].to_u64()] == 2u8 { continue }
+            let end = st + 1u64
+            while end < body.len && IDENT_LUT[body[end].to_u64()] != 0u8 { end += 1u64 }
+            if end - st < q.min_term_len || end - st > q.max_term_len { continue }
+            let tok = body[st..end]
+            if q.term_hashes.get_cloned(fnv1a_64_ascii_lower(tok)) is .Some(idx) {
+                if hits[idx] != stamp && term_slice_matches_idx(tok, q.terms[idx]) {
+                    hits[idx] = stamp
+                    score += 15u64
+                    if score >= needed { return score }
                 }
-                let tlen: u64 = i - st
-                if tlen >= q.min_term_len
-                    && tlen <= q.max_term_len
-                    && (q.first_char_mask & ident_first_char_bit(bytes[st])) != 0u64
-                    && (q.second_char_mask & ident_char_bit(bytes[st + 1u64])) != 0u64
-                {
-                    let tok: [u8] = bytes[st..i]
-                    if q.term_hashes.get_cloned(fnv1a_64_ascii_lower(tok)) is .Some(tidx) {
-                        if hit_stamp[tidx] != stamp_id && term_slice_matches_idx(tok, q.terms[tidx]) {
-                            hit_stamp[tidx] = stamp_id
-                            body_score += 15u64
-                        }
-                    }
-                }
-            } else {
-                i += 1u64
             }
         }
-        score += body_score
+        at += 32u64
     }
     score
 }
