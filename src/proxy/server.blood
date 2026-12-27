@@ -4,6 +4,25 @@ priv const WORKER_COUNT: u64 = 16
 priv const TELEMETRY_QUEUE_CAP: u64 = 1024
 priv const READ_POLL_SLICE_NS: u64 = 100_000_000u64 // 100 ms cancellation slice
 priv const IDLE_KEEPALIVE_TIMEOUT_NS: u64 = 60_000_000_000u64 // 60 s idle socket timeout
+priv const UPSTREAM_READ_CHUNK_BYTES: u64 = 16_384
+priv const UPSTREAM_IDLE_TTL_MS: u64 = 90_000 // Keep warm TLS connections across agent think time.
+priv const UPSTREAM_DNS_TTL_NS: u64 = 60_000_000_000u64
+
+/// Transport policy for the one upstream pool a proxy server owns. Cleartext and private-address
+/// permissions come only from `cfg`, so the SSRF guards stay closed by default.
+priv fn upstream_reactor_config(cfg: ProxyConfig) -> http.ClientReactorConfig {
+    http.ClientReactorConfig {
+        allow_http: cfg.allow_http,
+        allow_private_ips: cfg.allow_private_ips,
+        max_idle_per_host: WORKER_COUNT,
+        max_idle_total: 64,
+        idle_pool_timeout_ms: UPSTREAM_IDLE_TTL_MS,
+        max_conns_per_host: 0,
+        read_chunk_bytes: UPSTREAM_READ_CHUNK_BYTES,
+        max_head_bytes: 65_536,
+        max_stream_body_bytes: Option.None,
+    }
+}
 
 priv fn response_has_body(method: http.Method, status: u16) -> bool {
     if method == http.Method.Head { return false }
@@ -392,7 +411,7 @@ pub fn handle_client_connection(
     store_ch: std.sync.Channel<StoreCommand>,
     live_metrics_opt: Option<view std.sync.Mutex<LiveMetricsState>>,
     hud_dirty_opt: Option<view std.sync.Atomic<u64>>,
-) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     defer std.sys.Net.close_quiet(move client_fd)
     let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
         Result<std.sys.Poller, std.sys.IoError>.Ok { value: std.sys.Poll.open()? }
@@ -546,18 +565,10 @@ pub fn handle_client_connection(
                 )
                 let parse_prep_ns: u64 = std.perf.now_ns() - t_start
 
-                let stream_cfg = http.StreamConfig {
-                    allow_http: cfg.allow_http,
-                    allow_private_ips: cfg.allow_private_ips,
-                    read_chunk_bytes: 16_384,
-                    max_head_bytes: 65_536,
-                    max_body_bytes: Option.None,
+                let open_res: Result<http.OpenedResponse, http.ClientError> = try {
+                    http.Client.open(up_req)?
                 }
-
-                let open_res: Result<http.HttpStream, http.ClientError> = try {
-                    http.HttpStream.open(up_req, stream_cfg)?
-                }
-                let stream: http.HttpStream = match move open_res {
+                let opened: http.OpenedResponse = match move open_res {
                     .Ok(s) => s,
                     .Err(err) => {
                         let total_ms: u64 = (std.perf.now_ns() - t_start) / 1_000_000u64
@@ -625,11 +636,12 @@ pub fn handle_client_connection(
                         return
                     },
                 }
-                defer http.HttpStream.close(move stream)
+                let (up_status, up_headers, up_body) = http.OpenedResponse.into_parts(move opened)
+                // A body read to its end already returned its connection to the pool; closing an
+                // unfinished one aborts that connection so it is never reused mid-response.
+                defer http.Client.close_body_quiet(move up_body)
 
                 let t_head_local_start: u64 = std.perf.now_ns()
-                let up_status: u16 = stream.status()
-                let up_headers = stream.headers()
                 let has_body: bool = response_has_body(head.method, up_status)
                 let ct_val = up_headers.get("content-type")
                 let is_sse: bool = match ct_val {
@@ -695,8 +707,8 @@ pub fn handle_client_connection(
 
                 if has_body {
                     while true {
-                        let chunk_res: Result<Option<Vec<u8>>, http.ClientError> = try {
-                            stream.next_chunk()?
+                        let chunk_res: Result<http.ClientBodyChunk, http.ClientError> = try {
+                            http.Client.read_body(mut up_body, UPSTREAM_READ_CHUNK_BYTES)?
                         }
                         match move chunk_res {
                             .Err(err) => {
@@ -707,12 +719,8 @@ pub fn handle_client_connection(
                                 stream_ok = false
                                 break
                             },
-                            .Ok(.None) => {
-                                upstream_eof = true
-                                break
-                            },
-                            .Ok(.Some(chunk)) => {
-                                let clen: u64 = chunk.len()
+                            .Ok(chunk) => {
+                                let clen: u64 = chunk.data.len()
                                 if clen > 0 {
                                     let t_c0: u64 = std.perf.now_ns()
                                     if ttft_ns == 0 {
@@ -723,7 +731,7 @@ pub fn handle_client_connection(
                                     // 1. Flush raw bytes downstream IMMEDIATELY (zero-buffer SSE pass-through).
                                     let wrote: bool = if framing_mode == FramingMode.Chunked {
                                         chunk_out.clear()
-                                        encode_http_chunk(mut chunk_out, chunk.view_of())
+                                        encode_http_chunk(mut chunk_out, chunk.data.view_of())
                                         stream_local_ns += (std.perf.now_ns() - t_c0)
                                         try {
                                             std.sys.Net.send(client_fd, chunk_out)?
@@ -734,7 +742,7 @@ pub fn handle_client_connection(
                                     } else {
                                         stream_local_ns += (std.perf.now_ns() - t_c0)
                                         try {
-                                            std.sys.Net.send(client_fd, chunk.view_of())?
+                                            std.sys.Net.send(client_fd, chunk.data.view_of())?
                                             true
                                         } catch {
                                             std.sys.IoError { .. } => false
@@ -743,14 +751,14 @@ pub fn handle_client_connection(
 
                                     // 2. Feed passive usage tap AFTER client write succeeds.
                                     let t_p0: u64 = std.perf.now_ns()
-                                    tap.on_chunk(chunk.view_of())
+                                    tap.on_chunk(chunk.data.view_of())
                                     stream_local_ns += (std.perf.now_ns() - t_p0)
 
-                                    if !wrote {
-                                        stream_ok = false
-                                        break
-                                    }
+                                    if !wrote { stream_ok = false }
                                 }
+                                // The final bytes and the end of the body can arrive together.
+                                if chunk.done { upstream_eof = true }
+                                if chunk.done || !stream_ok { break }
                             },
                         }
                     }
@@ -968,8 +976,9 @@ pub fn run_proxy_server_controlled(
     stop_flag: std.sync.Atomic<bool>,
     bound_port_out: std.sync.Atomic<u64>,
 ) needs {
-    http.Tls,
     http.HostLookup,
+    std.sys.Random,
+    std.sys.TlsRoots,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,
@@ -988,8 +997,9 @@ pub fn run_proxy_server_with_hooks(
     live_metrics_opt: Option<view std.sync.Mutex<LiveMetricsState>>,
     hud_dirty_opt: Option<view std.sync.Atomic<u64>>,
 ) needs {
-    http.Tls,
     http.HostLookup,
+    std.sys.Random,
+    std.sys.TlsRoots,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,
@@ -1003,6 +1013,8 @@ pub fn run_proxy_server_with_hooks(
     }
 }
 
+/// Runs the proxy with one upstream connection pool and DNS cache for its whole lifetime. The pool
+/// closes only after `serve_connections` has joined every worker, so no response handle outlives it.
 priv fn serve_loop(
     cfg: ProxyConfig,
     stop_flag: std.sync.Atomic<bool>,
@@ -1012,8 +1024,35 @@ priv fn serve_loop(
     tools: [ClipboardTool],
     copy_export: bool,
 ) needs {
-    http.Tls,
     http.HostLookup,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals, ServerDisplay, ServerClipboard,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    provide {
+        http.HostLookup.Cached(UPSTREAM_DNS_TTL_NS),
+        http.Client.Reactor(upstream_reactor_config(cfg)),
+    } {
+        serve_connections(cfg, stop_flag, bound_port_out, live_metrics_opt, hud_dirty_opt, tools, copy_export)?
+    }
+}
+
+priv fn serve_connections(
+    cfg: ProxyConfig,
+    stop_flag: std.sync.Atomic<bool>,
+    bound_port_out: std.sync.Atomic<u64>,
+    live_metrics_opt: Option<view std.sync.Mutex<LiveMetricsState>>,
+    hud_dirty_opt: Option<view std.sync.Atomic<u64>>,
+    tools: [ClipboardTool],
+    copy_export: bool,
+) needs {
+    http.Client,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,
@@ -1278,8 +1317,9 @@ pub fn run_proxy_server(
     cfg: ProxyConfig,
     copy_export: bool = false,
 ) needs {
-    http.Tls,
     http.HostLookup,
+    std.sys.Random,
+    std.sys.TlsRoots,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,

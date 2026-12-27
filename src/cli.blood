@@ -376,7 +376,7 @@ priv fn run_child(
 
 pub fn run_wrapped_agent(args: RunArgs) -> u8 needs {
     http.Tls, http.HostLookup, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net,
-    std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+    std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots,
 } {
     let signals = try {
         std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
