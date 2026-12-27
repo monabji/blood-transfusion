@@ -29,13 +29,14 @@ BUCKET_ORDER = [
     "1mb-2mb",
 ]
 BUCKET_LABELS = {
-    "10kb-25kb": "10–25 KB",
-    "25kb-100kb": "25–100 KB",
-    "100kb-250kb": "100–250 KB",
-    "250kb-500kb": "250–500 KB",
-    "500kb-1mb": "500 KB–1 MB",
-    "1mb-2mb": "1–2 MB",
+    "10kb-25kb": "10–25 KiB",
+    "25kb-100kb": "25–100 KiB",
+    "100kb-250kb": "100–250 KiB",
+    "250kb-500kb": "250–500 KiB",
+    "500kb-1mb": "500 KiB–1 MiB",
+    "1mb-2mb": "1–2 MiB",
 }
+TARGET_1MS_BUCKETS = ("10kb-25kb", "25kb-100kb", "100kb-250kb")
 
 FONT_STACK = "system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
 MONO_STACK = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
@@ -87,28 +88,71 @@ def esc(val: Any) -> str:
     return escape(str(val), {'"': "&quot;", "'": "&apos;"})
 
 
-def fmt_num(n: float, digits: int = 0) -> str:
+def safe_float(val: Any, default: Optional[float] = 0.0) -> Optional[float]:
+    if val is None or val == "":
+        return default
+    try:
+        out = float(val)
+        if math.isnan(out) or math.isinf(out):
+            return default
+        return out
+    except (ValueError, TypeError):
+        return default
+
+
+def safe_int(val: Any, default: int = 0) -> int:
+    f = safe_float(val, None)
+    if f is None:
+        return default
+    return int(round(f))
+
+
+def fmt_num(n: Any, digits: int = 0) -> str:
+    f = safe_float(n, None)
+    if f is None:
+        return "n/a"
     if digits == 0:
-        return f"{int(round(n)):,}"
-    return f"{n:,.{digits}f}"
+        return f"{int(round(f)):,}"
+    return f"{f:,.{digits}f}"
 
 
-def fmt_us(us: float) -> str:
-    if us >= 100_000:
-        return f"{us / 1000.0:.0f} ms"
-    if us >= 10_000:
-        return f"{us / 1000.0:.1f} ms"
-    if us >= 1_000:
-        return f"{us / 1000.0:.2f} ms"
-    return f"{int(round(us)):,} µs"
+def fmt_us(us: Any) -> str:
+    val = safe_float(us, None)
+    if val is None:
+        return "n/a"
+    if val >= 100_000:
+        return f"{val / 1000.0:.0f} ms"
+    if val >= 10_000:
+        return f"{val / 1000.0:.1f} ms"
+    if val >= 1_000:
+        return f"{val / 1000.0:.2f} ms"
+    return f"{int(round(val)):,} µs"
 
 
-def fmt_bytes_short(b: float) -> str:
-    if b >= 1_048_576:
-        return f"{b / 1_048_576.0:.2f} MB"
-    if b >= 1_024:
-        return f"{b / 1_024.0:.1f} KB"
-    return f"{int(round(b))} B"
+def fmt_bytes_short(b: Any) -> str:
+    n = safe_float(b, None)
+    if n is None:
+        return "n/a"
+    if n >= 1_073_741_824:
+        return f"{n / 1_073_741_824.0:.2f} GiB"
+    if n >= 1_048_576:
+        return f"{n / 1_048_576.0:.2f} MiB"
+    if n >= 1_024:
+        return f"{n / 1_024.0:.1f} KiB"
+    return f"{int(round(n))} B"
+
+
+def _rss_with_source(entry: Dict[str, Any]) -> Tuple[Optional[float], str]:
+    explicit = entry.get("rss_source")
+    if entry.get("peak_rss_kib") is not None:
+        val = safe_float(entry.get("peak_rss_kib"), None)
+        if val is not None:
+            return val / 1024.0, str(explicit) if explicit else "VmHWM"
+    if entry.get("external_peak_rss_kib") is not None:
+        val = safe_float(entry.get("external_peak_rss_kib"), None)
+        if val is not None:
+            return val / 1024.0, str(explicit) if explicit else "ru_maxrss"
+    return None, "n/a"
 
 
 def svg_header(width: int, height: int, title: str, desc: str) -> List[str]:
@@ -142,16 +186,22 @@ def svg_text(
 def load_json_optional(path: Path) -> Optional[Dict[str, Any]]:
     if not path.exists():
         return None
-    with path.open("r", encoding="utf-8") as fh:
-        data = json.load(fh)
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
     return data if isinstance(data, dict) else None
 
 
 def load_csv_optional(path: Path) -> List[Dict[str, str]]:
     if not path.exists():
         return []
-    with path.open("r", encoding="utf-8", newline="") as fh:
-        return list(csv.DictReader(fh))
+    try:
+        with path.open("r", encoding="utf-8", newline="") as fh:
+            return list(csv.DictReader(fh))
+    except (OSError, csv.Error):
+        return []
 
 
 def _power_note_from_meta(meta: Dict[str, Any]) -> str:
@@ -168,10 +218,9 @@ def _power_note_from_meta(meta: Dict[str, Any]) -> str:
     if freq:
         parts.append(f"{freq} GHz")
     elif meta.get("cpu_mhz"):
-        try:
-            parts.append(f"{float(meta['cpu_mhz']) / 1000.0:.2f} GHz")
-        except (ValueError, TypeError):
-            pass
+        mhz = safe_float(meta.get("cpu_mhz"), None)
+        if mhz is not None:
+            parts.append(f"{mhz / 1000.0:.2f} GHz")
     if parts:
         return " | Power state: " + ", ".join(parts)
     return " | Power state: not recorded in bench1 metadata"
@@ -204,26 +253,59 @@ def render_latency_comparison(
         )
         return
 
-    w, h = 1120, 620
-    meta = bench1.get("metadata", {})
-    runs = bench1.get("runs", {})
-    mode = "balanced" if "balanced" in runs else next(iter(runs.keys()))
+    meta = bench1.get("metadata") if isinstance(bench1.get("metadata"), dict) else {}
+    runs = bench1.get("runs") if isinstance(bench1.get("runs"), dict) else {}
+    mode = "balanced" if "balanced" in runs else next(iter(runs.keys()), "")
+    if not mode or not isinstance(runs.get(mode), dict):
+        _render_placeholder(
+            "Benchmark 1: Latency, RSS & Footprint",
+            "No runnable mode entries found in bench1_microbench.json",
+            out_path,
+        )
+        return
+
+    w, h = 1120, 636
     scope = "session_replay"
 
     # Gather bucket rows for the chosen mode and scope
     bkt_data: Dict[str, Dict[str, Dict[str, float]]] = {}
     for row in buckets_csv:
         if row.get("mode") == mode and row.get("scope") == scope:
-            bkt = row["size_bucket"]
-            eng = row["engine"]
+            bkt = row.get("size_bucket", "")
+            eng = row.get("engine", "")
+            p50 = safe_float(row.get("p50_us"), None)
+            p95 = safe_float(row.get("p95_us"), None)
+            p99 = safe_float(row.get("p99_us"), None)
+            if not bkt or not eng or p50 is None or p95 is None or p99 is None:
+                continue
             bkt_data.setdefault(bkt, {})[eng] = {
-                "p50": float(row["p50_us"]),
-                "p95": float(row["p95_us"]),
-                "p99": float(row["p99_us"]),
+                "p50": p50,
+                "p95": p95,
+                "p99": p99,
             }
 
     present_buckets = [b for b in BUCKET_ORDER if b in bkt_data]
     engines = [e for e in ("blood", "node", "python") if e in runs.get(mode, {})]
+    if not present_buckets or not engines:
+        _render_placeholder(
+            "Benchmark 1: Latency, RSS & Footprint",
+            f"No bucket/engine latency rows found for mode={mode}, scope={scope}",
+            out_path,
+        )
+        return
+
+    blood_run = runs.get(mode, {}).get("blood", {})
+    if not isinstance(blood_run, dict):
+        blood_run = {}
+    corpus_n = safe_int(blood_run.get("corpus_count", 0))
+    samples_n = safe_int(blood_run.get(scope, {}).get("samples", 0)) if isinstance(blood_run.get(scope), dict) else 0
+    iters_n = safe_int(bench1.get("iters", 0))
+    if samples_n <= 0 and corpus_n > 0 and iters_n > 0:
+        samples_n = corpus_n * iters_n
+
+    corpus_desc = f"{corpus_n:,} payloads" if corpus_n > 0 else "n/a payloads"
+    if samples_n > 0:
+        corpus_desc += f" · {samples_n:,} samples"
 
     lines = svg_header(
         w,
@@ -232,32 +314,31 @@ def render_latency_comparison(
         f"Log-scale p95 and p50 latency across payload buckets in {mode} mode, plus overall percentiles, peak RSS, and binary footprint.",
     )
 
-    # Header
-    corpus_n = runs.get(mode, {}).get("blood", {}).get("corpus_count", 0)
-    lines.append(svg_text(32, 38, "Benchmark 1 — Latency, Memory & Footprint: Blood vs. Node.js vs. Python", size=20, weight="700"))
+    # Header (shortened title & positioned legend to prevent collision)
+    lines.append(svg_text(32, 38, "Benchmark 1 — Latency, RSS & Footprint (Blood vs. Node.js vs. Python)", size=18, weight="700"))
     lines.append(
         svg_text(
             32,
             60,
-            f"500-payload corpus (n={corpus_n}, {mode} mode, {scope.replace('_', ' ')}) · Solid bars = p95 · White tick = p50 · Lower is better (log₁₀ scale)",
+            f"Corpus: {corpus_desc} ({mode} mode, {scope.replace('_', ' ')}) · Solid bars = p95 · White tick = p50 · Lower is better (log₁₀ scale)",
             size=12,
             fill=C_MUTED,
         )
     )
 
-    # Legend (top right)
-    lx = w - 310
+    # Legend (top right, clear gap from title)
+    lx = w - 285
     for idx, eng in enumerate(engines):
-        x0 = lx + idx * 95
+        x0 = lx + idx * 92
         lines.append(f'<rect x="{x0}" y="26" width="12" height="12" rx="3" fill="{ENGINE_COLORS[eng]}"/>')
-        lines.append(svg_text(x0 + 18, 36, ENGINE_LABELS[eng], size=12, weight="600", fill=C_TEXT))
+        lines.append(svg_text(x0 + 17, 36, ENGINE_LABELS[eng], size=12, weight="600", fill=C_TEXT))
 
     # Left panel: Bucket p95/p50 (log scale)
-    px, py, pw, ph = 32, 82, 690, 476
+    px, py, pw, ph = 32, 82, 690, 490
     lines.append(f'<rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="8" fill="{C_PANEL}" stroke="{C_BORDER}"/>')
     lines.append(svg_text(px + 18, py + 26, f"Latency by Payload Bucket — {MODE_LABELS.get(mode, mode)} Mode (µs, log scale)", size=13, weight="700"))
 
-    plot_x, plot_y, plot_w, plot_h = px + 68, py + 52, pw - 90, ph - 118
+    plot_x, plot_y, plot_w, plot_h = px + 68, py + 52, pw - 90, ph - 122
     all_vals = [
         v
         for b in present_buckets
@@ -266,12 +347,17 @@ def render_latency_comparison(
         for v in (bkt_data[b][e]["p50"], bkt_data[b][e]["p95"])
         if v > 0
     ]
-    lo_exp = 2  # 100 µs
-    hi_exp = max(5, int(math.ceil(math.log10(max(all_vals) * 1.35)))) if all_vals else 6
+    if all_vals:
+        min_val = min(all_vals)
+        lo_exp = min(2, max(0, int(math.floor(math.log10(min_val)))))
+        hi_exp = max(5, int(math.ceil(math.log10(max(all_vals) * 1.45))))
+    else:
+        lo_exp = 1
+        hi_exp = 5
 
     def y_for_us(us: float) -> float:
         lv = math.log10(max(us, 10 ** lo_exp))
-        frac = (lv - lo_exp) / (hi_exp - lo_exp)
+        frac = (lv - lo_exp) / max(1, hi_exp - lo_exp)
         return plot_y + plot_h - frac * plot_h
 
     # Gridlines at powers of 10
@@ -295,7 +381,6 @@ def render_latency_comparison(
     bar_w = min(26.0, (group_w * 0.74 - bar_gap * (len(engines) - 1)) / max(1, len(engines)))
     cluster_w = len(engines) * bar_w + (len(engines) - 1) * bar_gap
 
-    blood_100_p95 = bkt_data.get("100kb-250kb", {}).get("blood", {}).get("p95", 0.0)
     for bi, bkt in enumerate(present_buckets):
         cx = plot_x + (bi + 0.5) * group_w
         start_x = cx - cluster_w / 2.0
@@ -311,26 +396,44 @@ def render_latency_comparison(
             y50 = y_for_us(vals["p50"])
             if plot_y <= y50 <= plot_y + plot_h:
                 lines.append(f'<line x1="{bx + 2:.1f}" y1="{y50:.1f}" x2="{bx + bar_w - 2:.1f}" y2="{y50:.1f}" stroke="#ffffff" stroke-width="2.2"/>')
-            # Value label above p95 bar (compact)
+            # Value label above p95 bar (clean units, never '2.4m'/'271u')
             if eng == "blood" or ei == len(engines) - 1:
-                lbl_val = f"{vals['p95']/1000:.1f}m" if vals["p95"] >= 1000 else f"{int(round(vals['p95']))}u"
+                lbl_val = fmt_us(vals["p95"])
                 lines.append(svg_text(bx + bar_w / 2.0, y95 - 5, lbl_val, size=9, fill=ENGINE_COLORS[eng], weight="600", anchor="middle", mono=True))
         lines.append(svg_text(cx, plot_y + plot_h + 18, BUCKET_LABELS.get(bkt, bkt), size=11, fill=C_TEXT, weight="500", anchor="middle"))
 
     # X-axis baseline
     lines.append(f'<line x1="{plot_x}" y1="{plot_y + plot_h}" x2="{plot_x + plot_w}" y2="{plot_y + plot_h}" stroke="{C_AXIS}" stroke-width="1"/>')
 
-    # Honest caveat note inside panel if 100-250 KB p95 > 1ms
-    if blood_100_p95 > 1000:
-        note = f"Note: Blood 100–250 KB p95 is {fmt_us(blood_100_p95)} (> 1 ms target); Blood 10–100 KB stays < 1 ms."
-        lines.append(svg_text(px + 18, py + ph - 14, note, size=10, fill="#b91c1c", weight="500"))
-    else:
-        lines.append(svg_text(px + 18, py + ph - 14, "Note: All buckets ≤ 250 KB meet the < 1 ms p95 target.", size=10, fill=C_MUTED))
+    # Dynamic < 1ms check across every named target bucket
+    bkt_notes: List[str] = []
+    any_exceed = False
+    for bkt in TARGET_1MS_BUCKETS:
+        bval = bkt_data.get(bkt, {}).get("blood", {}).get("p95")
+        blbl = BUCKET_LABELS.get(bkt, bkt)
+        if bval is None:
+            bkt_notes.append(f"{blbl}: n/a")
+        elif bval > 1000.0:
+            any_exceed = True
+            bkt_notes.append(f"{blbl}: {fmt_us(bval)} (> 1 ms)")
+        else:
+            bkt_notes.append(f"{blbl}: {fmt_us(bval)} (< 1 ms)")
+    lines.append(
+        svg_text(
+            px + 18,
+            py + ph - 14,
+            "Blood p95 vs 1 ms target — " + " · ".join(bkt_notes),
+            size=10,
+            fill="#b91c1c" if any_exceed else C_MUTED,
+            weight="500" if any_exceed else "400",
+        )
+    )
 
     # Right Top Panel: Overall summary table-bar (safe & balanced p50/p95/p99)
-    rx, ry, rw, rh = 740, 82, 348, 250
+    rx, ry, rw, rh = 740, 82, 348, 246
     lines.append(f'<rect x="{rx}" y="{ry}" width="{rw}" height="{rh}" rx="8" fill="{C_PANEL}" stroke="{C_BORDER}"/>')
-    lines.append(svg_text(rx + 16, ry + 26, "Overall Latency Summary (all 500 payloads)", size=13, weight="700"))
+    summary_hdr = f"Overall Latency ({corpus_n:,} payloads" + (f", {samples_n:,} runs)" if samples_n > 0 else ")")
+    lines.append(svg_text(rx + 16, ry + 26, summary_hdr, size=13, weight="700"))
     lines.append(svg_text(rx + 16, ry + 48, "Mode / Engine", size=10, fill=C_SUBTLE, weight="600"))
     lines.append(svg_text(rx + 186, ry + 48, "p50", size=10, fill=C_SUBTLE, weight="600", anchor="end"))
     lines.append(svg_text(rx + 260, ry + 48, "p95", size=10, fill=C_SUBTLE, weight="600", anchor="end"))
@@ -338,50 +441,62 @@ def render_latency_comparison(
     lines.append(f'<line x1="{rx + 14}" y1="{ry + 55}" x2="{rx + rw - 14}" y2="{ry + 55}" stroke="{C_GRID}"/>')
 
     row_y = ry + 75
-    for m in [m for m in ("safe", "balanced") if m in runs]:
+    summary_modes = [m for m in ("safe", "balanced") if m in runs]
+    if not summary_modes:
+        summary_modes = [mode]
+    for mi, m in enumerate(summary_modes):
         for eng in engines:
-            sr = runs[m][eng].get(scope, {})
+            eng_entry = runs[m].get(eng, {}) if isinstance(runs[m], dict) else {}
+            sr = eng_entry.get(scope, {}) if isinstance(eng_entry, dict) else {}
             color = ENGINE_COLORS[eng]
             lines.append(f'<circle cx="{rx + 20}" cy="{row_y - 4}" r="4" fill="{color}"/>')
             lines.append(svg_text(rx + 30, row_y, f"{MODE_LABELS.get(m, m)} · {ENGINE_LABELS[eng]}", size=11, weight="600" if eng == "blood" else "400"))
-            lines.append(svg_text(rx + 186, row_y, fmt_us(sr.get("p50_us", 0)), size=11, fill=C_TEXT, anchor="end", mono=True))
-            lines.append(svg_text(rx + 260, row_y, fmt_us(sr.get("p95_us", 0)), size=11, fill=color if eng == "blood" else C_TEXT, weight="600" if eng == "blood" else "400", anchor="end", mono=True))
-            lines.append(svg_text(rx + 332, row_y, fmt_us(sr.get("p99_us", 0)), size=11, fill=C_MUTED, anchor="end", mono=True))
+            lines.append(svg_text(rx + 186, row_y, fmt_us(sr.get("p50_us")), size=11, fill=C_TEXT, anchor="end", mono=True))
+            lines.append(svg_text(rx + 260, row_y, fmt_us(sr.get("p95_us")), size=11, fill=color if eng == "blood" else C_TEXT, weight="600" if eng == "blood" else "400", anchor="end", mono=True))
+            lines.append(svg_text(rx + 332, row_y, fmt_us(sr.get("p99_us")), size=11, fill=C_MUTED, anchor="end", mono=True))
             row_y += 24
-        if m == "safe":
+        if mi == 0 and len(summary_modes) > 1:
             lines.append(f'<line x1="{rx + 14}" y1="{row_y - 12}" x2="{rx + rw - 14}" y2="{row_y - 12}" stroke="{C_GRID}" stroke-dasharray="3,3"/>')
             row_y += 8
 
-    # Right Bottom Panel: Peak RSS & Binary/Runtime Footprint
-    fx, fy, fw, fh = 740, 348, 348, 210
+    # Right Bottom Panel: Peak RSS & Symmetric Binary/Runtime Footprint
+    fx, fy, fw, fh = 740, 344, 348, 228
     lines.append(f'<rect x="{fx}" y="{fy}" width="{fw}" height="{fh}" rx="8" fill="{C_PANEL}" stroke="{C_BORDER}"/>')
     lines.append(svg_text(fx + 16, fy + 26, f"Peak RSS ({MODE_LABELS.get(mode, mode)}) & Runtime Size", size=13, weight="700"))
 
-    rss_vals = {
-        eng: float(runs[mode][eng].get("peak_rss_kib") or runs[mode][eng].get("external_peak_rss_kib") or 0) / 1024.0
+    rss_info: Dict[str, Tuple[Optional[float], str]] = {
+        eng: _rss_with_source(runs[mode][eng] if isinstance(runs[mode].get(eng), dict) else {})
         for eng in engines
     }
-    max_rss = max(rss_vals.values(), default=1.0)
+    rss_numeric = [v for v, _ in rss_info.values() if v is not None]
+    max_rss = max(rss_numeric, default=1.0)
     bar_area_x = fx + 88
-    bar_area_w = fw - 170
+    bar_area_w = fw - 178
     ry_bar = fy + 48
-    lines.append(svg_text(fx + 16, ry_bar - 4, "Peak RSS (MiB)", size=10, fill=C_SUBTLE, weight="600"))
+    rss_sources = sorted({src for _, src in rss_info.values() if src != "n/a"})
+    rss_src_lbl = ", ".join(rss_sources) if rss_sources else "n/a"
+    lines.append(svg_text(fx + 16, ry_bar - 4, f"Peak RSS (MiB · source: {rss_src_lbl})", size=10, fill=C_SUBTLE, weight="600"))
     ry_bar += 8
     for eng in engines:
-        mib = rss_vals[eng]
-        bw = max(4.0, (mib / max(1.0, max_rss)) * bar_area_w)
+        mib, src = rss_info[eng]
         lines.append(svg_text(fx + 16, ry_bar + 12, ENGINE_LABELS[eng], size=11, weight="600"))
-        lines.append(f'<rect x="{bar_area_x}" y="{ry_bar}" width="{bw:.1f}" height="16" rx="3" fill="{ENGINE_COLORS[eng]}"/>')
-        lines.append(svg_text(bar_area_x + bw + 6, ry_bar + 12, f"{mib:,.0f} MiB", size=10, fill=C_TEXT, mono=True))
+        if mib is not None:
+            bw = max(4.0, (mib / max(1.0, max_rss)) * bar_area_w)
+            lines.append(f'<rect x="{bar_area_x}" y="{ry_bar}" width="{bw:.1f}" height="16" rx="3" fill="{ENGINE_COLORS[eng]}"/>')
+            lines.append(svg_text(bar_area_x + bw + 6, ry_bar + 12, f"{mib:,.0f} MiB", size=10, fill=C_TEXT, mono=True))
+        else:
+            lines.append(svg_text(bar_area_x, ry_bar + 12, "n/a", size=10, fill=C_SUBTLE, mono=True))
         ry_bar += 24
 
-    sizes = meta.get("sizes_bytes", {})
+    sizes = meta.get("sizes_bytes") if isinstance(meta.get("sizes_bytes"), dict) else {}
     lines.append(f'<line x1="{fx + 14}" y1="{ry_bar + 2}" x2="{fx + fw - 14}" y2="{ry_bar + 2}" stroke="{C_GRID}"/>')
     lines.append(svg_text(fx + 16, ry_bar + 20, "Binary / Runtime + Script Footprint", size=10, fill=C_SUBTLE, weight="600"))
+    node_total = safe_float(sizes.get("node_bin"), 0.0) + safe_float(sizes.get("node_ref"), 0.0)
+    py_total = safe_float(sizes.get("python_bin"), 0.0) + safe_float(sizes.get("python_ref"), 0.0)
     bin_items = [
-        ("Blood binary", sizes.get("transfusion_bin", 0), ENGINE_COLORS["blood"]),
-        ("Node runtime + ref", sizes.get("node_bin", 0) + sizes.get("node_ref", 0), ENGINE_COLORS["node"]),
-        ("Python ref (stdlib)", sizes.get("python_ref", 0), ENGINE_COLORS["python"]),
+        ("Blood binary", sizes.get("transfusion_bin"), ENGINE_COLORS["blood"]),
+        ("Node.js runtime + ref", node_total if ("node_bin" in sizes or "node_ref" in sizes) else None, ENGINE_COLORS["node"]),
+        ("Python stub + ref*", py_total if ("python_bin" in sizes or "python_ref" in sizes) else None, ENGINE_COLORS["python"]),
     ]
     sy = ry_bar + 36
     for lbl, bsz, col in bin_items:
@@ -389,12 +504,14 @@ def render_latency_comparison(
         lines.append(svg_text(fx + 30, sy, lbl, size=11, fill=C_TEXT))
         lines.append(svg_text(fx + fw - 16, sy, fmt_bytes_short(bsz), size=11, fill=C_TEXT, anchor="end", mono=True))
         sy += 18
+    lines.append(svg_text(fx + 16, sy + 2, "*Python binary stub + ref script (excludes libpython/stdlib)", size=9, fill=C_SUBTLE))
 
     # Machine & power footnote
-    ram_gib = float(meta.get("ram_total_kib", 0)) / (1024.0 * 1024.0)
+    ram_gib_val = safe_float(meta.get("ram_total_kib"), None)
+    ram_str = f"{ram_gib_val / (1024.0 * 1024.0):.1f} GiB RAM" if ram_gib_val is not None else "RAM n/a"
     foot = (
         f"Host: {meta.get('cpu_model', 'unknown')} ({meta.get('cpu_cores', '?')} cores, "
-        f"{ram_gib:.1f} GiB RAM) · {meta.get('os', '')} {meta.get('kernel', '')} ({meta.get('arch', '')})"
+        f"{ram_str}) · {meta.get('os', '')} {meta.get('kernel', '')} ({meta.get('arch', '')})"
         + _power_note_from_meta(meta)
     )
     lines.append(svg_text(32, h - 22, foot, size=10, fill=C_SUBTLE))
@@ -411,7 +528,7 @@ def render_cache_integrity(
     anthropic_audit: Optional[Dict[str, Any]],
     out_path: Path,
 ) -> None:
-    if not bench2:
+    if not bench2 and not anthropic_audit:
         _render_placeholder(
             "Benchmark 2: Prompt-Cache Integrity Audit",
             "Missing bench2_cache_audit.json",
@@ -420,18 +537,36 @@ def render_cache_integrity(
         return
 
     w, h = 1120, 500
-    part_a = bench2.get("part_a", {})
-    part_b = bench2.get("part_b", {})
-    driver = part_b.get("driver", "unknown")
+    part_a = (bench2 or {}).get("part_a") if isinstance((bench2 or {}).get("part_a"), dict) else {}
+    part_b = (bench2 or {}).get("part_b") if isinstance((bench2 or {}).get("part_b"), dict) else {}
+    driver = part_b.get("driver", "unknown") if part_b else "none"
+
+    det_modes_std = [m for m in ("passthrough", "safe", "balanced", "aggressive") if m in part_a and isinstance(part_a[m], dict)]
+    det_modes_extra = [m for m in sorted(part_a.keys()) if m not in det_modes_std and isinstance(part_a[m], dict)]
+    det_modes = det_modes_std + det_modes_extra
+
+    total_breaks = sum(safe_int(part_a[m].get("prefix_breaks", 0)) for m in det_modes)
+    total_fail_open = sum(safe_int(part_a[m].get("fail_open_count", 0)) for m in det_modes)
+    total_bp = sum(safe_int(part_a[m].get("breakpoints_checked", 0)) for m in det_modes)
+    max_turns_a = max((safe_int(part_a[m].get("turns", 0)) for m in det_modes), default=0)
+    turns_phrase = f"{max_turns_a} Turns" if max_turns_a > 0 else "Evaluated Turns"
+
+    if not det_modes:
+        headline = "Benchmark 2 — Prompt-Cache Integrity Audit (No Part A Data)"
+    elif total_breaks == 0:
+        headline = f"Benchmark 2 — Prompt-Cache Integrity: Zero Prefix Breaks Across {turns_phrase}"
+    else:
+        break_word = "Break" if total_breaks == 1 else "Breaks"
+        headline = f"Benchmark 2 — Prompt-Cache Integrity: {total_breaks} Prefix {break_word} Detected Across {turns_phrase}"
 
     lines = svg_header(
         w,
         h,
-        "Benchmark 2: Prompt-Cache Integrity Audit",
-        "Turn-by-turn live server-side prompt-cache hit rate and deterministic Anthropic 15-turn prefix-break comparison.",
+        headline,
+        "Turn-by-turn live server-side prompt-cache hit rate and deterministic Anthropic prefix-break comparison.",
     )
-    lines.append(svg_text(32, 38, "Benchmark 2 — Prompt-Cache Integrity: Zero Prefix Breaks Across 15 Turns", size=20, weight="700"))
-    sub = f"Left: live server-side KV cache hit % ({driver}) · Right: deterministic Anthropic cache_control prefix breaks (turn-8 SQLite restart)"
+    lines.append(svg_text(32, 38, headline, size=19, weight="700"))
+    sub = f"Left: live server-side KV cache hit % ({driver}) · Right: deterministic Anthropic cache_control prefix breaks"
     lines.append(svg_text(32, 60, sub, size=12, fill=C_MUTED))
 
     # Left panel: Turn-by-turn live cache hit rate
@@ -443,10 +578,12 @@ def render_cache_integrity(
     by_mode: Dict[str, List[Tuple[int, float]]] = {}
     for row in turns_csv:
         m = row.get("mode", "")
-        t = int(row.get("turn", "0"))
-        ai = float(row.get("api_input", "0"))
-        cr = float(row.get("api_cache_read", "0"))
-        cw = float(row.get("api_cache_write", "0"))
+        t = safe_int(row.get("turn", 0))
+        if not m or t <= 0:
+            continue
+        ai = safe_float(row.get("api_input"), 0.0) or 0.0
+        cr = safe_float(row.get("api_cache_read"), 0.0) or 0.0
+        cw = safe_float(row.get("api_cache_write"), 0.0) or 0.0
         denom = ai + cr + cw
         pct = (cr / denom) * 100.0 if denom > 0 else 0.0
         by_mode.setdefault(m, []).append((t, pct))
@@ -471,10 +608,10 @@ def render_cache_integrity(
     min_turn = 1
     for t in range(1, max_turn + 1):
         xx = px + ((t - min_turn) / max(1, max_turn - min_turn)) * pw
-        if t in (1, 3, 5, 7, 8, 10, 12, 15):
+        if t in (1, 3, 5, 7, 8, 10, 12, 15) or t == max_turn:
             lines.append(svg_text(xx, py + ph + 16, f"T{t}", size=10, fill=C_SUBTLE, anchor="middle", mono=True))
 
-    mode_order = [m for m in ("passthrough", "safe", "balanced") if m in by_mode]
+    mode_order = [m for m in ("passthrough", "safe", "balanced", "aggressive") if m in by_mode]
     for m in mode_order:
         pts = by_mode[m]
         col = MODE_COLORS.get(m, "#334155")
@@ -498,68 +635,86 @@ def render_cache_integrity(
         lines.append(svg_text(xx + 17, ly + lh - 16, MODE_LABELS.get(m, m), size=11, fill=C_TEXT, weight="600"))
 
     if not by_mode:
-        lines.append(svg_text(px + pw / 2, py + ph / 2, "Live turn CSV not available", size=12, fill=C_SUBTLE, anchor="middle"))
+        msg = "Live audit was skipped" if part_b.get("skipped") else "Live turn CSV not available"
+        lines.append(svg_text(px + pw / 2, py + ph / 2, msg, size=12, fill=C_SUBTLE, anchor="middle"))
 
-    # Right panel: Deterministic Anthropic 15-turn prefix breaks
+    # Right panel: Deterministic Anthropic prefix breaks
     rx, ry, rw, rh = 632, 82, 456, 356
     lines.append(f'<rect x="{rx}" y="{ry}" width="{rw}" height="{rh}" rx="8" fill="{C_PANEL}" stroke="{C_BORDER}"/>')
-    lines.append(svg_text(rx + 18, ry + 26, "Deterministic 15-Turn Prefix Breaks (Anthropic Fixture)", size=13, weight="700"))
+    det_title = f"Deterministic {turns_phrase} Prefix Breaks (Anthropic Fixture)" if max_turns_a > 0 else "Deterministic Prefix Breaks (Anthropic Fixture)"
+    lines.append(svg_text(rx + 18, ry + 26, det_title, size=13, weight="700"))
     bpx, bpy, bpw, bph = rx + 52, ry + 56, rw - 76, rh - 118
 
-    det_modes = [m for m in ("passthrough", "safe", "balanced", "aggressive") if m in part_a]
-    max_breaks = max(
-        [max(int(part_a[m].get("prefix_breaks", 0)), int(part_a[m].get("naive_prefix_breaks", 0))) for m in det_modes] or [1]
-    )
-    y_max = max(10, int(math.ceil(max_breaks * 1.25 / 2.0) * 2))
-    for tick in range(0, y_max + 1, max(1, y_max // 5)):
-        yy = bpy + bph - (tick / y_max) * bph
-        lines.append(f'<line x1="{bpx}" y1="{yy:.1f}" x2="{bpx + bpw}" y2="{yy:.1f}" stroke="{C_GRID}"/>')
-        lines.append(svg_text(bpx - 8, yy + 4, str(tick), size=10, fill=C_SUBTLE, anchor="end", mono=True))
+    if det_modes:
+        max_breaks = max(
+            [max(safe_int(part_a[m].get("prefix_breaks", 0)), safe_int(part_a[m].get("naive_prefix_breaks", 0))) for m in det_modes] or [1]
+        )
+        y_max = max(10, int(math.ceil(max_breaks * 1.25 / 2.0) * 2))
+        for tick in range(0, y_max + 1, max(1, y_max // 5)):
+            yy = bpy + bph - (tick / y_max) * bph
+            lines.append(f'<line x1="{bpx}" y1="{yy:.1f}" x2="{bpx + bpw}" y2="{yy:.1f}" stroke="{C_GRID}"/>')
+            lines.append(svg_text(bpx - 8, yy + 4, str(tick), size=10, fill=C_SUBTLE, anchor="end", mono=True))
 
-    gw = bpw / max(1, len(det_modes))
-    bw = min(30.0, gw * 0.34)
-    for idx, m in enumerate(det_modes):
-        d = part_a[m]
-        tf_br = int(d.get("prefix_breaks", 0))
-        nv_br = int(d.get("naive_prefix_breaks", 0))
-        cx = bpx + (idx + 0.5) * gw
-        # Transfusion bar
-        h_tf = max(2.0 if tf_br == 0 else 4.0, (tf_br / y_max) * bph)
-        lines.append(f'<rect x="{cx - bw - 3:.1f}" y="{bpy + bph - h_tf:.1f}" width="{bw:.1f}" height="{h_tf:.1f}" rx="3" fill="#0d9488"/>')
-        lines.append(svg_text(cx - bw / 2 - 3, bpy + bph - h_tf - 6, str(tf_br), size=11, fill="#0f766e", weight="700", anchor="middle", mono=True))
-        # Naive stateless bar
-        h_nv = max(2.0 if nv_br == 0 else 4.0, (nv_br / y_max) * bph)
-        lines.append(f'<rect x="{cx + 3:.1f}" y="{bpy + bph - h_nv:.1f}" width="{bw:.1f}" height="{h_nv:.1f}" rx="3" fill="#ef4444"/>')
-        lines.append(svg_text(cx + bw / 2 + 3, bpy + bph - h_nv - 6, str(nv_br), size=11, fill="#b91c1c", weight="700", anchor="middle", mono=True))
-        lines.append(svg_text(cx, bpy + bph + 16, MODE_LABELS.get(m, m), size=11, fill=C_TEXT, weight="500", anchor="middle"))
+        gw = bpw / max(1, len(det_modes))
+        bw = min(30.0, gw * 0.34)
+        for idx, m in enumerate(det_modes):
+            d = part_a[m]
+            tf_br = safe_int(d.get("prefix_breaks", 0))
+            nv_br = safe_int(d.get("naive_prefix_breaks", 0))
+            cx = bpx + (idx + 0.5) * gw
+            # Transfusion bar
+            h_tf = max(2.0 if tf_br == 0 else 4.0, (tf_br / y_max) * bph)
+            tf_color = "#0d9488" if tf_br == 0 else "#d97706"
+            tf_text_color = "#0f766e" if tf_br == 0 else "#b45309"
+            lines.append(f'<rect x="{cx - bw - 3:.1f}" y="{bpy + bph - h_tf:.1f}" width="{bw:.1f}" height="{h_tf:.1f}" rx="3" fill="{tf_color}"/>')
+            lines.append(svg_text(cx - bw / 2 - 3, bpy + bph - h_tf - 6, str(tf_br), size=11, fill=tf_text_color, weight="700", anchor="middle", mono=True))
+            # Naive stateless bar
+            h_nv = max(2.0 if nv_br == 0 else 4.0, (nv_br / y_max) * bph)
+            lines.append(f'<rect x="{cx + 3:.1f}" y="{bpy + bph - h_nv:.1f}" width="{bw:.1f}" height="{h_nv:.1f}" rx="3" fill="#ef4444"/>')
+            lines.append(svg_text(cx + bw / 2 + 3, bpy + bph - h_nv - 6, str(nv_br), size=11, fill="#b91c1c", weight="700", anchor="middle", mono=True))
+            lines.append(svg_text(cx, bpy + bph + 16, MODE_LABELS.get(m, m), size=11, fill=C_TEXT, weight="500", anchor="middle"))
+    else:
+        lines.append(svg_text(bpx + bpw / 2, bpy + bph / 2, "Part A data not available", size=12, fill=C_SUBTLE, anchor="middle"))
 
     lines.append(f'<line x1="{bpx}" y1="{bpy + bph}" x2="{bpx + bpw}" y2="{bpy + bph}" stroke="{C_AXIS}"/>')
-    lines.append(f'<rect x="{rx + 18}" y="{ry + rh - 26}" width="12" height="12" rx="2" fill="#0d9488"/>')
-    lines.append(svg_text(rx + 35, ry + rh - 16, "Transfusion (SQLite restart @ T8)", size=11, fill=C_TEXT))
-    lines.append(f'<rect x="{rx + 236}" y="{ry + rh - 26}" width="12" height="12" rx="2" fill="#ef4444"/>')
-    lines.append(svg_text(rx + 253, ry + rh - 16, "Naive Stateless Proxy", size=11, fill=C_TEXT))
+    restart_turns = sorted({safe_int(part_a[m].get("restart_turn", 0)) for m in det_modes if part_a[m].get("restart_turn") is not None})
+    restart_lbl = f"T{restart_turns[0]}" if len(restart_turns) == 1 else ("n/a" if not restart_turns else ",".join(f"T{t}" for t in restart_turns))
+    tf_legend_color = "#0d9488" if total_breaks == 0 else "#d97706"
+    lines.append(f'<rect x="{rx + 18}" y="{ry + rh - 26}" width="12" height="12" rx="2" fill="{tf_legend_color}"/>')
+    lines.append(svg_text(rx + 35, ry + rh - 16, f"Transfusion (SQLite restart @ {restart_lbl})", size=11, fill=C_TEXT))
+    lines.append(f'<rect x="{rx + 250}" y="{ry + rh - 26}" width="12" height="12" rx="2" fill="#ef4444"/>')
+    lines.append(svg_text(rx + 267, ry + rh - 16, "Naive Stateless Proxy", size=11, fill=C_TEXT))
 
-    # Optional Anthropic live annotation strip
-    foot_parts = []
+    # Dynamic footer with total breakpoints, prefix breaks, fail-open count, and Anthropic Part C status
+    foot_parts: List[str] = []
     if det_modes:
-        sample = part_a[det_modes[0]]
         foot_parts.append(
-            f"Breakpoints checked: {sample.get('breakpoints_checked', 0)}/mode · "
-            f"Restart turn: {sample.get('restart_turn', 8)} · Fail-open: 0"
+            f"Breakpoints checked: {total_bp:,} total ({len(det_modes)} modes) · "
+            f"Prefix breaks: {total_breaks} · Restart: {restart_lbl} · Fail-open: {total_fail_open}"
         )
-    if anthropic_audit and isinstance(anthropic_audit.get("part_b"), dict):
-        apb = anthropic_audit["part_b"]
-        stats = []
-        for m in ("passthrough", "safe", "balanced"):
-            tot = apb.get(m, {}).get("totals", {})
-            if tot:
-                den = tot.get("api_input", 0) + tot.get("api_cache_read", 0) + tot.get("api_cache_write", 0)
-                pct = (tot.get("api_cache_read", 0) / den * 100.0) if den else 0.0
-                stats.append(f"{MODE_LABELS.get(m, m)}={pct:.1f}%")
-        if stats:
-            foot_parts.append("Live Anthropic hit rate: " + ", ".join(stats))
-    else:
+    if anthropic_audit is None:
         foot_parts.append("Live Anthropic audit: not yet captured (pass --anthropic-audit when available).")
+    elif isinstance(anthropic_audit.get("part_b"), dict):
+        apb = anthropic_audit["part_b"]
+        if apb.get("skipped", False):
+            foot_parts.append("Live Anthropic audit: skipped")
+        else:
+            stats = []
+            for m in ("passthrough", "safe", "balanced", "aggressive"):
+                entry = apb.get(m)
+                if not isinstance(entry, dict):
+                    continue
+                tot = entry.get("totals", {})
+                if isinstance(tot, dict) and tot:
+                    den = (safe_float(tot.get("api_input"), 0.0) or 0.0) + (safe_float(tot.get("api_cache_read"), 0.0) or 0.0) + (safe_float(tot.get("api_cache_write"), 0.0) or 0.0)
+                    pct = ((safe_float(tot.get("api_cache_read"), 0.0) or 0.0) / den * 100.0) if den > 0 else 0.0
+                    stats.append(f"{MODE_LABELS.get(m, m)}={pct:.1f}%")
+            if stats:
+                foot_parts.append("Live Anthropic hit rate: " + ", ".join(stats))
+            else:
+                foot_parts.append("Live Anthropic audit: present (no live totals recorded)")
+    else:
+        foot_parts.append("Live Anthropic audit: present (no part_b section)")
 
     lines.append(svg_text(32, h - 24, " · ".join(foot_parts), size=11, fill=C_SUBTLE))
     lines.append("</svg>")
@@ -569,11 +724,24 @@ def render_cache_integrity(
 # ---------------------------------------------------------------------------
 # Chart 3: Agent Quality A/B Eval
 # ---------------------------------------------------------------------------
+def _resolve_cost_provenance(bench3: Dict[str, Any], summary: Dict[str, Any], modes: Sequence[str]) -> str:
+    top = bench3.get("cost_provenance")
+    if isinstance(top, str) and top.strip():
+        return top.strip()
+    for m in modes:
+        entry = summary.get(m)
+        if isinstance(entry, dict):
+            val = entry.get("cost_provenance")
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return "unpriced_or_free_tier"
+
+
 def render_agent_ab_eval(
     bench3: Optional[Dict[str, Any]],
     out_path: Path,
 ) -> None:
-    if not bench3 or not bench3.get("summary"):
+    if not bench3 or not isinstance(bench3.get("summary"), dict) or not bench3["summary"]:
         _render_placeholder(
             "Benchmark 3: End-to-End Agent Quality A/B Eval",
             "Missing bench3_agent_eval.json",
@@ -582,12 +750,29 @@ def render_agent_ab_eval(
         return
 
     summary = bench3["summary"]
-    modes = [m for m in ("passthrough", "safe", "balanced", "aggressive") if m in summary]
+    modes = [m for m in ("passthrough", "safe", "balanced", "aggressive") if m in summary and isinstance(summary[m], dict)]
     if not modes:
-        modes = list(summary.keys())
+        modes = [m for m, v in summary.items() if isinstance(v, dict)]
+    if not modes:
+        _render_placeholder(
+            "Benchmark 3: End-to-End Agent Quality A/B Eval",
+            "No valid mode summaries found in bench3_agent_eval.json",
+            out_path,
+        )
+        return
 
     w, h = 1120, 520
-    tasks_n = max((int(summary[m].get("tasks_total", 0)) for m in modes), default=0)
+    tasks_total = safe_int(bench3.get("tasks_total")) or max((safe_int(summary[m].get("tasks_total", 0)) for m in modes), default=0)
+    tasks_eval = safe_int(bench3.get("tasks_evaluated"))
+    if tasks_eval > 0 and tasks_total > 0 and tasks_eval != tasks_total:
+        task_hdr = f"{tasks_eval}/{tasks_total}-Task"
+    elif tasks_total > 0:
+        task_hdr = f"{tasks_total}-Task"
+    else:
+        task_hdr = "Agent"
+
+    cost_prov = _resolve_cost_provenance(bench3, summary, modes)
+    is_proxy_priced = cost_prov == "proxy_priced"
 
     lines = svg_header(
         w,
@@ -595,24 +780,21 @@ def render_agent_ab_eval(
         "Benchmark 3: End-to-End Agent Quality A/B Eval",
         "Comparison of Pass@1, uncached input tokens, failed edit rate, median TTFT, and list-rate equivalent USD across proxy modes.",
     )
-    lines.append(svg_text(32, 38, f"Benchmark 3 — {tasks_n}-Task End-to-End Agent A/B Eval (Accuracy, Speed & Cost)", size=20, weight="700"))
-    lines.append(
-        svg_text(
-            32,
-            60,
-            "Honest separation: Equiv. USD uses published list rates (Sonnet 4) for cross-provider comparison; actual billed USD shown in footer.",
-            size=12,
-            fill=C_MUTED,
-        )
+    lines.append(svg_text(32, 38, f"Benchmark 3 — {task_hdr} End-to-End Agent A/B Eval (Accuracy, Speed & Cost)", size=20, weight="700"))
+    sub_cost = (
+        "Honest separation: Equiv. USD uses published list rates (Sonnet 4); actual billed USD shown in footer."
+        if is_proxy_priced
+        else "Equiv. USD uses published list rates (Sonnet 4) for comparison; billing is unpriced / free-tier (not billed)."
     )
+    lines.append(svg_text(32, 60, sub_cost, size=12, fill=C_MUTED))
 
     # 5 mini bar-chart cards: 3 on top row, 2 on bottom row
     metrics = [
-        ("Pass@1 (%)", "pass_at_1_pct", lambda d: f"{d.get('pass_at_1_pct', 0):.1f}% ({d.get('tasks_passed', 0)}/{d.get('tasks_total', 0)})", 100.0, "Higher is better"),
+        ("Pass@1 (%)", "pass_at_1_pct", lambda d: f"{safe_float(d.get('pass_at_1_pct'), 0.0):.1f}% ({safe_int(d.get('tasks_passed'))}/{safe_int(d.get('tasks_total'))})", 100.0, "Higher is better"),
         ("Avg Uncached Input Tokens", "avg_api_input", lambda d: fmt_num(d.get("avg_api_input", 0)), None, "Lower is better"),
-        ("Failed Edit Rate (%)", "failed_edit_rate_pct", lambda d: f"{d.get('failed_edit_rate_pct', 0):.1f}% ({d.get('failed_edit_calls', 0)}/{d.get('edit_calls', 0)})", None, "Lower is better"),
-        ("Median TTFT (ms)", "median_ttft_ms", lambda d: f"{d.get('median_ttft_ms', 0):,.0f} ms", None, "Lower is better"),
-        ("Equivalent USD (list-rate equiv.)", "equiv_sonnet4_usd", lambda d: f"${d.get('equiv_sonnet4_usd', 0):.3f}", None, "Claude Sonnet 4 list rates · not billed"),
+        ("Failed Edit Rate (%)", "failed_edit_rate_pct", lambda d: f"{safe_float(d.get('failed_edit_rate_pct'), 0.0):.1f}% ({safe_int(d.get('failed_edit_calls'))}/{safe_int(d.get('edit_calls'))})", None, "Lower is better"),
+        ("Median TTFT (ms)", "median_ttft_ms", lambda d: f"{safe_float(d.get('median_ttft_ms'), 0.0):,.0f} ms", None, "Lower is better"),
+        ("Equivalent USD (list-rate equiv.)", "equiv_sonnet4_usd", lambda d: f"${safe_float(d.get('equiv_sonnet4_usd'), 0.0):.3f}", None, "Claude Sonnet 4 list rates · not billed"),
     ]
 
     card_specs = [
@@ -628,7 +810,7 @@ def render_agent_ab_eval(
         lines.append(svg_text(cx + 16, cy + 26, title, size=13, weight="700"))
         lines.append(svg_text(cx + 16, cy + 43, note, size=10, fill=C_SUBTLE))
 
-        vals = [float(summary[m].get(key, 0.0)) for m in modes]
+        vals = [safe_float(summary[m].get(key), 0.0) or 0.0 for m in modes]
         vmax = fixed_max if fixed_max is not None else max(vals + [1e-9]) * 1.18
         if vmax <= 0:
             vmax = 1.0
@@ -647,17 +829,21 @@ def render_agent_ab_eval(
             lines.append(svg_text(bx0 + bw_max + 8, row_y + 13, lbl_fn(summary[m]), size=10, fill=C_TEXT, weight="600", mono=True))
             row_y += row_step
 
-    actual_parts = [f"{MODE_LABELS.get(m, m)}=${summary[m].get('actual_billed_usd', 0.0):.4f}" for m in modes]
-    gpt_parts = [f"{MODE_LABELS.get(m, m)}=${summary[m].get('equiv_gpt41_usd', 0.0):.3f}" for m in modes]
-    lines.append(
-        svg_text(
-            32,
-            h - 22,
-            f"Actual provider-billed USD: {', '.join(actual_parts)}  |  GPT-4.1 list-rate equiv.: {', '.join(gpt_parts)}",
-            size=10,
-            fill=C_SUBTLE,
-        )
-    )
+    foot_bits: List[str] = []
+    if is_proxy_priced:
+        actual_parts = [f"{MODE_LABELS.get(m, m)}=${safe_float(summary[m].get('actual_billed_usd'), 0.0):.4f}" for m in modes]
+        foot_bits.append(f"Actual provider-billed USD: {', '.join(actual_parts)}")
+    else:
+        foot_bits.append("Actual billing: unpriced / free-tier (not billed)")
+    gpt_parts = [f"{MODE_LABELS.get(m, m)}=${safe_float(summary[m].get('equiv_gpt41_usd'), 0.0):.3f}" for m in modes]
+    foot_bits.append(f"GPT-4.1 list-rate equiv.: {', '.join(gpt_parts)}")
+    if bench3.get("transport_excluded") is not None:
+        foot_bits.append(f"transport_excluded={safe_int(bench3.get('transport_excluded'))}")
+    if bench3.get("pass_at_1_planned_pct") is not None:
+        pf_plan = safe_float(bench3.get("pass_at_1_planned_pct"), None)
+        if pf_plan is not None:
+            foot_bits.append(f"planned_pass@1={pf_plan:.1f}%")
+    lines.append(svg_text(32, h - 22, "  |  ".join(foot_bits), size=10, fill=C_SUBTLE))
     lines.append("</svg>")
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -688,7 +874,7 @@ def _draw_stacked_pass_panel(
     totals = [sum(vals.get(k, 0.0) for k, _, _ in PASS_DEFS) for _, vals in rows]
     max_total = max(totals + [1.0])
     bx0 = x + 104
-    bar_w_max = w - 208
+    bar_w_max = w - 216
     bar_h = 34
     step = min(68, (h - 90) / max(1, len(rows)))
     ry = y + 72
@@ -726,27 +912,55 @@ def render_pass_attribution(
     pass_csv: List[Dict[str, str]],
     bench3: Optional[Dict[str, Any]],
     out_path: Path,
+    bench1: Optional[Dict[str, Any]] = None,
 ) -> None:
     w, h = 1120, 400
+
+    # Derive corpus count and original bytes dynamically (no hardcoded 500 or 134.2)
+    b1_corpus_n = 0
+    if isinstance(bench1, dict) and isinstance(bench1.get("runs"), dict):
+        for m in ("balanced", "safe", "aggressive"):
+            b_entry = bench1["runs"].get(m, {}).get("blood", {}) if isinstance(bench1["runs"].get(m), dict) else {}
+            if isinstance(b_entry, dict) and b_entry.get("corpus_count"):
+                b1_corpus_n = safe_int(b_entry.get("corpus_count"))
+                break
+
+    by_mode = {r["mode"]: r for r in pass_csv if r.get("engine") == "blood" and r.get("mode")}
+    orig_bytes: Optional[float] = None
+    for m in ("balanced", "safe", "aggressive"):
+        if m in by_mode and by_mode[m].get("orig_bytes") is not None:
+            orig_bytes = safe_float(by_mode[m].get("orig_bytes"), None)
+            if orig_bytes is not None:
+                break
+    if orig_bytes is None and by_mode:
+        first_row = next(iter(by_mode.values()))
+        orig_bytes = safe_float(first_row.get("orig_bytes"), None)
+
+    b1_title = f"Benchmark 1 — {b1_corpus_n:,}-Payload Corpus (Blood)" if b1_corpus_n > 0 else "Benchmark 1 — Corpus (Blood)"
+    b1_sub = (
+        f"Total new bytes stripped per mode ({fmt_bytes_short(orig_bytes)} original corpus)"
+        if orig_bytes is not None
+        else "Total new bytes stripped per mode"
+    )
+
     lines = svg_header(
         w,
         h,
         "Per-Pass Savings Attribution",
-        "Contribution of each compression pass across Benchmark 1 500-payload corpus and Benchmark 3 live agent eval.",
+        "Contribution of each compression pass across the Benchmark 1 corpus and Benchmark 3 live agent eval.",
     )
     lines.append(svg_text(32, 38, "Per-Pass Savings Attribution — Where the Token Reduction Comes From", size=20, weight="700"))
     lines.append(svg_text(32, 60, "New bytes stripped by each pure compression pass (excluding replayed prefix-cache savings)", size=12, fill=C_MUTED))
 
     # Legend strip
     lx = 32
-    for pk, pl, pcol in PASS_DEFS:
+    for _pk, pl, pcol in PASS_DEFS:
         lines.append(f'<rect x="{lx}" y="76" width="12" height="12" rx="3" fill="{pcol}"/>')
         lines.append(svg_text(lx + 18, 86, pl, size=11, weight="600", fill=C_TEXT))
         lx += 116 if len(pl) > 8 else 88
 
-    # Benchmark 1 Blood rows (safe, balanced, aggressive)
+    # Benchmark 1 Blood rows
     b1_rows: List[Tuple[str, Dict[str, float]]] = []
-    by_mode = {r["mode"]: r for r in pass_csv if r.get("engine") == "blood"}
     for m in ("balanced", "aggressive"):
         r = by_mode.get(m)
         if not r:
@@ -755,11 +969,11 @@ def render_pass_attribution(
             (
                 MODE_LABELS.get(m, m),
                 {
-                    "logs": float(r.get("logs_bytes", 0)),
-                    "dedup": float(r.get("dedup_bytes", 0)),
-                    "junk": float(r.get("junk_bytes", 0)),
-                    "slicer": float(r.get("slicer_bytes", 0)),
-                    "tools": float(r.get("tools_bytes", 0)),
+                    "logs": safe_float(r.get("logs_bytes"), 0.0) or 0.0,
+                    "dedup": safe_float(r.get("dedup_bytes"), 0.0) or 0.0,
+                    "junk": safe_float(r.get("junk_bytes"), 0.0) or 0.0,
+                    "slicer": safe_float(r.get("slicer_bytes"), 0.0) or 0.0,
+                    "tools": safe_float(r.get("tools_bytes"), 0.0) or 0.0,
                 },
             )
         )
@@ -770,29 +984,29 @@ def render_pass_attribution(
         102,
         516,
         252,
-        "Benchmark 1 — 500-Payload Corpus (Blood)",
-        "Total new bytes stripped per mode (134.2 MB original corpus)",
+        b1_title,
+        b1_sub,
         b1_rows,
         1_048_576.0,
-        "MB",
+        "MiB",
     )
 
-    # Benchmark 3 rows (safe, balanced)
+    # Benchmark 3 rows
     b3_rows: List[Tuple[str, Dict[str, float]]] = []
-    summary = (bench3 or {}).get("summary", {})
+    summary = bench3.get("summary", {}) if isinstance(bench3, dict) and isinstance(bench3.get("summary"), dict) else {}
     for m in ("safe", "balanced"):
         s = summary.get(m)
-        if not s:
+        if not isinstance(s, dict):
             continue
         b3_rows.append(
             (
                 MODE_LABELS.get(m, m),
                 {
-                    "logs": float(s.get("total_saved_logs_bytes", 0)),
-                    "dedup": float(s.get("total_saved_dedup_bytes", 0)),
-                    "junk": float(s.get("total_saved_junk_bytes", 0)),
-                    "slicer": float(s.get("total_saved_slicer_bytes", 0)),
-                    "tools": float(s.get("total_saved_tools_bytes", 0)),
+                    "logs": safe_float(s.get("total_saved_logs_bytes"), 0.0) or 0.0,
+                    "dedup": safe_float(s.get("total_saved_dedup_bytes"), 0.0) or 0.0,
+                    "junk": safe_float(s.get("total_saved_junk_bytes"), 0.0) or 0.0,
+                    "slicer": safe_float(s.get("total_saved_slicer_bytes"), 0.0) or 0.0,
+                    "tools": safe_float(s.get("total_saved_tools_bytes"), 0.0) or 0.0,
                 },
             )
         )
@@ -807,7 +1021,7 @@ def render_pass_attribution(
         "Total new bytes stripped across all evaluated task runs",
         b3_rows,
         1_024.0,
-        "KB",
+        "KiB",
     )
 
     lines.append(
@@ -853,7 +1067,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     render_latency_comparison(bench1, buckets_csv, out_dir / "latency_comparison.svg")
     render_cache_integrity(bench2, turns_csv, anthropic_audit, out_dir / "cache_integrity.svg")
     render_agent_ab_eval(bench3, out_dir / "agent_ab_eval.svg")
-    render_pass_attribution(pass_csv, bench3, out_dir / "pass_attribution.svg")
+    render_pass_attribution(pass_csv, bench3, out_dir / "pass_attribution.svg", bench1=bench1)
 
     print(f"Wrote 4 SVG charts to {out_dir}")
     return 0

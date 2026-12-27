@@ -38,7 +38,10 @@ All visualization and reporting scripts use **Python 3 stdlib only** (no `matplo
 ```bash
 python3 bench/generate_corpus.py --out bench/data/corpus_500.jsonl
 python3 bench/verify_parity.py
-python3 bench/run_microbench.py --out-dir bench/results
+python3 bench/run_microbench.py \
+  --out-json bench/results/bench1_microbench.json \
+  --out-buckets-csv bench/results/bench1_latency_by_bucket.csv \
+  --out-attribution-csv bench/results/bench1_pass_attribution.csv
 ```
 
 ### Benchmark 2 — Prompt-Cache Integrity Audit
@@ -49,10 +52,9 @@ python3 bench/run_cache_audit.py --skip-live
 # Live audit via OpenCode / NVIDIA NIM
 python3 bench/run_cache_audit.py --driver opencode-nvidia
 
-# Live audit via Anthropic API (when quota is available)
-python3 bench/run_cache_audit.py --driver claude
-python3 bench/run_cache_audit.py --driver anthropic-http \
-  --out-json bench/results/bench2_cache_audit_anthropic.json
+# Live audit via Anthropic API (isolated dir so main bench2_cache_audit.json is not overwritten)
+python3 bench/run_cache_audit.py --driver anthropic-http --results-dir /tmp/tf_anthropic_audit
+cp /tmp/tf_anthropic_audit/bench2_cache_audit.json bench/results/bench2_cache_audit_anthropic.json
 ```
 
 ### Benchmark 3 — End-to-End Agent Quality A/B Eval
