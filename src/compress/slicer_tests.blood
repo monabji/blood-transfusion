@@ -1124,3 +1124,17 @@ test "Body matches cross vector boundaries, skip leading digits and ignore embed
         i += 1u64
     }
 }
+
+test "Brace scan fast path stops at every lexical delimiter" {
+    let buf = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < 256u64 { buf.push_byte(i.to_u8()); i += 1u64 }
+    let delimiters: [u8] = b"\"'/`{}"
+    let start = 0u64
+    for ch in delimiters {
+        let stop = std.bytes.find_stop_nibble(buf.view_of(), start, 256u64, LEX_LO, LEX_HI)
+        assert stop == ch.to_u64()
+        start = stop + 1u64
+    }
+    assert std.bytes.find_stop_nibble(buf.view_of(), start, 256u64, LEX_LO, LEX_HI) == 256u64
+}

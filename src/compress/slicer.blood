@@ -1336,6 +1336,11 @@ priv fn looks_like_decl_start(lang: SliceLang, tr: [u8]) -> bool {
     }
 }
 
+// Outside multiline literals/comments, only quotes, slash, backtick and braces
+// can change lexical state or depth. Raw-string prefixes also require a quote.
+priv const LEX_LO: [u8; 16] = [2, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 4, 0, 4, 0, 1]
+priv const LEX_HI: [u8; 16] = [0, 0, 1, 0, 0, 0, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0]
+
 priv fn scan_brace_symbols(
     lang: SliceLang,
     bytes: [u8],
@@ -1350,10 +1355,23 @@ priv fn scan_brace_symbols(
     let tmpl_stack: Vec<u64> = []
     let depth: u64 = 0u64
 
+    let special = 0u64
     let i: u64 = 0u64
     while i < code_count {
-        let code: [u8] = bytes[code_starts[first_code_idx + i]..spans[first_code_idx + i].content_end]
-        let info = scan_line_braces(lang, code, mut lex, mut tmpl_stack, mut depth)
+        let start = code_starts[first_code_idx + i]
+        let end = spans[first_code_idx + i].content_end
+        if i == 0u64 || special < start {
+            special = std.bytes.find_stop_nibble(bytes, start, bytes.len, LEX_LO, LEX_HI)
+        }
+        let info = if special >= end && !lex.in_block_comment && !lex.in_raw_str
+            && !lex.in_cpp_raw_str && !lex.in_template_str && !lex.in_go_raw_str {
+            LineBraceInfo {
+                depth_before: depth, depth_after: depth, first_open_depth: depth,
+                has_open_brace: false, has_semi_before_brace: std.bytes.find_byte(bytes, start, end, 59u8) < end,
+            }
+        } else {
+            scan_line_braces(lang, bytes[start..end], mut lex, mut tmpl_stack, mut depth)
+        }
         if lex.template_overflow {
             return ([], false)
         }
