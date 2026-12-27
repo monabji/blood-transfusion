@@ -80,6 +80,7 @@ pub struct ScannedRequest {
     pub targets: Vec<ToolResultTarget> = [],
     pub tools_span_start: u64 = 0,
     pub tools_span_end: u64 = 0,
+    priv tools_raw_digest: Option<[u8; 32]> = Option.None,
     pub tools_learned: Option<ToolsDigestEntry> = Option.None,
     pub system_spans: Vec<PromptSpan> = [],
     pub tool_addition_spans: Vec<PromptSpan> = [],
@@ -2085,6 +2086,7 @@ priv fn finish_scan(route: RouteKind, client_session_id: str, mut st: ScanState)
     if st.ctx.last_decoded_tidx is .Some(_) {
         out.last_decoded_bytes = std.mem.replace(mut st.target_scratch, std.bytes.Bytes.new())
     }
+    out.tools_raw_digest = st.top.acc.tools_raw_digest
     out.tools_learned = st.top.acc.tools_learned()
     out.fingerprint = st.top.acc.finish(route, client_session_id)
     out
@@ -4012,7 +4014,12 @@ priv fn resolve_scanned_request(
     {
         let raw = body[scan.tools_span_start..scan.tools_span_end]
         let memo_key = make_snapshot_cache_key(session_id, "$TOOLS_MIN_MEMO_KEY:${scan.fingerprint.tools_hash}")
-        let raw_hash = sha256_hex(raw)
+        // The canonical digest ignores field order and cache metadata. Reuse only
+        // the digest of the exact JSON array validated by the scanner.
+        let raw_hash = match scan.tools_raw_digest {
+            .Some(digest) => bytes_to_hex_lower(digest),
+            .None => sha256_hex(raw),
+        }
         let memo_opt = lookup_tools_memo(memo_key, raw_hash, cache_mu)
         let memo_known: bool = memo_opt is .Some(_)
         let memo_text: str = memo_opt ?? ""

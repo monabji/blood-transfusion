@@ -171,6 +171,8 @@ test "tools digest memo hits return the exact fingerprint and spans of an unmemo
             if first.tools_learned is .Some(entry) { memo.put(entry) }
             let warm = scan_llm_request_with_memo(route, body, "sid", Option.Some(memo))
             assert warm.tools_learned is .None
+            assert first.tools_raw_digest == Option.Some(std.crypto.sha256(tools))
+            assert warm.tools_raw_digest == first.tools_raw_digest
             assert first.fingerprint == want.fingerprint && warm.fingerprint == want.fingerprint
             assert warm.tools_span_start == want.tools_span_start && warm.tools_span_end == want.tools_span_end
         }

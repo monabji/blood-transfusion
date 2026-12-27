@@ -335,6 +335,7 @@ pub struct FingerprintAccumulator {
     priv has_sys: bool = false,
     priv has_tools: bool = false,
     priv has_user: bool = false,
+    priv tools_raw_digest: Option<[u8; 32]> = Option.None,
     priv tools_canon: Option<[u8; 32]> = Option.None,
     priv tools_learned: Option<ToolsDigestEntry> = Option.None,
 }
@@ -604,6 +605,7 @@ priv fn feed_tools_pull_memo(
         if memo_opt is .Some(memo) {
             let raw_arr = p.read_raw()?
             let raw: [u8; 32] = std.crypto.sha256(raw_arr)
+            acc.tools_raw_digest = Option.Some(raw)
             if find_tools_digest(memo, raw) is .Some(canon) {
                 acc.tools_canon = Option.Some(canon)
                 acc.has_tools = true
