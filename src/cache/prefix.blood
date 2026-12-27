@@ -80,6 +80,7 @@ pub struct ScannedRequest {
     pub targets: Vec<ToolResultTarget> = [],
     pub tools_span_start: u64 = 0,
     pub tools_span_end: u64 = 0,
+    pub tools_learned: Option<ToolsDigestEntry> = Option.None,
     pub system_spans: Vec<PromptSpan> = [],
     pub tool_addition_spans: Vec<PromptSpan> = [],
     pub latest_user_spans: Vec<(u64, u64)> = [],
@@ -1708,10 +1709,21 @@ priv fn scan_openai_responses_item(
 /// Pure, single-pass `std.json.Pull` scanner extracting `model`, `stream`, `SessionFingerprint`,
 /// and every compressible `tool_result` string literal byte span from `body`.
 /// Strictly fail-open: enforces `p.at_end()` and rejects duplicate structural keys.
-pub fn scan_llm_request(
+priv fn scan_llm_request(
     route: RouteKind,
     body: [u8],
     client_session_id: str,
+) -> ScannedRequest {
+    scan_llm_request_with_memo(route, body, client_session_id, Option.None)
+}
+
+/// `scan_llm_request` that may reuse a memoized canonical `tools[]` digest. The result is identical
+/// with or without a memo, except that a miss is reported in `tools_learned`.
+priv fn scan_llm_request_with_memo(
+    route: RouteKind,
+    body: [u8],
+    client_session_id: str,
+    tools_memo: Option<view ToolsDigestMemo>,
 ) -> ScannedRequest {
     let out = ScannedRequest {}
     if route == RouteKind.Passthrough || body.len == 0u64 {
@@ -1764,7 +1776,7 @@ pub fn scan_llm_request(
                     if tools_count > 1u64 { return ScannedRequest { fail_open: true } }
                     let ts_off = skip_json_ws(body, p.offset())
                     let tk = p.peek_kind()?
-                    acc.feed_tools_pull(mut p, mut fp_scratch)?
+                    acc.feed_tools_pull(mut p, mut fp_scratch, tools_memo)?
                     let te_off = p.offset()
                     if tk is .Array && te_off > ts_off && te_off <= body.len {
                         out.tools_span_start = ts_off
@@ -1810,7 +1822,7 @@ pub fn scan_llm_request(
                     if tools_count > 1u64 { return ScannedRequest { fail_open: true } }
                     let ts_off = skip_json_ws(body, p.offset())
                     let tk = p.peek_kind()?
-                    acc.feed_tools_pull(mut p, mut fp_scratch)?
+                    acc.feed_tools_pull(mut p, mut fp_scratch, tools_memo)?
                     let te_off = p.offset()
                     if tk is .Array && te_off > ts_off && te_off <= body.len {
                         out.tools_span_start = ts_off
@@ -1865,7 +1877,7 @@ pub fn scan_llm_request(
                     if tools_count > 1u64 { return ScannedRequest { fail_open: true } }
                     let ts_off = skip_json_ws(body, p.offset())
                     let tk = p.peek_kind()?
-                    acc.feed_tools_pull(mut p, mut fp_scratch)?
+                    acc.feed_tools_pull(mut p, mut fp_scratch, tools_memo)?
                     let te_off = p.offset()
                     if tk is .Array && te_off > ts_off && te_off <= body.len {
                         out.tools_span_start = ts_off
@@ -1952,6 +1964,7 @@ pub fn scan_llm_request(
     if ctx_meta.last_decoded_tidx is .Some(_) {
         out.last_decoded_bytes = move target_scratch
     }
+    out.tools_learned = acc.tools_learned()
     out.fingerprint = acc.finish(route, client_session_id)
     out
 }
@@ -3017,10 +3030,17 @@ pub fn process_request_prefix_mode_with_policy(
         return res
     }
 
-    let scan = scan_llm_request(route, body, client_session_id)
+    // Hashing runs outside the lock, on a copy of the few memoized digests.
+    let tools_memo: ToolsDigestMemo = cache_mu.with { mut st => st.tools_digests.clone() }
+    let scan = scan_llm_request_with_memo(route, body, client_session_id, Option.Some(tools_memo))
     if scan.fail_open {
         res.fail_open = true
         return res
+    }
+    if route != RouteKind.AnthropicCountTokens {
+        if scan.tools_learned is .Some(entry) {
+            cache_mu.with { mut st => st.tools_digests.put(entry) }
+        }
     }
     res.model = scan.model.clone()
     res.stream = scan.stream

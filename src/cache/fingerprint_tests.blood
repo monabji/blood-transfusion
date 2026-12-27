@@ -144,3 +144,92 @@ test "session fingerprint unifies string/text-block, strips billing header, cano
     let d2 = r#"{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"text","data":"abc","cache_control":{"type":"ephemeral"}}}]}]}"#
     assert compute_session_fingerprint(RouteKind.AnthropicMessages, d1) == compute_session_fingerprint(RouteKind.AnthropicMessages, d2)
 }
+
+priv fn tdm_body(key: str, tools: str, tail: str) -> str {
+    "{\"model\":\"m\",\"$key\":$tools,\"messages\":[{\"role\":\"user\",\"content\":\"go\"}]$tail}"
+}
+
+priv fn tdm_memo_len(mu: view std.sync.Mutex<PrefixCacheState>) -> u64 {
+    mu.with { mut st => st.tools_digests.entries.len() }
+}
+
+test "tools digest memo hits return the exact fingerprint and spans of an unmemoized scan" {
+    let plain = r#"[{"name":"Read","description":"a\u00e9\n","input_schema":{"type":"object","properties":{"b":{"type":"string"},"a":{"type":"number"}}}}]"#
+    let reordered = r#"[ {"description":"a\u00e9\n","name":"Read","input_schema":{"properties":{"a":{"type":"number"},"b":{"type":"string"}},"type":"object"},"cache_control":{"type":"ephemeral"}} ]"#
+    let other = r#"[{"name":"Write"},{"name":"Edit"}]"#
+    let memo = ToolsDigestMemo {}
+    for (route, key) in [
+        (RouteKind.AnthropicMessages, "tools"), (RouteKind.AnthropicCountTokens, "tools"),
+        (RouteKind.OpenAiChatCompletions, "tools"), (RouteKind.OpenAiChatCompletions, "functions"),
+        (RouteKind.OpenAiResponses, "tools"),
+    ] {
+        for tools in [plain.clone(), reordered.clone(), other.clone()] {
+            let body = tdm_body(key, tools, "")
+            let want = scan_llm_request(route, body, "sid")
+            assert !want.fail_open && want.tools_learned is .None
+            let first = scan_llm_request_with_memo(route, body, "sid", Option.Some(memo))
+            if first.tools_learned is .Some(entry) { memo.put(entry) }
+            let warm = scan_llm_request_with_memo(route, body, "sid", Option.Some(memo))
+            assert warm.tools_learned is .None
+            assert first.fingerprint == want.fingerprint && warm.fingerprint == want.fingerprint
+            assert warm.tools_span_start == want.tools_span_start && warm.tools_span_end == want.tools_span_end
+        }
+    }
+    assert memo.entries.len() == 3u64 // routes and key names share one entry per distinct raw array
+    assert memo.entries[0].canon == memo.entries[1].canon
+    assert memo.entries[0].canon != memo.entries[2].canon
+}
+
+test "tools digest memo is bounded, first-in first-out and never duplicates an entry" {
+    let memo = ToolsDigestMemo {}
+    let i: u64 = 0u64
+    while i < TOOLS_DIGEST_MEMO_SLOTS * 2u64 + 3u64 {
+        let scan = scan_llm_request_with_memo(RouteKind.AnthropicMessages, tdm_body("tools", "[{\"name\":\"t$i\"}]", ""), "", Option.Some(memo))
+        let .Some(entry) = scan.tools_learned else { assert false; return }
+        memo.put(entry)
+        memo.put(entry)
+        assert memo.entries.len() == (if i < TOOLS_DIGEST_MEMO_SLOTS { i + 1u64 } else { TOOLS_DIGEST_MEMO_SLOTS })
+        assert find_tools_digest(memo, entry.raw) == Option.Some(entry.canon)
+        i += 1u64
+    }
+    // Slots 0..2 hold the newest three entries, slot 3 the oldest survivor.
+    let oldest = scan_llm_request_with_memo(RouteKind.AnthropicMessages, tdm_body("tools", "[{\"name\":\"t11\"}]", ""), "", Option.Some(memo))
+    assert oldest.tools_learned is .None
+    let evicted = scan_llm_request_with_memo(RouteKind.AnthropicMessages, tdm_body("tools", "[{\"name\":\"t10\"}]", ""), "", Option.Some(memo))
+    assert evicted.tools_learned is .Some(_)
+}
+
+test "tools digest memo is written only by valid non-count_tokens requests" {
+    let good = r#"[{"name":"Read"}]"#
+    let deep = std.bytes.Bytes.new()
+    let d: u64 = 0u64
+    while d < 70u64 { deep.push_str("["); d += 1u64 }
+    while d > 0u64 { deep.push_str("]"); d -= 1u64 }
+    let deep_tools = deep.to_str()?
+    // Each malformed body fails open cold, and again once the same valid tools[] is memoized.
+    let bad: Vec<str> = [
+        tdm_body("tools", good, ",\"tools\":$good"), tdm_body("tools", "[]", ",\"tools\":$good"),
+        tdm_body("tools", good, ",\"x\":"), "${tdm_body("tools", good, "")} trailing",
+        tdm_body("tools", r#"[{"name":"Read"},]"#, ""), tdm_body("tools", r#"[{"name":"\ud800"}]"#, ""),
+        tdm_body("tools", r#"[{"name":"Read"}"#, ""), tdm_body("tools", deep_tools, ""),
+    ]
+    let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+    for warm in [false, true] {
+        for body in bad.view_of() {
+            assert process_request_prefix(RouteKind.AnthropicMessages, body, "", "", mu, Option.None).fail_open
+        }
+        let both = tdm_body("tools", good, ",\"functions\":$good")
+        assert process_request_prefix(RouteKind.OpenAiChatCompletions, both, "", "", mu, Option.None).fail_open
+        for skipped in ["[]", "null", "{\"name\":\"Read\"}"] {
+            let res = process_request_prefix(RouteKind.AnthropicMessages, tdm_body("tools", skipped, ""), "", "", mu, Option.None)
+            assert !res.fail_open
+        }
+        let counted = process_request_prefix(RouteKind.AnthropicCountTokens, tdm_body("tools", good, ""), "", "", mu, Option.None)
+        assert !counted.fail_open
+        assert tdm_memo_len(mu) == (if warm { 1u64 } else { 0u64 })
+        let sent = process_request_prefix(RouteKind.AnthropicMessages, tdm_body("tools", good, ""), "", "", mu, Option.None)
+        assert !sent.fail_open && sent.session_id == counted.session_id
+        assert tdm_memo_len(mu) == 1u64
+    }
+    let _ = std.sync.Mutex.into_inner(move mu)
+}
