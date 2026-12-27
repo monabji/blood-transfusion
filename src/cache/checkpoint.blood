@@ -7,7 +7,7 @@ namespace transfusion
 // back to the full path, which produces the same bytes.
 
 /// Hard cap on all checkpoints together, including those lent to in-flight requests.
-pub const DEFAULT_CHECKPOINT_MAX_BYTES: u64 = 50_331_648 // 48 MiB
+pub const DEFAULT_CHECKPOINT_MAX_BYTES: u64 = 100_663_296 // 96 MiB
 priv const DEFAULT_CHECKPOINT_SLOTS: u64 = 16
 /// The full path is already well below 100 us here; small side calls must not displace real sessions.
 priv const DEFAULT_CHECKPOINT_MIN_BODY_BYTES: u64 = 16_384

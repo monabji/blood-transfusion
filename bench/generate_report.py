@@ -497,7 +497,7 @@ def _growth_section(growth: Optional[Dict[str, Any]], rss: Optional[Dict[str, An
                     slower.append(f"{label} with {n} sessions, {'SQLite' if store == 'sqlite' else 'memory only'} ({_change(mid(rs), mid(base))})")
         out += [
             "",
-            "Session memory is capped at 48 MiB and 16 sessions. When the active sessions do not fit, the oldest is dropped and its next turn takes the full path and stores the session again.",
+            "This benchmark used the earlier 48 MiB checkpoint cap and 16 slots. The current cap is 96 MiB across 16 slots. When the active sessions do not fit, the oldest is dropped and its next turn takes the full path and stores the session again.",
             "",
         ]
         if slower:

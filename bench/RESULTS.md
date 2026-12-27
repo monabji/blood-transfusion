@@ -347,7 +347,7 @@ The real proxy, with every session sending its turns at the same moment. Values 
 | 16 | SQLite | before | 307 [304–307] | 307 [304–307] | 18,225 [17,986–18,924] | 3,965 [3,841–4,313] | 5,580 [5,412–6,573] |
 | 16 | SQLite | after | 386 [384–396] | 386 [384–396] | 27,298 [26,668–30,541] | 3,678 [3,349–3,829] | 7,903 [7,187–10,270] |
 
-Session memory is capped at 48 MiB and 16 sessions. When the active sessions do not fit, the oldest is dropped and its next turn takes the full path and stores the session again.
+This benchmark used the earlier 48 MiB checkpoint cap and 16 slots. The current cap is 96 MiB across 16 slots. When the active sessions do not fit, the oldest is dropped and its next turn takes the full path and stores the session again.
 
 **Slower than before in these runs:** warm p95 with 16 sessions, memory only (+29.4%) · warm p95 with 16 sessions, SQLite (+41.6%) · cold p50 with 8 sessions, memory only (+5.4%) · cold p50 with 8 sessions, SQLite (+21.2%) · cold p50 with 16 sessions, memory only (+29.5%) · cold p50 with 16 sessions, SQLite (+49.8%).
 
