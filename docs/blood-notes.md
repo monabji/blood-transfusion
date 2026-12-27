@@ -138,10 +138,18 @@ Package {
   - Remove `@derive(Copy)` from structs larger than 64 bytes (e.g., `BraceLexState`) to satisfy the `large_copy_struct` lint.
   - Avoid `let f = |...|` closure bindings (extract `priv fn` helpers), and return tuples from `Mutex.with` instead of mutating outer locals.
   - Returning `Option` values via `accept_opt(orig_len, move out_opt)` and `Option.Some(move out)` avoids `view_escapes` borrow errors.
+- **Phase 4 verified `v0.0.24` idioms & quirks:**
+  - **Child process spawning & signal handoff:** Open `std.sys.Signals.open([.Int, .Term])` on the main thread *before* spawning proxy `fork` threads and child processes via `std.sys.spawn_io(cmd, SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: false })` — `WatchedSpawn` ensures the child gets default unblocked `SIGINT`/`SIGTERM` while background threads inherit blocked signals. Poll `child.wait_within(100_000_000u64)` alongside `std.sys.Signals.try_recv`.
+  - **Clipboard integration:** Check `std.sys.which(prog, std.sys.WhichMode.BinaryOnly)` and feed text via `std.sys.spawn_stdin` (`write_all`, `close_stdin`, `close_exit`, `timeout_ns: 2_000_000_000u64`).
+  - **Linear `Fd` terminal size check:** Query `std.sys.Tty.winsize` without closing `stderr` via `let fd = std.os.from_raw(2i32); let ws = try { Option.Some(std.sys.Tty.winsize(fd)?) } catch { ... => Option.None }; let _ = std.os.into_raw(move fd)`.
+  - **Read-only `bsqlite.Database.open`:** Opens existing DBs without running DDL or creating missing files, supports `PRAGMA table_info(requests)` and `sqlite_master` introspection for backward compatibility with pre-Phase-4 schemas, and succeeds on `chmod 444` rollback-journal DBs (standard SQLite WAL mode still requires writable `-shm` even for readers).
+  - **Shared namespace hygiene & atomics:** All files in `src/` (outside `src/compress/`) share `namespace transfusion`, so private helper names must be unique across modules (e.g., `rep_push_box_line`). Blood rejects copying an atomic from `Option`, so use `Option<view std.sync.Atomic<u64>>` for optional atomic hooks.
+  - **Broken-pipe safety:** Use `std.sys.Stdio.write_out_or_broken_pipe(bytes)?` for CLI report output (`inspect`, `stats`, `receipt`) so piping to `head` exits cleanly instead of hitting `SIGPIPE`.
+  - **Struct layout hot-path tip:** Keep `Vec` scratch stacks (like `tmpl_stack: Vec<u64>`) outside hot lexer state structs (`BraceLexState`) when only one language uses them, keeping cold-path slicing under `< 1ms` p95.
 
 ---
 
-## 5. Phase 0–3 Benchmark & Verification Summary
+## 5. Phase 0–4 Benchmark & Verification Summary
 
 ### Phase 0 (Spike)
 - **Release binary size:** `1.8 MB` (minimal HTTP/TLS spike without compression/DB wired into `main`)
@@ -185,3 +193,21 @@ Package {
   - `bench-phase3-cold-safe` (cold 200 KB pytest, `n=50/50`): `p50=513us`, `p95=518us`, `p99=543us`
   - `bench-phase3-cold-bal` (cold 200 KB Rust, `n=50/50`): `p50=931us`, `p95=938us`, `p99=961us`
 - **Reviews & audits completed:** Round 1 **GPT-6.3 Astra** (2 P0, 9 P1, 3 P2 + cold/adversarial latency) and **Claude Opus 5.5** (edit-safety) findings resolved; Round 2 **GPT-6.3 Astra** follow-up hit OpenAI usage limit and was skipped per user instruction until reset; three **Gemini Helium** audits completed, culminating in **APPROVE** (all 8 edit-safety P1s and all 3 `--record` redaction P2s resolved and live-probed; zero P0/P1 remaining).
+
+### Phase 4 (Viral UX: CLI, Live HUD, `inspect`, `stats`, `receipt` & Hardening)
+- **Static & test gates:** `ok: check`, `ok` lint (`0` errors/warnings; 1 intentional `unmarked_copy` advice on `BraceLexState`), `136/136` tests passing, `src/compress/` verified `PURE`.
+- **Release binary size:** `8.1 MB` (`./transfusion`, `+0.6 MB` vs Phase 3).
+- **200 KB release microbench (`./transfusion bench-spike`, all `< 1ms` p95):**
+  - `bench-spike` (`n=500`): `p50=2us`, `p95=2us`, `p99=4us`
+  - `bench-phase2` (warm LRU, `n=500/500`): `p50=101us`, `p95=109us`, `p99=118us`
+  - `bench-phase3-logs` (`n=200/200`): `p50=85us`, `p95=87us`, `p99=98us`
+  - `bench-phase3-dedup` (`n=200/200`): `p50=235us`, `p95=244us`, `p99=253us`
+  - `bench-phase3-junk` (`n=200/200`): `p50=93us`, `p95=97us`, `p99=103us`
+  - `bench-phase3-slicer` (`n=200/200`): `p50=417us`, `p95=442us`, `p99=502us`
+  - `bench-phase3-tools` (`n=200/200`): `p50=543us`, `p95=549us`, `p99=588us`
+  - `bench-phase3-e2e` (`n=200/200`): `p50=99us`, `p95=102us`, `p99=105us`
+  - `bench-phase3-slicer-4500fn` (`n=50/50`): `p50=701us`, `p95=718us`, `p99=877us`
+  - `bench-phase3-cold-safe` (`n=50/50`): `p50=525us`, `p95=532us`, `p99=563us`
+  - `bench-phase3-cold-bal` (`n=50/50`): `p50=957us`, `p95=990us`, `p99=1013us`
+- **Live CLI smoke tests & audits:** Verified `--version`, `--help`, missing-DB non-creation, hostile `--project` ESC stripping (`0` `0x1b` bytes), loopback mock Anthropic `transfusion run` (`exit 0`, `saved $0.0013`, `p95 177us`), `inspect last`, `stats` / `stats --json`, `receipt` / `receipt --markdown`, `chmod 444` rollback-journal DB reads, `0` secret leaks across SQLite dump and CLI outputs, `0` project/session leaks in `receipt`, and clean `--port 0 --compact --no-db` `SIGINT` shutdown (`exit 0`).
+- **Reviews completed:** **Gemini Helium High** (0 P0, 1 P1, 6 P2) and **Gemini Neon High** (0 P0, 4 P1, 5 P2) — all confirmed P1/P2 findings resolved with regression tests.

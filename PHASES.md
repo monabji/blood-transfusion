@@ -110,26 +110,27 @@ To win over Hacker News, X, and power users paying $100–$200/mo, TRANSFUSION m
 
 ---
 
-## Phase 4 — Viral UX: 5-Second Setup, Live HUD & Trust Tools
+## Phase 4 — Viral UX: 5-Second Setup, Live HUD & Trust Tools *(Completed)*
 **Objective:** Make trying TRANSFUSION effortless and make the live savings visually impossible not to screenshot and share.
 
 ### Deliverables
-- [ ] **Zero-friction CLI:**
-  - `transfusion` — starts proxy on `:7777`, prints the 1-line `export` command (auto-copied with `--copy` optional), and renders the live HUD.
-  - `transfusion run -- claude` / `transfusion run -- opencode` / `transfusion run -- codex` — launches the agent with `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` pre-configured automatically.
+- [x] **Zero-friction CLI (`src/cli.blood`, `src/main.blood`):**
+  - `transfusion` — starts proxy on `:7777` (configurable via `--port` / `TRANSFUSION_PORT`), prints the 1-line `export` command (auto-copied with `--copy` via `pbcopy`/`wl-copy`/`xclip`/`xsel` with graceful `[clipboard unavailable]` fallback), and renders the live HUD.
+  - `transfusion run [--] <cmd> [args...]` — launches `claude` / `opencode` / `codex` (or any command) on an ephemeral loopback port with `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, and `TRANSFUSION_PROXY_URL` pre-configured, full `SIGINT`/`SIGTERM` handoff, bind-failure fast exit, exact child exit-code propagation, SQLite drain on exit, and a 1-line post-run summary.
   - Mode presets: `--mode=safe` (default: Passes 1–3), `--mode=balanced` (Passes 1–4), `--mode=aggressive` (Passes 1–5), `--passthrough` (telemetry only).
-- [ ] **Screenshot-worthy Live ANSI HUD:**
-  - Live ticking metrics: `Tokens stripped %` · `Prompt Cache Hit %` · `Proxy Overhead (µs)` · `TTFT` · `Saved (session / today / all-time $)`
-  - Per-pass savings bar (`Logs 44% | Dedup 31% | Slicer 18% | Junk 7%`)
-  - Compact single-line status mode (`--compact`) for tmux/split panes.
-- [ ] **Instant Trust & Debuggability:**
-  - `transfusion inspect [req_id|last]` — colorized side-by-side diff of original vs. compressed `tool_result`, token delta, and which pass fired.
-  - `transfusion stats` — daily/weekly/project breakdown from `bsqlite`.
-- [ ] **Built-in Virality (`transfusion receipt`):**
-  - Generates a crisp, anonymized ASCII/Markdown **"Savings Receipt"** card from real `bsqlite` provider-billed telemetry (sessions, tokens stripped, cache hit rate %, p95 proxy latency in µs, real `$` saved) ready to paste into X, Discord, Slack, or GitHub PRs.
+- [x] **Screenshot-worthy Live ANSI HUD (`src/metrics/hud.blood`):**
+  - Live ticking metrics (filtered strictly to 2xx LLM inference routes, excluding `count_tokens`, `passthrough`, and errors): `Tokens stripped %` · `Prompt Cache Hit %` · `Proxy Overhead (µs)` · `TTFT` · `Saved (session / today / all-time $)`
+  - Per-pass savings bar (`Logs 44% | Dedup 31% | Slicer 18% | Junk 7%`, plus `Tools` when non-zero, and `"replayed from prefix cache"` on warm-only sessions)
+  - Compact single-line status mode (`--compact`) for tmux/split panes, auto-selected when terminal width `< 60`, with flicker-free cursor hide/restore and clean non-TTY fallback.
+- [x] **Instant Trust & Debuggability (`src/metrics/inspect.blood`, `src/metrics/report.blood`, `src/cache/store.blood`):**
+  - `transfusion inspect [req_id|last]` — colorized side-by-side diff (auto-falling back to unified below 88 cols or with `--unified`) of original vs. compressed `tool_result` (capped at 64 KiB/side in `request_inspections`, pruned to latest 500 rows, defense-in-depth credential redaction, ESC/C1/bidi sanitization), token delta, and pass badge.
+  - `transfusion stats` — daily/weekly/project/model breakdown (`--days`, `--project`, `--json`, `--width`, `--no-color`, broken-pipe safe) from read-only `bsqlite.Database.open` queries compatible with pre-Phase-4 rollback-journal and `0444` rollback-journal DBs (never creating empty DBs when missing).
+- [x] **Built-in Virality (`transfusion receipt`):**
+  - Generates a crisp, strictly anonymized ASCII/Markdown **"Savings Receipt"** card from real provider-billed telemetry (sessions, requests, tokens stripped, cache hit rate %, p95/p50 proxy latency in µs, median TTFT, real `$` billed/saved, per-pass split, strict public-model allowlist rejecting `:`, ARNs, fine-tune orgs, and credential patterns) ready to paste into X, Discord, Slack, or GitHub PRs (`--md`/`--markdown`, `--since today|7d|30d|all`, `--session last`, `--copy` skipped on empty receipts).
 
 ### Exit Criteria
-- A new user can go from install to seeing live `$` saved in Claude Code in under 15 seconds, and inspect any compressed request with one command.
+- [x] A new user can go from install to seeing live `$` saved in Claude Code in under 15 seconds, and inspect any compressed request with one command.
+  - *Result:* `ok: check`, `ok` lint (`0` errors/warnings; 1 intentional `unmarked_copy` advice on `BraceLexState` to satisfy `large_copy_struct`), `136/136` tests passing, `src/compress/` verified `PURE`, `8.1 MB` release binary (`./transfusion`), and all 11 release microbenchmarks `< 1ms` p95 (`bench-spike`: `2us`, `bench-phase2`: `109us`, `bench-phase3-e2e`: `102us`, `cold-safe`: `532us`, `cold-bal`: `990us`, `slicer-4500fn`: `718us`). Live smoke verification passed across `--version`, `--help`, missing-DB non-creation, hostile `--project=$'\x1b[31mred' --no-color` (0 `0x1b` bytes), loopback mock Anthropic `transfusion run` (`exit 0`, `summary │ 1 req │ -1.8% tok │ cache 91.8% │ p95 177µs │ billed $0.0129 │ saved $0.0013`), `inspect last` (`[logs]`, side-by-side diff, 0 ESC), `stats` & `stats --json` (`python3 -m json.tool` valid), `receipt` & `receipt --markdown`, `chmod 444` rollback-journal read-only DB (note: SQLite WAL mode requires a writable `-shm` index even for readers, so `chmod 444` on WAL without writable `-shm` fails `i/o error` per standard SQLite semantics), secret-leak & anonymization audit (`0` secret hits across `sqlite3 .dump` and all CLI outputs; `0` `smoke-proj`/`session_id` hits in `receipt`), and standalone `--port 0 --compact --no-db` clean `SIGINT` shutdown (`exit 0`). Hardened through **Gemini Helium High** (0 P0, 1 P1, 6 P2) and **Gemini Neon High** (0 P0, 4 P1, 5 P2) reviews; all confirmed P1/P2 findings fixed with regression tests (note: **GPT-6.3 Astra** completed Stage 3 before hitting OpenAI usage limit, and **Claude Opus 5.5** on `antigravity` hit third-party quota before review).
 
 ---
 
