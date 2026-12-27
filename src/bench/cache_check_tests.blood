@@ -53,7 +53,7 @@ test "bench cache-check ignores null cache_control and hashes model before check
     assert bench_compare(b, .AnthropicMessages, mut previous)? == 1
 }
 
-test "bench cache-check keeps system, tools and tool_addition prefixes across a 15-turn restart in all modes" {
+test "bench cache-check keeps raw system text and stable tools and tool_addition prefixes across a 15-turn restart in all modes" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bench-system-")?
         defer std.r#test.TempDir.close(move dir)?
@@ -75,7 +75,7 @@ test "bench cache-check keeps system, tools and tool_addition prefixes across a 
             assert c.field("breakpoints_checked")?.as_u64()? > 100
             assert c.field("fail_open_count")?.as_u64()? == 0
             let system = c.field("pass_bytes")?.field("system")?.as_u64()?
-            assert (system > 0) == (mode != transfusion.compress.CompressionMode.Passthrough)
+            assert system == 0 // new sessions pin raw system text in every mode
         }
     }
 }
