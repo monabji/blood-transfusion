@@ -4209,15 +4209,19 @@ export function computeSessionFingerprint(route, rawBody, clientSessionId = "") 
 }
 
 // ---------------------------------------------------------------------------
-// Prefix-stable in-memory LRU
+// Prefix-stable session store
 // ---------------------------------------------------------------------------
 
+/**
+ * Pinned block results and tools policies are never evicted: once a session has sent compressed
+ * bytes, neither recomputing them nor falling back to the original keeps the prompt prefix stable.
+ * Blood gets the same guarantee from its bounded LRU by reading evicted rows back from SQLite.
+ * `capacity` therefore bounds only the `tool_addition` memo, whose values are pure recomputes.
+ */
 export class PrefixLru {
   constructor(capacity = DEFAULT_LRU_CAP) {
     this.capacity = capacity;
     this.map = new Map();
-    this.evictions = 0;
-    // Pass 5 `tool_addition` memo; its evictions only cost a recompute and never change output.
     this.toolAdditionMemo = new Map();
   }
   setToolAdditionMemo(key, val) {
@@ -4225,25 +4229,46 @@ export class PrefixLru {
     this.toolAdditionMemo.set(key, val);
   }
   get(key) {
-    if (!this.map.has(key)) return undefined;
-    const val = this.map.get(key);
-    this.map.delete(key);
-    this.map.set(key, val);
-    return val;
+    return this.map.get(key);
   }
   set(key, val) {
-    if (this.map.has(key)) this.map.delete(key);
-    else if (this.map.size >= this.capacity) {
-      const oldest = this.map.keys().next().value;
-      this.map.delete(oldest);
-      this.evictions++;
-    }
     this.map.set(key, val);
   }
   clear() {
     this.map.clear();
     this.toolAdditionMemo.clear();
-    this.evictions = 0;
+  }
+}
+
+/** One request's view of a `PrefixLru`: writes stay staged until `publish`, which is all-or-nothing. */
+class StagedWrites {
+  constructor(lru) {
+    this.lru = lru;
+    this.entries = new Map();
+    this.memos = new Map();
+  }
+  get(key) {
+    return this.entries.get(key) ?? this.lru.get(key);
+  }
+  set(key, val) {
+    this.entries.set(key, val);
+  }
+  getToolAdditionMemo(key) {
+    return this.memos.get(key) ?? this.lru.toolAdditionMemo.get(key);
+  }
+  setToolAdditionMemo(key, val) {
+    this.memos.set(key, val);
+  }
+  publish() {
+    try {
+      for (const [key, val] of this.entries) this.lru.set(key, val);
+      for (const [key, val] of this.memos) this.lru.setToolAdditionMemo(key, val);
+    } catch (err) {
+      // Only misses are staged, so every staged key was absent before this request.
+      for (const key of this.entries.keys()) this.lru.map.delete(key);
+      for (const key of this.memos.keys()) this.lru.toolAdditionMemo.delete(key);
+      throw err;
+    }
   }
 }
 
@@ -4429,16 +4454,16 @@ function extractCompressContext(body, latestUser, recentErrors, recentToolArgs) 
 }
 
 /** Minifies one `tool_addition` block, memoized per session; credential-bearing blocks stay verbatim. */
-function resolveToolAddition(block, sessionId, lru) {
+function resolveToolAddition(block, sessionId, store) {
   const raw = block.raw;
   const key = `${sessionId}|${sha256Hex(Buffer.from(raw, "utf8"))}`;
-  const memo = lru.toolAdditionMemo.get(key);
+  const memo = store.getToolAdditionMemo(key);
   if (memo !== undefined) return { ...memo, known: true };
   let comp = containsCredentialPattern(raw) ? null : minifyToolAdditionWire(block);
   if (comp !== null && containsCredentialPattern(comp)) comp = null;
   const saved = comp === null ? 0 : Buffer.byteLength(raw, "utf8") - Buffer.byteLength(comp, "utf8");
   const entry = { comp, saved };
-  lru.setToolAdditionMemo(key, entry);
+  store.setToolAdditionMemo(key, entry);
   return { ...entry, known: false };
 }
 
@@ -4451,10 +4476,22 @@ function passBucketForName(name) {
   return null;
 }
 
+/** Rewrites one request. Any failure, including in `lru`, forwards the original body and stores nothing. */
 export function processRequest(route, rawBody, mode, lru, clientSessionId = "") {
   const origStr = typeof rawBody === "string" ? rawBody : JSON.stringify(rawBody);
+  try {
+    const store = new StagedWrites(lru);
+    const result = rewriteRequest(route, origStr, mode, store, clientSessionId);
+    store.publish();
+    return result;
+  } catch {
+    return { ...untouchedResult(origStr), failOpen: true };
+  }
+}
+
+function untouchedResult(origStr) {
   const origBytes = Buffer.byteLength(origStr, "utf8");
-  const result = {
+  return {
     origBytes,
     sentBytes: origBytes,
     newStrippedBytes: 0,
@@ -4464,8 +4501,11 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
     failOpen: false,
     outStr: origStr,
   };
+}
 
-  if (mode === "passthrough" || route === "passthrough" || origBytes === 0) {
+function rewriteRequest(route, origStr, mode, store, clientSessionId) {
+  const result = untouchedResult(origStr);
+  if (mode === "passthrough" || route === "passthrough" || result.origBytes === 0) {
     return result;
   }
 
@@ -4664,23 +4704,20 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
 
   const ctx = extractCompressContext(body, latestUser, recentErrors, recentToolArgs);
 
-  // Entries evicted from the LRU are never recomputed: the session may have sent other bytes.
-  const evicted = lru.evictions > 0;
-
   // Pin the Pass 5 policy per session so a mode change never alters bytes already sent.
   const hasTools = fp.toolsHash !== "";
   let minifyTools = false;
   let toolsPolicyInserted = false;
   if (hasTools || toolAdditions.length > 0) {
     const polKey = makeCacheKey(fp.sessionId, TOOLS_POLICY_KEY, hasTools ? fp.toolsHash : sha256Hex(Buffer.alloc(0)));
-    let pol = lru.get(polKey);
-    if (pol === undefined && !evicted) {
+    let pol = store.get(polKey);
+    if (pol === undefined) {
       const apply = mode === "aggressive";
       pol = { passName: apply ? "tools_agg_v2" : "tools_raw", unchanged: !apply };
-      lru.set(polKey, pol);
+      store.set(polKey, pol);
       toolsPolicyInserted = true;
     }
-    minifyTools = pol?.passName === "tools_agg_v2";
+    minifyTools = pol.passName === "tools_agg_v2";
   }
 
   // Transcript-local snapshot tracking + `:b<hash8>` base-hash binding
@@ -4740,7 +4777,7 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
     };
 
     const cacheKey = makeCacheKey(fp.sessionId, effKey, t.contentHash);
-    const cached = lru.get(cacheKey);
+    const cached = store.get(cacheKey);
     if (cached !== undefined) {
       updateTranscriptBase(cached.passName);
       if (!cached.unchanged) {
@@ -4749,7 +4786,7 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
       }
       continue;
     }
-    if (evicted || containsCredentialPattern(t.contentBuf)) continue;
+    if (containsCredentialPattern(t.contentBuf)) continue;
 
     let prevSnap = null;
     if (boundIdx !== undefined && transcriptBases.get(t.filePath) === boundIdx) {
@@ -4767,11 +4804,11 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
 
     const compBytes = Buffer.byteLength(outcome.compText, "utf8");
     const unchanged = !outcome.changed || compBytes >= t.contentBuf.length || compBytes > MAX_PERSIST_BLOCK_BYTES;
-    lru.set(cacheKey, {
+    store.set(cacheKey, {
       passVer: PIPELINE_PASS_VER,
       origBytes: t.contentBuf.length,
       compBytes,
-      compText: outcome.compText,
+      compText: unchanged ? "" : outcome.compText,
       passName: outcome.passName,
       unchanged,
     });
@@ -4795,7 +4832,7 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
   // Pass 5 on `tool_addition` blocks, under the same pinned policy.
   if (minifyTools) {
     for (const part of toolAdditions) {
-      const min = resolveToolAddition(part.node, fp.sessionId, lru);
+      const min = resolveToolAddition(part.node, fp.sessionId, store);
       if (min.comp === null) continue;
       edit(part.node, min.comp);
       // Blocks appended after the last assistant output are credited once, then count as replayed.

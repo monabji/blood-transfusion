@@ -666,3 +666,72 @@ test("Benchmark runner processes the corpus body's exact wire bytes", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+// Two log outputs plus tools[] and a tool_addition, so one request stages every kind of entry.
+const pinnedTurn = (sid, more = []) => JSON.stringify({
+  tools: [bigTool("a")],
+  messages: [
+    { role: "user", content: `start ${sid}` },
+    { role: "system", content: [addition("late")] },
+    { role: "assistant", content: ["t1", "t2"].map((id) => ({ type: "tool_use", id, name: "Bash", input: { command: "pytest" } })) },
+    { role: "user", content: ["t1", "t2"].map((id) => ({ type: "tool_result", tool_use_id: id, content: `${JSON.parse(LOG_WIRE)} ${id}` })) },
+    ...more,
+  ],
+});
+const NEXT_TURN = [{ role: "assistant", content: "ok" }, { role: "user", content: "next" }];
+
+test("Capacity pressure never changes bytes a session already sent", () => {
+  const run = (raw, lru, mode = "aggressive") => processRequest("anthropic.messages", raw, mode, lru);
+  for (const capacity of [0, 1, 2, 16384]) {
+    const lru = new PrefixLru(capacity);
+    const first = run(pinnedTurn("s0"), lru);
+    assert.deepEqual(first.passes, ["logs", "tools"]);
+    for (let i = 1; i <= 5; i++) {
+      // New sessions keep compressing too, exactly as they would on an empty store.
+      assert.equal(run(pinnedTurn(`s${i}`), lru).outStr, run(pinnedTurn(`s${i}`), new PrefixLru()).outStr);
+    }
+    for (const mode of ["safe", "aggressive"]) {
+      const later = run(pinnedTurn("s0", NEXT_TURN), lru, mode);
+      assert.equal(later.failOpen, false);
+      assert.ok(later.outStr.startsWith(first.outStr.slice(0, -2)), `capacity ${capacity}, ${mode}`);
+    }
+  }
+});
+
+test("Store failures forward the original request and publish nothing", () => {
+  const raw = pinnedTurn("s0").replace('{"tools":', '{ "tools" : ');
+  const run = (lru, body = raw) => processRequest("anthropic.messages", body, "aggressive", lru);
+  const clean = run(new PrefixLru());
+  assert.notEqual(clean.outStr, raw);
+  const failOnCall = (lru, method, n) => {
+    let calls = 0;
+    lru[method] = function (...args) {
+      if (++calls === n) throw new Error("injected");
+      return PrefixLru.prototype[method].apply(this, args);
+    };
+  };
+  // Policy plus two blocks are read and written; the memo is written once.
+  for (const [method, n] of [["get", 1], ["get", 2], ["get", 3], ["set", 1], ["set", 2], ["set", 3], ["setToolAdditionMemo", 1]]) {
+    const label = `${method} #${n}`;
+    const lru = new PrefixLru();
+    failOnCall(lru, method, n);
+    assert.deepEqual(run(lru), {
+      origBytes: Buffer.byteLength(raw), sentBytes: Buffer.byteLength(raw), newStrippedBytes: 0, replayedStrippedBytes: 0,
+      passBytes: { logs: 0, dedup: 0, junk: 0, slicer: 0, tools: 0 }, passes: [], failOpen: true, outStr: raw,
+    }, label);
+    assert.deepEqual([lru.map.size, lru.toolAdditionMemo.size], [0, 0], label);
+    assert.deepEqual(run(lru), clean, `${label}: recovers as if the failed request never ran`);
+  }
+
+  // A failure on a later turn leaves the entries that earlier turns published.
+  const lru = new PrefixLru();
+  run(lru);
+  const before = new Map(lru.map);
+  const extra = [...NEXT_TURN, { role: "assistant", content: [{ type: "tool_use", id: "t3", name: "Bash", input: { command: "pytest" } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t3", content: JSON.parse(LOG_WIRE) }] }];
+  const turn2 = pinnedTurn("s0", extra).replace('{"tools":', '{ "tools" : ');
+  failOnCall(lru, "set", 1);
+  assert.equal(run(lru, turn2).outStr, turn2);
+  assert.deepEqual(lru.map, before);
+  assert.ok(run(lru, turn2).outStr.startsWith(clean.outStr.slice(0, -2)));
+});
