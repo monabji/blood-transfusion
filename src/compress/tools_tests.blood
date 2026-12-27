@@ -129,3 +129,166 @@ test "tools minifier evaluates $defs key properly and trims nested $defs propert
     assert s.contains("Human readable label for this item")
     assert !s.contains("Examples:")
 }
+
+priv fn tools_min_str(raw: str, mode: CompressionMode) -> str {
+    match minify_tools_json_for_mode(raw, mode) {
+        .Some(v) => std.text.from_utf8_lossy(v.view_of()),
+        .None => "",
+    }
+}
+
+priv fn tool_addition_min_str(raw: str, mode: CompressionMode) -> str {
+    match minify_tool_addition_json(raw, mode) {
+        .Some(v) => std.text.from_utf8_lossy(v.view_of()),
+        .None => "",
+    }
+}
+
+priv const TOOLS_META_FIXTURE: str = r####"[{
+  "name": "Meta",
+  "description": "Runs a metadata lookup.",
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "urn:meta",
+    "$comment": "internal root note",
+    "title": "MetaArgs",
+    "type": "object",
+    "required": ["title", "$comment", "examples"],
+    "$defs": {"title": {"type": "string", "title": "InnerTitle", "minLength": 1}},
+    "properties": {
+      "title": {"type": "string", "title": "TitleField", "examples": ["ex-a", "ex-b"]},
+      "$comment": {"$ref": "#/$defs/title", "$comment": "nested note"},
+      "examples": {"type": "array", "items": {"type": "string", "title": "ItemTitle"}},
+      "x-google-enum-descriptions": {"type": "string"},
+      "kind": {
+        "enum": ["a", "b"],
+        "x-google-enum-descriptions": ["first  kind", "second  kind"],
+        "const": {"title": "keep", "$comment": "keep", "examples": [1]},
+        "default": {"title": "keep-default", "$comment": "keep-default"}
+      },
+      "odd": {"title": {"not": "a string"}, "anyOf": [{"title": "AnyTitle", "format": "uri"}]}
+    }
+  },
+  "cache_control": {"type": "ephemeral", "title": "cc", "$comment": "cc"}
+}]"####
+
+test "tools mode gate and description caps differ between balanced and aggressive" {
+    let raw = r#"[ {"name":"Cap","description":"alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta","input_schema":{"type":"object","properties":{"p":{"type":"string","description":"alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta"}}}} ]"#
+    assert minify_tools_json_for_mode(raw, CompressionMode.Passthrough) is .None
+    assert minify_tools_json_for_mode(raw, CompressionMode.Safe) is .None
+    let bal = tools_min_str(raw, CompressionMode.Balanced)
+    let agg = tools_min_str(raw, CompressionMode.Aggressive)
+    assert bal.len() > agg.len()
+    assert agg.len() > 0u64
+    assert bal == tools_min_str(raw, CompressionMode.Balanced)
+    let .Some(legacy) = minify_tools_json(raw) else {
+        assert false
+        return
+    }
+    assert std.text.from_utf8_lossy(legacy.view_of()) == agg
+
+    let long = "alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta"
+    for cap in [160u64, 100u64, 80u64, 50u64] {
+        let d = compact_description_text(long, cap)
+        assert d.len() <= cap
+        assert d.len() > cap / 2u64
+        let expect_in: str = if cap == 160u64 || cap == 80u64 { bal } else { agg }
+        assert expect_in.contains(sys_cat(["\"description\":\"", d.clone(), "\""]))
+    }
+}
+
+test "tools minifier drops schema annotations only in schema positions" {
+    let bal = tools_min_str(TOOLS_META_FIXTURE, CompressionMode.Balanced)
+    let agg = tools_min_str(TOOLS_META_FIXTURE, CompressionMode.Aggressive)
+    for s in [bal.clone(), agg.clone()] {
+        assert !s.contains("internal root note")
+        assert !s.contains("nested note")
+        assert !s.contains("first  kind")
+        assert s.contains(r#""$schema":"https://json-schema.org/draft/2020-12/schema""#)
+        assert s.contains(r#""$id":"urn:meta""#)
+        assert s.contains(r#""required":["title","$comment","examples"]"#)
+        assert s.contains(r#""$defs":{"title":{"type":"string""#)
+        assert s.contains(r##""$comment":{"$ref":"#/$defs/title"}"##)
+        assert s.contains(r#""x-google-enum-descriptions":{"type":"string"}"#)
+        assert s.contains(r#""enum":["a","b"]"#)
+        assert s.contains(r#""const":{"title":"keep","$comment":"keep","examples":[1]}"#)
+        assert s.contains(r#""default":{"title":"keep-default","$comment":"keep-default"}"#)
+        assert s.contains(r#""title":{"not":"a string"}"#)
+        assert s.contains(r#""cache_control":{"type":"ephemeral","title":"cc","$comment":"cc"}"#)
+    }
+    assert bal.contains(r#""title":"MetaArgs""#)
+    assert bal.contains(r#""examples":["ex-a","ex-b"]"#)
+    assert bal.contains(r#""title":"AnyTitle""#)
+    assert !agg.contains("MetaArgs")
+    assert !agg.contains("InnerTitle")
+    assert !agg.contains("AnyTitle")
+    assert !agg.contains("ex-a")
+    assert agg.contains(r#""properties":{"title":{"type":"string"},"#)
+    // A user property named "examples" is kept verbatim, including its nested annotations.
+    assert agg.contains(r#""examples":{"type":"array","items":{"type":"string","title":"ItemTitle"}}"#)
+    assert agg.contains(r#""anyOf":[{"format":"uri"}]"#)
+}
+
+test "tools minifier emits valid JSON when dropped keys are the only keys, and stays strict inside them" {
+    let only = r#"[{"name":"A","input_schema":{"$comment":"x","type":"object","title":"T"}},{"name":"B","input_schema":{"$comment":"gone"}}]"#
+    assert tools_min_str(only, CompressionMode.Aggressive) == r#"[{"name":"A","input_schema":{"type":"object"}},{"name":"B","input_schema":{}}]"#
+    let dup_key = r#"[{"name":"A","input_schema":{"$comment":"x","$comment":"y","type":"object"}}]"#
+    assert minify_tools_json_for_mode(dup_key, CompressionMode.Balanced) is .None
+    let dup_inside = r#"[{"name":"A","input_schema":{"$comment":{"a":1,"a":2},"type":"object"}}]"#
+    assert minify_tools_json_for_mode(dup_inside, CompressionMode.Balanced) is .None
+    let lone = r#"[{"name":"A","input_schema":{"$comment":"\uD800","type":"object"}}]"#
+    assert minify_tools_json_for_mode(lone, CompressionMode.Balanced) is .None
+}
+
+test "tools description strips inline example spans only when substantive text remains" {
+    let d = compact_description_text("Searches the workspace index. <EXAMPLE>query one</Example> Returns ranked matches. <example>\nquery two\n</example>", 160u64)
+    assert d == "Searches the workspace index. Returns ranked matches."
+    assert compact_description_text("Tiny. <example>call()</example>", 160u64) == "Tiny. <example>call()</example>"
+    assert compact_description_text("Wrap every query inside an <example> tag", 160u64) == "Wrap every query inside an <example> tag"
+}
+
+test "tool_addition minifier compacts only the inline definition" {
+    let raw = r#"{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"Look","description":"Looks   up   a   record   by   key.","input_schema":{"type":"object","title":"LookArgs","$comment":"note","properties":{"title":{"type":"string"}}}},"note":"a  b"},"cache_control":{"type":"ephemeral","ttl":"1h"},"title":"keep  me"}"#
+    assert tool_addition_min_str(raw, CompressionMode.Aggressive) == r#"{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"Look","description":"Looks up a record by key.","input_schema":{"type":"object","properties":{"title":{"type":"string"}}}},"note":"a  b"},"cache_control":{"type":"ephemeral","ttl":"1h"},"title":"keep  me"}"#
+    let bal = tool_addition_min_str(raw, CompressionMode.Balanced)
+    assert bal.contains(r#""title":"LookArgs""#)
+    assert !bal.contains(r#"$comment"#)
+    assert bal == tool_addition_min_str(raw, CompressionMode.Balanced)
+    assert minify_tool_addition_json(raw, CompressionMode.Safe) is .None
+    assert minify_tool_addition_json(raw, CompressionMode.Passthrough) is .None
+    // Key order must not matter.
+    let reordered = r#"{"tool":{"definition":{"name":"L","input_schema":{"$comment":"n"}},"type":"tool_definition"},"type":"tool_addition"}"#
+    assert tool_addition_min_str(reordered, CompressionMode.Balanced) == r#"{"tool":{"definition":{"name":"L","input_schema":{}},"type":"tool_definition"},"type":"tool_addition"}"#
+}
+
+test "tool_addition minifier applies the same rules as the tools array path" {
+    let arr = tools_min_str(TOOLS_META_FIXTURE, CompressionMode.Aggressive)
+    let fixture_bytes: [u8] = TOOLS_META_FIXTURE
+    let def = std.text.from_utf8_lossy(fixture_bytes[1u64..fixture_bytes.len - 1u64])
+    let raw = sys_cat([r#"{"type":"tool_addition","tool":{"type":"tool_definition","definition":"#, def.clone(), "}}"])
+    let arr_bytes: [u8] = arr
+    let want = sys_cat([r#"{"type":"tool_addition","tool":{"type":"tool_definition","definition":"#, std.text.from_utf8_lossy(arr_bytes[1u64..arr_bytes.len - 1u64]), "}}"])
+    assert arr.len() > 0u64
+    assert tool_addition_min_str(raw, CompressionMode.Aggressive) == want
+}
+
+test "tool_addition minifier returns none for other shapes and invalid JSON" {
+    let cases: Vec<str> = [
+        r#"{"type":"tool_addition","tool":{"type":"tool_reference","name":"Look"},   "x":1}"#,
+        r#"{"type":"tool_removal","tool":{"type":"tool_definition","definition":{"name":"A",  "x":1}}}"#,
+        r#"{"type":"tool_addition","tool":{"type":"tool_definition"},   "x":1}"#,
+        r#"{"type":"tool_addition","tool":{"type":"tool_definition","definition":"str"},   "x":1}"#,
+        r#"{"type":"tool_addition","tool":"Look",   "x":1}"#,
+        r#"{"tool":{"type":"tool_definition","definition":{"name":"A",  "x":1}}}"#,
+        r#"{"type":"tool_addition","type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"A"}}}"#,
+        r#"{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"A",  "name":"B"}}}"#,
+        r#"{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"\uD800",  "x":1}}}"#,
+        r#"{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"A",  "x":1}}} trailing"#,
+        r#"{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"A",  "x":1}"#,
+        r#"[ {"name":"A"} ]"#,
+        "",
+    ]
+    for c in cases {
+        assert minify_tool_addition_json(c, CompressionMode.Aggressive) is .None
+    }
+}

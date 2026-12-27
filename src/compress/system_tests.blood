@@ -1,0 +1,167 @@
+namespace transfusion.compress
+
+priv fn sys_min_str(raw: str, mode: CompressionMode) -> str {
+    match compact_system_text(raw, mode) {
+        .Some(o) => o.comp_text,
+        .None => "",
+    }
+}
+
+priv fn sys_repeat(s: str, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push_str(s)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn sys_cat(parts: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let i: u64 = 0u64
+    while i < parts.len {
+        out.push_str(parts[i])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Removable padding (dropped horizontal rules) that lifts a fixture over the size and savings gates.
+priv fn sys_pad() -> str {
+    sys_repeat("----------------------------------------\n", 30u64)
+}
+
+priv fn sys_mcp_fixture() -> str {
+    sys_cat(["# Harness\n\nKeep every harness rule.\n\n# MCP Server Instructions\n\nServers provided these   notes:\n\n", "## alpha  \n\nAlpha looks up records. Use `find_record` then `alpha.update/item`, never `two words` or `x`. Again `find_record`.\n", sys_repeat("Alpha filler guidance line.\n", 80u64), "\n## beta\nBeta body with `beta_tool`.\n", sys_repeat("Beta filler guidance.\n", 20u64), "\n## gamma\nGamma body. ", sys_repeat("Gamma words ", 22u64), "\n", "\n## delta\nTiny delta note.\n", "\n# Environment\n\n## Rules\nEnvironment rule text.\n", sys_repeat("Environment filler guidance line.\n", 80u64)])
+}
+
+test "system pass is deterministic and reports pass metadata" {
+    let raw = sys_mcp_fixture()
+    for mode in [CompressionMode.Safe, CompressionMode.Balanced, CompressionMode.Aggressive] {
+        let .Some(a) = compact_system_text(raw, mode) else {
+            assert false
+            return
+        }
+        let .Some(b) = compact_system_text(raw, mode) else {
+            assert false
+            return
+        }
+        assert a == b
+        assert a.pass_name == "system"
+        assert a.pass_ver == PIPELINE_PASS_VER
+        assert a.changed
+        assert a.comp_text.len() < raw.len()
+    }
+}
+
+test "system pass bails out on passthrough, small, billing-header, and low-savings text" {
+    let raw = sys_cat(["Rules here.\n", sys_pad()])
+    assert compact_system_text(raw, CompressionMode.Safe) is .Some(_)
+    assert compact_system_text(raw, CompressionMode.Passthrough) is .None
+    assert compact_system_text(sys_cat(["  x-anthropic-billing-header: cc_version=1;\n", raw.clone()]), CompressionMode.Aggressive) is .None
+    assert compact_system_text(sys_cat(["Rules.\n", sys_repeat("-----\n", 160u64)]), CompressionMode.Aggressive) is .None
+    assert compact_system_text(sys_cat(["One   gap.\n", sys_repeat("Plain line of text.\n", 100u64)]), CompressionMode.Aggressive) is .None
+    // Whitespace/rule-only input must never become an empty system block.
+    assert compact_system_text(sys_pad(), CompressionMode.Aggressive) is .None
+    assert compact_system_text("", CompressionMode.Aggressive) is .None
+}
+
+test "system pass normalizes markdown outside fences" {
+    let raw = sys_cat(["Intro  with   gaps \t\n\n\n\n---\n\n* * *\n___\n  - nested\t\titem\n\ttabbed\r\nend\n", sys_pad(), "tail  end  "])
+    assert sys_min_str(raw, CompressionMode.Safe) == "Intro with gaps\n\n  - nested item\n\ttabbed\r\nend\ntail end"
+}
+
+test "system pass keeps fenced code byte-identical" {
+    let fence = "```yaml\n---\nkey:    value  \n\n\n\n# MCP instructions\n## not a server\n<example>\n~~~\n    indented\t\tcode\n```\n"
+    let tilde = "~~~~\n---\n```\n~~~\n***\na   b\n~~~~\n"
+    let raw = sys_cat(["Before   text\n", fence.clone(), "\n", tilde.clone(), "After   text\n", sys_pad()])
+    for mode in [CompressionMode.Safe, CompressionMode.Balanced, CompressionMode.Aggressive] {
+        assert sys_min_str(raw, mode) == sys_cat(["Before text\n", fence.clone(), "\n", tilde.clone(), "After text\n"])
+    }
+}
+
+test "system pass compacts MCP subsections per mode and stops at the next H1" {
+    let raw = sys_mcp_fixture()
+    let tail = sys_cat(["\n# Environment\n\n## Rules\nEnvironment rule text.\n", sys_repeat("Environment filler guidance line.\n", 80u64)])
+    let safe = sys_min_str(raw, CompressionMode.Safe)
+    let bal = sys_min_str(raw, CompressionMode.Balanced)
+    let agg = sys_min_str(raw, CompressionMode.Aggressive)
+    for s in [safe.clone(), bal.clone(), agg.clone()] {
+        assert std.bytes.starts_with(s, "# Harness\n\nKeep every harness rule.\n\n# MCP Server Instructions\n\nServers provided these notes:\n\n## alpha\nAlpha looks up records.")
+        assert s.contains("\nTools: `find_record`, `alpha.update/item`\n[transfusion: compacted ")
+        assert !s.contains("Alpha filler")
+        assert s.contains("## delta\nTiny delta note.\n")
+        assert bytes_ends_with(s, tail)
+    }
+    assert safe.contains("Beta filler")
+    assert safe.contains("Gamma words Gamma words")
+    assert !bal.contains("Beta filler guidance.\nBeta filler guidance.")
+    assert bal.contains("## beta\nBeta body with `beta_tool`.\nTools: `beta_tool`\n[transfusion: compacted ")
+    assert bal.contains("B MCP instructions; use tool schemas directly]\n\n## gamma\nGamma body.")
+    assert bal.contains(sys_repeat("Gamma words ", 19u64))
+    assert !agg.contains(sys_repeat("Gamma words ", 19u64))
+}
+
+test "system pass only compacts under an MCP instructions H1" {
+    let body = sys_cat(["## server\nServer line.\n", sys_repeat("Filler guidance line.\n", 150u64)])
+    for h in ["# Environment\n", "# MCP servers\n", "## MCP Server Instructions\n"] {
+        let raw = sys_cat([h.clone(), body.clone(), sys_pad()])
+        assert sys_min_str(raw, CompressionMode.Aggressive) == sys_cat([h.clone(), body.clone()])
+    }
+    let ci = sys_min_str(sys_cat(["# mcp INSTRUCTIONS\n", body.clone()]), CompressionMode.Safe)
+    assert ci == "# mcp INSTRUCTIONS\n## server\nServer line.\n[transfusion: compacted 3313B MCP instructions; use tool schemas directly]\n"
+}
+
+test "system pass caps MCP tool identifiers and summary length" {
+    let body = sys_cat(["\n### Heading skipped\n---\n", sys_repeat("wordy ", 60u64), "\n`t1` `t2` `t3` `t4` `t5` `t6` `t7` `t8` `t9`\n", sys_repeat("Filler guidance line.\n", 100u64)])
+    let raw = sys_cat(["# MCP Server Instructions\n## s\n", body.clone()])
+    for mode in [CompressionMode.Safe, CompressionMode.Aggressive] {
+        let s = sys_min_str(raw, mode)
+        let sb: [u8] = s
+        let spans = split_line_spans(s)
+        let cap: u64 = if mode == CompressionMode.Aggressive { 120u64 } else { 180u64 }
+        let summary: [u8] = sb[spans[2].start..spans[2].content_end]
+        assert summary.len <= cap
+        assert summary.len > cap / 2u64
+        assert bytes_ends_with(summary, b"wordy...")
+        assert s.contains("Tools: `t1`, `t2`, `t3`, `t4`, `t5`, `t6`, `t7`, `t8`\n")
+    }
+}
+
+test "system pass never deletes a core heading swallowed by an unclosed server fence" {
+    let raw = sys_cat(["# MCP Server Instructions\n## s\nServer.\n```bash\ntruncated\n\n# Environment\nCore rule.\n", sys_repeat("Core filler guidance.\n", 150u64)])
+    let s = sys_min_str(sys_cat([sys_pad(), raw.clone()]), CompressionMode.Aggressive)
+    assert s == raw
+}
+
+test "system pass strips only large example blocks and only in aggressive" {
+    let big = sys_cat(["<example>\n", sys_repeat("user: do something useful\n", 20u64), "</example>\n"])
+    let good = sys_cat(["<Good-Example>\n", sys_repeat("assistant: fine\n", 30u64), "</good-example>\n"])
+    let bad = sys_cat(["<bad-example>\n", sys_repeat("assistant: poor\n", 30u64), "</bad-example>\n"])
+    let small = "<example>\nuser: 2 + 2\nassistant: 4\n</example>\n"
+    let unclosed = "<example>\nRule that must survive.\n"
+    let raw = sys_cat(["Core rule one.\n", big.clone(), good.clone(), bad.clone(), small.clone(), "Core rule two.\n", sys_pad()])
+    let kept = sys_cat(["Core rule one.\n", big.clone(), good.clone(), bad.clone(), small.clone(), "Core rule two.\n"])
+    assert sys_min_str(raw, CompressionMode.Safe) == kept
+    assert sys_min_str(raw, CompressionMode.Balanced) == kept
+    assert sys_min_str(raw, CompressionMode.Aggressive) == sys_cat(["Core rule one.\n", small.clone(), "Core rule two.\n"])
+    // An unclosed opener must not pair with a later block's closing tag.
+    let filler = sys_repeat("Core filler guidance.\n", 30u64)
+    assert sys_min_str(sys_cat([unclosed.clone(), filler.clone(), big.clone(), "End.\n"]), CompressionMode.Aggressive) == sys_cat([unclosed.clone(), filler.clone(), "End.\n"])
+}
+
+test "system pass truncates multibyte summaries on codepoint boundaries" {
+    let shift: u64 = 0u64
+    while shift < 4u64 {
+        let raw = sys_cat(["# MCP Server Instructions\n## s\n", sys_repeat("a", shift), sys_repeat("日本🚀", 300u64), "\n\n# Next — émoji 🚀\nrule  é\n"])
+        for mode in [CompressionMode.Safe, CompressionMode.Balanced, CompressionMode.Aggressive] {
+            let s = sys_min_str(raw, mode)
+            assert s.len() > 0u64
+            assert !s.contains("\u{FFFD}")
+            assert s.contains("...\n[transfusion: compacted ")
+            assert bytes_ends_with(s, "\n\n# Next — émoji 🚀\nrule é\n")
+        }
+        shift += 1u64
+    }
+}

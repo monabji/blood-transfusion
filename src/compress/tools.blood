@@ -1,8 +1,16 @@
 namespace transfusion.compress
 
 priv const MAX_TOOLS_JSON_DEPTH: u64 = 64u64
-priv const TOOL_TOP_DESC_CAP: u64 = 240u64
-priv const TOOL_PROP_DESC_CAP: u64 = 140u64
+
+/// Byte cap for tool-level descriptions in `mode`.
+priv fn tool_top_desc_cap(mode: CompressionMode) -> u64 {
+    if mode == CompressionMode.Aggressive { 100u64 } else { 160u64 }
+}
+
+/// Byte cap for nested schema/property descriptions in `mode`.
+priv fn tool_prop_desc_cap(mode: CompressionMode) -> u64 {
+    if mode == CompressionMode.Aggressive { 50u64 } else { 80u64 }
+}
 
 priv fn is_markdown_hr_line(tr: [u8]) -> bool {
     if tr.len < 3u64 {
@@ -33,9 +41,35 @@ priv fn strip_heading_hashes(tr: [u8]) -> [u8] {
     tr
 }
 
+/// Replaces every closed `<example>...</example>` span with one space. Returns `text` unchanged
+/// when there is no closed span or fewer than 24 bytes of substantive text would remain.
+priv fn strip_inline_examples(text: str) -> str {
+    let b: [u8] = text
+    if !bytes_contains_ci(b, b"<example>") {
+        return text.clone()
+    }
+    let lower = ascii_lower_str(text)
+    let lb: [u8] = lower
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let pos: u64 = 0u64
+    while true {
+        let .Some(open) = find_subbytes(lb, pos, b"<example>") else { break }
+        let .Some(close) = find_subbytes(lb, open, b"</example>") else { break }
+        out.push_bytes(b[pos..open])
+        out.push_byte(32u8)
+        pos = close + 10u64
+    }
+    out.push_bytes(b[pos..b.len])
+    if trim_ascii_slice(out.view_of()).len < 24u64 {
+        return text.clone()
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 priv fn compact_description_text(raw: str, max_len: u64) -> str {
-    let spans = split_line_spans(raw)
-    let orig_bytes: [u8] = raw
+    let source = strip_inline_examples(raw)
+    let spans = split_line_spans(source)
+    let orig_bytes: [u8] = source
     let out = std.bytes.Bytes.with_capacity(raw.len())
     let emitted_lines: u64 = 0u64
 
@@ -182,12 +216,25 @@ priv fn is_schema_array_key(k: str) -> bool {
     k == "anyOf" || k == "oneOf" || k == "allOf" || k == "prefixItems"
 }
 
+/// Schema annotations with no validation semantics that are safe to omit in `mode`.
+/// Callers must only consult this for keys of a `SchemaObj`, never for user property names.
+priv fn is_droppable_schema_key(k: str, kind: std.json.Kind, mode: CompressionMode) -> bool {
+    if k == r#"$comment"# || k == "x-google-enum-descriptions" {
+        return true
+    }
+    if mode != CompressionMode.Aggressive {
+        return false
+    }
+    k == "examples" || (k == "title" && kind is .Str)
+}
+
 priv fn write_minified_json_value(
     mut p: std.json.Pull,
     mut out: std.bytes.Bytes,
     depth: u64,
     ctx: ToolSchemaCtx,
     desc_cap: u64,
+    mode: CompressionMode,
 ) fails { std.json.Bad } {
     if depth > MAX_TOOLS_JSON_DEPTH {
         fail std.json.Bad { at: 0, expected: "nesting <= 64", found: .Other }
@@ -208,6 +255,12 @@ priv fn write_minified_json_value(
                     fail std.json.Bad { at: p.offset(), expected: "unique object key", found: .Other }
                 }
                 seen_keys.insert(key_str.clone(), true)
+                if ctx == ToolSchemaCtx.SchemaObj && is_droppable_schema_key(key_str, p.peek_kind()?, mode) {
+                    // Walk the dropped value with the same strictness (depth, duplicate keys, surrogates).
+                    let dropped = std.bytes.Bytes.with_capacity(64u64)
+                    write_minified_json_value(mut p, mut dropped, depth + 1u64, ToolSchemaCtx.LiteralSubtree, 0u64, mode)?
+                    continue
+                }
                 if !first {
                     out.push_byte(44u8) // ','
                 }
@@ -225,13 +278,13 @@ priv fn write_minified_json_value(
                     } else if key_str == "input_schema" || key_str == "parameters" {
                         child_ctx = ToolSchemaCtx.SchemaObj
                     } else if key_str == "description" {
-                        child_desc_cap = TOOL_TOP_DESC_CAP
+                        child_desc_cap = tool_top_desc_cap(mode)
                     }
                 } else if ctx == ToolSchemaCtx.ToolFuncObj {
                     if key_str == "parameters" {
                         child_ctx = ToolSchemaCtx.SchemaObj
                     } else if key_str == "description" {
-                        child_desc_cap = TOOL_TOP_DESC_CAP
+                        child_desc_cap = tool_top_desc_cap(mode)
                     }
                 } else if ctx == ToolSchemaCtx.PropertiesMap {
                     // User-defined property name: its value is a JSON Schema object.
@@ -242,10 +295,10 @@ priv fn write_minified_json_value(
                     } else if is_nested_schema_key(key_str) || is_schema_array_key(key_str) {
                         child_ctx = ToolSchemaCtx.SchemaObj
                     } else if key_str == "description" {
-                        child_desc_cap = if depth <= 2u64 { TOOL_TOP_DESC_CAP } else { TOOL_PROP_DESC_CAP }
+                        child_desc_cap = if depth <= 2u64 { tool_top_desc_cap(mode) } else { tool_prop_desc_cap(mode) }
                     }
                 }
-                write_minified_json_value(mut p, mut out, depth + 1u64, child_ctx, child_desc_cap)?
+                write_minified_json_value(mut p, mut out, depth + 1u64, child_ctx, child_desc_cap, mode)?
             }
             out.push_byte(125u8) // '}'
         },
@@ -267,7 +320,7 @@ priv fn write_minified_json_value(
                     out.push_byte(44u8) // ','
                 }
                 first = false
-                write_minified_json_value(mut p, mut out, depth + 1u64, elem_ctx, 0u64)?
+                write_minified_json_value(mut p, mut out, depth + 1u64, elem_ctx, 0u64, mode)?
             }
             out.push_byte(93u8) // ']'
         },
@@ -295,13 +348,23 @@ priv fn write_minified_json_value(
     }
 }
 
-/// Pass 5 — Deterministic Tool-Schema Minifier (Aggressive Mode, Opt-in).
-/// Pure function of `tools[]` bytes alone so output is byte-identical from Turn 1 onward.
-/// Restricts description trimming strictly to recognized tool/schema annotation positions,
-/// preserves literal subtrees (`const`, `enum`, `default`, `examples`, `cache_control`),
-/// rejects duplicate keys, and fails open on malformed JSON or lone surrogates.
-pub fn minify_tools_json(tools_raw: [u8]) -> Option<Vec<u8>> {
-    if tools_raw.len == 0u64 {
+/// Validates that emitted JSON parses end-to-end with the expected root byte (`[` or `{`).
+priv fn is_emitted_json_valid(emitted: [u8], root_byte: u8) -> bool fails { std.json.Bad } {
+    if emitted.len == 0u64 || emitted[0] != root_byte {
+        return false
+    }
+    let vp = std.json.Pull.with_surrogates(emitted, std.json.Surrogates.Reject)
+    vp.skip_value()?
+    vp.at_end()
+}
+
+/// Pass 5 — Deterministic Tool-Schema Minifier (`Balanced` and `Aggressive`; `.None` otherwise).
+/// Pure function of `(tools[] bytes, mode)` so output is byte-identical from Turn 1 onward.
+/// Restricts description trimming and annotation dropping strictly to recognized tool/schema
+/// positions, preserves literal subtrees and user property names, rejects duplicate keys, and
+/// fails open on malformed JSON or lone surrogates.
+pub fn minify_tools_json_for_mode(tools_raw: [u8], mode: CompressionMode) -> Option<Vec<u8>> {
+    if tools_raw.len == 0u64 || mode == CompressionMode.Passthrough || mode == CompressionMode.Safe {
         return .None
     }
     let out_opt: Option<Vec<u8>> = try {
@@ -310,21 +373,107 @@ pub fn minify_tools_json(tools_raw: [u8]) -> Option<Vec<u8>> {
             return .None
         }
         let out = std.bytes.Bytes.with_capacity(tools_raw.len)
-        write_minified_json_value(mut p, mut out, 0u64, ToolSchemaCtx.RootArray, 0u64)?
+        write_minified_json_value(mut p, mut out, 0u64, ToolSchemaCtx.RootArray, 0u64, mode)?
         if !p.at_end() {
             return .None
         }
         let res = out.into_vec()
-        // Validate emitted JSON parses cleanly end-to-end before returning.
-        let vp = std.json.Pull.with_surrogates(res.view_of(), std.json.Surrogates.Reject)
-        if !(vp.peek_kind()? is .Array) {
+        if is_emitted_json_valid(res.view_of(), 91u8)? && res.len() < tools_raw.len {
+            Option.Some(move res)
+        } else {
+            Option.None
+        }
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    out_opt
+}
+
+/// `Aggressive` shorthand for `minify_tools_json_for_mode`.
+pub fn minify_tools_json(tools_raw: [u8]) -> Option<Vec<u8>> {
+    minify_tools_json_for_mode(tools_raw, CompressionMode.Aggressive)
+}
+
+/// Writes one envelope level of a `tool_addition` block: level 0 is the block itself, level 1 its
+/// `tool` object. Every field except the inner `definition` is kept as a literal subtree.
+/// Returns false when the shape is not an inline `tool_definition`.
+priv fn write_tool_addition_level(
+    mut p: std.json.Pull,
+    mut out: std.bytes.Bytes,
+    level: u64,
+    mode: CompressionMode,
+) -> bool fails { std.json.Bad } {
+    let want_type: str = if level == 0u64 { "tool_addition" } else { "tool_definition" }
+    let child_key: str = if level == 0u64 { "tool" } else { "definition" }
+    if !(p.peek_kind()? is .Object) {
+        return false
+    }
+    p.enter_object()?
+    out.push_byte(123u8) // '{'
+    let seen_keys: std.Map<str, bool> = std.Map.new<str, bool>()
+    let first: bool = true
+    let type_ok: bool = false
+    let child_ok: bool = false
+    while true {
+        let k_opt = p.next_field_key()?
+        let .Some(k) = k_opt else { break }
+        let key_str = std.json.key_str(k)?
+        if seen_keys.contains_str(key_str) {
+            fail std.json.Bad { at: p.offset(), expected: "unique object key", found: .Other }
+        }
+        seen_keys.insert(key_str.clone(), true)
+        if !first {
+            out.push_byte(44u8) // ','
+        }
+        first = false
+        std.json.push_str(mut out, key_str)
+        out.push_byte(58u8) // ':'
+        if key_str == "type" {
+            if !(p.peek_kind()? is .Str) {
+                return false
+            }
+            let type_val = p.read_str()?
+            if type_val != want_type {
+                return false
+            }
+            std.json.push_str(mut out, type_val)
+            type_ok = true
+        } else if key_str == child_key {
+            if level == 0u64 {
+                if !write_tool_addition_level(mut p, mut out, 1u64, mode)? {
+                    return false
+                }
+            } else {
+                if !(p.peek_kind()? is .Object) {
+                    return false
+                }
+                // Depth 1 matches a `tools[]` element, so both paths apply identical caps.
+                write_minified_json_value(mut p, mut out, 1u64, ToolSchemaCtx.ToolObj, 0u64, mode)?
+            }
+            child_ok = true
+        } else {
+            write_minified_json_value(mut p, mut out, level + 1u64, ToolSchemaCtx.LiteralSubtree, 0u64, mode)?
+        }
+    }
+    out.push_byte(125u8) // '}'
+    type_ok && child_ok
+}
+
+/// Minifies the inline tool definition of one Anthropic `tool_addition` content block with the same
+/// rules as `minify_tools_json_for_mode`. Returns `.None` for tool references, removals, any other
+/// shape, malformed JSON, duplicate keys, or when nothing shrinks.
+pub fn minify_tool_addition_json(raw_obj: [u8], mode: CompressionMode) -> Option<Vec<u8>> {
+    if raw_obj.len == 0u64 || mode == CompressionMode.Passthrough || mode == CompressionMode.Safe {
+        return .None
+    }
+    let out_opt: Option<Vec<u8>> = try {
+        let p = std.json.Pull.with_surrogates(raw_obj, std.json.Surrogates.Reject)
+        let out = std.bytes.Bytes.with_capacity(raw_obj.len)
+        if !write_tool_addition_level(mut p, mut out, 0u64, mode)? || !p.at_end() {
             return .None
         }
-        vp.skip_value()?
-        if !vp.at_end() {
-            return .None
-        }
-        if res.len() < tools_raw.len {
+        let res = out.into_vec()
+        if is_emitted_json_valid(res.view_of(), 123u8)? && res.len() < raw_obj.len {
             Option.Some(move res)
         } else {
             Option.None

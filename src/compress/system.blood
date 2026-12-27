@@ -1,0 +1,353 @@
+namespace transfusion.compress
+
+priv const SYSTEM_MIN_BYTES: u64 = 1024u64
+priv const SYSTEM_MIN_SAVED_BYTES: u64 = 256u64
+priv const SYSTEM_EXAMPLE_MIN_BYTES: u64 = 400u64
+priv const SYSTEM_MAX_TOOL_IDENTS: u64 = 8u64
+
+@derive(std.Eq, Copy)
+priv enum SysLineKind {
+    Text,
+    Fenced,
+    H1,
+    H2,
+}
+
+/// Length of the leading run of `ch` in `tr`.
+priv fn sys_run_len(tr: [u8], ch: u8) -> u64 {
+    let n: u64 = 0u64
+    while n < tr.len && tr[n] == ch {
+        n += 1u64
+    }
+    n
+}
+
+/// Returns `(fence_byte, run_len)` when a trimmed line opens a code fence, else `(0, 0)`.
+priv fn sys_fence_open(tr: [u8]) -> (u8, u64) {
+    if tr.len < 3u64 || (tr[0] != 96u8 && tr[0] != 126u8) {
+        return (0u8, 0u64)
+    }
+    let ch: u8 = tr[0]
+    let run = sys_run_len(tr, ch)
+    if run < 3u64 {
+        return (0u8, 0u64)
+    }
+    // "```x``` text" is an inline code span, not a fence.
+    if ch == 96u8 && std.bytes.find_byte(tr, run, tr.len, 96u8) < tr.len {
+        return (0u8, 0u64)
+    }
+    (ch, run)
+}
+
+/// Classifies every line once, so headings and tags inside code fences are never acted on.
+priv fn sys_classify_lines(bytes: [u8], spans: [LineSpan]) -> Vec<SysLineKind> {
+    let kinds: Vec<SysLineKind> = Vec.with_capacity(spans.len)
+    let fence_ch: u8 = 0u8
+    let fence_run: u64 = 0u64
+    let i: u64 = 0u64
+    while i < spans.len {
+        let sp = spans[i]
+        let line: [u8] = bytes[sp.start..sp.content_end]
+        let tr = trim_ascii_slice(line)
+        i += 1u64
+        if fence_run > 0u64 {
+            let run = sys_run_len(tr, fence_ch)
+            if run >= fence_run && run == tr.len {
+                fence_run = 0u64
+            }
+            kinds.push(SysLineKind.Fenced)
+            continue
+        }
+        let (ch, open_run) = sys_fence_open(tr)
+        if open_run > 0u64 {
+            fence_ch = ch
+            fence_run = open_run
+            kinds.push(SysLineKind.Fenced)
+        } else if bytes_starts_with(line, b"# ") {
+            kinds.push(SysLineKind.H1)
+        } else if bytes_starts_with(line, b"## ") && tr.len > 2u64 {
+            kinds.push(SysLineKind.H2)
+        } else {
+            kinds.push(SysLineKind.Text)
+        }
+    }
+    kinds
+}
+
+/// Emits one unfenced line: indentation kept, trailing blanks stripped, internal runs collapsed.
+priv fn sys_push_normalized(mut out: std.bytes.Bytes, line: [u8]) {
+    let end: u64 = line.len
+    while end > 0u64 && (line[end - 1u64] == 32u8 || line[end - 1u64] == 9u8) {
+        end -= 1u64
+    }
+    let i: u64 = 0u64
+    while i < end && (line[i] == 32u8 || line[i] == 9u8) {
+        i += 1u64
+    }
+    out.push_bytes(line[0..i])
+    while i < end {
+        let c: u8 = line[i]
+        // `end` is a non-blank boundary, so `i + 1` is in range whenever `c` is blank.
+        if (c == 32u8 || c == 9u8) && (line[i + 1u64] == 32u8 || line[i + 1u64] == 9u8) {
+            while line[i] == 32u8 || line[i] == 9u8 {
+                i += 1u64
+            }
+            out.push_byte(32u8)
+            continue
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+}
+
+priv fn sys_is_ident(s: [u8]) -> bool {
+    if s.len < 2u64 || s.len > 64u64 {
+        return false
+    }
+    let has_letter: bool = false
+    let i: u64 = 0u64
+    while i < s.len {
+        let c: u8 = s[i]
+        let letter: bool = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8)
+        // Digits plus `_ . : - /`
+        let other: bool = (c >= 45u8 && c <= 58u8) || c == 95u8
+        if !letter && !other {
+            return false
+        }
+        has_letter = has_letter || letter
+        i += 1u64
+    }
+    has_letter
+}
+
+/// Appends unique backticked identifiers found on one line to `idents`, up to the global cap.
+priv fn sys_collect_idents(line: [u8], mut idents: Vec<str>) {
+    let pos: u64 = 0u64
+    while pos < line.len && idents.len() < SYSTEM_MAX_TOOL_IDENTS {
+        let open: u64 = std.bytes.find_byte(line, pos, line.len, 96u8)
+        if open >= line.len {
+            return
+        }
+        let close: u64 = std.bytes.find_byte(line, open + 1u64, line.len, 96u8)
+        if close >= line.len {
+            return
+        }
+        let inner: [u8] = line[open + 1u64..close]
+        if sys_is_ident(inner) {
+            let ident = std.text.from_utf8_lossy(inner)
+            let seen: bool = false
+            let i: u64 = 0u64
+            while i < idents.len() {
+                if idents[i] == ident {
+                    seen = true
+                    break
+                }
+                i += 1u64
+            }
+            if !seen {
+                idents.push(ident)
+            }
+        }
+        pos = close + 1u64
+    }
+}
+
+/// Body-size threshold above which one MCP server subsection is compacted.
+priv fn sys_mcp_threshold(mode: CompressionMode) -> u64 {
+    match mode {
+        .Aggressive => 256u64,
+        .Balanced => 400u64,
+        _ => 2048u64,
+    }
+}
+
+/// Builds the compact replacement for the MCP subsection on lines `[head, end)`, without a final
+/// newline. Returns `.None` when the subsection should pass through instead.
+priv fn sys_compact_mcp_section(
+    bytes: [u8],
+    spans: [LineSpan],
+    kinds: [SysLineKind],
+    head: u64,
+    end: u64,
+    mode: CompressionMode,
+) -> Option<std.bytes.Bytes> {
+    let body_bytes: u64 = spans[end - 1u64].end - spans[head].end
+    if body_bytes <= sys_mcp_threshold(mode) {
+        return .None
+    }
+    let summary: str = ""
+    let idents: Vec<str> = []
+    let cap: u64 = if mode == CompressionMode.Aggressive { 120u64 } else { 180u64 }
+    let i: u64 = head + 1u64
+    while i < end {
+        let line: [u8] = bytes[spans[i].start..spans[i].content_end]
+        if kinds[i] == SysLineKind.Fenced {
+            // A server's text can be cut off mid-fence, which would swallow the headings after it.
+            // Never delete a possible core section: leave the whole subsection alone.
+            if bytes_starts_with(line, b"# ") || bytes_starts_with(line, b"## ") {
+                return .None
+            }
+            i += 1u64
+            continue
+        }
+        let tr = trim_ascii_slice(line)
+        if summary.len() == 0u64 && tr.len > 0u64 && tr[0] != 35u8 && !is_markdown_hr_line(tr) {
+            summary = compact_description_text(std.text.from_utf8_lossy(tr), cap)
+        }
+        sys_collect_idents(tr, mut idents)
+        i += 1u64
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_bytes(trim_ascii_slice(bytes[spans[head].start..spans[head].content_end]))
+    out.push_byte(10u8)
+    if summary.len() > 0u64 {
+        out.push_str(summary)
+        out.push_byte(10u8)
+    }
+    if idents.len() > 0u64 {
+        out.push_str("Tools: ")
+        let t: u64 = 0u64
+        while t < idents.len() {
+            if t > 0u64 {
+                out.push_str(", ")
+            }
+            out.push_byte(96u8)
+            out.push_str(idents[t])
+            out.push_byte(96u8)
+            t += 1u64
+        }
+        out.push_byte(10u8)
+    }
+    out.push_str("[transfusion: compacted ")
+    out.push_u64(body_bytes)
+    out.push_str("B MCP instructions; use tool schemas directly]")
+    if out.len() >= spans[end - 1u64].end - spans[head].start {
+        return .None
+    }
+    .Some(move out)
+}
+
+/// If line `at` opens a multi-line example block larger than the strip threshold, returns the index
+/// just past its closing line. Unclosed, nested, or trailing-text blocks return `.None`.
+priv fn sys_example_block_end(bytes: [u8], spans: [LineSpan], kinds: [SysLineKind], at: u64) -> Option<u64> {
+    let first = trim_ascii_slice(bytes[spans[at].start..spans[at].content_end])
+    if first.len == 0u64 || first[0] != 60u8 {
+        return .None
+    }
+    let open_tag: [u8] = b"<example>"
+    let close_tag: [u8] = b"</example>"
+    if match_ci_at(first, 0u64, b"<good-example>") {
+        open_tag = b"<good-example>"
+        close_tag = b"</good-example>"
+    } else if match_ci_at(first, 0u64, b"<bad-example>") {
+        open_tag = b"<bad-example>"
+        close_tag = b"</bad-example>"
+    } else if !match_ci_at(first, 0u64, open_tag) {
+        return .None
+    }
+    if bytes_contains_ci(first, close_tag) {
+        return .None
+    }
+    let i: u64 = at + 1u64
+    while i < spans.len {
+        if kinds[i] != SysLineKind.Fenced {
+            let tr = trim_ascii_slice(bytes[spans[i].start..spans[i].content_end])
+            if bytes_contains_ci(tr, open_tag) {
+                return .None
+            }
+            if bytes_contains_ci(tr, close_tag) {
+                let closes_line: bool = match_ci_at(tr, tr.len - close_tag.len, close_tag)
+                if closes_line && spans[i].end - spans[at].start > SYSTEM_EXAMPLE_MIN_BYTES {
+                    return .Some(i + 1u64)
+                }
+                return .None
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Pass 6 — Deterministic System-Prompt Compactor.
+/// Pure function of `(raw, mode)`, so output is byte-identical from Turn 1 onward. Normalizes
+/// Markdown whitespace outside code fences, compacts oversized server subsections under an
+/// `MCP ... Instructions` H1, and (`Aggressive` only) strips large multi-line example blocks.
+pub fn compact_system_text(raw: str, mode: CompressionMode) -> Option<CompressOutcome> {
+    let bytes: [u8] = raw
+    if mode == CompressionMode.Passthrough || bytes.len < SYSTEM_MIN_BYTES {
+        return .None
+    }
+    if bytes_starts_with(trim_ascii_slice(bytes), b"x-anthropic-billing-header:") {
+        return .None
+    }
+    let spans = split_line_spans(bytes)
+    let kinds = sys_classify_lines(bytes, spans)
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let in_mcp_instructions: bool = false
+    let prev_blank: bool = false
+
+    let i: u64 = 0u64
+    while i < spans.len() {
+        let sp = spans[i]
+        let line: [u8] = bytes[sp.start..sp.content_end]
+        let kind = kinds[i]
+        if kind == SysLineKind.Fenced {
+            out.push_bytes(bytes[sp.start..sp.end])
+            prev_blank = false
+            i += 1u64
+            continue
+        }
+        if kind == SysLineKind.H1 {
+            in_mcp_instructions = bytes_contains_ci(line, b"mcp") && bytes_contains_ci(line, b"instruction")
+        } else if kind == SysLineKind.H2 && in_mcp_instructions {
+            let end: u64 = i + 1u64
+            while end < spans.len() && kinds[end] != SysLineKind.H1 && kinds[end] != SysLineKind.H2 {
+                end += 1u64
+            }
+            if sys_compact_mcp_section(bytes, spans, kinds, i, end, mode) is .Some(section) {
+                out.push_bytes(section.view_of())
+                if end < spans.len() {
+                    out.push_str("\n\n")
+                    prev_blank = true
+                } else if bytes[bytes.len - 1u64] == 10u8 {
+                    out.push_byte(10u8)
+                }
+                i = end
+                continue
+            }
+        } else if mode == CompressionMode.Aggressive {
+            if sys_example_block_end(bytes, spans, kinds, i) is .Some(after) {
+                i = after
+                continue
+            }
+        }
+        i += 1u64
+
+        let tr = trim_ascii_slice(line)
+        if is_markdown_hr_line(tr) || (tr.len == 0u64 && prev_blank) {
+            continue
+        }
+        prev_blank = tr.len == 0u64
+        sys_push_normalized(mut out, line)
+        out.push_bytes(bytes[sp.content_end..sp.end])
+    }
+
+    let comp_len: u64 = out.len()
+    if comp_len >= bytes.len {
+        return .None
+    }
+    if bytes.len - comp_len < SYSTEM_MIN_SAVED_BYTES && comp_len * 10u64 > bytes.len * 9u64 {
+        return .None
+    }
+    let comp_text = std.text.from_utf8_lossy(out.view_of())
+    if is_ws_only_str(comp_text) {
+        return .None
+    }
+    .Some(CompressOutcome {
+        comp_text,
+        pass_name: "system",
+        pass_ver: PIPELINE_PASS_VER,
+        changed: true,
+    })
+}
