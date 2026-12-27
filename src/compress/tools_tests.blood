@@ -341,3 +341,37 @@ test "legacy v1 tools minifier reproduces the historical bytes and fails open" {
         assert minify_tools_json_legacy_v1(raw) is .None
     }
 }
+
+/// Wraps an object with `n` distinct keys plus a trailing `extra` member in a one-tool array.
+priv fn wide_schema_tools(n: u64, extra: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("[ {\"name\": \"t\", \"input_schema\": {\"properties\": {")
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 { b.push_str(", ") }
+        b.push_str("\"k$i\": {}")
+        i += 1u64
+    }
+    b.push_str(extra)
+    b.push_str("}}} ]")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+test "tools minifier rejects duplicate keys on both sides of the small-object limit" {
+    let n: u64 = 1u64
+    while n <= 20u64 {
+        assert minify_tools_json(wide_schema_tools(n, "")) is .Some(_)
+        assert minify_tools_json(wide_schema_tools(n, ", \"z\": {}")) is .Some(_)
+        let last: u64 = n - 1u64
+        assert minify_tools_json(wide_schema_tools(n, ", \"k0\": {}")) is .None
+        assert minify_tools_json(wide_schema_tools(n, ", \"k$last\": {}")) is .None
+        // An escaped spelling of an existing key is still a duplicate.
+        assert minify_tools_json(wide_schema_tools(n, ", \"\\u006b0\": {}")) is .None
+        n += 1u64
+    }
+}
+
+test "description whitespace runs collapse to one space without touching single spaces" {
+    assert compact_description_text("a b  c\td \t e\n#   f  g", 200u64) == "a b c d e\n f g"
+    assert compact_description_source("x\t\ty z", "x\t\ty z", 200u64) == "x y z"
+}

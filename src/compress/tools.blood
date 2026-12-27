@@ -88,6 +88,9 @@ priv fn strip_inline_examples(text: str) -> str {
 }
 
 priv fn compact_description_text(raw: str, max_len: u64) -> str {
+    if !bytes_contains_ci(raw, b"<example>") {
+        return compact_description_source(raw, raw, max_len)
+    }
     compact_description_source(raw, strip_inline_examples(raw), max_len)
 }
 
@@ -111,26 +114,33 @@ priv fn compact_description_source(raw: str, source: str, max_len: u64) -> str {
         if emitted_lines > 0u64 {
             out.push_byte(10u8)
         }
-        let prev_sp: bool = false
+        // Copy whole runs, collapsing each space/tab run into one space.
+        let run_start: u64 = 0u64
         let j: u64 = 0u64
         while j < cleaned.len {
             let c: u8 = cleaned[j]
-            if c == 32u8 || c == 9u8 {
-                if !prev_sp {
-                    out.push_byte(32u8)
-                    prev_sp = true
-                }
-            } else {
-                out.push_byte(c)
-                prev_sp = false
+            if c != 32u8 && c != 9u8 {
+                j += 1u64
+                continue
             }
+            let ws_start: u64 = j
             j += 1u64
+            while j < cleaned.len && (cleaned[j] == 32u8 || cleaned[j] == 9u8) {
+                j += 1u64
+            }
+            // A single plain space is already normalized and stays part of the run.
+            if j - ws_start > 1u64 || c == 9u8 {
+                out.push_bytes(cleaned[run_start..ws_start])
+                out.push_byte(32u8)
+                run_start = j
+            }
         }
+        out.push_bytes(cleaned[run_start..cleaned.len])
         emitted_lines += 1u64
         i += 1u64
     }
 
-    let norm = std.text.from_utf8_lossy(out.view_of())
+    let norm = out.into_str_lossy()
     if norm.len() == 0u64 {
         return raw.clone()
     }
@@ -257,6 +267,35 @@ priv fn is_droppable_schema_key(k: str, kind: std.json.Kind, rules: ToolRules) -
     k == "examples" || (k == "title" && kind is .Str)
 }
 
+/// Objects with at most this many keys are checked for duplicates by linear scan, larger ones by map.
+priv const SMALL_OBJECT_KEYS: u64 = 8u64
+
+/// Records `key` and returns false when it was already seen in this object.
+priv fn note_unique_key(mut small: Vec<str>, mut large: std.Map<str, bool>, key: str) -> bool {
+    if large.is_empty() {
+        let i: u64 = 0u64
+        while i < small.len() {
+            if small[i] == key {
+                return false
+            }
+            i += 1u64
+        }
+        if small.len() < SMALL_OBJECT_KEYS {
+            small.push(key.clone())
+            return true
+        }
+        let j: u64 = 0u64
+        while j < small.len() {
+            large.insert(small[j].clone(), true)
+            j += 1u64
+        }
+    } else if large.contains_str(key) {
+        return false
+    }
+    large.insert(key.clone(), true)
+    true
+}
+
 priv fn write_minified_json_value(
     mut p: std.json.Pull,
     mut out: std.bytes.Bytes,
@@ -273,17 +312,17 @@ priv fn write_minified_json_value(
         .Object => {
             p.enter_object()?
             out.push_byte(123u8) // '{'
-            let seen_keys: std.Map<str, bool> = std.Map.new<str, bool>()
+            let seen_keys: Vec<str> = []
+            let seen_map: std.Map<str, bool> = std.Map.new<str, bool>()
             let first: bool = true
             while true {
                 let k_opt = p.next_field_key()?
                 let .Some(k) = k_opt else { break }
                 let key_str = std.json.key_str(k)?
                 // Reject duplicate keys fail-open so schema semantics can never shift.
-                if seen_keys.contains_str(key_str) {
+                if !note_unique_key(mut seen_keys, mut seen_map, key_str) {
                     fail std.json.Bad { at: p.offset(), expected: "unique object key", found: .Other }
                 }
-                seen_keys.insert(key_str.clone(), true)
                 if ctx == ToolSchemaCtx.SchemaObj && is_droppable_schema_key(key_str, p.peek_kind()?, rules) {
                     // Walk the dropped value with the same strictness (depth, duplicate keys, surrogates).
                     let dropped = std.bytes.Bytes.with_capacity(64u64)
