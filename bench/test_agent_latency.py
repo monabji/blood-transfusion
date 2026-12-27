@@ -29,3 +29,19 @@ class AgentLatencyTests(unittest.TestCase):
         self.assertEqual(safe["streams_timed"], 3)
         self.assertEqual(safe["stream_median_ttft_ms"], 100)
         self.assertIsNone(report["summary"]["balanced"]["stream_median_ttft_ms"])
+
+class PairedComparisonTests(unittest.TestCase):
+    def test_failed_tasks_stay_in_cost_and_missing_pairs_are_rejected(self):
+        from compare_agent_runs import paired
+
+        base = dict(driver="claude", model="test", task_id="one", cost_provenance="proxy_priced",
+                    transport_error=False, fail_open_count=0, tap_ok_count=2, turns=2,
+                    total_attempt_actual_billed_usd=2, total_attempt_wall_s=10, mode="a", passed=True)
+        variant = dict(base, mode="b", passed=False, total_attempt_actual_billed_usd=1)
+        result = paired([base, variant], "a", "b", 1)
+        self.assertEqual(result["cost_change_pct"], -50)
+        self.assertEqual(result["lost"], ["one"])
+        for invalid in [dict(variant, task_id="two"), dict(variant, tap_ok_count=1),
+                        dict(variant, transport_error=True), dict(variant, model="other")]:
+            with self.assertRaises(ValueError):
+                paired([base, invalid], "a", "b", 1)
