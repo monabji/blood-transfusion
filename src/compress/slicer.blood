@@ -383,7 +383,7 @@ priv struct BraceLexState {
     cpp_delim: [u8; 16] = [0u8; 16],
     cpp_delim_len: u64 = 0,
     in_template_str: bool = false,
-    template_brace_depth: Vec<u64> = [],
+    template_depth: u64 = 0,
     template_overflow: bool = false,
     in_go_raw_str: bool = false,
 }
@@ -489,6 +489,7 @@ priv fn scan_line_braces(
     lang: SliceLang,
     code: [u8],
     mut st: BraceLexState,
+    mut tmpl_stack: Vec<u64>,
     mut depth: u64,
 ) -> LineBraceInfo {
     let depth_before: u64 = depth
@@ -590,8 +591,9 @@ priv fn scan_line_braces(
                 if code[i] == 96u8 { // '`'
                     st.in_template_str = false
                     in_special = false
-                    if st.template_brace_depth.len() > 0u64 {
-                        let _ = try { st.template_brace_depth.pop()? } catch { std.NotFound {} => 0u64 }
+                    if st.template_depth > 0u64 {
+                        st.template_depth -= 1u64
+                        let _ = try { tmpl_stack.pop()? } catch { std.NotFound {} => 0u64 }
                     }
                     prev_byte = 96u8
                 }
@@ -726,7 +728,7 @@ priv fn scan_line_braces(
         }
         // Template literal (TS/JS) or raw string (Go)
         if has_template && c == 96u8 {
-            if st.template_brace_depth.len() >= MAX_TEMPLATE_DEPTH {
+            if st.template_depth >= MAX_TEMPLATE_DEPTH {
                 st.template_overflow = true
                 return LineBraceInfo {
                     depth_before,
@@ -736,7 +738,8 @@ priv fn scan_line_braces(
                     has_semi_before_brace,
                 }
             }
-            st.template_brace_depth.push(depth)
+            tmpl_stack.push(depth)
+            st.template_depth += 1u64
             st.in_template_str = true
             in_special = true
             i += 1u64
@@ -822,8 +825,7 @@ priv fn scan_line_braces(
         } else if c == 125u8 { // '}'
             if depth > 0u64 {
                 depth -= 1u64
-                let tlen: u64 = st.template_brace_depth.len()
-                if has_template && tlen > 0u64 && depth == st.template_brace_depth[tlen - 1u64] {
+                if has_template && st.template_depth > 0u64 && depth == tmpl_stack[st.template_depth - 1u64] {
                     st.in_template_str = true
                     in_special = true
                     prev_byte = 125u8
@@ -1243,6 +1245,7 @@ priv fn scan_brace_symbols(
     let infos: Vec<LineBraceInfo> = Vec.with_capacity<LineBraceInfo>(code_count)
     let code_slices_off: Vec<u64> = Vec.with_capacity<u64>(code_count)
     let lex = BraceLexState {}
+    let tmpl_stack: Vec<u64> = []
     let depth: u64 = 0u64
 
     let i: u64 = 0u64
@@ -1257,7 +1260,7 @@ priv fn scan_brace_symbols(
         }
         code_slices_off.push(sp.start + off)
         let code: [u8] = bytes[sp.start + off..sp.content_end]
-        let info = scan_line_braces(lang, code, mut lex, mut depth)
+        let info = scan_line_braces(lang, code, mut lex, mut tmpl_stack, mut depth)
         if lex.template_overflow {
             return ([], false)
         }
@@ -1272,7 +1275,7 @@ priv fn scan_brace_symbols(
         && !lex.in_raw_str
         && !lex.in_cpp_raw_str
         && !lex.in_template_str
-        && lex.template_brace_depth.len() == 0u64
+        && lex.template_depth == 0u64
         && !lex.template_overflow
         && !lex.in_go_raw_str
     if !balanced_ok {
