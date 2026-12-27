@@ -19,6 +19,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from generate_corpus import MANIFEST, corpus_digest, manifest_mismatch
+
 
 def run_cmd_capture_rss(cmd):
     """Spawn cmd and capture its exact external peak RSS (KiB) via os.wait4."""
@@ -188,6 +190,23 @@ def write_attribution_csv(out_path, runs):
                 )
 
 
+def check_corpus(corpus, manifest_path=MANIFEST):
+    """Identify the measured corpus, warning if it is not the published one."""
+    digest = corpus_digest(corpus)
+    try:
+        manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+        mismatch = manifest_mismatch(digest, manifest)
+    except (OSError, ValueError, KeyError) as exc:
+        mismatch = f"cannot check corpus against {manifest_path}: {exc!r}"
+    if mismatch:
+        print(f"WARNING: {mismatch}\nResults are not comparable with the published ones.",
+              file=sys.stderr)
+    return {
+        "corpus_sha256": digest["corpus_sha256"],
+        "corpus_matches_manifest": mismatch is None,
+    }
+
+
 def check_measured_runs(mode, runs, expected_ids):
     """Check the actual timed corpus too, without timing another replay."""
     if not expected_ids or len(set(expected_ids)) != len(expected_ids):
@@ -240,6 +259,8 @@ def main():
             args.sample_corpus,
         ]
         subprocess.run(gen_cmd, check=True)
+
+    corpus_identity = check_corpus(args.corpus)
 
     # 2. Verify cross-engine parity first unless skipped
     if not args.skip_parity:
@@ -353,6 +374,7 @@ def main():
 
     summary = {
         "corpus": args.corpus,
+        **corpus_identity,
         "sample_corpus": args.sample_corpus,
         "modes": modes,
         "iters": args.iters,

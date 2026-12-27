@@ -49,6 +49,15 @@ python3 bench/run_microbench.py \
   --out-attribution-csv bench/results/bench1_pass_attribution.csv
 ```
 
+#### Corpus reproducibility
+
+`generate_corpus.py` with the default seed rebuilds the exact corpus behind the published results from a clean clone. The "mixed" payloads embed real repo files, so those files are pinned as snapshots from commit `2167481` in `fixtures/corpus_sources/`. Later edits to the live files do not change the corpus.
+
+`fixtures/corpus_500.manifest.json` holds the corpus SHA-256 and one SHA-256 per payload (the JSONL line without its newline).
+
+- The generator checks its output against the manifest. On a mismatch it lists the differing payloads, exits with an error and leaves any existing corpus in place. Other seeds are not checked.
+- `run_microbench.py` records `corpus_sha256` and `corpus_matches_manifest` in its JSON, and warns when the corpus does not match. Results recorded before this check was added do not have these fields.
+
 ### Benchmark 2 — Prompt-Cache Integrity Audit
 ```bash
 # Offline deterministic 15-turn prefix check, all four modes (no API calls)
