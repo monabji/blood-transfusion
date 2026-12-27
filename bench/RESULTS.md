@@ -2,6 +2,11 @@
 
 > **Generated:** 2026-12-27 UTC · **Generator:** `bench/generate_report.py` (100% computed from raw JSON/CSV artifacts, zero hardcoded numbers)
 
+> [!WARNING]
+> **Do not quote the Benchmark 2C cost results as savings.** The run is not a fair comparison: it ran Claude Code with `--tools Read`. That removes ToolSearch, so every request carried all MCP tool schemas, which a normal session defers. The baseline is inflated, and most of what `aggressive` removed was schemas that normal users never send.
+>
+> **The recorded costs were also wrong.** They ignored Claude Haiku 5.5's 5× price for prompts over 100,000 tokens. Recomputed from per-request tokens: `passthrough` $0.0372 → **$0.1175** · `safe` $0.0382 → **$0.0813** · `balanced` $0.0373 → **$0.0651** · `aggressive` $0.0330 → **$0.0330**. The gaps between modes look larger now only because the inflated prompts sat close to that threshold. They are not savings a normal session would see.
+
 ## TL;DR Executive Summary
 
 | Metric | Value | Source |
@@ -10,8 +15,8 @@
 | Blood overall latency (`balanced`, `session_replay`) | p50 **181 µs** · p95 **1,584 µs (1.58 ms)** (19.2× faster than Node.js, 44.9× faster than Python) | Benchmark 1 |
 | Blood `< 1 ms` p95 bucket check (`balanced`) | `10 KiB-25 KiB`: **66 µs** (< 1 ms) · `25 KiB-100 KiB`: **208 µs** (< 1 ms) · `100 KiB-250 KiB`: **517 µs** (< 1 ms) | Benchmark 1 |
 | Deterministic 15-turn Anthropic prefix breaks (`balanced`) | **0** Transfusion vs **9** Naive Stateless (37 breakpoints checked, restart @ T8) | Benchmark 2A |
-| Live Anthropic prompt-cache hit rate (`claude`) | `passthrough` **98.8%** · `safe` **99.0%** · `balanced` **99.0%** · `aggressive` **96.6%** | Benchmark 2C |
-| Live Anthropic session cost / command wall (change vs `passthrough`) | `passthrough` **$0.0372** / 87.2 s · `safe` **+2.6%** / +6.1% · `balanced` **+0.3%** / +5.7% · `aggressive` **-11.2%** / +0.7% | Benchmark 2C |
+| Live Anthropic prompt-cache hit rate (`claude`, inflated tool prefix) | `passthrough` **98.8%** · `safe` **99.0%** · `balanced` **99.0%** · `aggressive` **96.6%** | Benchmark 2C |
+| Live Anthropic session cost and time | **No valid result.** See the warning above. | Benchmark 2C |
 | Agent Pass@1 (single run per task and mode) | `passthrough` **22/24** · `safe` **23/24** · `balanced` **23/24** · `aggressive` **22/24** | Benchmark 3 |
 | Agent eval cost / summed task wall, all attempts incl. retries (change vs `passthrough`) | `passthrough` **$0.2458** / 388.8 s · `safe` **+0.7%** / +2.0% · `balanced` **+0.8%** / +11.4% · `aggressive` **-3.6%** / +10.4% | Benchmark 3 |
 
@@ -30,12 +35,7 @@ Met or missed describes these recorded runs only. The live comparisons are singl
 | Compression p95 below 1 ms on `25kb-100kb` (`balanced`) | 208 µs | met |
 | Compression p95 below 1 ms on `100kb-250kb` (`balanced`) | 517 µs | met |
 | No prefix breaks or fail-open events in the deterministic audit | 0 breaks, 0 fail-open | met |
-| Live session cost below passthrough (`safe`) | +2.6% | **missed** |
-| Live session cost below passthrough (`balanced`) | +0.3% | **missed** |
-| Live session cost below passthrough (`aggressive`) | -11.2% | met |
-| Live session wall below passthrough (`safe`) | +6.1% | **missed** |
-| Live session wall below passthrough (`balanced`) | +5.7% | **missed** |
-| Live session wall below passthrough (`aggressive`) | +0.7% | **missed** |
+| Live session cost and wall below baseline | no valid run | n/a |
 | Agent eval all-attempt cost below passthrough (`safe`) | +0.7% | **missed** |
 | Agent eval all-attempt cost below passthrough (`balanced`) | +0.8% | **missed** |
 | Agent eval all-attempt cost below passthrough (`aggressive`) | -3.6% | met |
@@ -115,26 +115,28 @@ Met or missed describes these recorded runs only. The live comparisons are singl
 - **Driver:** `claude`
 - **Skipped:** `False`
 
-| Mode | Reqs | API Input | Cache Read | Cache Write | Output | Cache Hit % | Proxy Total | New Stripped | Replayed Stripped | Usage-priced USD | Fail-Open | HTTP Err |
+| Mode | Reqs | API Input | Cache Read | Cache Write | Output | Cache Hit % | Proxy Total | New Stripped | Replayed Stripped | Recorded USD | Fail-Open | HTTP Err |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Passthrough | 30 | 1,417 | 2,835,372 | 33,419 | 4,060 | 98.8% | 56,919 µs (56.92 ms) | 0 B | 0 B | $0.0372 | 0 | 0 |
 | Safe | 32 | 1,420 | 2,944,206 | 29,752 | 5,297 | 99.0% | 65,141 µs (65.14 ms) | 24.4 KiB | 476.8 KiB | $0.0382 | 0 | 0 |
 | Balanced | 32 | 1,416 | 2,885,098 | 28,357 | 5,278 | 99.0% | 60,044 µs (60.04 ms) | 28.9 KiB | 653.4 KiB | $0.0373 | 0 | 0 |
 | Aggressive | 35 | 1,418 | 1,799,199 | 62,641 | 4,768 | 96.6% | 80,325 µs (80.33 ms) | 133.7 KiB | 4.00 MiB | $0.0330 | 0 | 0 |
 
+**Not valid as a savings comparison:** it ran Claude Code with `--tools Read`. That removes ToolSearch, so every request carried all MCP tool schemas, which a normal session defers. The baseline is inflated, and most of what `aggressive` removed was schemas that normal users never send.
+
 | Mode | Cost vs passthrough | Command wall | Wall vs passthrough | Summed request time | Mean TTFT/request | First-turn cache read |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Passthrough | baseline | 87.2 s | baseline | 40.7 s | 862 ms | 154,678 |
-| Safe | +2.6% | 92.5 s | +6.1% | 46.7 s | 832 ms | 154,673 |
-| Balanced | +0.3% | 92.2 s | +5.7% | 46.7 s | 823 ms | 154,674 |
-| Aggressive | -11.2% | 87.8 s | +0.7% | 41.0 s | 655 ms | 42,517 |
+| Safe | not valid | 92.5 s | +6.1% | 46.7 s | 832 ms | 154,673 |
+| Balanced | not valid | 92.2 s | +5.7% | 46.7 s | 823 ms | 154,674 |
+| Aggressive | not valid | 87.8 s | +0.7% | 41.0 s | 655 ms | 42,517 |
 
 Totals include every recorded proxy request. Command wall includes agent and proxy startup. First-turn cache read shows how warm the provider cache was before a mode started, so unequal values mean the modes did not start from the same cache state.
 
 <details>
 <summary>Turn-by-turn live cache telemetry</summary>
 
-| Mode | Turn | Reqs | API Input | Cache Read | Cache Write | Output | Hit % | Proxy µs | Mean TTFT ms | Command wall ms | New Stripped | Usage-priced USD |
+| Mode | Turn | Reqs | API Input | Cache Read | Cache Write | Output | Hit % | Proxy µs | Mean TTFT ms | Command wall ms | New Stripped | Recorded USD |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | passthrough | 1 | 3 | 1,335 | 154,678 | 10,224 | 567 | 93.0% | 3,399 | 566 | 6,517 | 0 B | $0.004009 |
 | passthrough | 2 | 1 | 4 | 84,499 | 404 | 249 | 99.5% | 2,403 | 997 | 5,387 | 0 B | $0.001051 |
@@ -199,13 +201,24 @@ Totals include every recorded proxy request. Command wall includes agent and pro
 
 </details>
 
-#### Cost by token type
+#### Cost recomputed from per-request tokens
+
+Prompts over 100,000 tokens pay the higher rate on every token of that request. Claude Code's own reported cost is an independent check.
+
+| Mode | Requests | Over threshold | Largest prompt | Recorded USD | Without tier | Recomputed USD | Claude Code reported |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| passthrough | 30 | 17 | 107,696 | $0.0372 | $0.0372 | $0.1175 | $0.1175 |
+| safe | 32 | 9 | 104,029 | $0.0382 | $0.0382 | $0.0813 | $0.0813 |
+| balanced | 32 | 6 | 102,634 | $0.0373 | $0.0373 | $0.0651 | $0.0651 |
+| aggressive | 35 | 0 | 62,643 | $0.0330 | $0.0330 | $0.0330 | $0.0330 |
+
+#### Recomputed cost by token type
 
 | Mode | Input | Read | Write | Output | Total USD | Writes at 1h |
 |:--|--:|--:|--:|--:|--:|--:|
-| passthrough | 0.000142 (0.4%) | 0.028354 (76.2%) | 0.006684 (18.0%) | 0.002030 (5.5%) | 0.037209 | 100.0% |
-| safe | 0.000142 (0.4%) | 0.029442 (77.1%) | 0.005950 (15.6%) | 0.002649 (6.9%) | 0.038183 | 100.0% |
-| balanced | 0.000142 (0.4%) | 0.028851 (77.3%) | 0.005671 (15.2%) | 0.002639 (7.1%) | 0.037303 | 100.0% |
+| passthrough | 0.000162 (0.1%) | 0.098974 (84.2%) | 0.013022 (11.1%) | 0.005388 (4.6%) | 0.117546 | 100.0% |
+| safe | 0.000152 (0.2%) | 0.066179 (81.4%) | 0.010132 (12.5%) | 0.004873 (6.0%) | 0.081336 | 100.0% |
+| balanced | 0.000149 (0.2%) | 0.053223 (81.8%) | 0.007796 (12.0%) | 0.003891 (6.0%) | 0.065059 | 100.0% |
 | aggressive | 0.000142 (0.4%) | 0.017992 (54.4%) | 0.012528 (37.9%) | 0.002384 (7.2%) | 0.033046 | 100.0% |
 
 ## Benchmark 3 — End-to-End Agent Quality A/B Eval
@@ -240,6 +253,8 @@ Retries are discarded transport attempts. Extra agent turns are ordinary request
 | safe | 0.003312 (1.3%) | 0.038198 (15.4%) | 0.172823 (69.8%) | 0.033147 (13.4%) | 0.247481 | 100.0% |
 | balanced | 0.003314 (1.3%) | 0.040407 (16.3%) | 0.166885 (67.4%) | 0.037117 (15.0%) | 0.247723 | 100.0% |
 | aggressive | 0.003314 (1.4%) | 0.032948 (13.9%) | 0.165214 (69.7%) | 0.035463 (15.0%) | 0.236939 | 100.0% |
+
+**Price tier:** these costs use the rates for prompts up to 100,000 tokens. Only per-task totals were recorded, but they bound the largest possible prompt at about 75,566 tokens (assuming cached prefixes only grow within a session and one background request per task), so no recomputation was needed. These runs did not restrict `--tools`.
 
 > **Task-level accuracy delta:** `js_07_template_engine` (passed in `safe`, failed in `passthrough`), `js_07_template_engine` (passed in `balanced`, failed in `passthrough`).
 
@@ -290,9 +305,9 @@ Retries are discarded transport attempts. Extra agent turns are ordinary request
 
 1. **Microbenchmark power-state metadata:** `bench1_microbench.json` records OS/kernel/CPU/RAM and binary sizes; if `power_profile` / `cpu_governor` / frequency fields are absent from `metadata`, absolute µs numbers should not be assumed to reflect peak boosted AC clocks.
 2. **Proxy pricing and alternative models:** Benchmark 3 uses `cost_provenance = proxy_priced`. Synthetic `equiv_sonnet4_usd` and `equiv_gpt41_usd` values are computed solely from published list rates to allow apples-to-apples comparison across token shapes.
-3. **Usage-priced, not invoiced:** Live costs apply the local price table in `src/metrics/pricing.blood` to provider-reported input, cache-read, cache-write and output tokens. Provider invoices may differ. In the token-type tables, cache-write cost is the recorded total minus the other three categories, checked against the 5-minute and 1-hour write rates.
+3. **Usage-priced, not invoiced:** Live costs apply the local price table in `src/metrics/pricing.blood` to provider-reported input, cache-read, cache-write and output tokens. Provider invoices may differ. In the Benchmark 3 token-type table, cache-write cost is the recorded total minus the other three categories, checked against the 5-minute and 1-hour write rates.
 4. **Small samples:** Each live result is one run per mode, or one per task and mode. Agents choose different paths between runs, and turn count and output length move cost and time independently of compression. Small differences are not evidence of savings, speedup or an accuracy change.
-5. **Provider cache state is uncontrolled:** Audit modes run one after another. First-turn cache reads were `passthrough` 154,678 · `safe` 154,673 · `balanced` 154,674 · `aggressive` 42,517 tokens. A mode that starts colder pays more for cache writes, and one that starts warmer pays less.
+5. **Provider cache state:** Audit modes run one after another. Runs without priming do not control how warm each mode starts. First-turn cache reads were `passthrough` 154,678 · `safe` 154,673 · `balanced` 154,674 · `aggressive` 42,517 tokens. A mode that starts colder pays more for cache writes, and one that starts warmer pays less.
 6. **TTFT definition:** TTFT is the time to the first upstream response body chunk. That chunk can arrive before any generated text, so it is not time to first visible token.
 7. **Stripped bytes are not billed tokens:** Pass attribution counts bytes removed from requests. This report does not convert them, including tool-schema bytes, into token or dollar savings.
 8. **Tested build:** The artifacts do not record a source commit. `bench/README.md` names the build used for the live runs.
@@ -321,12 +336,13 @@ python3 bench/run_cache_audit.py --driver opencode-nvidia --include-aggressive
 python3 bench/run_cache_audit.py --driver claude --include-aggressive --results-dir /tmp/tf_anthropic_audit
 cp /tmp/tf_anthropic_audit/bench2_cache_audit.json bench/results/bench2_cache_audit_anthropic.json
 cp /tmp/tf_anthropic_audit/bench2_cache_turns.csv bench/results/bench2_cache_turns_anthropic.csv
+cp /tmp/tf_anthropic_audit/bench2_cache_requests.json bench/results/bench2_cache_requests_anthropic.json
 
 # 4. Benchmark 3 — A/B coding agent eval
 python3 bench/run_agent_eval.py --driver claude --modes passthrough,safe,balanced,aggressive --concurrency 3
 
 # Cost by token type for both live Anthropic benchmarks
-python3 bench/bill_breakdown.py --turns bench/results/bench2_cache_turns_anthropic.csv --eval bench/results/bench3_agent_eval.csv
+python3 bench/bill_breakdown.py --turns bench/results/bench2_cache_turns_anthropic.csv --requests bench/results/bench2_cache_requests_anthropic.json --eval bench/results/bench3_agent_eval.csv
 
 # 5. Regenerate SVG charts & this Markdown report
 python3 bench/render_charts.py --results-dir bench/results --out-dir bench/charts

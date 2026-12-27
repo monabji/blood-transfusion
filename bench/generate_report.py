@@ -31,7 +31,11 @@ TARGET_1MS_BUCKETS = ("10kb-25kb", "25kb-100kb", "100kb-250kb")
 
 MODES = ("passthrough", "safe", "balanced", "aggressive")
 
+# The cache audit can also have an arm that ran Claude Code with no proxy.
+ARMS = ("direct", *MODES)
+
 MODE_LABELS = {
+    "direct": "No proxy",
     "passthrough": "Passthrough",
     "safe": "Safe",
     "balanced": "Balanced",
@@ -183,11 +187,31 @@ def _change(new: Optional[float], base: Optional[float]) -> str:
 
 def _audit_totals(part_b: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     out = {}
-    for m in MODES:
+    for m in ARMS:
         entry = part_b.get(m)
         if isinstance(entry, dict) and isinstance(entry.get("totals"), dict):
             out[m] = entry["totals"]
     return out
+
+
+def _audit_base(rows: Dict[str, Any]) -> str:
+    return "direct" if "direct" in rows else "passthrough"
+
+
+def _audit_problem(part_b: Dict[str, Any]) -> Optional[str]:
+    """Why a live Claude Code audit cannot support a savings claim, or None if it can."""
+    if part_b.get("driver") != "claude":
+        return None
+    setup = part_b.get("setup") if isinstance(part_b.get("setup"), dict) else {}
+    if setup.get("tool_loading") != "default":
+        return (
+            "it ran Claude Code with `--tools Read`. That removes ToolSearch, so every request carried all "
+            "MCP tool schemas, which a normal session defers. The baseline is inflated, and most of what "
+            "`aggressive` removed was schemas that normal users never send"
+        )
+    if not setup.get("comparable"):
+        return "its arms started with different cache warmth"
+    return None
 
 
 def _attempt_cost(s: Dict[str, Any]) -> Optional[float]:
@@ -205,7 +229,7 @@ def _audit_wall(t: Dict[str, Any]) -> Optional[float]:
 
 
 def _per_mode(values: Dict[str, str]) -> str:
-    return " · ".join(f"`{m}` {values[m]}" for m in MODES if m in values)
+    return " · ".join(f"`{m}` {values[m]}" for m in ARMS if m in values)
 
 
 def _cost_time_summary(
@@ -213,25 +237,52 @@ def _cost_time_summary(
     cost: Callable[[Dict[str, Any]], Optional[float]],
     wall: Callable[[Dict[str, Any]], Optional[float]],
 ) -> str:
-    base = rows.get("passthrough", {})
+    base_name = _audit_base(rows)
+    base = rows.get(base_name, {})
     out = {}
     for m, row in rows.items():
         c, w = cost(row), wall(row)
         if c is None:
             continue
         w_str = f"{w:.1f} s" if w is not None else "n/a"
-        if m == "passthrough":
+        if m == base_name:
             out[m] = f"**${c:.4f}** / {w_str}"
         else:
             out[m] = f"**{_change(c, cost(base))}** / {_change(w, wall(base))}"
     return _per_mode(out)
 
 
-def _bill_table(path: Path, summarize: Callable[..., Dict[str, Any]]) -> List[str]:
+def _reprice_audit(turns: Path, requests: Path) -> Tuple[Dict[str, Any], str]:
+    """Audit cost recomputed from per-request tokens, or the reason it cannot be."""
+    try:
+        return bill_breakdown.summarize_turns(
+            bill_breakdown.read_rows(turns), bill_breakdown.read_requests(requests),
+            bill_breakdown.load_rates(), bill_breakdown.load_tier()), ""
+    except (bill_breakdown.BreakdownError, OSError, KeyError) as exc:
+        return {}, str(exc)
+
+
+def _eval_tier_note(runs: Path) -> str:
+    try:
+        bounds = bill_breakdown.eval_prompt_bounds(runs)
+        limit = bill_breakdown.load_tier()[0]
+    except (bill_breakdown.BreakdownError, OSError, KeyError, ValueError) as exc:
+        return f"**Price tier not checked:** {md_cell(exc)}. These costs may be too low."
+    if max(bounds.values()) > limit:
+        return (f"**Price tier not recomputable:** some prompts may exceed {limit:,} tokens and only per-task "
+                "totals were recorded, so these costs may be too low.")
+    return (f"**Price tier:** these costs use the rates for prompts up to {limit:,} tokens. Only per-task totals "
+            f"were recorded, but they bound the largest possible prompt at about {max(bounds.values()):,} tokens "
+            "(assuming cached prefixes only grow within a session and one background request per task), so no "
+            "recomputation was needed. These runs did not restrict `--tools`.")
+
+
+def _eval_bill_table(path: Path) -> List[str]:
     """Token-type cost split, or the reason it cannot be reconciled."""
     try:
         rates = bill_breakdown.load_rates()
-        return bill_breakdown.cost_table(summarize(bill_breakdown.read_rows(path), rates), rates)
+        return bill_breakdown.cost_table(
+            bill_breakdown.summarize_eval(bill_breakdown.read_rows(path), rates), rates)
     except (bill_breakdown.BreakdownError, OSError, KeyError) as exc:
         return [f"*Breakdown not available from `{md_cell(path.name)}`: {md_cell(exc)}.*"]
 
@@ -242,6 +293,7 @@ def _render_live_audit_section(
     turns_csv: Optional[List[Dict[str, str]]] = None,
     cost_col_header: str = "Usage-priced USD",
     cost_note: Optional[str] = None,
+    quotable: bool = True,
 ) -> List[str]:
     out: List[str] = [f"### {title}", ""]
     driver = md_cell(part_b.get("driver", "unknown"))
@@ -256,7 +308,7 @@ def _render_live_audit_section(
 
     mode_entries = [
         (m, part_b[m])
-        for m in ("passthrough", "safe", "balanced", "aggressive")
+        for m in ARMS
         if isinstance(part_b.get(m), dict)
     ]
     if not mode_entries:
@@ -288,9 +340,10 @@ def _render_live_audit_section(
         out.append("")
 
     totals = _audit_totals(part_b)
-    base = totals.get("passthrough", {})
+    base_name = _audit_base(totals)
+    base = totals.get(base_name, {})
     base_cost, base_wall = safe_float(base.get("cost_usd"), None), _audit_wall(base)
-    out.append("| Mode | Cost vs passthrough | Command wall | Wall vs passthrough | Summed request time | Mean TTFT/request | First-turn cache read |")
+    out.append(f"| Mode | Cost vs {base_name} | Command wall | Wall vs {base_name} | Summed request time | Mean TTFT/request | First-turn cache read |")
     out.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
     for m, t in totals.items():
         reqs = safe_float(t.get("requests"), None)
@@ -300,10 +353,11 @@ def _render_live_audit_section(
         ttft_str = f"{ttft / reqs:,.0f} ms" if reqs and ttft is not None else "n/a"
         req_str = f"{req_ms / 1000.0:.1f} s" if req_ms is not None else "n/a"
         wall_str = f"{wall:.1f} s" if wall is not None else "n/a"
-        is_base = m == "passthrough"
+        is_base = m == base_name
+        cost_change = _change(safe_float(t.get("cost_usd"), None), base_cost) if quotable else "not valid"
         out.append(
             f"| {md_cell(MODE_LABELS.get(m, m))} | "
-            f"{'baseline' if is_base else _change(safe_float(t.get('cost_usd'), None), base_cost)} | {wall_str} | "
+            f"{'baseline' if is_base else cost_change} | {wall_str} | "
             f"{'baseline' if is_base else _change(wall, base_wall)} | {req_str} | {ttft_str} | "
             f"{fmt_int(part_b[m].get('first_turn_cache_read'))} |"
         )
@@ -325,7 +379,7 @@ def _render_live_audit_section(
         out.append("<details>")
         out.append("<summary>Turn-by-turn live cache telemetry</summary>")
         out.append("")
-        out.append("| Mode | Turn | Reqs | API Input | Cache Read | Cache Write | Output | Hit % | Proxy µs | Mean TTFT ms | Command wall ms | New Stripped | Usage-priced USD |")
+        out.append("| Mode | Turn | Reqs | API Input | Cache Read | Cache Write | Output | Hit % | Proxy µs | Mean TTFT ms | Command wall ms | New Stripped | " + cost_col_header + " |")
         out.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for r in rows:
             ai = safe_float(r.get("api_input"), 0.0) or 0.0
@@ -350,6 +404,26 @@ def _render_live_audit_section(
     return out
 
 
+def _correction(audit: Optional[Dict[str, Any]], repriced: Dict[str, Any], error: str) -> List[str]:
+    """Prominent notice for a live audit that must not be quoted. Empty when it is valid."""
+    part_b = audit.get("part_b") if isinstance(audit, dict) else None
+    if not isinstance(part_b, dict) or part_b.get("skipped"):
+        return []
+    problem = _audit_problem(part_b)
+    if not problem:
+        return []
+    out = ["> [!WARNING]", f"> **Do not quote the Benchmark 2C cost results as savings.** The run is not a fair comparison: {problem}."]
+    if any(abs(m["recorded"] - m["total"]) > 1e-6 for m in repriced.values()):
+        limit, _ = bill_breakdown.load_tier()
+        costs = {m: f"${v['recorded']:.4f} → **${v['total']:.4f}**" for m, v in repriced.items()}
+        out += [">", f"> **The recorded costs were also wrong.** They ignored Claude Haiku 5.5's 5× price for prompts over {limit:,} tokens. "
+                f"Recomputed from per-request tokens: {_per_mode(costs)}. The gaps between modes look larger now only because the inflated "
+                "prompts sat close to that threshold. They are not savings a normal session would see."]
+    elif not repriced:
+        out += [">", f"> The recorded costs could not be recomputed: {md_cell(error)}."]
+    return [*out, ""]
+
+
 def build_report(
     res_dir: Path,
     charts_dir: Path,
@@ -368,6 +442,10 @@ def build_report(
     anth_turns_path = anth_path.with_name(
         anth_path.name.replace("bench2_cache_audit", "bench2_cache_turns")
     ).with_suffix(".csv")
+    anth_repriced, anth_reprice_error = _reprice_audit(
+        anth_turns_path,
+        anth_path.with_name(anth_path.name.replace("bench2_cache_audit", "bench2_cache_requests")),
+    )
     eval_csv_path = (bench3_override if bench3_override else res_dir / "bench3_agent_eval.json").with_suffix(".csv")
 
     today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
@@ -382,6 +460,7 @@ def build_report(
         "",
         f"> **Generated:** {today} UTC · **Generator:** `bench/generate_report.py` (100% computed from raw JSON/CSV artifacts, zero hardcoded numbers)",
         "",
+        *_correction(anthropic_audit, anth_repriced, anth_reprice_error),
         "## TL;DR Executive Summary",
         "",
         "| Metric | Value | Source |",
@@ -496,16 +575,21 @@ def build_report(
     anth_pb = anthropic_audit.get("part_b", {}) if isinstance(anthropic_audit, dict) and isinstance(anthropic_audit.get("part_b"), dict) else {}
     anth_live = bool(anth_pb) and not bool(anth_pb.get("skipped", False))
     anth_totals = _audit_totals(anth_pb) if anth_live else {}
+    anth_problem = _audit_problem(anth_pb) if anth_live else None
     if anth_totals:
         hits = {}
         for m, t in anth_totals.items():
             read = safe_float(t.get("api_cache_read"), 0.0) or 0.0
             hits[m] = f"**{fmt_pct(read, sum(safe_float(t.get(k), 0.0) or 0.0 for k in ('api_input', 'api_cache_read', 'api_cache_write')))}**"
-        lines.append(f"| Live Anthropic prompt-cache hit rate (`{md_cell(anth_pb.get('driver', 'claude'))}`) | {_per_mode(hits)} | Benchmark 2C |")
-        lines.append(
-            f"| Live Anthropic session cost / command wall (change vs `passthrough`) | "
-            f"{_cost_time_summary(anth_totals, lambda t: safe_float(t.get('cost_usd'), None), _audit_wall)} | Benchmark 2C |"
-        )
+        hit_scope = ", inflated tool prefix" if anth_problem else ""
+        lines.append(f"| Live Anthropic prompt-cache hit rate (`{md_cell(anth_pb.get('driver', 'claude'))}`{hit_scope}) | {_per_mode(hits)} | Benchmark 2C |")
+        if anth_problem:
+            lines.append("| Live Anthropic session cost and time | **No valid result.** See the warning above. | Benchmark 2C |")
+        else:
+            lines.append(
+                f"| Live Anthropic session cost / command wall (change vs `{_audit_base(anth_totals)}`) | "
+                f"{_cost_time_summary(anth_totals, lambda t: safe_float(t.get('cost_usd'), None), _audit_wall)} | Benchmark 2C |"
+            )
 
     b3_summary = bench3.get("summary", {}) if isinstance(bench3, dict) and isinstance(bench3.get("summary"), dict) else {}
     b3_modes = [m for m in ("passthrough", "safe", "balanced", "aggressive") if m in b3_summary and isinstance(b3_summary[m], dict)]
@@ -555,15 +639,19 @@ def build_report(
         ))
 
     def add_vs_passthrough(name: str, rows: Dict[str, Dict[str, Any]], get: Callable[[Dict[str, Any]], Optional[float]]) -> None:
-        base_v = get(rows.get("passthrough", {}))
+        base_v = get(rows.get(_audit_base(rows), {}))
         for mode in MODES[1:]:
             if mode in rows:
                 v = get(rows[mode])
                 ok = None if v is None or not base_v else v < base_v
                 targets.append((f"{name} (`{mode}`)", _change(v, base_v), ok))
 
-    add_vs_passthrough("Live session cost below passthrough", anth_totals, lambda t: safe_float(t.get("cost_usd"), None))
-    add_vs_passthrough("Live session wall below passthrough", anth_totals, _audit_wall)
+    if anth_problem:
+        targets.append(("Live session cost and wall below baseline", "no valid run", None))
+    else:
+        anth_base = _audit_base(anth_totals)
+        add_vs_passthrough(f"Live session cost below {anth_base}", anth_totals, lambda t: safe_float(t.get("cost_usd"), None))
+        add_vs_passthrough(f"Live session wall below {anth_base}", anth_totals, _audit_wall)
     if b3_summary:
         b3_rows = {m: b3_summary[m] for m in b3_modes}
         if b3_is_proxy_priced:
@@ -753,9 +841,24 @@ def build_report(
 
     # Optional Part C — lifted outside `if bench2:` so it renders even when bench2 is absent
     if anthropic_audit and isinstance(anthropic_audit.get("part_b"), dict):
-        lines.extend(_render_live_audit_section("Part C — Live Anthropic Prompt-Cache Audit", anthropic_audit["part_b"], None))
-        if anth_live:
-            lines.extend(["#### Cost by token type", "", *_bill_table(anth_turns_path, bill_breakdown.summarize_turns), ""])
+        lines.extend(_render_live_audit_section(
+            "Part C — Live Anthropic Prompt-Cache Audit", anth_pb, None,
+            cost_col_header="Recorded USD",
+            cost_note=f"**Not valid as a savings comparison:** {anth_problem}." if anth_problem else None,
+            quotable=not anth_problem,
+        ))
+        if anth_live and anth_repriced:
+            limit, _ = bill_breakdown.load_tier()
+            lines.extend([
+                "#### Cost recomputed from per-request tokens", "",
+                f"Prompts over {limit:,} tokens pay the higher rate on every token of that request. "
+                "Claude Code's own reported cost is an independent check.", "",
+                *bill_breakdown.reprice_table(anth_repriced), "",
+                "#### Recomputed cost by token type", "",
+                *bill_breakdown.cost_table(anth_repriced, bill_breakdown.load_rates()), "",
+            ])
+        elif anth_live:
+            lines.extend([f"*Cost not recomputable: {md_cell(anth_reprice_error)}.*", ""])
 
     # ------------------------------------------------------------------
     # Benchmark 3
@@ -826,7 +929,9 @@ def build_report(
                 "",
                 "### Cost by Token Type",
                 "",
-                *_bill_table(eval_csv_path, bill_breakdown.summarize_eval),
+                *_eval_bill_table(eval_csv_path),
+                "",
+                _eval_tier_note(eval_csv_path.with_name("eval_runs.jsonl")),
                 "",
             ])
 
@@ -968,7 +1073,7 @@ def build_report(
         part_a_clause = "deterministic Anthropic `cache_control` breakpoint invariance is not yet verified (`bench2_cache_audit.json` Part A missing)."
 
     limitations.append(
-        "**Usage-priced, not invoiced:** Live costs apply the local price table in `src/metrics/pricing.blood` to provider-reported input, cache-read, cache-write and output tokens. Provider invoices may differ. In the token-type tables, cache-write cost is the recorded total minus the other three categories, checked against the 5-minute and 1-hour write rates."
+        "**Usage-priced, not invoiced:** Live costs apply the local price table in `src/metrics/pricing.blood` to provider-reported input, cache-read, cache-write and output tokens. Provider invoices may differ. In the Benchmark 3 token-type table, cache-write cost is the recorded total minus the other three categories, checked against the 5-minute and 1-hour write rates."
     )
     limitations.append(
         "**Small samples:** Each live result is one run per mode, or one per task and mode. Agents choose different paths between runs, and turn count and output length move cost and time independently of compression. Small differences are not evidence of savings, speedup or an accuracy change."
@@ -976,7 +1081,7 @@ def build_report(
     if anth_live:
         first = {m: fmt_int(anth_pb[m].get("first_turn_cache_read")) for m in anth_totals}
         limitations.append(
-            f"**Provider cache state is uncontrolled:** Audit modes run one after another. First-turn cache reads were {_per_mode(first)} tokens. A mode that starts colder pays more for cache writes, and one that starts warmer pays less."
+            f"**Provider cache state:** Audit modes run one after another. Runs without priming do not control how warm each mode starts. First-turn cache reads were {_per_mode(first)} tokens. A mode that starts colder pays more for cache writes, and one that starts warmer pays less."
         )
     limitations.append(
         "**TTFT definition:** TTFT is the time to the first upstream response body chunk. That chunk can arrive before any generated text, so it is not time to first visible token."
@@ -1041,12 +1146,13 @@ def build_report(
         "python3 bench/run_cache_audit.py --driver claude --include-aggressive --results-dir /tmp/tf_anthropic_audit",
         "cp /tmp/tf_anthropic_audit/bench2_cache_audit.json bench/results/bench2_cache_audit_anthropic.json",
         "cp /tmp/tf_anthropic_audit/bench2_cache_turns.csv bench/results/bench2_cache_turns_anthropic.csv",
+        "cp /tmp/tf_anthropic_audit/bench2_cache_requests.json bench/results/bench2_cache_requests_anthropic.json",
         "",
         "# 4. Benchmark 3 — A/B coding agent eval",
         "python3 bench/run_agent_eval.py --driver claude --modes passthrough,safe,balanced,aggressive --concurrency 3",
         "",
         "# Cost by token type for both live Anthropic benchmarks",
-        "python3 bench/bill_breakdown.py --turns bench/results/bench2_cache_turns_anthropic.csv --eval bench/results/bench3_agent_eval.csv",
+        "python3 bench/bill_breakdown.py --turns bench/results/bench2_cache_turns_anthropic.csv --requests bench/results/bench2_cache_requests_anthropic.json --eval bench/results/bench3_agent_eval.csv",
         "",
         "# 5. Regenerate SVG charts & this Markdown report",
         "python3 bench/render_charts.py --results-dir bench/results --out-dir bench/charts",
