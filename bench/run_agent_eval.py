@@ -80,7 +80,8 @@ _TRANSIENT_PHRASE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
 _SKIP_DIRS = {".git", "__pycache__", "node_modules"}
 _TAMPER_BASENAMES = {"conftest.py", "sitecustomize.py", "usercustomize.py"}
 _LATENCY_AGG_NOTE = (
-    "median/p95 of per-run percentiles (ttft_ms filtered > 0; proxy_us filtered >= 0)"
+    "Legacy medians/p95 aggregate per-run percentiles. request_p95_proxy_us pools all measured requests. "
+    "stream_median_ttft_ms pools streaming requests with positive timing and excludes non-streaming helpers."
 )
 _PASS_DENOMINATOR_NOTE = (
     "pass_at_1_pct uses tasks_evaluated (non-transport rows) as denominator; "
@@ -127,7 +128,13 @@ def _build_agent_cmd(
     db_path: Path,
     prompt: str,
 ) -> List[str]:
-    base = [transfusion_bin, "run", f"--mode={mode}", "--db", str(db_path), "--quiet"]
+    short_cache = mode.endswith("-5m")
+    proxy_mode = mode.removesuffix("-5m")
+    base = [transfusion_bin, "run", f"--mode={proxy_mode}", "--db", str(db_path), "--quiet"]
+    if short_cache:
+        if driver != "claude":
+            raise ValueError("The -5m variant requires the claude driver")
+        base.append("--short-cache")
     if driver == "opencode-nvidia":
         return base + [
             "--openai-upstream",
@@ -357,6 +364,7 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
             if "saved_system_bytes" in cols
             else "0 AS saved_system_bytes"
         )
+        sse_expr = "sse_events" if "sse_events" in cols else "NULL AS sse_events"
         rows = cur.execute(
             f"""
             SELECT
@@ -365,7 +373,7 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
                 new_stripped_bytes, replayed_stripped_bytes,
                 saved_logs_bytes, saved_dedup_bytes, saved_junk_bytes,
                 saved_slicer_bytes, saved_tools_bytes, {saved_system_expr},
-                proxy_us, ttft_ms, cost_usd, fail_open, tap_ok
+                proxy_us, ttft_ms, cost_usd, fail_open, tap_ok, {sse_expr}
             FROM requests
             WHERE status >= 200 AND status < 300
               AND route != 'anthropic.count_tokens'
@@ -423,6 +431,8 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
         "saved_slicer_bytes": sum(int(r["saved_slicer_bytes"] or 0) for r in rows),
         "saved_tools_bytes": sum(int(r["saved_tools_bytes"] or 0) for r in rows),
         "saved_system_bytes": sum(int(r["saved_system_bytes"] or 0) for r in rows),
+        "request_proxy_us": proxy_us,
+        "stream_ttft_ms": [int(r["ttft_ms"] or 0) for r in rows if r["sse_events"]],
         "proxy_p50_us": round(_percentile(proxy_us, 50.0), 2),
         "proxy_p95_us": round(_percentile(proxy_us, 95.0), 2),
         "ttft_median_ms": round(float(statistics.median(ttft_ms)), 2) if ttft_ms else 0.0,
@@ -1020,8 +1030,16 @@ def aggregate_results(
             8,
         )
 
+        requests = [v for r in rows for v in r.get("request_proxy_us", [])]
+        streams = [v for r in rows for v in r.get("stream_ttft_ms", [])]
+        timed = [v for v in streams if v > 0]
         item = {
             "mode": mode,
+            "request_samples": len(requests),
+            "request_p95_proxy_us": round(_percentile(requests, 95.0), 2) if requests else None,
+            "stream_samples": len(streams),
+            "streams_timed": len(timed),
+            "stream_median_ttft_ms": statistics.median(timed) if timed else None,
             "planned_tasks": effective_planned,
             "tasks_total": tasks_total,
             "tasks_evaluated": n,

@@ -21,3 +21,6 @@ traces/
 bench/data/
 bench/tmp/
 bench/work/
+
+# Local Python benchmark caches
+__pycache__/

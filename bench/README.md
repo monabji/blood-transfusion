@@ -149,3 +149,17 @@ If you captured local traffic using `transfusion --record`, you can replay it di
 - Never commit API keys, `*.sqlite` databases, or raw session traces.
 - Despite its name, `actual_billed_usd` is priced by the proxy from provider-reported usage (`$0.00` when the model is unpriced or on a free tier). `equiv_sonnet4_usd` and `equiv_gpt41_usd` are synthetic list-rate estimates for other models.
 - All benchmark numbers, deltas, and caveats in `RESULTS.md` and `charts/*.svg` are computed dynamically from the raw files in `bench/results/`.
+
+### Short-job cache experiments
+
+Append `-5m` to a Claude mode to pass `--short-cache` to the proxy before the child starts. Keep the full mode name in the output so resume cannot confuse different cache policies. Use a separate directory for each build. To reproduce the three-way comparison, run
+
+```bash
+mkdir -p bench/tmp/short
+python3 bench/run_agent_eval.py --driver claude --concurrency 3 \
+  --modes passthrough,balanced-5m,aggressive-5m \
+  --jsonl bench/tmp/short/runs.jsonl --out-json bench/tmp/short/results.json \
+  --out-csv bench/tmp/short/results.csv
+```
+
+Use `passthrough-5m` as a control for the lifetime change alone. On builds from `87c651b` onward, SSE timing starts at the proxy after request reception and ends at arrival of the chunk completing the first nonempty generated fragment, including reasoning or tool calls. The older metric was time to first body chunk. Compare only like builds. The harness now reports request-weighted p95, median streaming TTFT, and the number of timed streams alongside the historical task-weighted summaries. Missing or zero TTFT samples are counted separately from positive observations.
