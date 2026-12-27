@@ -1,5 +1,8 @@
 namespace transfusion
 
+// Far above any proxied request; a corpus line past this is refused like any other unreadable corpus.
+priv const BENCH_MAX_LINE_BYTES: u64 = 1_073_741_824
+
 pub struct BenchPayload {
     pub id: str = "",
     pub category: str = "",
@@ -50,17 +53,23 @@ priv fn bench_line(line: str) -> Option<BenchPayload> fails { std.json.Bad } {
     .Some(row)
 }
 
+/// Streams JSONL one line at a time, so only the retained rows (never the whole file) stay resident.
 pub fn bench_read(path: str) -> Option<Vec<BenchPayload>> needs { std.sys.Fs } {
     try {
-        let data = std.sys.Fs.read_text(path)?
+        let fd = std.sys.Fs.open(path, .Read)?
+        let lines = std.io.FdLineReader.new(move fd, path, std.io.Options.bounded(BENCH_MAX_LINE_BYTES))
+        defer std.io.FdLineReader.close_quiet(move lines)
         let rows: Vec<BenchPayload> = []
-        for line in std.text.lines(data).view_of() {
+        while true {
+            let .Some(line) = lines.next_line()? else { break }
             if std.text.trim_view(line).len == 0 { continue }
             let .Some(row) = bench_line(line)? else { return .None }
             rows.push(row)
         }
         Option.Some(rows)
-    } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None }
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } | std.io.TooLong { .. } => .None
+    }
 }
 
 pub fn bench_cache() -> std.sync.Mutex<PrefixCacheState> {

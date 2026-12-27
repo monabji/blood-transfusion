@@ -4,6 +4,7 @@ pub const MAX_PERSIST_BLOCK_BYTES: u64 = 4_194_304 // 4 MiB
 pub const MAX_SNAPSHOT_BYTES: u64 = 1_048_576 // 1 MiB
 priv const DB_READ_THROUGH_TIMEOUT_NS: u64 = 5_000_000u64 // 5 ms total request deadline
 priv const TOOLS_POLICY_KEY: str = "__session_tools_policy__"
+priv const TOOLS_MIN_MEMO_KEY: str = "__session_tools_min_v1__"
 
 /// Persistence state distinguishing intentional `--no-db` memory-only mode from an unavailable configured DB.
 @derive(std.Eq, std.Show, Copy)
@@ -1191,11 +1192,27 @@ priv fn record_openai_chat_tool_calls(
     }
 }
 
+/// Groups consecutive tool-output items of one parallel tool call under a single turn index.
+@derive(Copy)
+priv struct ToolTurnGroup {
+    turn: u64 = 0,
+    prev_was_tool: bool = false,
+}
+
+/// Turn index of the next item: a tool output joins the group of the tool output right before it.
+priv fn ToolTurnGroup.next(mut g: ToolTurnGroup, is_tool: bool) -> u64 {
+    if !(is_tool && g.prev_was_tool) {
+        g.turn += 1u64
+    }
+    g.prev_was_tool = is_tool
+    g.turn
+}
+
+/// Consumes one Chat Completions message at `p` (a parser over the whole `body`) in a single pass.
 priv fn scan_openai_chat_message(
     body: [u8],
-    msg_base: u64,
-    msg_raw: [u8],
-    turn_index: u64,
+    mut p: std.json.Pull,
+    mut group: ToolTurnGroup,
     mut acc: FingerprintAccumulator,
     mut tool_calls: std.Map<str, ToolCallMeta>,
     mut fp_scratch: std.bytes.Bytes,
@@ -1203,7 +1220,6 @@ priv fn scan_openai_chat_message(
     mut targets: Vec<ToolResultTarget>,
     mut ctx_meta: ScanContextMeta,
 ) -> bool fails { std.json.Bad } {
-    let p = std.json.Pull.with_surrogates(msg_raw, std.json.Surrogates.Reject)
     p.enter_object()?
     let role: str = ""
     let role_count: u64 = 0u64
@@ -1237,7 +1253,7 @@ priv fn scan_openai_chat_message(
                 p.skip_value()?
             }
         } else if std.json.key_eq(k, "tool_calls") {
-            let ls = skip_json_ws(msg_raw, p.offset())
+            let ls = skip_json_ws(body, p.offset())
             p.skip_value()?
             tc_start = ls
             tc_end = p.offset()
@@ -1246,7 +1262,7 @@ priv fn scan_openai_chat_message(
             let ck = p.peek_kind()?
             if content_count == 1u64 && (ck is .Str) {
                 ctx_meta.last_decoded_tidx = Option.None
-                let ls = skip_json_ws(msg_raw, p.offset())
+                let ls = skip_json_ws(body, p.offset())
                 let decoded = p.read_str_bytes(mut target_scratch)?
                 let hash = sha256_hex(decoded)
                 let orig_b = decoded.len
@@ -1258,7 +1274,7 @@ priv fn scan_openai_chat_message(
                 c_orig_bytes = orig_b
             } else {
                 c_is_arr = content_count == 1u64 && (ck is .Array)
-                let ls = skip_json_ws(msg_raw, p.offset())
+                let ls = skip_json_ws(body, p.offset())
                 p.skip_value()?
                 if content_count == 1u64 {
                     c_local_start = ls
@@ -1273,20 +1289,21 @@ priv fn scan_openai_chat_message(
     if role_count > 1u64 || id_count > 1u64 || content_count > 1u64 {
         return false
     }
-    if role == "assistant" && tc_end > tc_start && tc_end <= msg_raw.len {
-        record_openai_chat_tool_calls(msg_base + tc_start, msg_raw[tc_start..tc_end], mut tool_calls, mut ctx_meta)?
+    let turn_index: u64 = group.next(role == "tool" || role == "function")
+    if role == "assistant" && tc_end > tc_start && tc_end <= body.len {
+        record_openai_chat_tool_calls(tc_start, body[tc_start..tc_end], mut tool_calls, mut ctx_meta)?
     }
-    if role == "user" && content_count == 1u64 && c_local_end > c_local_start && c_local_end <= msg_raw.len {
-        if is_non_reminder_user_raw(msg_raw[c_local_start..c_local_end], mut fp_scratch) {
-            ctx_meta.latest_user_span_start = msg_base + c_local_start
-            ctx_meta.latest_user_span_end = msg_base + c_local_end
+    if role == "user" && content_count == 1u64 && c_local_end > c_local_start && c_local_end <= body.len {
+        if is_non_reminder_user_raw(body[c_local_start..c_local_end], mut fp_scratch) {
+            ctx_meta.latest_user_span_start = c_local_start
+            ctx_meta.latest_user_span_end = c_local_end
         }
     }
-    if !acc.has_user() && content_count == 1u64 && c_local_end > c_local_start && c_local_end <= msg_raw.len {
+    if !acc.has_user() && content_count == 1u64 && c_local_end > c_local_start && c_local_end <= body.len {
         if role == "system" || role == "developer" {
-            acc.feed_system_content_raw(msg_raw[c_local_start..c_local_end], mut fp_scratch)?
+            acc.feed_system_content_raw(body[c_local_start..c_local_end], mut fp_scratch)?
         } else if role == "user" {
-            acc.feed_user_content_raw(msg_raw[c_local_start..c_local_end], mut fp_scratch)?
+            acc.feed_user_content_raw(body[c_local_start..c_local_end], mut fp_scratch)?
         }
     }
     if role == "tool" && id_count == 1u64 && tool_call_id.len() > 0u64 && content_count == 1u64 {
@@ -1295,8 +1312,8 @@ priv fn scan_openai_chat_message(
             .None => ToolCallMeta {},
         }
         if c_is_str {
-            let abs_start = msg_base + c_local_start
-            let abs_end = msg_base + c_local_end
+            let abs_start = c_local_start
+            let abs_end = c_local_end
             if is_valid_quoted_span(body, abs_start, abs_end) {
                 targets.push(ToolResultTarget {
                     tool_use_id: tool_call_id.clone(),
@@ -1319,11 +1336,11 @@ priv fn scan_openai_chat_message(
                 ctx_meta.last_decoded_span_start = abs_start
                 ctx_meta.last_decoded_span_end = abs_end
             }
-        } else if c_is_arr && c_local_end > c_local_start && c_local_end <= msg_raw.len {
+        } else if c_is_arr && c_local_end > c_local_start && c_local_end <= body.len {
             if !scan_tool_result_array_content(
                 body,
-                msg_base + c_local_start,
-                msg_raw[c_local_start..c_local_end],
+                c_local_start,
+                body[c_local_start..c_local_end],
                 tool_call_id,
                 meta,
                 false,
@@ -1339,11 +1356,11 @@ priv fn scan_openai_chat_message(
     true
 }
 
+/// Consumes one Responses `input[]` item at `p` (a parser over the whole `body`) in a single pass.
 priv fn scan_openai_responses_item(
     body: [u8],
-    item_base: u64,
-    item_raw: [u8],
-    turn_index: u64,
+    mut p: std.json.Pull,
+    mut group: ToolTurnGroup,
     mut acc: FingerprintAccumulator,
     mut tool_calls: std.Map<str, ToolCallMeta>,
     mut fp_scratch: std.bytes.Bytes,
@@ -1351,7 +1368,6 @@ priv fn scan_openai_responses_item(
     mut targets: Vec<ToolResultTarget>,
     mut ctx_meta: ScanContextMeta,
 ) -> bool fails { std.json.Bad } {
-    let p = std.json.Pull.with_surrogates(item_raw, std.json.Surrogates.Reject)
     p.enter_object()?
     let item_type: str = ""
     let type_count: u64 = 0u64
@@ -1407,7 +1423,7 @@ priv fn scan_openai_responses_item(
             }
         } else if std.json.key_eq(k, "arguments") {
             if p.peek_kind()? is .Str {
-                let ls = skip_json_ws(item_raw, p.offset())
+                let ls = skip_json_ws(body, p.offset())
                 let ab = p.read_str_bytes(mut fp_scratch)?
                 a_local_start = ls
                 a_local_end = p.offset()
@@ -1419,7 +1435,7 @@ priv fn scan_openai_responses_item(
             }
         } else if std.json.key_eq(k, "content") {
             content_count += 1u64
-            let ls = skip_json_ws(item_raw, p.offset())
+            let ls = skip_json_ws(body, p.offset())
             p.skip_value()?
             if content_count == 1u64 {
                 c_local_start = ls
@@ -1430,7 +1446,7 @@ priv fn scan_openai_responses_item(
             let ok = p.peek_kind()?
             if output_count == 1u64 && (ok is .Str) {
                 ctx_meta.last_decoded_tidx = Option.None
-                let ls = skip_json_ws(item_raw, p.offset())
+                let ls = skip_json_ws(body, p.offset())
                 let decoded = p.read_str_bytes(mut target_scratch)?
                 let hash = sha256_hex(decoded)
                 let orig_b = decoded.len
@@ -1442,7 +1458,7 @@ priv fn scan_openai_responses_item(
                 o_orig_bytes = orig_b
             } else {
                 o_is_arr = output_count == 1u64 && (ok is .Array)
-                let ls = skip_json_ws(item_raw, p.offset())
+                let ls = skip_json_ws(body, p.offset())
                 p.skip_value()?
                 if output_count == 1u64 {
                     o_local_start = ls
@@ -1457,10 +1473,11 @@ priv fn scan_openai_responses_item(
     if type_count > 1u64 || role_count > 1u64 || call_id_count > 1u64 || output_count > 1u64 || content_count > 1u64 {
         return false
     }
+    let turn_index: u64 = group.next(item_type == "function_call_output")
     if item_type == "function_call" && call_id.len() > 0u64 {
         let meta = ToolCallMeta { name, meta_known: true }
         if has_args {
-            push_capped_span(mut ctx_meta.recent_tool_arg_spans, item_base + a_local_start, item_base + a_local_end, 4u64)
+            push_capped_span(mut ctx_meta.recent_tool_arg_spans, a_local_start, a_local_end, 4u64)
             parse_tool_input_meta(args_bytes_buf.view_of(), mut meta)?
         }
         tool_calls.insert(call_id, move meta)
@@ -1472,8 +1489,8 @@ priv fn scan_openai_responses_item(
             .None => ToolCallMeta {},
         }
         if o_is_str {
-            let abs_start = item_base + o_local_start
-            let abs_end = item_base + o_local_end
+            let abs_start = o_local_start
+            let abs_end = o_local_end
             if is_valid_quoted_span(body, abs_start, abs_end) {
                 targets.push(ToolResultTarget {
                     tool_use_id: call_id.clone(),
@@ -1496,11 +1513,11 @@ priv fn scan_openai_responses_item(
                 ctx_meta.last_decoded_span_start = abs_start
                 ctx_meta.last_decoded_span_end = abs_end
             }
-        } else if o_is_arr && o_local_end > o_local_start && o_local_end <= item_raw.len {
+        } else if o_is_arr && o_local_end > o_local_start && o_local_end <= body.len {
             if !scan_tool_result_array_content(
                 body,
-                item_base + o_local_start,
-                item_raw[o_local_start..o_local_end],
+                o_local_start,
+                body[o_local_start..o_local_end],
                 call_id,
                 meta,
                 false,
@@ -1514,17 +1531,17 @@ priv fn scan_openai_responses_item(
         }
         return true
     }
-    if role == "user" && content_count == 1u64 && c_local_end > c_local_start && c_local_end <= item_raw.len {
-        if is_non_reminder_user_raw(item_raw[c_local_start..c_local_end], mut fp_scratch) {
-            ctx_meta.latest_user_span_start = item_base + c_local_start
-            ctx_meta.latest_user_span_end = item_base + c_local_end
+    if role == "user" && content_count == 1u64 && c_local_end > c_local_start && c_local_end <= body.len {
+        if is_non_reminder_user_raw(body[c_local_start..c_local_end], mut fp_scratch) {
+            ctx_meta.latest_user_span_start = c_local_start
+            ctx_meta.latest_user_span_end = c_local_end
         }
     }
-    if !acc.has_user() && content_count == 1u64 && c_local_end > c_local_start && c_local_end <= item_raw.len {
+    if !acc.has_user() && content_count == 1u64 && c_local_end > c_local_start && c_local_end <= body.len {
         if role == "system" || role == "developer" {
-            acc.feed_system_content_raw(item_raw[c_local_start..c_local_end], mut fp_scratch)?
+            acc.feed_system_content_raw(body[c_local_start..c_local_end], mut fp_scratch)?
         } else if role == "user" {
-            acc.feed_user_content_raw(item_raw[c_local_start..c_local_end], mut fp_scratch)?
+            acc.feed_user_content_raw(body[c_local_start..c_local_end], mut fp_scratch)?
         }
     }
     true
@@ -1644,25 +1661,15 @@ pub fn scan_llm_request(
                     if msgs_count > 1u64 { return ScannedRequest { fail_open: true } }
                     if p.peek_kind()? is .Array {
                         p.enter_array()?
-                        let turn_group: u64 = 0u64
-                        let prev_was_tool: bool = false
+                        let group = ToolTurnGroup {}
                         while true {
                             let ek_opt = p.next_elem_kind()?
                             let .Some(ek) = ek_opt else { break }
                             if ek is .Object {
-                                let ms = skip_json_ws(body, p.offset())
-                                p.skip_value()?
-                                let me = p.offset()
-                                let is_tool_msg: bool = peek_object_str_eq(body[ms..me], "role", "tool") || peek_object_str_eq(body[ms..me], "role", "function")
-                                if !(is_tool_msg && prev_was_tool) {
-                                    turn_group += 1u64
-                                }
-                                prev_was_tool = is_tool_msg
                                 if !scan_openai_chat_message(
                                     body,
-                                    ms,
-                                    body[ms..me],
-                                    turn_group,
+                                    mut p,
+                                    mut group,
                                     mut acc,
                                     mut tool_calls,
                                     mut fp_scratch,
@@ -1673,8 +1680,7 @@ pub fn scan_llm_request(
                                     return ScannedRequest { fail_open: true }
                                 }
                             } else {
-                                prev_was_tool = false
-                                turn_group += 1u64
+                                let _ = group.next(false)
                                 p.skip_value()?
                             }
                         }
@@ -1715,14 +1721,12 @@ pub fn scan_llm_request(
                         acc.feed_user_str(text)
                     } else if ik is .Array {
                         p.enter_array()?
-                        let turn_group: u64 = 0u64
-                        let prev_was_fco: bool = false
+                        let group = ToolTurnGroup {}
                         while true {
                             let ek_opt = p.next_elem_kind()?
                             let .Some(ek) = ek_opt else { break }
                             if ek is .Str {
-                                prev_was_fco = false
-                                turn_group += 1u64
+                                let _ = group.next(false)
                                 let ls = skip_json_ws(body, p.offset())
                                 let text = p.read_str_bytes(mut fp_scratch)?
                                 let tstr = std.text.from_utf8_lossy(std.text.trim_start_view(std.text.from_utf8_lossy(text)))
@@ -1732,19 +1736,10 @@ pub fn scan_llm_request(
                                 }
                                 acc.feed_user_str(text)
                             } else if ek is .Object {
-                                let is_s = skip_json_ws(body, p.offset())
-                                p.skip_value()?
-                                let is_e = p.offset()
-                                let is_fco: bool = peek_object_str_eq(body[is_s..is_e], "type", "function_call_output")
-                                if !(is_fco && prev_was_fco) {
-                                    turn_group += 1u64
-                                }
-                                prev_was_fco = is_fco
                                 if !scan_openai_responses_item(
                                     body,
-                                    is_s,
-                                    body[is_s..is_e],
-                                    turn_group,
+                                    mut p,
+                                    mut group,
                                     mut acc,
                                     mut tool_calls,
                                     mut fp_scratch,
@@ -1755,8 +1750,7 @@ pub fn scan_llm_request(
                                     return ScannedRequest { fail_open: true }
                                 }
                             } else {
-                                prev_was_fco = false
-                                turn_group += 1u64
+                                let _ = group.next(false)
                                 p.skip_value()?
                             }
                         }
@@ -2318,6 +2312,29 @@ priv fn process_request_prefix_with(
     store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
     compress_fn: fn(ToolResultInput) -> BlockCompression,
 ) -> PrefixProcessResult {
+    process_request_prefix_with_timeout(
+        route,
+        body,
+        content_encoding,
+        client_session_id,
+        cache_mu,
+        store_ch_opt,
+        compress_fn,
+        DB_READ_THROUGH_TIMEOUT_NS,
+    )
+}
+
+/// `process_request_prefix_with` with an explicit read-through deadline.
+priv fn process_request_prefix_with_timeout(
+    route: RouteKind,
+    body: [u8],
+    content_encoding: str,
+    client_session_id: str,
+    cache_mu: view std.sync.Mutex<PrefixCacheState>,
+    store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
+    compress_fn: fn(ToolResultInput) -> BlockCompression,
+    db_timeout_ns: u64,
+) -> PrefixProcessResult {
     let res = PrefixProcessResult {
         orig_bytes: body.len,
         sent_bytes: body.len,
@@ -2408,7 +2425,7 @@ priv fn process_request_prefix_with(
                 ki += 1u64
             }
 
-            let outcomes_opt = lookup_blocks_read_through(ch, move lookup_keys, DB_READ_THROUGH_TIMEOUT_NS)
+            let outcomes_opt = lookup_blocks_read_through(ch, move lookup_keys, db_timeout_ns)
             let .Some(outcomes) = move outcomes_opt else {
                 // DB unavailable / timeout / queue full: fail open immediately (never recompress).
                 res.fail_open = true
@@ -2624,6 +2641,27 @@ priv fn credit_block(mut res: PrefixProcessResult, source: InspectionSource, ori
         orig_text, comp_text,
         truncated: orig.len() > MAX_INSPECTION_TEXT_BYTES || comp.len() > MAX_INSPECTION_TEXT_BYTES,
     })
+}
+
+/// Session memo of `minify_tools_json` output, used once the pinned policy is `tools_minified_v1`.
+/// `tools_hash` is canonical (blind to key order, whitespace and `cache_control`), so an entry is
+/// additionally bound to the SHA-256 of the raw bytes: any raw change re-minifies. Entries live in
+/// the in-memory `SnapshotLru`, whose evictions never influence compression decisions, and are never
+/// sent to the store. Empty `content` marks credential-bearing output, which is never retained.
+priv fn lookup_tools_memo(
+    key: str,
+    raw_hash: str,
+    cache_mu: view std.sync.Mutex<PrefixCacheState>,
+) -> Option<str> {
+    let memo_opt: Option<FileSnapshotEntry> = cache_mu.with { mut st =>
+        snapshot_lru_get_latest(mut st.snapshots, key)
+    }
+    if memo_opt is .Some(memo) {
+        if memo.content_hash == raw_hash {
+            return .Some(memo.content.clone())
+        }
+    }
+    .None
 }
 
 priv struct StagedBlock {
@@ -3072,7 +3110,9 @@ pub fn process_request_prefix_mode_with_policy(
                                 let pt = scan.targets[live_pidx]
                                 if pt.turn_index < t.turn_index {
                                     if decode_json_string_span_strict(body, pt.span_start, pt.span_end) is .Some(prev_text) {
-                                        if sha256_hex(prev_text) == pt.content_hash {
+                                        // Same body, span and surrogate policy as `scan_llm_request`, which already
+                                        // hashed exactly these decoded bytes into `pt.content_hash`.
+                                        if prev_text.len() == pt.orig_bytes {
                                             snap_ref_opt = Option.Some(transfusion.compress.FileSnapshotRef {
                                                 content_hash: pt.content_hash.clone(),
                                                 turn_seen: pt.turn_index.to_i64(),
@@ -3315,16 +3355,41 @@ pub fn process_request_prefix_mode_with_policy(
 
     // Apply Pass 5 ONLY after session policy is finalized (handles concurrent winner cleanly).
     if apply_pass5 && scan.tools_span_end > scan.tools_span_start {
-        if transfusion.compress.minify_tools_json(body[scan.tools_span_start..scan.tools_span_end]) is .Some(min_tools) {
-            let raw = body[scan.tools_span_start..scan.tools_span_end]
+        let raw = body[scan.tools_span_start..scan.tools_span_end]
+        let memo_key = make_snapshot_cache_key(session_id, "$TOOLS_MIN_MEMO_KEY:${scan.fingerprint.tools_hash}")
+        let raw_hash = sha256_hex(raw)
+        let memo_opt = lookup_tools_memo(memo_key, raw_hash, cache_mu)
+        let memo_known: bool = memo_opt is .Some(_)
+        let memo_text: str = memo_opt ?? ""
+        let min_opt: Option<Vec<u8>> = if memo_text.len() > 0u64 {
+            Option.Some(std.bytes.of_str(memo_text))
+        } else {
+            transfusion.compress.minify_tools_json(raw)
+        }
+        if move min_opt is .Some(min_tools) {
+            let screened_clean: bool = false
             if raw.len > min_tools.len() {
                 if tools_inserted {
+                    let inspected: u64 = res.inspections.len()
                     credit_block(mut res, InspectionSource {
                         idx: n_targets, id: "tools", name: "tools[]", path: "", pass: "tools", screened: false,
                     }, std.text.from_utf8_lossy(raw), std.text.from_utf8_lossy(min_tools.view_of()))
+                    // `credit_block` records an inspection only after its full-text credential screen passed.
+                    screened_clean = res.inspections.len() > inspected
                 } else if !is_readonly_route {
                     res.replayed_stripped_bytes += raw.len - min_tools.len()
                 }
+            }
+            if !memo_known && !is_readonly_route {
+                let safe: bool = screened_clean || !transfusion.compress.contains_credential_pattern(min_tools.view_of())
+                let entry = FileSnapshotEntry {
+                    session_id: session_id.clone(),
+                    file_path: TOOLS_MIN_MEMO_KEY,
+                    content_hash: raw_hash,
+                    turn_seen: 0,
+                    content: if safe { std.text.from_utf8_lossy(min_tools.view_of()) } else { "" },
+                }
+                let _ = cache_mu.with { mut st => st.snapshots.put_latest(memo_key, move entry) }
             }
             edits.push(RawSpanEdit {
                 start: scan.tools_span_start,

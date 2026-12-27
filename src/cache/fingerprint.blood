@@ -14,6 +14,7 @@ pub struct SessionFingerprint {
 }
 
 priv const MAX_CANON_JSON_DEPTH: u64 = 64u64
+priv const MAX_INSERTION_SORT_KEYS: u64 = 16u64
 priv const BILLING_HEADER_PREFIX: [u8] = b"x-anthropic-billing-header:"
 
 /// Encodes raw bytes as lowercase hexadecimal.
@@ -144,9 +145,23 @@ priv fn hash_canonical_json(
                     fields.push(CanonFieldSpan { key: key_str, val_start: vs, val_end: ve })
                 }
             }
-            // Deterministic bottom-up mergesort O(K log K) by UTF-8 key bytes (no quadratic worst case).
+            // Stable sort by UTF-8 key bytes: nothing to do when already sorted, in-place insertion sort
+            // for typical small objects, bottom-up mergesort above that (no quadratic worst case).
             let flen: u64 = fields.len()
-            if flen > 1u64 {
+            let sorted_len: u64 = if flen == 0u64 { 0u64 } else { 1u64 }
+            while sorted_len < flen && !str_lt_bytes(fields[sorted_len].key, fields[sorted_len - 1u64].key) {
+                sorted_len += 1u64
+            }
+            if sorted_len < flen && flen <= MAX_INSERTION_SORT_KEYS {
+                while sorted_len < flen {
+                    let at: u64 = sorted_len
+                    while at > 0u64 && str_lt_bytes(fields[at].key, fields[at - 1u64].key) {
+                        fields.swap(at, at - 1u64)
+                        at -= 1u64
+                    }
+                    sorted_len += 1u64
+                }
+            } else if sorted_len < flen {
                 let scratch_f: Vec<CanonFieldSpan> = Vec.with_capacity<CanonFieldSpan>(flen)
                 let si_init: u64 = 0u64
                 while si_init < flen {
