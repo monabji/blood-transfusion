@@ -448,3 +448,24 @@ test "HUD and run summary show unpriced instead of zero dollars" {
     assert full.contains("$1.2500+") && full.contains("$0.50+") && !full.contains("unpriced")
     assert_box_aligned(full, 88u64)
 }
+
+test "HUD totals mark unpriced requests of earlier runs" {
+    let opts = HudRenderOpts { width: 88, color: false, tick: 0 }
+    // Only unpriced history: neither total may claim zero dollars. The idle session itself has none to mark.
+    let st = HudState.new(BaselineTotals { today_unpriced_requests: 1, all_time_unpriced_requests: 3 }, 7777, "safe", "", 1u64)
+    let full = render_hud_full(st.snapshot(2u64), opts)
+    assert full.contains("unpriced / unpriced")
+    assert_box_aligned(full, 88u64)
+
+    // Priced use today, unpriced use earlier: only the all-time total is a lower bound.
+    let mixed = HudState.new(BaselineTotals {
+        today_saved_usd: 0.25, all_time_saved_usd: 1.5, today_cost_usd: 1.0, all_time_cost_usd: 4.0, all_time_unpriced_requests: 2,
+    }, 7777, "safe", "", 1u64)
+    assert render_hud_full(mixed.snapshot(2u64), opts).contains("$0.25 / $1.50+")
+
+    // An unpriced request in this session reaches every total.
+    mixed.record(LiveRequestUpdate { status: 200, route: "openai.responses", model: "gpt-9", api_input: 1000 })
+    let snap = mixed.snapshot(3u64)
+    assert snap.today_unpriced_requests == 1 && snap.all_time_unpriced_requests == 3
+    assert render_hud_full(snap, opts).contains("$0.25+ / $1.50+")
+}

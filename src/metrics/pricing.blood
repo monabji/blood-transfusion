@@ -278,6 +278,8 @@ pub struct BaselineTotals {
     pub all_time_saved_usd: f64 = 0.0,
     pub today_cost_usd: f64 = 0.0,
     pub all_time_cost_usd: f64 = 0.0,
+    pub today_unpriced_requests: u64 = 0,
+    pub all_time_unpriced_requests: u64 = 0,
 }
 
 pub struct LiveRequestUpdate {

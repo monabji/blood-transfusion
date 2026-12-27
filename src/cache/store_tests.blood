@@ -615,8 +615,29 @@ test "load_baseline_totals excludes count_tokens, passthrough, and non-2xx rows"
             bad.saved_usd = 50.0
             bad.ts_ms = 10
             insert_telemetry_event(bad)?
+
+            // Excluded rows never count as unpriced either, nor does a priced or usage-free one.
+            for ev in [ok.clone(), ct, pt, bad] {
+                let zero = ev.clone()
+                zero.id = "zero-${ev.id}"
+                zero.cost_usd = 0.0
+                zero.saved_usd = 0.0
+                zero.ts_ms = 4
+                insert_telemetry_event(zero)?
+            }
+            let idle = ok.clone()
+            idle.id = "idle"
+            idle.cost_usd = 0.0
+            idle.saved_usd = 0.0
+            idle.api_input = 0
+            idle.api_cache_read = 0
+            idle.api_cache_write = 0
+            idle.api_output = 0
+            insert_telemetry_event(idle)?
         }
         let t = load_baseline_totals(path, 5)
+        assert t.all_time_unpriced_requests == 1 && t.today_unpriced_requests == 0
+        assert load_baseline_totals(path, 4).today_unpriced_requests == 1
         assert t.all_time_cost_usd == 1.0 && t.all_time_saved_usd == 2.0
         assert t.today_cost_usd == 1.0 && t.today_saved_usd == 2.0
     }
@@ -671,6 +692,9 @@ test "read-only bsqlite readers handle legacy pre-Phase-4 schema without sidecar
         assert rows.len() == 1u64
         assert rows[0].id == "leg_1" && rows[0].project == "" && rows[0].mode == "" && rows[0].saved_logs_bytes == 0 && rows[0].saved_system_bytes == 0
         assert rows[0].api_input == 100 && rows[0].api_cache_read == 900
+
+        let base = load_baseline_totals(path, 0)
+        assert base.all_time_cost_usd == 0.01 && base.all_time_saved_usd == 0.02 && base.all_time_unpriced_requests == 0
 
         let res_last = read_inspect_target_ro(path, "last")
         assert res_last is .NoCompressedRequests { .. }

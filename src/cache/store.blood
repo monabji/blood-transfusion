@@ -1476,6 +1476,10 @@ priv fn baseline_amount(rows: bsqlite.RowSet, col: u64) -> f64 {
     } else { 0.0 }
 }
 
+priv fn baseline_count(rows: bsqlite.RowSet, col: u64) -> u64 {
+    if rows.cell(0, col) is .Some(.Int(n)) { if n > 0 { n.to_u64() } else { 0u64 } } else { 0u64 }
+}
+
 // The sql.sqlite.Open layer creates a writer. Use a read-only handle here so
 // starting the HUD cannot create an absent database or race its creation.
 pub fn load_baseline_totals(db_path: str, today_start_ms: i64) -> BaselineTotals needs { std.sys.Fs } {
@@ -1483,15 +1487,20 @@ pub fn load_baseline_totals(db_path: str, today_start_ms: i64) -> BaselineTotals
     try {
         let db = bsqlite.Database.open(db_path)?
         defer bsqlite.Database.close(move db)
+        // The unpriced test mirrors `is_unpriced_row` and only reads columns present since the first schema.
+        let unpriced = "cost_usd <= 0 AND (api_input > 0 OR api_cache_read > 0 OR api_cache_write > 0 OR api_output > 0)"
+        let today = bsqlite.OwnedVal.Int(today_start_ms)
         let rows = db.query_params(
-            "SELECT SUM(saved_usd), SUM(cost_usd), SUM(CASE WHEN ts >= ? THEN saved_usd ELSE 0 END), SUM(CASE WHEN ts >= ? THEN cost_usd ELSE 0 END) FROM requests WHERE status >= 200 AND status < 300 AND route != 'anthropic.count_tokens' AND route != 'passthrough'",
-            [bsqlite.OwnedVal.Int(today_start_ms), bsqlite.OwnedVal.Int(today_start_ms)],
+            "SELECT SUM(saved_usd), SUM(cost_usd), SUM(CASE WHEN ts >= ? THEN saved_usd ELSE 0 END), SUM(CASE WHEN ts >= ? THEN cost_usd ELSE 0 END), SUM(CASE WHEN $unpriced THEN 1 ELSE 0 END), SUM(CASE WHEN ts >= ? AND $unpriced THEN 1 ELSE 0 END) FROM requests WHERE status >= 200 AND status < 300 AND route != 'anthropic.count_tokens' AND route != 'passthrough'",
+            [today.clone(), today.clone(), today.clone()],
         )?
         BaselineTotals {
             all_time_saved_usd: baseline_amount(rows, 0),
             all_time_cost_usd: baseline_amount(rows, 1),
             today_saved_usd: baseline_amount(rows, 2),
             today_cost_usd: baseline_amount(rows, 3),
+            all_time_unpriced_requests: baseline_count(rows, 4),
+            today_unpriced_requests: baseline_count(rows, 5),
         }
     } catch {
         bsqlite.Error.Io | bsqlite.Error.Truncated | bsqlite.Error.Corrupt
