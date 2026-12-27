@@ -551,3 +551,118 @@ test("Query context skips reminders, joins text blocks and ignores tool argument
   for (const name of ["retryUpload", "fn25"]) assert.ok(sent.includes(`function ${name}() {`), name);
   for (const name of ["fn9", "path"]) assert.ok(!sent.includes(`function ${name}() {`), name);
 });
+
+// Deliberately non-canonical wire JSON: odd whitespace, number spellings, escapes and key order.
+const LOG_WIRE = `"${Array.from({ length: 20 }, (_, i) => `tests\\/t_${i}.py PASSED [ 5%]`).join("\\n")}\\nFAILED caf\\u00e9"`;
+const LOG_SENT = '"[transfusion: 20 passing/progress lines omitted]\\nFAILED café"';
+const wireBody = ({ output = LOG_WIRE, tools = "[ ]", extra = "" } = {}) =>
+  `{ "temperature" : 1.0,\t"seed":-0, "big": 123456789012345678901234567890, "10":1, "2":2,\r\n "tools": ${tools}, ${extra}
+  "messages": [ {"content" : "caf\\u00e9 \\/ go", "role":"user"},
+    {"role":"assistant","content":[{"type":"tool_use","id":"t","name":"Bash","input":{ "command":"pytest", "n":1e2 }}]},
+    {"role":"user","content":[ {"type":"tool_result","tool_use_id":"t","content": ${output} , "x":2.50} ]} ] } `;
+const runWire = (raw, mode = "safe", route = "anthropic.messages") => processRequest(route, raw, mode, new PrefixLru());
+const assertFailsOpen = (raw, route) => {
+  const out = runWire(raw, "aggressive", route);
+  assert.equal(out.failOpen, true, raw.slice(0, 120));
+  assert.equal(out.outStr, raw);
+  assert.equal(out.sentBytes, out.origBytes);
+};
+
+test("Edits replace only the tool output span and keep every other wire byte", () => {
+  const raw = wireBody();
+  const out = runWire(raw);
+  assert.equal(out.outStr, wireBody({ output: LOG_SENT }));
+  assert.equal(out.origBytes, Buffer.byteLength(raw));
+  assert.equal(out.sentBytes, Buffer.byteLength(out.outStr));
+  assert.equal(out.origBytes - out.sentBytes, Buffer.byteLength(LOG_WIRE) - Buffer.byteLength(LOG_SENT));
+  assert.equal(runWire(raw).outStr, out.outStr, "deterministic");
+});
+
+test("Non-canonical history replays a byte-identical prefix on the next turn", () => {
+  const lru = new PrefixLru();
+  const turn1 = wireBody();
+  const end = turn1.lastIndexOf("] }");
+  const turn2 = `${turn1.slice(0, end)}, {"role":"assistant", "content":"ok"},{"role":"user","content":"more"} ${turn1.slice(end)}`;
+  const first = processRequest("anthropic.messages", turn1, "safe", lru).outStr;
+  const second = processRequest("anthropic.messages", turn2, "aggressive", lru).outStr;
+  assert.ok(second.startsWith(first.slice(0, first.lastIndexOf("] }"))));
+});
+
+test("Tool minification keeps number spellings and key order, and refuses duplicate keys", () => {
+  const tool = (extra) =>
+    `[ {"name" : "a", "input_schema": {"type":"object", "maximum": 1.50, "10":1e3, "2":-0.0, "__proto__":{"x":1} ${extra}}} ]`;
+  assert.equal(
+    runWire(wireBody({ tools: tool(', "title":"T"') }), "aggressive").outStr,
+    wireBody({
+      tools: '[{"name":"a","input_schema":{"type":"object","maximum":1.50,"10":1e3,"2":-0.0,"__proto__":{"x":1}}}]',
+      output: LOG_SENT,
+    }),
+  );
+  // Ambiguous schemas stay verbatim while the rest of the request is still compacted.
+  const dup = tool(', "type":"string"');
+  const out = runWire(wireBody({ tools: dup }), "aggressive");
+  assert.equal(out.failOpen, false);
+  assert.equal(out.outStr, wireBody({ tools: dup, output: LOG_SENT }));
+});
+
+test("Duplicate structural keys fail open, unrelated duplicates do not", () => {
+  const result = (extra) => `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"x"${extra}}]}]}`;
+  for (const raw of [
+    wireBody({ extra: '"tools":[],' }),
+    wireBody({ extra: '"messages":[],' }),
+    wireBody({ extra: '"\\u006dessages":[],' }),
+    '{"system":"a","system":"a","messages":[]}',
+    '{"messages":[{"role":"user","role":"user","content":"x"}]}',
+    '{"messages":[{"role":"user","content":"x","content":"x"}]}',
+    result(',"type":"tool_result"'),
+    result(',"tool_use_id":"t"'),
+    result(',"content":"y"'),
+    '{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"text","text":"a","text":"b"}]}]}]}',
+  ]) assertFailsOpen(raw);
+  assertFailsOpen('{"messages":[{"role":"tool","tool_call_id":"a","tool_call_id":"a","content":"x"}]}', "openai.chat_completions");
+  assertFailsOpen('{"input":[{"type":"function_call_output","call_id":"a","output":"x","output":"x"}]}', "openai.responses");
+  const extra = '"stop":1,"stop":2,';
+  assert.equal(runWire(wireBody({ extra })).outStr, wireBody({ extra, output: LOG_SENT }));
+});
+
+test("A duplicated path or a null range is read from every occurrence", () => {
+  const run = (input) => runWire(wireBody().replace('{ "command":"pytest", "n":1e2 }', input));
+  assert.deepEqual(run('{"path":"a","path":"a"}').passes, ["logs"]);
+  assert.deepEqual(run('{"path":"a","path":"b"}').passes, []);
+  assert.deepEqual(run('{"path":".env","path":"b"}').passes, []);
+  assert.deepEqual(run('{"command":"x","limit":null}').passes, ["logs"]);
+  assert.deepEqual(run('{"command":"x","limit":null,"limit":5}').passes, []);
+});
+
+test("Malformed JSON, lone surrogates and bad stringified arguments fail open", () => {
+  const nest = (n) => `${"[".repeat(n)}${"]".repeat(n)}`;
+  for (const bad of ["01", "1.", "+1", "1e", "NaN", "tru", "[1,]", '{"a":1,}', "{a:1}", '"a\tb"', '"\\x"', '"\\ud800"',
+    '"\\udc00\\ud800"', '{"\\ud800":1}', "\u00a01", "[1 2]", "[]]", '"open', nest(128)]) {
+    assertFailsOpen(wireBody({ extra: `"v":${bad},` }));
+  }
+  for (const extra of ['"v":"\\ud83d\\ude00\\\\",', `"v":${nest(127)},`]) {
+    assert.equal(runWire(wireBody({ extra })).outStr, wireBody({ extra, output: LOG_SENT }));
+  }
+  assertFailsOpen(`${wireBody()}x`);
+  assert.deepEqual([runWire("").failOpen, runWire("").outStr], [false, ""], "an empty body is a plain passthrough");
+  const chat = (args) => `{"messages":[{"role":"user","content":"go"}, {"role":"assistant","tool_calls":[{"id":"c","function":{"name":"Bash","arguments":${JSON.stringify(args)}}}]}, {"role":"tool","tool_call_id":"c","content":${LOG_WIRE}}]}`;
+  for (const args of ["", "{", '{"a":01}', '{"path":"\\ud800"}']) assertFailsOpen(chat(args), "openai.chat_completions");
+  // Like Blood, only the first JSON value in the arguments string is read.
+  for (const args of ['{"command":"x"}', '{"command":"x"}x']) {
+    assert.equal(runWire(chat(args), "safe", "openai.chat_completions").outStr, chat(args).replace(LOG_WIRE, LOG_SENT));
+  }
+});
+
+test("Benchmark runner processes the corpus body's exact wire bytes", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "transfusion-node-wire-"));
+  const corpus = path.join(tmpDir, "c.jsonl");
+  const body = '{ "messages" : [ {"role":"user","content":"caf\\u00e9"} ], "t":1.0 }';
+  try {
+    fs.writeFileSync(corpus, `{"id":"a","route":"anthropic.messages","category":"x","size_bucket":"x", "body": ${body} }\n`);
+    const [row] = runBenchmark(corpus, "safe", 1, 0).per_payload;
+    assert.equal(row.sha256, sha256(body));
+    assert.equal(row.orig_bytes, body.length);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

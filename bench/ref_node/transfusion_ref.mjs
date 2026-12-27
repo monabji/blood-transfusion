@@ -35,6 +35,7 @@ const MAX_CANON_JSON_DEPTH = 64;
 const MAX_TOOLS_JSON_DEPTH = 64;
 const TOOL_TOP_DESC_CAP = 100;
 const TOOL_PROP_DESC_CAP = 50;
+const MAX_WIRE_JSON_DEPTH = 128;
 const MAX_TEMPLATE_DEPTH = 64;
 const DEFAULT_LRU_CAP = 16384;
 const BILLING_HEADER_PREFIX = Buffer.from("x-anthropic-billing-header:");
@@ -328,6 +329,164 @@ function detectGutter(buf, spans) {
     codeEndIdx: spans.length,
     codeLineCount: spans.length,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Strict wire JSON parser (matches `std.json.Pull` with surrogates rejected)
+// ---------------------------------------------------------------------------
+
+/**
+ * One parsed JSON value with its exact source span, so edits touch only that span and numbers,
+ * whitespace, escapes and duplicate keys stay observable. `value` holds the decoded string, the
+ * array items, or an object's `[key, WireValue]` entries in source order.
+ */
+class WireValue {
+  constructor(kind, src, start, end, value) {
+    this.kind = kind;
+    this.src = src;
+    this.start = start;
+    this.end = end;
+    this.value = value;
+  }
+  get isString() {
+    return this.kind === "string";
+  }
+  get isArray() {
+    return this.kind === "array";
+  }
+  get isObject() {
+    return this.kind === "object";
+  }
+  get raw() {
+    return this.src.slice(this.start, this.end);
+  }
+  /** Every value stored under `key`, in source order. */
+  all(key) {
+    const out = [];
+    for (const [k, v] of this.value) if (k === key) out.push(v);
+    return out;
+  }
+  /** The last string value stored under `key`, or "". */
+  lastString(key) {
+    let out = "";
+    for (const [k, v] of this.value) if (k === key && v.isString) out = v.value;
+    return out;
+  }
+  /** Fails when any structural `key` occurs twice: the request is ambiguous and must fail open. */
+  requireUnique(...keys) {
+    for (const key of keys) if (this.all(key).length > 1) throw new SyntaxError(`duplicate key ${key}`);
+  }
+}
+
+const WIRE_NUMBER = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
+const WIRE_LITERALS = [["true", "bool", true], ["false", "bool", false], ["null", "null", null]];
+
+/**
+ * Parses strict RFC 8259 JSON, throwing on malformed input, lone surrogates, and nesting past 128.
+ * With `prefix`, only the leading value is consumed and bytes after it are ignored.
+ */
+function parseWire(src, prefix = false) {
+  let at = 0;
+  const bad = () => new SyntaxError(`invalid JSON at ${at}`);
+  const skipWs = () => {
+    for (;;) {
+      const c = src.charCodeAt(at);
+      if (c !== 32 && c !== 9 && c !== 10 && c !== 13) return;
+      at++;
+    }
+  };
+  const readString = () => {
+    if (src[at] !== '"') throw bad();
+    const start = at;
+    let close = start;
+    for (;;) {
+      close = src.indexOf('"', close + 1);
+      if (close === -1) throw bad();
+      let slashes = 0;
+      while (src.charCodeAt(close - 1 - slashes) === 92) slashes++;
+      if ((slashes & 1) === 0) break;
+    }
+    const inner = src.slice(start + 1, close);
+    let text = inner;
+    if (inner.includes("\\")) text = JSON.parse(src.slice(start, close + 1));
+    else if (/[\x00-\x1f]/.test(inner)) throw bad();
+    if (!text.isWellFormed()) throw bad();
+    at = close + 1;
+    return text;
+  };
+  const readValue = (depth) => {
+    skipWs();
+    const start = at;
+    const c = src[at];
+    if (c === '"') {
+      const text = readString();
+      return new WireValue("string", src, start, at, text);
+    }
+    if (c === "{" || c === "[") {
+      if (depth >= MAX_WIRE_JSON_DEPTH) throw bad();
+      const isObject = c === "{";
+      const close = isObject ? "}" : "]";
+      const items = [];
+      at++;
+      skipWs();
+      if (src[at] === close) {
+        at++;
+      } else {
+        for (;;) {
+          if (isObject) {
+            skipWs();
+            const key = readString();
+            skipWs();
+            if (src[at] !== ":") throw bad();
+            at++;
+            items.push([key, readValue(depth + 1)]);
+          } else {
+            items.push(readValue(depth + 1));
+          }
+          skipWs();
+          const sep = src[at];
+          if (sep !== "," && sep !== close) throw bad();
+          at++;
+          if (sep === close) break;
+        }
+      }
+      return new WireValue(isObject ? "object" : "array", src, start, at, items);
+    }
+    for (const [word, kind, value] of WIRE_LITERALS) {
+      if (src.startsWith(word, at)) {
+        at += word.length;
+        return new WireValue(kind, src, start, at, value);
+      }
+    }
+    WIRE_NUMBER.lastIndex = at;
+    if (!WIRE_NUMBER.test(src)) throw bad();
+    at = WIRE_NUMBER.lastIndex;
+    return new WireValue("number", src, start, at, null);
+  };
+  const root = readValue(0);
+  if (!prefix) {
+    skipWs();
+    if (at !== src.length) throw bad();
+  }
+  return root;
+}
+
+/** Accepts a parsed `WireValue` or any plain JSON-compatible value. */
+function asWire(val) {
+  return val instanceof WireValue ? val : parseWire(JSON.stringify(val));
+}
+
+/** Replaces each `{ start, end, text }` span of `src`, leaving every other character untouched. */
+function spliceEdits(src, edits) {
+  edits.sort((a, b) => a.start - b.start);
+  let out = "";
+  let pos = 0;
+  for (const ed of edits) {
+    if (ed.start < pos) throw new Error("overlapping edits");
+    out += src.slice(pos, ed.start) + ed.text;
+    pos = ed.end;
+  }
+  return out + src.slice(pos);
 }
 
 export function isFileReadToolName(toolName) {
@@ -3717,20 +3876,31 @@ const SCHEMA_ARRAY_KEYS = new Set(["anyOf", "oneOf", "allOf", "prefixItems"]);
 
 /** Schema annotations with no validation semantics; only consulted for keys of a schema object. */
 function isDroppableSchemaKey(k, val) {
-  return k === "$comment" || k === "x-google-enum-descriptions" || k === "examples" || (k === "title" && typeof val === "string");
+  return k === "$comment" || k === "x-google-enum-descriptions" || k === "examples" || (k === "title" && val.isString);
 }
 
+/** Iterates object entries, rejecting duplicate keys. */
+function* uniqueEntries(obj) {
+  const seen = new Set();
+  for (const entry of obj.value) {
+    if (seen.has(entry[0])) throw new Error("duplicate key");
+    seen.add(entry[0]);
+    yield entry;
+  }
+}
+
+/** Minified JSON text of `val`; numbers keep their exact source spelling. */
 function minifyToolValue(val, depth, ctx, descCap) {
   if (depth > MAX_TOOLS_JSON_DEPTH) throw new Error("depth");
-  if (Array.isArray(val)) {
+  if (val.isArray) {
     const elemCtx = ctx === "root" ? "tool" : ctx === "schema" ? "schema" : "literal";
-    return val.map((item) => minifyToolValue(item, depth + 1, elemCtx, 0));
+    return `[${val.value.map((item) => minifyToolValue(item, depth + 1, elemCtx, 0)).join(",")}]`;
   }
-  if (val !== null && typeof val === "object") {
+  if (val.isObject) {
     const out = [];
-    for (const [k, v] of Object.entries(val)) {
+    for (const [k, v] of uniqueEntries(val)) {
       if (ctx === "schema" && isDroppableSchemaKey(k, v)) {
-        // Walk the dropped value with the same depth strictness.
+        // Walk the dropped value with the same strictness (depth, duplicate keys).
         minifyToolValue(v, depth + 1, "literal", 0);
         continue;
       }
@@ -3752,52 +3922,67 @@ function minifyToolValue(val, depth, ctx, descCap) {
         else if (NESTED_SCHEMA_KEYS.has(k) || SCHEMA_ARRAY_KEYS.has(k)) childCtx = "schema";
         else if (k === "description") childDescCap = depth <= 2 ? TOOL_TOP_DESC_CAP : TOOL_PROP_DESC_CAP;
       }
-      out.push([k, minifyToolValue(v, depth + 1, childCtx, childDescCap)]);
+      out.push(`${JSON.stringify(k)}:${minifyToolValue(v, depth + 1, childCtx, childDescCap)}`);
     }
-    return Object.fromEntries(out);
+    return `{${out.join(",")}}`;
   }
-  if (typeof val === "string" && descCap > 0) {
-    return compactDescriptionText(val, descCap);
+  if (val.isString) {
+    return JSON.stringify(descCap > 0 ? compactDescriptionText(val.value, descCap) : val.value);
   }
-  return val;
+  return val.raw;
 }
 
-function jsonByteLength(val) {
-  return Buffer.byteLength(JSON.stringify(val), "utf8");
-}
-
-function isPlainObject(val) {
-  return val !== null && typeof val === "object" && !Array.isArray(val);
-}
-
-/** Minifies a `tools[]` array with the `aggressive` rules; null when nothing shrinks. */
-export function minifyToolsArray(tools) {
-  if (!Array.isArray(tools) || tools.length === 0) return null;
+/** `minify()`'s text when it is shorter than `val`'s wire bytes; null otherwise or on failure. */
+function shrunkOrNull(val, minify) {
   try {
-    const min = minifyToolValue(tools, 0, "root", 0);
-    return jsonByteLength(min) < jsonByteLength(tools) ? min : null;
+    const min = minify();
+    return min !== null && Buffer.byteLength(min, "utf8") < Buffer.byteLength(val.raw, "utf8") ? min : null;
   } catch {
     return null;
   }
 }
 
+function minifyToolsWire(tools) {
+  if (!tools.isArray) return null;
+  return shrunkOrNull(tools, () => minifyToolValue(tools, 0, "root", 0));
+}
+
 /** One envelope level of a `tool_addition` block: 0 is the block itself, 1 its `tool` object. */
 function minifyToolAdditionLevel(val, level) {
+  const wantType = level === 0 ? "tool_addition" : "tool_definition";
   const childKey = level === 0 ? "tool" : "definition";
-  if (!isPlainObject(val) || val.type !== (level === 0 ? "tool_addition" : "tool_definition")) return null;
-  if (!isPlainObject(val[childKey])) return null;
+  if (!val.isObject) return null;
+  let typeOk = false;
+  let childOk = false;
   const out = [];
-  for (const [k, v] of Object.entries(val)) {
-    if (k === childKey) {
+  for (const [k, v] of uniqueEntries(val)) {
+    let text;
+    if (k === "type") {
+      if (!v.isString || v.value !== wantType) return null;
+      text = JSON.stringify(v.value);
+      typeOk = true;
+    } else if (k === childKey) {
+      if (!v.isObject) return null;
       // Depth 1 matches a `tools[]` element, so both paths apply identical caps.
-      const child = level === 0 ? minifyToolAdditionLevel(v, 1) : minifyToolValue(v, 1, "tool", 0);
-      if (child === null) return null;
-      out.push([k, child]);
+      text = level === 0 ? minifyToolAdditionLevel(v, 1) : minifyToolValue(v, 1, "tool", 0);
+      if (text === null) return null;
+      childOk = true;
     } else {
-      out.push([k, minifyToolValue(v, level + 1, "literal", 0)]);
+      text = minifyToolValue(v, level + 1, "literal", 0);
     }
+    out.push(`${JSON.stringify(k)}:${text}`);
   }
-  return Object.fromEntries(out);
+  return typeOk && childOk ? `{${out.join(",")}}` : null;
+}
+
+function minifyToolAdditionWire(block) {
+  return shrunkOrNull(block, () => minifyToolAdditionLevel(block, 0));
+}
+
+/** Minifies a `tools[]` array with the `aggressive` rules; null when nothing shrinks. */
+export function minifyToolsArray(tools) {
+  const min = minifyToolsWire(asWire(tools));
+  return min === null ? null : JSON.parse(min);
 }
 
 /**
@@ -3805,12 +3990,8 @@ function minifyToolAdditionLevel(val, level) {
  * Null for tool references, any other shape, or when nothing shrinks.
  */
 export function minifyToolAddition(block) {
-  try {
-    const min = minifyToolAdditionLevel(block, 0);
-    return min !== null && jsonByteLength(min) < jsonByteLength(block) ? min : null;
-  } catch {
-    return null;
-  }
+  const min = minifyToolAdditionWire(asWire(block));
+  return min === null ? null : JSON.parse(min);
 }
 
 // ---------------------------------------------------------------------------
@@ -3865,44 +4046,49 @@ export function runCompressionPipeline(mode, inp, prevSnap, ctx) {
 // ---------------------------------------------------------------------------
 
 function isVolatileBillingHeader(text) {
-  return text.trimStart().startsWith("x-anthropic-billing-header:");
+  return /^[ \t\r\n]*x-anthropic-billing-header:/.test(text);
 }
 
 function hashCanonicalJson(val, h, depth = 0) {
   if (depth > MAX_CANON_JSON_DEPTH) throw new Error("depth");
-  if (val === null) {
-    updateFramed(h, "null", Buffer.alloc(0));
-  } else if (typeof val === "boolean") {
-    updateFramed(h, "bool", val ? "1" : "0");
-  } else if (typeof val === "number") {
-    updateFramed(h, "num", String(val));
-  } else if (typeof val === "string") {
-    updateFramed(h, "str", val);
-  } else if (Array.isArray(val)) {
-    updateFramed(h, "arr", u64LeBytes(val.length));
-    for (const elem of val) hashCanonicalJson(elem, h, depth + 1);
-  } else if (typeof val === "object") {
-    const keys = Object.keys(val)
-      .filter((k) => k !== "cache_control")
-      .sort((a, b) => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")));
-    updateFramed(h, "obj", u64LeBytes(keys.length));
-    for (const k of keys) {
+  if (val.isObject) {
+    // Stable sort, so duplicate keys keep their source order.
+    const fields = val.value
+      .filter(([k]) => k !== "cache_control")
+      .map(([k, v]) => [Buffer.from(k, "utf8"), v])
+      .sort((a, b) => Buffer.compare(a[0], b[0]));
+    updateFramed(h, "obj", u64LeBytes(fields.length));
+    for (const [k, v] of fields) {
       updateFramed(h, "ok", k);
-      hashCanonicalJson(val[k], h, depth + 1);
+      hashCanonicalJson(v, h, depth + 1);
     }
+  } else if (val.isArray) {
+    updateFramed(h, "arr", u64LeBytes(val.value.length));
+    for (const elem of val.value) hashCanonicalJson(elem, h, depth + 1);
+  } else if (val.isString) {
+    updateFramed(h, "str", val.value);
+  } else if (val.kind === "number") {
+    updateFramed(h, "num", val.raw);
+  } else if (val.kind === "bool") {
+    updateFramed(h, "bool", val.value ? "1" : "0");
+  } else {
+    updateFramed(h, "null", Buffer.alloc(0));
   }
 }
 
 function hashContentBlockObj(obj, h, textTag, blockTag, skipBilling) {
-  const keys = Object.keys(obj).filter((k) => k !== "cache_control");
-  const isTextOnly =
-    keys.length === 2 &&
-    typeof obj.type === "string" &&
-    (obj.type === "text" || obj.type === "input_text") &&
-    typeof obj.text === "string";
-  if (isTextOnly) {
-    if (skipBilling && isVolatileBillingHeader(obj.text)) return false;
-    updateFramed(h, textTag, obj.text);
+  let isTextType = false;
+  let text = null;
+  let hasOther = false;
+  for (const [k, v] of obj.value) {
+    if (k === "cache_control") continue;
+    if (k === "type" && v.isString && (v.value === "text" || v.value === "input_text")) isTextType = true;
+    else if (k === "text" && v.isString) text = v.value;
+    else hasOther = true;
+  }
+  if (isTextType && text !== null && !hasOther) {
+    if (skipBilling && isVolatileBillingHeader(text)) return false;
+    updateFramed(h, textTag, text);
     return true;
   }
   updateFramed(h, blockTag, "start");
@@ -3911,57 +4097,42 @@ function hashContentBlockObj(obj, h, textTag, blockTag, skipBilling) {
   return true;
 }
 
-function hashSystemContent(val, h) {
-  if (typeof val === "string") {
-    if (isVolatileBillingHeader(val)) return false;
-    updateFramed(h, "sys_t", val);
-    return true;
-  }
-  if (Array.isArray(val)) {
-    let count = 0;
-    for (const el of val) {
-      if (typeof el === "string") {
-        if (!isVolatileBillingHeader(el)) {
-          updateFramed(h, "sys_t", el);
-          count++;
-        }
-      } else if (el !== null && typeof el === "object" && !Array.isArray(el)) {
-        if (hashContentBlockObj(el, h, "sys_t", "sys_b", true)) count++;
-      } else {
-        hashCanonicalJson(el, h, 0);
-        count++;
-      }
+/** Hashes a system (`isSystem`) or user content value; false when it held nothing to hash. */
+function hashContent(val, h, isSystem) {
+  const [textTag, blockTag] = isSystem ? ["sys_t", "sys_b"] : ["usr_t", "usr_b"];
+  const hashElem = (el) => {
+    if (el.isString) {
+      if (isSystem && isVolatileBillingHeader(el.value)) return false;
+      updateFramed(h, textTag, el.value);
+      return true;
     }
-    return count > 0;
+    if (el.isObject) return hashContentBlockObj(el, h, textTag, blockTag, isSystem);
+    hashCanonicalJson(el, h, 0);
+    return true;
+  };
+  if (val.isString) return hashElem(val);
+  if (val.isArray) {
+    let any = false;
+    for (const el of val.value) any = hashElem(el) || any;
+    return any;
   }
-  if (val === null || val === undefined) return false;
+  if (val.kind === "null") return false;
   hashCanonicalJson(val, h, 0);
   return true;
 }
 
-function hashUserContent(val, h) {
-  if (typeof val === "string") {
-    updateFramed(h, "usr_t", val);
-    return true;
-  }
-  if (Array.isArray(val)) {
-    let count = 0;
-    for (const el of val) {
-      if (typeof el === "string") {
-        updateFramed(h, "usr_t", el);
-        count++;
-      } else if (el !== null && typeof el === "object" && !Array.isArray(el)) {
-        if (hashContentBlockObj(el, h, "usr_t", "usr_b", false)) count++;
-      } else {
-        hashCanonicalJson(el, h, 0);
-        count++;
-      }
-    }
-    return count > 0;
-  }
-  if (val === null || val === undefined) return false;
-  hashCanonicalJson(val, h, 0);
-  return true;
+/** Top-level keys each route reads; every other key is forwarded without interpretation. */
+const WIRE_ROUTE_KEYS = {
+  "anthropic.messages": { system: "system", tools: ["tools"], messages: "messages" },
+  "openai.chat_completions": { system: "", tools: ["tools", "functions"], messages: "messages" },
+  "openai.responses": { system: "instructions", tools: ["tools"], messages: "input" },
+};
+
+/** True for a Responses tool call or tool output that is complete enough to be handled as one. */
+function isResolvedToolItem(item) {
+  const type = item.lastString("type");
+  if (!item.lastString("call_id")) return false;
+  return type === "function_call" || (type === "function_call_output" && item.all("output").length > 0);
 }
 
 function providerTagForRoute(route) {
@@ -3971,7 +4142,8 @@ function providerTagForRoute(route) {
   return "";
 }
 
-export function computeSessionFingerprint(route, body, clientSessionId = "") {
+export function computeSessionFingerprint(route, rawBody, clientSessionId = "") {
+  const body = asWire(rawBody);
   const sysH = crypto.createHash("sha256");
   const toolsH = crypto.createHash("sha256");
   const userH = crypto.createHash("sha256");
@@ -3979,35 +4151,36 @@ export function computeSessionFingerprint(route, body, clientSessionId = "") {
   let hasTools = false;
   let hasUser = false;
 
-  if (body.system !== undefined && hashSystemContent(body.system, sysH)) hasSys = true;
-  if (body.instructions !== undefined && hashSystemContent(body.instructions, sysH)) hasSys = true;
-
-  const toolsArr = Array.isArray(body.tools) ? body.tools : Array.isArray(body.functions) ? body.functions : null;
-  if (toolsArr && toolsArr.length > 0) {
-    for (const t of toolsArr) {
-      updateFramed(toolsH, "tool_start", "");
-      hashCanonicalJson(t, toolsH, 0);
-      updateFramed(toolsH, "tool_end", "");
-    }
-    hasTools = true;
-  }
-
-  const msgs = route === "openai.responses" ? body.input : body.messages;
-  if (typeof msgs === "string") {
-    updateFramed(userH, "usr_t", msgs);
-    hasUser = true;
-  } else if (Array.isArray(msgs)) {
-    for (const m of msgs) {
-      if (typeof m === "string" && route === "openai.responses" && !hasUser) {
-        updateFramed(userH, "usr_t", m);
-        hasUser = true;
+  const feedSystem = (val) => {
+    if (hashContent(val, sysH, true)) hasSys = true;
+  };
+  const feedUser = (val) => {
+    if (!hasUser && hashContent(val, userH, false)) hasUser = true;
+  };
+  const feedMessage = (m) => {
+    if (route === "openai.responses" && m.isString) feedUser(m);
+    if (!m.isObject || hasUser) return;
+    if (route === "openai.responses" && isResolvedToolItem(m)) return;
+    const role = m.lastString("role");
+    const [content] = m.all("content");
+    if (content === undefined) return;
+    if (role === "user") feedUser(content);
+    else if (route !== "anthropic.messages" && (role === "system" || role === "developer")) feedSystem(content);
+  };
+  const keys = WIRE_ROUTE_KEYS[route] || { system: "", tools: [], messages: "" };
+  for (const [key, val] of body.value) {
+    if (key === keys.system) {
+      feedSystem(val);
+    } else if (keys.tools.includes(key) && val.isArray) {
+      for (const t of val.value) {
+        updateFramed(toolsH, "tool_start", "");
+        hashCanonicalJson(t, toolsH, 0);
+        updateFramed(toolsH, "tool_end", "");
+        hasTools = true;
       }
-      if (!m || typeof m !== "object") continue;
-      if (m.role === "system" || m.role === "developer") {
-        if (!hasUser && m.content !== undefined && hashSystemContent(m.content, sysH)) hasSys = true;
-      } else if (m.role === "user") {
-        if (!hasUser && m.content !== undefined && hashUserContent(m.content, userH)) hasUser = true;
-      }
+    } else if (key === keys.messages) {
+      if (val.isArray) val.value.forEach(feedMessage);
+      else if (val.isString && route === "openai.responses") feedUser(val);
     }
   }
 
@@ -4078,28 +4251,40 @@ export class PrefixLru {
 // Request scanner & prefix processor
 // ---------------------------------------------------------------------------
 
-function extractToolInputMeta(inputObj) {
-  const meta = {
-    filePath: "",
-    hasExplicitRange: false,
-    hasSensitivePath: false,
-    ambiguousPath: false,
-  };
-  if (!inputObj || typeof inputObj !== "object" || Array.isArray(inputObj)) return meta;
-  for (const [k, v] of Object.entries(inputObj)) {
-    if (PATH_KEYS.has(k) && typeof v === "string") {
-      if (isSensitiveFilePath(v)) meta.hasSensitivePath = true;
-      if (v) {
-        if (!meta.filePath) meta.filePath = v;
-        else if (meta.filePath !== v) meta.ambiguousPath = true;
+const UNKNOWN_TOOL_META = Object.freeze({
+  name: "",
+  metaKnown: false,
+  filePath: "",
+  hasExplicitRange: false,
+  hasSensitivePath: false,
+  ambiguousPath: false,
+});
+
+/** Folds one tool input object into `meta`; anything else carries no path or range. */
+function parseToolInputMeta(input, meta) {
+  if (!input.isObject) return;
+  for (const [k, v] of input.value) {
+    if (PATH_KEYS.has(k)) {
+      if (!v.isString) continue;
+      if (isSensitiveFilePath(v.value)) meta.hasSensitivePath = true;
+      if (v.value) {
+        if (!meta.filePath) meta.filePath = v.value;
+        else if (meta.filePath !== v.value) meta.ambiguousPath = true;
       }
-    } else if ((k === "command" || k === "cmd") && typeof v === "string") {
-      if (isShellRangeCommand(v)) meta.hasExplicitRange = true;
-    } else if (RANGE_KEYS.has(k) && v !== null && v !== undefined) {
+    } else if (k === "command" || k === "cmd") {
+      if (v.isString && isShellRangeCommand(v.value)) meta.hasExplicitRange = true;
+    } else if (RANGE_KEYS.has(k) && v.kind !== "null") {
       meta.hasExplicitRange = true;
     }
   }
-  return meta;
+}
+
+/** Parses a stringified `arguments` payload; throws on malformed objects so the request fails open. */
+function parseToolArguments(text, meta) {
+  // Only objects are walked, so any other payload just needs a recognizable first byte.
+  const first = text.replace(/^[ \t\r\n]+/, "")[0];
+  if (first === "{") parseToolInputMeta(parseWire(text, true), meta);
+  else if (first === undefined || !'"[tfn-0123456789'.includes(first)) throw new SyntaxError("invalid arguments");
 }
 
 function makeScalarBlockKey(id, ranged) {
@@ -4168,14 +4353,17 @@ class BoundedText {
 
 /** Appends the genuine text of one user content value in order, skipping reminders and non-text. */
 function pushPromptParts(val, out) {
-  if (typeof val === "string") {
-    const text = genuineText(val);
+  if (val.isString) {
+    const text = genuineText(val.value);
     if (text !== null) out.pushLine(text);
-  } else if (Array.isArray(val)) {
-    for (const el of val) {
+  } else if (val.isArray) {
+    for (const el of val.value) {
       if (out.full) break;
-      if (typeof el === "string") pushPromptParts(el, out);
-      else if (isPlainObject(el) && typeof el.text === "string") pushPromptParts(el.text, out);
+      if (el.isString) {
+        pushPromptParts(el, out);
+      } else if (el.isObject) {
+        for (const text of el.all("text")) if (text.isString && !out.full) pushPromptParts(text, out);
+      }
     }
   }
 }
@@ -4186,25 +4374,35 @@ function openaiArrayPrompt(body, content) {
   pushPromptParts(content, own);
   if (own.length > 0) return own.toString();
   let last = "";
-  for (const [key, msgs] of Object.entries(body)) {
-    if ((key !== "messages" && key !== "input") || !Array.isArray(msgs)) continue;
-    for (const msg of msgs) {
+  for (const [key, msgs] of body.value) {
+    if ((key !== "messages" && key !== "input") || !msgs.isArray) continue;
+    for (const msg of msgs.value) {
       const out = new BoundedText(MAX_USER_PROMPT_BYTES);
-      if (typeof msg === "string") pushPromptParts(msg, out);
-      else if (isPlainObject(msg) && msg.role === "user") pushPromptParts(msg.content, out);
+      if (msg.isString) pushPromptParts(msg, out);
+      else if (msg.isObject && firstStringIs(msg, "role", "user")) {
+        for (const c of msg.all("content")) pushPromptParts(c, out);
+      }
       if (out.length > 0) last = out.toString();
     }
   }
   return last;
 }
 
+/** True when the first value stored under `key` is the string `want`. */
+function firstStringIs(obj, key, want) {
+  const [first] = obj.all(key);
+  return first !== undefined && first.isString && first.value === want;
+}
+
 /** Appends every string value nested in `val`, one per line. */
 function appendJsonStrings(val, out, depth = 0) {
   if (out.full || depth > 16) return;
-  if (typeof val === "string") {
-    if (val) out.pushLine(val);
-  } else if (val !== null && typeof val === "object") {
-    for (const v of Object.values(val)) appendJsonStrings(v, out, depth + 1);
+  if (val.isString) {
+    if (val.value) out.pushLine(val.value);
+  } else if (val.isArray) {
+    for (const v of val.value) appendJsonStrings(v, out, depth + 1);
+  } else if (val.isObject) {
+    for (const [, v] of val.value) appendJsonStrings(v, out, depth + 1);
   }
 }
 
@@ -4212,7 +4410,7 @@ function extractCompressContext(body, latestUser, recentErrors, recentToolArgs) 
   const prompt = new BoundedText(MAX_USER_PROMPT_BYTES);
   for (const val of latestUser) {
     if (prompt.full) break;
-    if (Array.isArray(val)) prompt.pushLine(openaiArrayPrompt(body, val));
+    if (val.isArray) prompt.pushLine(openaiArrayPrompt(body, val));
     else pushPromptParts(val, prompt);
   }
   const joinStrings = (vals, maxBytes) =>
@@ -4232,13 +4430,14 @@ function extractCompressContext(body, latestUser, recentErrors, recentToolArgs) 
 
 /** Minifies one `tool_addition` block, memoized per session; credential-bearing blocks stay verbatim. */
 function resolveToolAddition(block, sessionId, lru) {
-  const raw = JSON.stringify(block);
+  const raw = block.raw;
   const key = `${sessionId}|${sha256Hex(Buffer.from(raw, "utf8"))}`;
   const memo = lru.toolAdditionMemo.get(key);
   if (memo !== undefined) return { ...memo, known: true };
-  let comp = containsCredentialPattern(raw) ? null : minifyToolAddition(block);
-  if (comp !== null && containsCredentialPattern(JSON.stringify(comp))) comp = null;
-  const entry = { comp, saved: comp === null ? 0 : jsonByteLength(block) - jsonByteLength(comp) };
+  let comp = containsCredentialPattern(raw) ? null : minifyToolAdditionWire(block);
+  if (comp !== null && containsCredentialPattern(comp)) comp = null;
+  const saved = comp === null ? 0 : Buffer.byteLength(raw, "utf8") - Buffer.byteLength(comp, "utf8");
+  const entry = { comp, saved };
   lru.setToolAdditionMemo(key, entry);
   return { ...entry, known: false };
 }
@@ -4270,33 +4469,7 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
     return result;
   }
 
-  let body;
-  try {
-    body = typeof rawBody === "string" ? JSON.parse(rawBody) : structuredClone(rawBody);
-  } catch {
-    result.failOpen = true;
-    return result;
-  }
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
-    result.failOpen = true;
-    return result;
-  }
-
-  // Chat Completions sends its schemas as `tools` or legacy `functions`; both at once is ambiguous.
   const isChat = route === "openai.chat_completions";
-  if (isChat && body.tools !== undefined && body.functions !== undefined) {
-    result.failOpen = true;
-    return result;
-  }
-  let fp;
-  try {
-    fp = computeSessionFingerprint(route, body, clientSessionId);
-  } catch {
-    result.failOpen = true;
-    return result;
-  }
-  if (!fp.valid) return result;
-
   const toolCalls = new Map();
   const targets = [];
   // Genuine content of the latest real user message: texts, or one OpenAI content array.
@@ -4307,232 +4480,187 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
   const recentErrors = [];
   const recentToolArgs = [];
 
-  const registerTarget = (toolUseId, toolMeta, isError, isMultiPart, turnIndex, elemIdx, text, setter) => {
-    const contentBuf = Buffer.from(text, "utf8");
-    const contentHash = sha256Hex(contentBuf);
-    const blockKey =
-      elemIdx === null
-        ? makeScalarBlockKey(toolUseId, toolMeta.hasExplicitRange)
-        : makeArrayBlockKey(toolUseId, elemIdx, toolMeta.hasExplicitRange);
+  const registerTarget = (toolUseId, toolMeta, isError, isMultiPart, turnIndex, elemIdx, node) => {
+    const contentBuf = Buffer.from(node.value, "utf8");
     targets.push({
+      ...toolMeta,
       toolUseId,
-      blockKey,
       toolName: toolMeta.name,
-      filePath: toolMeta.filePath,
-      metaKnown: toolMeta.metaKnown,
-      hasExplicitRange: toolMeta.hasExplicitRange,
-      hasSensitivePath: toolMeta.hasSensitivePath,
-      ambiguousPath: toolMeta.ambiguousPath,
+      blockKey:
+        elemIdx === null
+          ? makeScalarBlockKey(toolUseId, toolMeta.hasExplicitRange)
+          : makeArrayBlockKey(toolUseId, elemIdx, toolMeta.hasExplicitRange),
       isError,
       isMultiPart,
       turnIndex,
-      text,
       contentBuf,
-      contentHash,
-      setter,
+      contentHash: sha256Hex(contentBuf),
+      node,
     });
   };
 
-  const recordToolAddition = (arr, idx, at) => {
-    toolAdditions.push({
-      at,
-      val: arr[idx],
-      setter: (v) => {
-        arr[idx] = v;
-      },
-    });
+  /** Registers the text of one tool output: a string, or each text element of an array. */
+  const registerToolOutput = (toolUseId, isError, turnIndex, content) => {
+    const meta = toolCalls.get(toolUseId) || UNKNOWN_TOOL_META;
+    if (content.isString) {
+      registerTarget(toolUseId, meta, isError, false, turnIndex, null, content);
+    } else if (content.isArray) {
+      content.value.forEach((el, ei) => {
+        if (!el.isObject) return;
+        el.requireUnique("type", "text");
+        const [text] = el.all("text");
+        if (["text", "input_text", "output_text"].includes(el.lastString("type")) && text !== undefined && text.isString) {
+          registerTarget(toolUseId, meta, isError, content.value.length !== 1, turnIndex, ei, text);
+        }
+      });
+    }
   };
-  const isGenuineUserContent = (content) =>
-    content !== undefined && (typeof content !== "string" || genuineText(content) !== null);
 
+  const isGenuineUserContent = (content) => !content.isString || genuineText(content.value) !== null;
 
-  if (route === "anthropic.messages" && Array.isArray(body.messages)) {
-    let latestUserTurn = -1;
-    for (let ti = 0; ti < body.messages.length; ti++) {
-      const m = body.messages[ti];
-      if (!m || typeof m !== "object") continue;
-      if (m.role === "assistant") lastAssistantAt = ti;
-      if ((m.role === "system" || m.role === "developer") && Array.isArray(m.content)) {
-        for (let bi = 0; bi < m.content.length; bi++) {
-          if (isPlainObject(m.content[bi]) && m.content[bi].type === "tool_addition") recordToolAddition(m.content, bi, ti);
-        }
-      } else if (m.role === "assistant" && Array.isArray(m.content)) {
-        for (const blk of m.content) {
-          if (blk && blk.type === "tool_use") {
-            if (blk.input !== undefined) pushCapped(recentToolArgs, blk.input, 4);
-            if (blk.id) {
-              const meta = extractToolInputMeta(blk.input);
-              toolCalls.set(blk.id, { name: blk.name || "", metaKnown: true, ...meta });
-            }
-          }
-        }
-      } else if (m.role === "user") {
-        if (Array.isArray(m.content)) {
-          for (let bi = 0; bi < m.content.length; bi++) {
-            const blk = m.content[bi];
-            if (!blk || typeof blk !== "object") continue;
-            if (blk.type === "tool_addition") {
-              recordToolAddition(m.content, bi, ti);
-            } else if ((blk.type === "text" || blk.type === "input_text") && typeof blk.text === "string") {
-              if (genuineText(blk.text) !== null) {
-                // One message can carry several genuine text blocks; only a later message replaces them.
-                if (latestUserTurn !== ti) latestUser = [];
-                latestUserTurn = ti;
-                latestUser.push(blk.text);
-              }
-            } else if (blk.type === "tool_result" && blk.tool_use_id) {
-              const tm = toolCalls.get(blk.tool_use_id) || {
-                name: "",
-                metaKnown: false,
-                filePath: "",
-                hasExplicitRange: false,
-                hasSensitivePath: false,
-                ambiguousPath: false,
-              };
-              const isErr = blk.is_error === true;
-              if (isErr && blk.content !== undefined) pushCapped(recentErrors, blk.content, 2);
-              if (typeof blk.content === "string") {
-                registerTarget(blk.tool_use_id, tm, isErr, false, ti, null, blk.content, (v) => {
-                  blk.content = v;
-                });
-              } else if (Array.isArray(blk.content)) {
-                const isMulti = blk.content.length !== 1;
-                for (let ei = 0; ei < blk.content.length; ei++) {
-                  const el = blk.content[ei];
-                  if (el && typeof el === "object" && (el.type === "text" || el.type === "input_text" || el.type === "output_text") && typeof el.text === "string") {
-                    registerTarget(blk.tool_use_id, tm, isErr, isMulti, ti, ei, el.text, (v) => {
-                      el.text = v;
-                    });
-                  }
-                }
-              }
-            }
-          }
-        } else if (isGenuineUserContent(m.content)) {
-          latestUser = [m.content];
-          latestUserTurn = ti;
-        }
-      }
+  const scanAnthropicMessage = (m, ti) => {
+    m.requireUnique("role", "content");
+    const role = m.lastString("role");
+    if (role === "assistant") lastAssistantAt = ti;
+    const [content] = m.all("content");
+    if (content === undefined) return;
+    if (!content.isArray) {
+      if (role === "user" && isGenuineUserContent(content)) latestUser = [content];
+      return;
     }
-  } else if (route === "openai.chat_completions" && Array.isArray(body.messages)) {
-    // OpenAI groups consecutive tool outputs into a single one-based turn.
-    let ti = 0;
-    let previousTool = false;
-    for (const m of body.messages) {
-      if (!isPlainObject(m)) {
-        ti++;
-        previousTool = false;
-        continue;
+    const blocks = content.value.filter((blk) => blk.isObject);
+    if (role === "system" || role === "developer") {
+      for (const blk of blocks) if (firstStringIs(blk, "type", "tool_addition")) toolAdditions.push({ at: ti, node: blk });
+    } else if (role === "assistant") {
+      for (const blk of blocks) {
+        blk.requireUnique("type");
+        if (blk.lastString("type") !== "tool_use") continue;
+        const input = blk.all("input").at(-1);
+        if (input !== undefined) pushCapped(recentToolArgs, input, 4);
+        const id = blk.lastString("id");
+        if (!id) continue;
+        const meta = { ...UNKNOWN_TOOL_META, name: blk.lastString("name"), metaKnown: true };
+        if (input !== undefined) parseToolInputMeta(input, meta);
+        toolCalls.set(id, meta);
       }
-      const tool = m.role === "tool" || m.role === "function";
-      if (!tool || !previousTool) ti++;
-      previousTool = tool;
-      if (m.role === "assistant" && Array.isArray(m.tool_calls)) {
-        for (const tc of m.tool_calls) {
-          if (tc && tc.id && tc.function) {
-            let parsedArgs = {};
-            if (typeof tc.function.arguments === "string") {
-              pushCapped(recentToolArgs, tc.function.arguments, 4);
-              try {
-                parsedArgs = JSON.parse(tc.function.arguments);
-              } catch {
-                result.failOpen = true;
-                return result;
-              }
-            } else if (tc.function.arguments && typeof tc.function.arguments === "object") {
-              parsedArgs = tc.function.arguments;
-              pushCapped(recentToolArgs, parsedArgs, 4);
-            }
-            const meta = extractToolInputMeta(parsedArgs);
-            toolCalls.set(tc.id, { name: tc.function.name || "", metaKnown: true, ...meta });
-          }
-        }
-      } else if (m.role === "user") {
-        if (isGenuineUserContent(m.content)) latestUser = [m.content];
-      } else if (m.role === "tool" && m.tool_call_id) {
-        const tm = toolCalls.get(m.tool_call_id) || {
-          name: "",
-          metaKnown: false,
-          filePath: "",
-          hasExplicitRange: false,
-          hasSensitivePath: false,
-          ambiguousPath: false,
-        };
-        if (typeof m.content === "string") {
-          registerTarget(m.tool_call_id, tm, false, false, ti, null, m.content, (v) => {
-            m.content = v;
-          });
-        } else if (Array.isArray(m.content)) {
-          const isMulti = m.content.length !== 1;
-          for (let ei = 0; ei < m.content.length; ei++) {
-            const el = m.content[ei];
-            if (el && typeof el === "object" && (el.type === "text" || el.type === "input_text" || el.type === "output_text") && typeof el.text === "string") {
-              registerTarget(m.tool_call_id, tm, false, isMulti, ti, ei, el.text, (v) => {
-                el.text = v;
-              });
-            }
-          }
+    } else if (role === "user") {
+      const texts = [];
+      for (const blk of blocks) {
+        blk.requireUnique("type");
+        const type = blk.lastString("type");
+        if (type === "tool_addition") {
+          toolAdditions.push({ at: ti, node: blk });
+        } else if (type === "text" || type === "input_text") {
+          const text = blk.all("text").filter((t) => t.isString && genuineText(t.value) !== null).at(-1);
+          if (text !== undefined) texts.push(text);
+        } else if (type === "tool_result") {
+          blk.requireUnique("tool_use_id", "content");
+          const id = blk.lastString("tool_use_id");
+          const [output] = blk.all("content");
+          if (!id || output === undefined) continue;
+          const isError = blk.all("is_error").filter((v) => v.kind === "bool").at(-1)?.value === true;
+          if (isError) pushCapped(recentErrors, output, 2);
+          registerToolOutput(id, isError, ti, output);
         }
       }
+      // One message can carry several genuine text blocks; only a later message replaces them.
+      if (texts.length > 0) latestUser = texts;
     }
-  } else if (route === "openai.responses" && typeof body.input === "string") {
-    if (genuineText(body.input) !== null) latestUser = [body.input];
-  } else if (route === "openai.responses" && Array.isArray(body.input)) {
-    // OpenAI groups consecutive tool outputs into a single one-based turn.
-    let ti = 0;
-    let previousTool = false;
-    for (const item of body.input) {
-      if (!isPlainObject(item)) {
-        ti++;
-        previousTool = false;
-        if (typeof item === "string" && genuineText(item) !== null) latestUser = [item];
-        continue;
-      }
-      const tool = item.type === "function_call_output";
-      if (!tool || !previousTool) ti++;
-      previousTool = tool;
-      if (item.type === "function_call" && item.call_id) {
-        let parsedArgs = {};
-        if (typeof item.arguments === "string") {
-          pushCapped(recentToolArgs, item.arguments, 4);
-          try {
-            parsedArgs = JSON.parse(item.arguments);
-          } catch {
-            result.failOpen = true;
-            return result;
+  };
+
+  const scanChatMessage = (m, ti) => {
+    m.requireUnique("role", "tool_call_id", "content");
+    const role = m.lastString("role");
+    const [content] = m.all("content");
+    if (role === "assistant") {
+      const calls = m.all("tool_calls").at(-1);
+      if (calls === undefined || !calls.isArray) return;
+      for (const tc of calls.value) {
+        if (!tc.isObject) continue;
+        const meta = { ...UNKNOWN_TOOL_META, metaKnown: true };
+        for (const fn of tc.all("function")) {
+          if (!fn.isObject) continue;
+          meta.name = fn.all("name").filter((v) => v.isString).at(-1)?.value ?? meta.name;
+          for (const args of fn.all("arguments")) {
+            if (!args.isString) continue;
+            pushCapped(recentToolArgs, args, 4);
+            parseToolArguments(args.value, meta);
           }
         }
-        const meta = extractToolInputMeta(parsedArgs);
-        toolCalls.set(item.call_id, { name: item.name || "", metaKnown: true, ...meta });
-      } else if (item.type === "function_call_output" && item.call_id) {
-        const tm = toolCalls.get(item.call_id) || {
-          name: "",
-          metaKnown: false,
-          filePath: "",
-          hasExplicitRange: false,
-          hasSensitivePath: false,
-          ambiguousPath: false,
-        };
-        if (typeof item.output === "string") {
-          registerTarget(item.call_id, tm, false, false, ti, null, item.output, (v) => {
-            item.output = v;
-          });
-        } else if (Array.isArray(item.output)) {
-          const isMulti = item.output.length !== 1;
-          for (let ei = 0; ei < item.output.length; ei++) {
-            const el = item.output[ei];
-            if (el && typeof el === "object" && (el.type === "text" || el.type === "input_text" || el.type === "output_text") && typeof el.text === "string") {
-              registerTarget(item.call_id, tm, false, isMulti, ti, ei, el.text, (v) => {
-                el.text = v;
-              });
-            }
-          }
-        }
-      } else if (item.role === "user" && isGenuineUserContent(item.content)) {
-        latestUser = [item.content];
+        const id = tc.lastString("id");
+        if (id) toolCalls.set(id, meta);
       }
+    } else if (role === "user") {
+      if (content !== undefined && isGenuineUserContent(content)) latestUser = [content];
+    } else if (role === "tool") {
+      const id = m.lastString("tool_call_id");
+      if (id && content !== undefined) registerToolOutput(id, false, ti, content);
     }
+  };
+
+  const scanResponsesItem = (item, ti) => {
+    item.requireUnique("type", "role", "call_id", "output", "content");
+    if (isResolvedToolItem(item)) {
+      const callId = item.lastString("call_id");
+      if (item.lastString("type") === "function_call") {
+        const meta = { ...UNKNOWN_TOOL_META, name: item.lastString("name"), metaKnown: true };
+        const args = item.all("arguments").filter((v) => v.isString).at(-1);
+        if (args !== undefined) {
+          pushCapped(recentToolArgs, args, 4);
+          parseToolArguments(args.value, meta);
+        }
+        toolCalls.set(callId, meta);
+      } else {
+        registerToolOutput(callId, false, ti, item.all("output")[0]);
+      }
+      return;
+    }
+    const [content] = item.all("content");
+    if (item.lastString("role") === "user" && content !== undefined && isGenuineUserContent(content)) {
+      latestUser = [content];
+    }
+  };
+
+  let body;
+  let tools;
+  let fp;
+  try {
+    body = parseWire(origStr);
+    if (!body.isObject) throw new SyntaxError("not an object");
+    const keys = WIRE_ROUTE_KEYS[route] || { system: "", tools: [], messages: "" };
+    body.requireUnique(keys.system, keys.messages);
+    // Chat Completions sends its schemas as `tools` or legacy `functions`; two of them are ambiguous.
+    const toolValues = keys.tools.flatMap((key) => body.all(key));
+    if (toolValues.length > 1) throw new SyntaxError("duplicate tools");
+    [tools] = toolValues;
+
+    const [messages] = body.all(keys.messages);
+    if (messages !== undefined && messages.isArray) {
+      // OpenAI groups consecutive tool outputs into a single one-based turn.
+      let turn = 0;
+      let previousTool = false;
+      messages.value.forEach((m, mi) => {
+        if (route === "anthropic.messages") {
+          if (m.isObject) scanAnthropicMessage(m, mi);
+          return;
+        }
+        const tool =
+          m.isObject &&
+          (isChat ? ["tool", "function"].includes(m.lastString("role")) : m.lastString("type") === "function_call_output");
+        if (!tool || !previousTool) turn++;
+        previousTool = tool;
+        if (m.isObject) (isChat ? scanChatMessage : scanResponsesItem)(m, turn);
+        else if (m.isString && !isChat && isGenuineUserContent(m)) latestUser = [m];
+      });
+    } else if (messages !== undefined && messages.isString && route === "openai.responses") {
+      if (isGenuineUserContent(messages)) latestUser = [messages];
+    }
+    fp = computeSessionFingerprint(route, body, clientSessionId);
+  } catch {
+    result.failOpen = true;
+    return result;
   }
+  if (!fp.valid) return result;
 
   const ctx = extractCompressContext(body, latestUser, recentErrors, recentToolArgs);
 
@@ -4540,8 +4668,7 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
   const evicted = lru.evictions > 0;
 
   // Pin the Pass 5 policy per session so a mode change never alters bytes already sent.
-  const toolsKey = isChat && body.functions !== undefined ? "functions" : "tools";
-  const hasTools = Array.isArray(body[toolsKey]) && body[toolsKey].length > 0;
+  const hasTools = fp.toolsHash !== "";
   let minifyTools = false;
   let toolsPolicyInserted = false;
   if (hasTools || toolAdditions.length > 0) {
@@ -4561,7 +4688,8 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
   // Latest read per path whose full text the agent can still see (never a sliced or summarized one).
   const transcriptBases = new Map();
   const seenPasses = new Set();
-  let edited = false;
+  const edits = [];
+  const edit = (node, text) => edits.push({ start: node.start, end: node.end, text });
   const credit = (bucket, saved) => {
     result.newStrippedBytes += saved;
     if (bucket) {
@@ -4616,8 +4744,7 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
     if (cached !== undefined) {
       updateTranscriptBase(cached.passName);
       if (!cached.unchanged) {
-        t.setter(cached.compText);
-        edited = true;
+        edit(t.node, JSON.stringify(cached.compText));
         result.replayedStrippedBytes += t.contentBuf.length - cached.compBytes;
       }
       continue;
@@ -4649,19 +4776,17 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
       unchanged,
     });
     if (!unchanged) {
-      t.setter(outcome.compText);
-      edited = true;
+      edit(t.node, JSON.stringify(outcome.compText));
       credit(passBucketForName(outcome.passName), t.contentBuf.length - compBytes);
     }
   }
 
   // Pass 5 — tools[] minification under the pinned policy.
   if (minifyTools && hasTools) {
-    const minTools = minifyToolsArray(body[toolsKey]);
+    const minTools = minifyToolsWire(tools);
     if (minTools !== null) {
-      const saved = jsonByteLength(body[toolsKey]) - jsonByteLength(minTools);
-      body[toolsKey] = minTools;
-      edited = true;
+      const saved = Buffer.byteLength(tools.raw, "utf8") - Buffer.byteLength(minTools, "utf8");
+      edit(tools, minTools);
       if (toolsPolicyInserted) credit("tools", saved);
       else result.replayedStrippedBytes += saved;
     }
@@ -4670,18 +4795,17 @@ export function processRequest(route, rawBody, mode, lru, clientSessionId = "") 
   // Pass 5 on `tool_addition` blocks, under the same pinned policy.
   if (minifyTools) {
     for (const part of toolAdditions) {
-      const min = resolveToolAddition(part.val, fp.sessionId, lru);
+      const min = resolveToolAddition(part.node, fp.sessionId, lru);
       if (min.comp === null) continue;
-      part.setter(min.comp);
-      edited = true;
+      edit(part.node, min.comp);
       // Blocks appended after the last assistant output are credited once, then count as replayed.
       if (!min.known && (toolsPolicyInserted || part.at > lastAssistantAt)) credit("tools", min.saved);
       else result.replayedStrippedBytes += min.saved;
     }
   }
 
-  if (!edited) return result;
-  result.outStr = JSON.stringify(body);
+  if (edits.length === 0) return result;
+  result.outStr = spliceEdits(origStr, edits);
   result.sentBytes = Buffer.byteLength(result.outStr, "utf8");
   result.passes = Array.from(seenPasses).sort();
   return result;
@@ -4743,7 +4867,9 @@ export function runBenchmark(corpusPath, mode, iters, warmup) {
   const lines = fs.readFileSync(corpusPath, "utf8").split(/\r?\n/).filter((l) => l.trim().length > 0);
   const items = lines.map((line) => {
     const rec = JSON.parse(line);
-    const bodyStr = typeof rec.body === "string" ? rec.body : JSON.stringify(rec.body);
+    // The body's exact wire bytes, never a re-serialization.
+    const bodyNode = parseWire(line).all("body").at(-1);
+    const bodyStr = bodyNode.isString ? bodyNode.value : bodyNode.raw;
     return {
       id: rec.id,
       category: rec.category,
