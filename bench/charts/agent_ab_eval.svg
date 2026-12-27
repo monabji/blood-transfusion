@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 520" width="1120" height="520" role="img" aria-label="Benchmark 3: End-to-End Agent Quality A/B Eval" font-family="system-ui, -apple-system, &apos;Segoe UI&apos;, Roboto, Helvetica, Arial, sans-serif">
+<title>Benchmark 3: End-to-End Agent Quality A/B Eval</title>
+<desc>Comparison of Pass@1, uncached input tokens, failed edit rate, median TTFT, and list-rate equivalent USD across proxy modes.</desc>
+<rect x="0" y="0" width="1120" height="520" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+<text x="32.0" y="38.0" font-size="20" font-weight="700" fill="#0f172a" text-anchor="start">Benchmark 3 — 24-Task End-to-End Agent A/B Eval (Accuracy, Speed &amp; Cost)</text>
+<text x="32.0" y="60.0" font-size="12" font-weight="400" fill="#475569" text-anchor="start">Exact provider-billed USD shown prominently; Sonnet 4 &amp; GPT-4.1 list-rate equiv. in footer.</text>
+<rect x="32" y="82" width="338" height="184" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+<text x="48.0" y="108.0" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">Pass@1 (%)</text>
+<text x="48.0" y="125.0" font-size="10" font-weight="400" fill="#64748b" text-anchor="start">Higher is better</text>
+<text x="48.0" y="163.0" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">Passthrough</text>
+<rect x="140" y="150" width="130.0" height="18" rx="4" fill="#e2e8f0" opacity="0.55"/>
+<rect x="140" y="150" width="124.6" height="18" rx="4" fill="#64748b"/>
+<text x="278.0" y="163.0" font-size="10" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">95.8% (23/24)</text>
+<text x="48.0" y="197.0" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">Safe</text>
+<rect x="140" y="184" width="130.0" height="18" rx="4" fill="#e2e8f0" opacity="0.55"/>
+<rect x="140" y="184" width="124.6" height="18" rx="4" fill="#0d9488"/>
+<text x="278.0" y="197.0" font-size="10" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">95.8% (23/24)</text>
+<text x="48.0" y="231.0" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">Balanced</text>
+<rect x="140" y="218" width="130.0" height="18" rx="4" fill="#e2e8f0" opacity="0.55"/>
+<rect x="140" y="218" width="119.2" height="18" rx="4" fill="#2563eb"/>
+<text x="278.0" y="231.0" font-size="10" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">91.7% (22/24)</text>
+<rect x="391" y="82" width="338" height="184" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+<text x="407.0" y="108.0" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">Avg Uncached Input Tokens</text>
+<text x="407.0" y="125.0" font-size="10" font-weight="400" fill="#64748b" text-anchor="start">Lower is better</text>
+<text x="407.0" y="163.0" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">Passthrough</text>
+<rect x="499" y="150" width="130.0" height="18" rx="4" fill="#e2e8f0" opacity="0.55"/>
+<rect x="499" y="150" width="102.4" height="18" rx="4" fill="#64748b"/>
+<text x="637.0" y="163.0" font-size="10" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">10</text>
+<text x="407.0" y="197.0" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">Safe</text>
+<rect x="499" y="184" width="130.0" height="18" rx="4" fill="#e2e8f0" opacity="0.55"/>
+<rect x="499" y="184" width="105.0" height="18" rx="4" fill="#0d9488"/>
+<text x="637.0" y="197.0" font-size="10" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">10</text>
+<text x="407.0" y="231.0" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">Balanced</text>
+<rect x="499" y="218" width="130.0" height="18" rx="4" fill="#e2e8f0" opacity="0.55"/>
+<rect x="499" y="218" width="110.2" height="18" rx="4" fill="#2563eb"/>
+<text x="637.0" y="231.0" font-size="10" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">11</text>
+<rect x="750" y="82" width="338" height="184" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+<text x="766.0" y="108.0" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">Failed Edit Rate (%)</text>
+<text x="766.0" y="125.0" font-size="10" font-weight="400" fill="#64748b" text-anchor="start">Lower is better</text>
+<text x="766.0" y="163.0" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">Passthrough</text>
+<rect x="858" y="150" width="130.0" height="18" rx="4" fill="#e2e8f0" opacity="0.55"/>
+<text x="996.0" y="163.0" font-size="10" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">0.0% (0/37)</text>
+<text x="766.0" y="197.0" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">Safe</text>
+<rect x="858" y="184" width="130.0" height="18" rx="4" fill="#e2e8f0" opacity="0.55"/>
+<text x="996.0" y="197.0" font-size="10" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">0.0% (0/35)</text>
+<text x="766.0" y="231.0" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">Balanced</text>
+<rect x="858" y="218" width="130.0" height="18" rx="4" fill="#e2e8f0" opacity="0.55"/>
+<text x="996.0" y="231.0" font-size="10" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">0.0% (0/31)</text>
+<rect x="32" y="286" width="518" height="180" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+<text x="48.0" y="312.0" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">Median TTFT (ms)</text>
+<text x="48.0" y="329.0" font-size="10" font-weight="400" fill="#64748b" text-anchor="start">Lower is better</text>
+<text x="48.0" y="367.0" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">Passthrough</text>
+<rect x="140" y="354" width="310.0" height="18" rx="4" fill="#e2e8f0" opacity="0.55"/>
+<rect x="140" y="354" width="262.7" height="18" rx="4" fill="#64748b"/>
+<text x="458.0" y="367.0" font-size="10" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">1,046 ms</text>
+<text x="48.0" y="401.0" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">Safe</text>
+<rect x="140" y="388" width="310.0" height="18" rx="4" fill="#e2e8f0" opacity="0.55"/>
+<rect x="140" y="388" width="258.6" height="18" rx="4" fill="#0d9488"/>
+<text x="458.0" y="401.0" font-size="10" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">1,030 ms</text>
+<text x="48.0" y="435.0" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">Balanced</text>
+<rect x="140" y="422" width="310.0" height="18" rx="4" fill="#e2e8f0" opacity="0.55"/>
+<rect x="140" y="422" width="258.3" height="18" rx="4" fill="#2563eb"/>
+<text x="458.0" y="435.0" font-size="10" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">1,028 ms</text>
+<rect x="570" y="286" width="518" height="180" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+<text x="586.0" y="312.0" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">Actual Billed USD (provider)</text>
+<text x="586.0" y="329.0" font-size="10" font-weight="400" fill="#64748b" text-anchor="start">Exact provider-billed USD · lower is better</text>
+<text x="586.0" y="367.0" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">Passthrough</text>
+<rect x="678" y="354" width="310.0" height="18" rx="4" fill="#e2e8f0" opacity="0.55"/>
+<rect x="678" y="354" width="261.5" height="18" rx="4" fill="#64748b"/>
+<text x="996.0" y="367.0" font-size="10" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">$0.2448</text>
+<text x="586.0" y="401.0" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">Safe</text>
+<rect x="678" y="388" width="310.0" height="18" rx="4" fill="#e2e8f0" opacity="0.55"/>
+<rect x="678" y="388" width="262.1" height="18" rx="4" fill="#0d9488"/>
+<text x="996.0" y="401.0" font-size="10" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">$0.2453</text>
+<text x="586.0" y="435.0" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">Balanced</text>
+<rect x="678" y="422" width="310.0" height="18" rx="4" fill="#e2e8f0" opacity="0.55"/>
+<rect x="678" y="422" width="262.7" height="18" rx="4" fill="#2563eb"/>
+<text x="996.0" y="435.0" font-size="10" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">$0.2459</text>
+<text x="32.0" y="498.0" font-size="10" font-weight="400" fill="#64748b" text-anchor="start">List-rate equiv. — Sonnet 4: Passthrough=$5.40, Safe=$5.42, Balanced=$5.47  |  GPT-4.1: Passthrough=$2.46, Safe=$2.50, Balanced=$2.61</text>
+</svg>
