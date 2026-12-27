@@ -10,7 +10,18 @@ pub const DEFAULT_RECORD_MAX_BYTES: u64 = 20_971_520 // 20 MiB
 pub const DEFAULT_RECORD_RESP_MAX_BYTES: u64 = 16_777_216 // 16 MiB
 priv const LARGE_BODY_META_SCAN_LIMIT: u64 = 524_288 // 512 KiB
 
+@derive(std.Eq, std.Show, Copy)
+pub enum HudMode { Auto, Full, Compact, Off }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ColorChoice { Auto, Always, Never }
+
 pub struct ProxyConfig {
+    pub project: str = "",
+    pub hud_mode: HudMode = HudMode.Off,
+    pub color_choice: ColorChoice = ColorChoice.Auto,
+    pub watch_signals: bool = true,
+    pub copied_export_tool: str = "",
     pub port: u16 = DEFAULT_PORT,
     pub anthropic_upstream: str = DEFAULT_ANTHROPIC_UPSTREAM,
     pub openai_upstream: str = DEFAULT_OPENAI_UPSTREAM,

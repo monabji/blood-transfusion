@@ -335,6 +335,47 @@ priv fn snapshot_req_body_for_record(
     }
 }
 
+priv fn mark_hud_dirty(dirty: std.sync.Atomic<u64>) {
+    let _ = dirty.fetch_add(1u64, .Release)
+}
+
+priv fn publish_completed_request(
+    move ev: TelemetryEvent,
+    store_ch: std.sync.Channel<StoreCommand>,
+    db_enabled: bool,
+    quiet: bool,
+    live_metrics_opt: Option<view std.sync.Mutex<LiveMetricsState>>,
+    hud_dirty_opt: Option<view std.sync.Atomic<u64>>,
+) needs { std.sys.Stdio } {
+    if live_metrics_opt is .Some(live) {
+        let _ = live.try_with { mut state =>
+            state.push(LiveRequestUpdate {
+                ts_ms: ev.ts_ms, session_id: ev.session_id.clone(), provider: ev.provider.clone(),
+                route: ev.route.clone(), method: ev.method.clone(), path: ev.path.clone(),
+                status: ev.status, model: ev.model.clone(), mode: ev.mode.clone(),
+                orig_est_tokens: ev.orig_est_tokens, sent_est_tokens: ev.sent_est_tokens,
+                new_stripped_bytes: ev.new_stripped_bytes, replayed_stripped_bytes: ev.replayed_stripped_bytes,
+                api_input: ev.api_input, api_cache_read: ev.api_cache_read, api_cache_write: ev.api_cache_write,
+                api_output: ev.api_output, proxy_us: ev.proxy_us, ttft_ms: ev.ttft_ms, total_ms: ev.total_ms,
+                cost_usd: ev.cost_usd, saved_usd: ev.saved_usd, fail_open: ev.fail_open, tap_ok: ev.tap_ok,
+                pass_savings: PassSavingsBytes {
+                    logs: ev.saved_logs_bytes, dedup: ev.saved_dedup_bytes, junk: ev.saved_junk_bytes,
+                    slicer: ev.saved_slicer_bytes, tools: ev.saved_tools_bytes,
+                },
+            })
+        }
+    }
+    if hud_dirty_opt is .Some(dirty) {
+        mark_hud_dirty(dirty)
+    }
+    if db_enabled {
+        let sent = send_store_command_nonblocking(store_ch, StoreCommand.Telemetry(move ev))
+        if !sent && !quiet {
+            std.sys.Stdio.eprintln("[transfusion] store queue full; dropped telemetry record")
+        }
+    }
+}
+
 /// Handles one local TCP client connection with HTTP/1.1 keep-alive, zero-buffer SSE streaming,
 /// passive gzip/zstd/identity usage tapping, fail-open forwarding, and non-blocking telemetry emit.
 pub fn handle_client_connection(
@@ -346,6 +387,8 @@ pub fn handle_client_connection(
     store_healthy: std.sync.Atomic<bool>,
     cache_mu: view std.sync.Mutex<PrefixCacheState>,
     store_ch: std.sync.Channel<StoreCommand>,
+    live_metrics_opt: Option<view std.sync.Mutex<LiveMetricsState>>,
+    hud_dirty_opt: Option<view std.sync.Atomic<u64>>,
 ) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     defer std.sys.Net.close_quiet(move client_fd)
     let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
@@ -434,6 +477,10 @@ pub fn handle_client_connection(
                     ("", false)
                 }
 
+                let new_stripped_bytes = 0u64
+                let replayed_stripped_bytes = 0u64
+                let pass_savings = PassSavingsBytes {}
+                let inspections: Vec<BlockInspection> = []
                 let meta_model: str = ""
                 let meta_stream: bool = false
                 let meta_fail_open: bool = false
@@ -459,6 +506,10 @@ pub fn handle_client_connection(
                         cache_mu,
                         store_opt,
                     )
+                    new_stripped_bytes = pres.new_stripped_bytes
+                    replayed_stripped_bytes = pres.replayed_stripped_bytes
+                    pass_savings = pres.pass_savings
+                    inspections = move pres.inspections
                     meta_model = pres.model
                     meta_stream = pres.stream
                     meta_fail_open = pres.fail_open
@@ -512,7 +563,8 @@ pub fn handle_client_connection(
                             let desc: str = err.describe()
                             std.sys.Stdio.eprintln("[transfusion] upstream error $method_str $safe_path: $desc")
                         }
-                        if db_enabled {
+                        let _ = send_error_response(client_fd, 502, "upstream request failed")
+                        if db_enabled || live_metrics_opt is .Some(_) || hud_dirty_opt is .Some(_) {
                             let trace_opt: Option<TraceRecord> = if cfg.record {
                                 Option.Some(TraceRecord {
                                     req_headers_json: rec_req_headers,
@@ -526,43 +578,47 @@ pub fn handle_client_connection(
                             } else {
                                 Option.None
                             }
-                            let sent_tel = send_store_command_nonblocking(
-                                store_ch,
-                                StoreCommand.Telemetry(TelemetryEvent {
-                                    id: req_id,
-                                    ts_ms,
-                                    session_id: derived_session_id.clone(),
-                                    provider: provider_name(route_info.provider),
-                                    route: route_name(route_info.route),
-                                    method: method_str,
-                                    path: safe_path,
-                                    status: 502,
-                                    model: meta_model,
-                                    stream: meta_stream,
-                                    req_bytes: req_len,
-                                    resp_bytes: 0,
-                                    sse_events: 0,
-                                    orig_est_tokens,
-                                    sent_est_tokens,
-                                    api_input: 0,
-                                    api_cache_read: 0,
-                                    api_cache_write: 0,
-                                    api_output: 0,
-                                    proxy_us,
-                                    ttft_ms: 0,
-                                    total_ms,
-                                    cost_usd: 0.0,
-                                    saved_usd: 0.0,
-                                    tap_ok: false,
-                                    fail_open: meta_fail_open,
-                                    trace: trace_opt,
-                                }),
-                            )
-                            if !sent_tel && !cfg.quiet {
-                                std.sys.Stdio.eprintln("[transfusion] store queue full; dropped telemetry record")
+                            let event = TelemetryEvent {
+                                id: req_id,
+                                ts_ms,
+                                session_id: derived_session_id.clone(),
+                                provider: provider_name(route_info.provider),
+                                route: route_name(route_info.route),
+                                method: method_str,
+                                path: safe_path,
+                                status: 502,
+                                model: meta_model,
+                                stream: meta_stream,
+                                req_bytes: req_len,
+                                resp_bytes: 0,
+                                sse_events: 0,
+                                orig_est_tokens,
+                                sent_est_tokens,
+                                api_input: 0,
+                                api_cache_read: 0,
+                                api_cache_write: 0,
+                                api_output: 0,
+                                proxy_us,
+                                ttft_ms: 0,
+                                total_ms,
+                                cost_usd: 0.0,
+                                saved_usd: 0.0,
+                                tap_ok: false,
+                                fail_open: meta_fail_open,
+                                trace: trace_opt,
+                                project: cfg.project.clone(),
+                                mode: transfusion.compress.compression_mode_name(cfg.mode),
+                                new_stripped_bytes,
+                                replayed_stripped_bytes,
+                                saved_logs_bytes: pass_savings.logs,
+                                saved_dedup_bytes: pass_savings.dedup,
+                                saved_junk_bytes: pass_savings.junk,
+                                saved_slicer_bytes: pass_savings.slicer,
+                                saved_tools_bytes: pass_savings.tools,
+                                inspections: move inspections,
                             }
+                            publish_completed_request(move event, store_ch, db_enabled, cfg.quiet, live_metrics_opt, hud_dirty_opt)
                         }
-                        let _ = send_error_response(client_fd, 502, "upstream request failed")
                         return
                     },
                 }
@@ -725,17 +781,26 @@ pub fn handle_client_connection(
                 let local_us: u64 = (parse_prep_ns + stream_local_ns) / 1000u64
                 let ttft_ms: u64 = ttft_ns / 1_000_000u64
                 let total_ms: u64 = total_ns / 1_000_000u64
+                let saved_usd = compute_saved_usd(route_info.route, up_status, final_model, summary.usage,
+                    new_stripped_bytes, replayed_stripped_bytes)
                 let tap_ok_final: bool = summary.tap_ok && stream_ok
 
                 if !cfg.quiet {
                     let cost_str = format_usd(cost_usd)
+                    let reduction = pass_savings.total() + replayed_stripped_bytes
+                    let savings = if reduction > 0u64 {
+                        let size = format_bytes_short(reduction)
+                        let tokens = format_tokens_short(reduction / 4u64)
+                        let pct = format_pct_tenths(orig_est_tokens.saturating_sub(sent_est_tokens), orig_est_tokens)
+                        " | stripped=$size (~$tokens tok, $pct) est.saved=${format_usd_compact(saved_usd)}"
+                    } else { "" }
                     let m_disp: str = if final_model.len() > 0 { final_model.clone() } else { "-" }
                     std.sys.Stdio.eprintln(
-                        "[transfusion] $method_str $safe_path -> $up_status | $m_disp | ct=$log_ct enc=$enc_name | tok=${summary.usage.input}/${summary.usage.cache_read}/${summary.usage.cache_write}/${summary.usage.output} | $cost_str | local=${local_us}us ttft=${ttft_ms}ms total=${total_ms}ms"
+                        "[transfusion] $method_str $safe_path -> $up_status | $m_disp | ct=$log_ct enc=$enc_name | tok=${summary.usage.input}/${summary.usage.cache_read}/${summary.usage.cache_write}/${summary.usage.output} | $cost_str | local=${local_us}us ttft=${ttft_ms}ms total=${format_duration_ms(total_ms)}$savings"
                     )
                 }
 
-                if db_enabled {
+                if db_enabled || live_metrics_opt is .Some(_) || hud_dirty_opt is .Some(_) {
                     let trace_opt: Option<TraceRecord> = if cfg.record {
                         Option.Some(TraceRecord {
                             req_headers_json: rec_req_headers,
@@ -749,41 +814,46 @@ pub fn handle_client_connection(
                     } else {
                         Option.None
                     }
-                    let sent_tel = send_store_command_nonblocking(
-                        store_ch,
-                        StoreCommand.Telemetry(TelemetryEvent {
-                            id: req_id,
-                            ts_ms,
-                            session_id: derived_session_id.clone(),
-                            provider: provider_name(route_info.provider),
-                            route: route_name(route_info.route),
-                            method: method_str,
-                            path: safe_path,
-                            status: up_status,
-                            model: final_model,
-                            stream: final_stream,
-                            req_bytes: req_len,
-                            resp_bytes,
-                            sse_events: summary.sse_events,
-                            orig_est_tokens,
-                            sent_est_tokens,
-                            api_input: summary.usage.input,
-                            api_cache_read: summary.usage.cache_read,
-                            api_cache_write: summary.usage.cache_write,
-                            api_output: summary.usage.output,
-                            proxy_us: local_us,
-                            ttft_ms,
-                            total_ms,
-                            cost_usd,
-                            saved_usd: 0.0,
-                            tap_ok: tap_ok_final,
-                            fail_open: meta_fail_open,
-                            trace: trace_opt,
-                        }),
-                    )
-                    if !sent_tel && !cfg.quiet {
-                        std.sys.Stdio.eprintln("[transfusion] store queue full; dropped telemetry record")
+                    let event = TelemetryEvent {
+                        id: req_id,
+                        ts_ms,
+                        session_id: derived_session_id.clone(),
+                        provider: provider_name(route_info.provider),
+                        route: route_name(route_info.route),
+                        method: method_str,
+                        path: safe_path,
+                        status: up_status,
+                        model: final_model,
+                        stream: final_stream,
+                        req_bytes: req_len,
+                        resp_bytes,
+                        sse_events: summary.sse_events,
+                        orig_est_tokens,
+                        sent_est_tokens,
+                        api_input: summary.usage.input,
+                        api_cache_read: summary.usage.cache_read,
+                        api_cache_write: summary.usage.cache_write,
+                        api_output: summary.usage.output,
+                        proxy_us: local_us,
+                        ttft_ms,
+                        total_ms,
+                        cost_usd,
+                        saved_usd,
+                        tap_ok: tap_ok_final,
+                        fail_open: meta_fail_open,
+                        trace: trace_opt,
+                        project: cfg.project.clone(),
+                        mode: transfusion.compress.compression_mode_name(cfg.mode),
+                        new_stripped_bytes,
+                        replayed_stripped_bytes,
+                        saved_logs_bytes: pass_savings.logs,
+                        saved_dedup_bytes: pass_savings.dedup,
+                        saved_junk_bytes: pass_savings.junk,
+                        saved_slicer_bytes: pass_savings.slicer,
+                        saved_tools_bytes: pass_savings.tools,
+                        inspections: move inspections,
                     }
+                    publish_completed_request(move event, store_ch, db_enabled, cfg.quiet, live_metrics_opt, hud_dirty_opt)
                 }
 
                 if !keep_alive || !stream_ok {
@@ -811,14 +881,48 @@ pub fn run_proxy_server_controlled(
     std.sys.Stdio,
     std.tasks.Tasks,
 } fails { std.sys.IoError } {
+    run_proxy_server_with_hooks(cfg, stop_flag, bound_port_out, Option.None, Option.None)?
+}
+
+pub fn run_proxy_server_with_hooks(
+    cfg: ProxyConfig,
+    stop_flag: std.sync.Atomic<bool>,
+    bound_port_out: std.sync.Atomic<u64>,
+    live_metrics_opt: Option<view std.sync.Mutex<LiveMetricsState>>,
+    hud_dirty_opt: Option<view std.sync.Atomic<u64>>,
+) needs {
+    http.Tls,
+    http.HostLookup,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let resolved = cfg.clone()
+    if resolved.project.len() == 0u64 {
+        resolved.project = try {
+            std.path.file_name(std.sys.Fs.resolve(".")?)?
+        } catch {
+            std.sys.IoError { .. } | std.NotFound {} => "default"
+        }
+    }
     let listener = http.listen(cfg.port)?
     defer { std.sys.Net.close(move listener) ?? () }
     std.sys.Net.set_nonblocking(listener, true)?
     let bound_port: u16 = std.sys.Net.local_port(listener)?
     bound_port_out.store(bound_port.to_u64(), .Release)
 
-    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
-    defer { std.sys.Signals.close(move signals) ?? () }
+    let watcher: Option<std.sys.SignalWatcher> = if cfg.watch_signals {
+        Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } else { Option.None }
+    defer {
+        if move watcher is .Some(signals) {
+            std.sys.Signals.close(move signals) ?? ()
+        }
+    }
 
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
@@ -826,8 +930,10 @@ pub fn run_proxy_server_controlled(
     let signal_tok = std.sys.Token { raw: 2 }
     let r_interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
     std.sys.Poll.register_fd(mut poller, listener.borrow(), listener_tok, r_interest)?
-    if std.sys.Signals.poll_fd(signals) is .Some(sig_fd) {
-        std.sys.Poll.register_fd(mut poller, sig_fd, signal_tok, r_interest)?
+    if watcher is .Some(signals) {
+        if std.sys.Signals.poll_fd(signals) is .Some(sig_fd) {
+            std.sys.Poll.register_fd(mut poller, sig_fd, signal_tok, r_interest)?
+        }
     }
 
     if !cfg.quiet {
@@ -887,7 +993,7 @@ pub fn run_proxy_server_controlled(
                     let .Some(raw_fd) = fd_opt else { break }
                     let client_fd = std.os.from_raw(raw_fd)
                     handle_client_connection(
-                        cfg,
+                        resolved,
                         move client_fd,
                         boot_nonce,
                         req_seq,
@@ -895,6 +1001,8 @@ pub fn run_proxy_server_controlled(
                         store_healthy,
                         cache_mu,
                         store_ch,
+                        live_metrics_opt,
+                        hud_dirty_opt,
                     )
                 }
             }
@@ -921,7 +1029,7 @@ pub fn run_proxy_server_controlled(
             }
 
             let sig_opt: Option<std.sys.Signal> = try {
-                std.sys.Signals.try_recv(signals)?
+                if watcher is .Some(signals) { std.sys.Signals.try_recv(signals)? } else { Option.None }
             } catch {
                 std.sys.IoError { .. } => Option.None
             }

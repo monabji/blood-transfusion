@@ -442,7 +442,7 @@ test "loopback E2E proxy verifies gzip SSE tap, OpenAI normalization, fail-open,
         // Inspect flushed SQLite telemetry & traces
         provide { sql.sqlite.Open(db_path, .{}) } {
             let ant = sql.query_one<RequestRow>(
-                "SELECT id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open FROM requests WHERE path = ?",
+                "SELECT * FROM requests WHERE path = ?",
                 [sql.text("/v1/messages?beta=true")],
             )?
             assert ant.api_input == 1000
@@ -454,14 +454,14 @@ test "loopback E2E proxy verifies gzip SSE tap, OpenAI normalization, fail-open,
             assert ant.cost_usd > 0.013 && ant.cost_usd < 0.014
 
             let ct = sql.query_one<RequestRow>(
-                "SELECT id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open FROM requests WHERE route = ?",
+                "SELECT * FROM requests WHERE route = ?",
                 [sql.text("anthropic.count_tokens")],
             )?
             assert ct.api_input == 777
             assert ct.cost_usd == 0.0
 
             let oai_r = sql.query_one<RequestRow>(
-                "SELECT id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open FROM requests WHERE route = ?",
+                "SELECT * FROM requests WHERE route = ?",
                 [sql.text("openai.responses")],
             )?
             assert oai_r.api_input == 400 // 1000 - 600
@@ -470,7 +470,7 @@ test "loopback E2E proxy verifies gzip SSE tap, OpenAI normalization, fail-open,
             assert oai_r.cost_usd > 0.0026 && oai_r.cost_usd < 0.0028
 
             let oai_c = sql.query_one<RequestRow>(
-                "SELECT id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open FROM requests WHERE route = ?",
+                "SELECT * FROM requests WHERE route = ?",
                 [sql.text("openai.chat_completions")],
             )?
             assert oai_c.api_input == 200 // 500 - 300
@@ -478,7 +478,7 @@ test "loopback E2E proxy verifies gzip SSE tap, OpenAI normalization, fail-open,
             assert oai_c.api_output == 50
 
             let bad_gz = sql.query_one<RequestRow>(
-                "SELECT id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open FROM requests WHERE path = ?",
+                "SELECT * FROM requests WHERE path = ?",
                 [sql.text("/v1/messages?badgzip=1")],
             )?
             assert bad_gz.tap_ok == 0
@@ -490,7 +490,7 @@ test "loopback E2E proxy verifies gzip SSE tap, OpenAI normalization, fail-open,
             assert fo_count.n == 2 // {broken + binary blob
 
             let pt = sql.query_one<RequestRow>(
-                "SELECT id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open FROM requests WHERE path = ?",
+                "SELECT * FROM requests WHERE path = ?",
                 [sql.text("/v1/custom/health?api_key=<redacted>&ok=1")],
             )?
             assert pt.path == "/v1/custom/health?api_key=<redacted>&ok=1"
@@ -508,7 +508,7 @@ test "loopback E2E proxy verifies gzip SSE tap, OpenAI normalization, fail-open,
 
             // Verify Phase 2 session fingerprint, compressed_blocks, and file_snapshots persistence
             let mt_req = sql.query_one<RequestRow>(
-                "SELECT id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open FROM requests WHERE path = ?",
+                "SELECT * FROM requests WHERE path = ?",
                 [sql.text("/v1/messages?multiturn=1")],
             )?
             assert mt_req.session_id.starts_with("sess_")
@@ -573,7 +573,11 @@ priv fn run_mode_e2e_once(
         allow_private_ips: true,
         quiet: true,
         mode,
+        watch_signals: false,
+        project: "mode-tests",
     }
+    let live = std.sync.Mutex.new(LiveMetricsState.new(BaselineTotals {}))
+    let dirty = std.sync.Atomic.new<u64>(0u64)
     let ok: bool = false
     scope {
         let mock_task = fork {
@@ -582,7 +586,7 @@ priv fn run_mode_e2e_once(
         let mp = wait_for_port(mock_port_a)
         p_cfg.force_upstream = Option.Some("http://127.0.0.1:$mp")
         let proxy_task = fork {
-            let _ = try { run_proxy_server_controlled(p_cfg, proxy_stop, proxy_port_a)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = try { run_proxy_server_with_hooks(p_cfg, proxy_stop, proxy_port_a, Option.Some(live), Option.Some(dirty))?; true } catch { std.sys.IoError { .. } => false }
         }
         let pp = wait_for_port(proxy_port_a)
         if mp > 0u16 && pp > 0u16 {
@@ -615,14 +619,32 @@ priv fn run_mode_e2e_once(
         let _ = std.tasks.Task.join_ok(move proxy_task)
         let _ = std.tasks.Task.join_ok(move mock_task)
     }
+    let state = std.sync.Mutex.into_inner(move live)
+    let updates = state.drain()
+    assert dirty.load(.Acquire) == 1u64 && updates.len() == 1u64
     let orig_t: i64 = 0
     let sent_t: i64 = 0
     let db_ok: bool = false
     provide { sql.sqlite.Open(db_path, .{}) } {
         let r = sql.query_one<RequestRow>(
-            "SELECT id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open FROM requests LIMIT 1",
+            "SELECT * FROM requests LIMIT 1",
             [],
         )?
+        assert r.project == "mode-tests" && r.mode == transfusion.compress.compression_mode_name(mode)
+        assert updates[0].saved_usd == r.saved_usd && updates[0].api_input == 1000u64
+        let blocks = query_inspections_for_request(r.id)?
+        if mode != transfusion.compress.CompressionMode.Passthrough {
+            assert r.saved_usd > 0.0 && r.saved_logs_bytes > 0
+            assert updates[0].pass_savings.logs == r.saved_logs_bytes.to_u64()
+            assert blocks.len() > 0u64 && blocks[0].tool_use_id == "m1" && blocks[0].pass_name == "logs"
+            assert blocks[0].orig_text.contains("PASSED") && blocks[0].comp_text.contains("FAILED")
+        } else {
+            assert blocks.len() == 0u64 && r.saved_usd == 0.0
+        }
+        let leaks = sql.query_one<CountRow>(
+            "SELECT COUNT(*) AS n FROM request_inspections WHERE tool_use_id = 'm2' OR orig_text LIKE '%secret-mode%' OR comp_text LIKE '%secret-mode%'", [],
+        )?
+        assert leaks.n == 0
         orig_t = r.orig_est_tokens
         sent_t = r.sent_est_tokens
         let lk = sql.query_one<CountRow>(
@@ -644,7 +666,10 @@ test "loopback E2E proxy verifies Safe, Balanced, Aggressive, and Passthrough mo
         }
         log_b.push_str("tests/a.py::test_bad FAILED\n=== 1 failed, 20 passed ===\n")
         let req_b = std.bytes.Bytes.new()
-        req_b.push_str(r####"{"model":"claude-sonnet-4-20250514","stream":true,"tools":[{"name":"Bash","description":"### Run command\n\n---\n\nExecutes shell command cleanly with full output capture.\n\nExamples:\n- run()","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"run tests"},{"role":"assistant","content":[{"type":"tool_use","id":"m1","name":"Bash","input":{"command":"pytest"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"m1","content":"####)
+        req_b.push_str(r####"{"model":"claude-sonnet-4-20250514","stream":true,"tools":[{"name":"Bash","description":"### Run command\n\n---\n\nExecutes shell command cleanly with full output capture.\n\nExamples:\n- run()","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"run tests"},{"role":"assistant","content":[{"type":"tool_use","id":"m1","name":"Bash","input":{"command":"pytest"}},{"type":"tool_use","id":"m2","name":"Bash","input":{"command":"pytest"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"m1","content":"####)
+        std.json.push_str(mut req_b, std.text.from_utf8_lossy(log_b.view_of()))
+        req_b.push_str(r#"},{"type":"tool_result","tool_use_id":"m2","content":"#)
+        log_b.push_str("x-api-key: sk-secret-mode-test\n")
         std.json.push_str(mut req_b, std.text.from_utf8_lossy(log_b.view_of()))
         req_b.push_str("}]}]}")
         let req_s = std.text.from_utf8_lossy(req_b.view_of())
