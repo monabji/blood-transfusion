@@ -407,6 +407,13 @@ priv fn copy_vec_bytes(src: [u8]) -> Vec<u8> {
     b.into_vec()
 }
 
+// Streaming providers often send null placeholders until the final usage event.
+priv fn tap_object(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    let .Some(child) = cur.opt_field(key)? else { return .None }
+    if child.kind()? is .Object { return .Some(child) }
+    .None
+}
+
 priv fn merge_anthropic_usage(u_cur: std.json.Cursor, mut usage: UsageTokens) fails { std.json.Bad } {
     if u_cur.opt_u64("input_tokens")? is .Some(v) {
         usage.input = v
@@ -420,7 +427,7 @@ priv fn merge_anthropic_usage(u_cur: std.json.Cursor, mut usage: UsageTokens) fa
     if u_cur.opt_u64("output_tokens")? is .Some(v) {
         usage.output = v
     }
-    if u_cur.opt_field("cache_creation")? is .Some(cc) {
+    if tap_object(u_cur, "cache_creation")? is .Some(cc) {
         if cc.opt_u64("ephemeral_1h_input_tokens")? is .Some(v) {
             usage.cache_write_1h = v
         }
@@ -432,12 +439,13 @@ priv fn parse_anthropic_message_obj(
     mut model: str,
     mut usage: UsageTokens,
 ) fails { std.json.Bad } {
+    if !(cur.kind()? is .Object) { return }
     if cur.opt_str("model")? is .Some(m) {
         if m.len() > 0 {
             model = m
         }
     }
-    if cur.opt_field("usage")? is .Some(u) {
+    if tap_object(cur, "usage")? is .Some(u) {
         merge_anthropic_usage(u, mut usage)?
     }
 }
@@ -448,16 +456,17 @@ priv fn parse_anthropic_sse(
     mut model: str,
     mut usage: UsageTokens,
 ) fails { std.json.Bad } {
+    if !(cur.kind()? is .Object) { return }
     let ev_type = cur.opt_str("type")? ?? event_name
     if ev_type == "message_start" || event_name == "message_start" {
-        if cur.opt_field("message")? is .Some(msg) {
+        if tap_object(cur, "message")? is .Some(msg) {
             parse_anthropic_message_obj(msg, mut model, mut usage)?
         }
         return
     }
     if ev_type == "message_delta" || event_name == "message_delta" {
         // Merge only explicitly present fields so message_start counts are never clobbered.
-        if cur.opt_field("usage")? is .Some(u) {
+        if tap_object(cur, "usage")? is .Some(u) {
             merge_anthropic_usage(u, mut usage)?
         }
     }
@@ -467,6 +476,7 @@ priv fn parse_anthropic_count_tokens(
     cur: std.json.Cursor,
     mut usage: UsageTokens,
 ) fails { std.json.Bad } {
+    if !(cur.kind()? is .Object) { return }
     if cur.opt_u64("input_tokens")? is .Some(v) {
         usage.input = v
     }
@@ -477,15 +487,16 @@ priv fn parse_openai_responses_obj(
     mut model: str,
     mut usage: UsageTokens,
 ) fails { std.json.Bad } {
+    if !(cur.kind()? is .Object) { return }
     if cur.opt_str("model")? is .Some(m) {
         if m.len() > 0 {
             model = m
         }
     }
-    if cur.opt_field("usage")? is .Some(u) {
+    if tap_object(cur, "usage")? is .Some(u) {
         let total_in_opt = u.opt_u64("input_tokens")?
         let cached: u64 = usage.cache_read
-        if u.opt_field("input_tokens_details")? is .Some(det) {
+        if tap_object(u, "input_tokens_details")? is .Some(det) {
             if det.opt_u64("cached_tokens")? is .Some(c) {
                 cached = c
                 usage.cache_read = c
@@ -507,6 +518,7 @@ priv fn parse_openai_responses_sse(
     mut model: str,
     mut usage: UsageTokens,
 ) fails { std.json.Bad } {
+    if !(cur.kind()? is .Object) { return }
     let ev_type = cur.opt_str("type")? ?? event_name
     if ev_type == "response.created"
         || ev_type == "response.completed"
@@ -517,7 +529,7 @@ priv fn parse_openai_responses_sse(
         || event_name == "response.incomplete"
         || event_name == "response.failed"
     {
-        if cur.opt_field("response")? is .Some(resp) {
+        if tap_object(cur, "response")? is .Some(resp) {
             parse_openai_responses_obj(resp, mut model, mut usage)?
         }
     }
@@ -528,15 +540,16 @@ priv fn parse_openai_chat_obj(
     mut model: str,
     mut usage: UsageTokens,
 ) fails { std.json.Bad } {
+    if !(cur.kind()? is .Object) { return }
     if cur.opt_str("model")? is .Some(m) {
         if m.len() > 0 {
             model = m
         }
     }
-    if cur.opt_field("usage")? is .Some(u) {
+    if tap_object(cur, "usage")? is .Some(u) {
         let prompt_opt = u.opt_u64("prompt_tokens")?
         let cached: u64 = usage.cache_read
-        if u.opt_field("prompt_tokens_details")? is .Some(det) {
+        if tap_object(u, "prompt_tokens_details")? is .Some(det) {
             if det.opt_u64("cached_tokens")? is .Some(c) {
                 cached = c
                 usage.cache_read = c
@@ -563,7 +576,7 @@ priv fn parse_passthrough_obj(
                 model = m
             }
         }
-        if cur.opt_field("usage")? is .Some(u) {
+        if tap_object(cur, "usage")? is .Some(u) {
             merge_anthropic_usage(u, mut usage)?
         }
     }

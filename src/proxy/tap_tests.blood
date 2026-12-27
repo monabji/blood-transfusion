@@ -239,3 +239,24 @@ test "corrupt gzip and malformed SSE JSON fail open cleanly" {
     assert !s2.tap_ok
     assert s2.sse_events == 1
 }
+
+priv fn nullable_usage_sse(route: RouteKind, data: str) -> TapSummary {
+    let tap = ResponseTap.new(TapConfig {
+        route, status: 200, is_sse: true, is_json: false,
+        encoding: .Identity, record_body: false, record_max_bytes: 0,
+    })
+    feed_in_slices(mut tap, data, 11)
+    tap.finish()
+}
+
+test "OpenAI null streaming usage before final cached token counts" {
+    let s = nullable_usage_sse(.OpenAiChatCompletions, "data: {\"usage\":null}\n\ndata: {\"usage\":null}\n\ndata: {\"usage\":{\"prompt_tokens\":20686,\"completion_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":19008}}}\n\n")
+    assert s.tap_ok && s.usage.input == 1678 && s.usage.cache_read == 19008 && s.usage.output == 15
+}
+
+test "nullable nested SSE metadata preserves valid usage" {
+    let a = nullable_usage_sse(.AnthropicMessages, "event: message_start\ndata: {\"message\":null}\n\nevent: message_delta\ndata: {\"usage\":null}\n\nevent: message_delta\ndata: {\"usage\":{\"cache_creation\":null,\"output_tokens\":4}}\n\n")
+    assert a.tap_ok && a.usage.output == 4
+    let r = nullable_usage_sse(.OpenAiResponses, "event: response.created\ndata: {\"response\":{\"usage\":null}}\n\nevent: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens_details\":false,\"input_tokens\":7}}}\n\n")
+    assert r.tap_ok && r.usage.input == 7
+}
