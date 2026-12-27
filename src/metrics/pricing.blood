@@ -197,6 +197,19 @@ pub fn compute_cost_usd(route: RouteKind, status: u16, model: str, u: UsageToken
     total / 1_000_000.0
 }
 
+/// Whether a successful model request used tokens that could not be priced.
+/// Every listed rate is above zero, so billed tokens at zero cost mean an unlisted model.
+pub fn is_unpriced_usage(cost_usd: f64, tokens: u64) -> bool {
+    tokens > 0 && cost_usd <= 0.0
+}
+
+/// Labels a USD total that may leave out unpriced requests. `amount` is the formatted total.
+/// Shows `unpriced` when nothing in it was priced, and a trailing `+` when only part of it was.
+pub fn mark_unpriced(amount: str, cost_usd: f64, unpriced: u64) -> str {
+    if unpriced == 0 { return amount.clone() }
+    if cost_usd > 0.0 { "$amount+" } else { "unpriced" }
+}
+
 /// Formats a USD amount with fixed 4 decimal places (e.g. `"$0.0042"`).
 /// Negative, NaN, and infinite inputs clamp cleanly to `"$0.0000"`.
 pub fn format_usd(cost: f64) -> str {

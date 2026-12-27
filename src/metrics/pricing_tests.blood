@@ -309,3 +309,10 @@ test "GPT-6 cache writes count toward the 272,000 boundary at both write prices"
     assert approx_eq(compute_cost_usd(route, 200, "gpt-6.2-sol", at), 0.309, 1e-12)
     assert approx_eq(compute_cost_usd(route, 200, "openai/gpt-6.2-sol", above), 0.613004, 1e-12)
 }
+
+test "unpriced labels replace a zero cost and mark partial totals" {
+    assert is_unpriced_usage(0.0, 1) && !is_unpriced_usage(0.0, 0) && !is_unpriced_usage(0.01, 1)
+    assert mark_unpriced("$0.00", 0.0, 0) == "$0.00"
+    assert mark_unpriced("$0.00", 0.0, 2) == "unpriced"
+    assert mark_unpriced("$1.20", 1.2, 2) == "$1.20+"
+}

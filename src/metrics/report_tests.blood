@@ -516,7 +516,10 @@ test "receipt model allowlist drops private deployments, fine-tunes, ARNs, and s
     assert sanitize_generic_model_name("private-internal-llm") == ""
     assert sanitize_generic_model_name("anthropic/claude-sonnet-4-20250514") == "claude-sonnet-4-20250514"
     assert sanitize_generic_model_name("openai/gpt-4.1-mini-2025-04-14") == "gpt-4.1-mini-2025-04-14"
-    assert sanitize_generic_model_name("claude-haiku-5-5") == "claude-haiku-5-5"
+    for id in ["claude-haiku-5-5", "claude-opus-5-6", "gpt-6.3-astra", "gpt-5.6-sol", "gpt-6-sol-2026-01-02"] {
+        assert sanitize_generic_model_name(id) == id
+    }
+    assert !sanitize_generic_model_name("gpt-6-sol-acme").contains("acme")
 }
 
 test "stats sanitizes terminal escapes, C1, and bidi controls in project_filter and labels" {
@@ -593,4 +596,33 @@ test "stats and receipt attribute the System pass only when it saved bytes" {
     let json = w.finish()
     let c = std.json.Cursor.new(json)
     assert c.field("system")?.as_u64()? == 900u64 && c.field("total")?.as_u64()? == 900u64
+}
+
+test "stats and receipt show unpriced instead of zero dollars" {
+    let unknown = mk_row("u1", TEST_NOW_MS - 1000i64, "s1", "openai.responses", 200, "gpt-9", "p",
+        1000, 0, 0, 10, 100, 300, 0.0, 0.0, 400, 0, 400, 0, 0, 0, 0)
+    let priced = mk_row("u2", TEST_NOW_MS - 900i64, "s1", "openai.responses", 200, "gpt-4.1", "p",
+        1000, 0, 0, 10, 100, 300, 1.25, 0.5, 400, 0, 400, 0, 0, 0, 0)
+    let opts = StatsOptions { color: false }
+
+    let only = aggregate_stats([unknown.clone()], TEST_NOW_MS, 7u64, "")
+    assert only.all_time.unpriced_requests == 1
+    let text = render_stats_text(only, opts)
+    // Weeks without requests still read $0.00, but no row that has the request does.
+    for line in std.text.lines(text) {
+        if line.contains("All-Time") || line.contains("gpt-9") || line.contains("Today") {
+            assert line.contains("unpriced") && !line.contains("$0.00")
+        }
+    }
+    assert render_stats_json(only).contains("\"unpriced_requests\":1")
+    let sum = build_receipt_summary([unknown.clone()], TEST_NOW_MS, ReceiptOptions {})
+    for card in [render_receipt_ascii(sum, ReceiptOptions { color: false }), render_receipt_markdown(sum)] {
+        assert card.contains("unpriced") && !card.contains("$0.00")
+    }
+
+    let both = [unknown.clone(), priced]
+    let mixed = render_stats_text(aggregate_stats(both, TEST_NOW_MS, 7u64, ""), opts)
+    assert mixed.contains("$1.25+") && mixed.contains("$0.50+") && mixed.contains("Unpriced requests (all-time): 1.")
+    let mixed_sum = build_receipt_summary(both, TEST_NOW_MS, ReceiptOptions {})
+    assert render_receipt_markdown(mixed_sum).contains("$1.25+ billed · $0.50+ saved (1 unpriced)")
 }

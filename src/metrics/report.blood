@@ -37,6 +37,7 @@ pub struct StatsBucket {
     pub new_stripped_bytes: u64 = 0,
     pub replayed_stripped_bytes: u64 = 0,
     pub cost_usd: f64 = 0.0,
+    pub unpriced_requests: u64 = 0,
     pub saved_usd: f64 = 0.0,
     pub pass_savings: PassSavingsBytes = PassSavingsBytes {},
 }
@@ -55,6 +56,7 @@ pub struct StatsTotals {
     pub new_stripped_bytes: u64 = 0,
     pub replayed_stripped_bytes: u64 = 0,
     pub cost_usd: f64 = 0.0,
+    pub unpriced_requests: u64 = 0,
     pub saved_usd: f64 = 0.0,
     pub pass_savings: PassSavingsBytes = PassSavingsBytes {},
     pub proxy_p50_us: u64 = 0,
@@ -109,6 +111,7 @@ pub struct ReceiptSummary {
     pub proxy_p95_us: u64 = 0,
     pub ttft_med_ms: u64 = 0,
     pub cost_usd: f64 = 0.0,
+    pub unpriced_requests: u64 = 0,
     pub saved_usd: f64 = 0.0,
     pub pass_savings: PassSavingsBytes = PassSavingsBytes {},
     pub models: Vec<str> = [],
@@ -136,6 +139,13 @@ priv fn is_llm_inference_route(route: str) -> bool {
 
 priv fn is_counted_llm_row(row: RequestRow) -> bool {
     row.status >= 200i64 && row.status < 300i64 && is_llm_inference_route(row.route)
+}
+
+/// Whether a recorded model request used tokens at no recorded price.
+pub fn is_unpriced_row(row: RequestRow) -> bool {
+    let tokens = clamp_pos_u64(row.api_input) + clamp_pos_u64(row.api_cache_read)
+        + clamp_pos_u64(row.api_cache_write) + clamp_pos_u64(row.api_output)
+    is_counted_llm_row(row) && is_unpriced_usage(row.cost_usd, tokens)
 }
 
 priv fn matches_project_filter(row: RequestRow, project_filter: str) -> bool {
@@ -243,6 +253,7 @@ priv fn bucket_acc_add(mut acc: BucketAcc, r: RequestRow) {
     acc.bucket.new_stripped_bytes += clamp_pos_u64(r.new_stripped_bytes)
     acc.bucket.replayed_stripped_bytes += clamp_pos_u64(r.replayed_stripped_bytes)
     acc.bucket.cost_usd += safe_f64(r.cost_usd)
+    if is_unpriced_row(r) { acc.bucket.unpriced_requests += 1u64 }
     acc.bucket.saved_usd += safe_f64(r.saved_usd)
     acc.bucket.pass_savings = acc.bucket.pass_savings.add(row_pass_savings(r))
 }
@@ -278,6 +289,7 @@ priv fn totals_acc_add(mut acc: TotalsAcc, r: RequestRow) {
     acc.totals.new_stripped_bytes += clamp_pos_u64(r.new_stripped_bytes)
     acc.totals.replayed_stripped_bytes += clamp_pos_u64(r.replayed_stripped_bytes)
     acc.totals.cost_usd += safe_f64(r.cost_usd)
+    if is_unpriced_row(r) { acc.totals.unpriced_requests += 1u64 }
     acc.totals.saved_usd += safe_f64(r.saved_usd)
     acc.totals.pass_savings = acc.totals.pass_savings.add(row_pass_savings(r))
     if r.fail_open != 0i64 {
@@ -518,6 +530,8 @@ priv fn sanitize_generic_model_name(raw: str) -> str {
     if s.len() == 0u64 {
         return ""
     }
+    // A listed ID is public in full, and so is its snapshot date.
+    if lookup_model_pricing(s) is .Some(_) { return s }
     let families: [str; 22] = [
         "claude-opus-4-7",
         "claude-opus-4-6",
@@ -921,8 +935,8 @@ priv fn push_summary_row(mut out: std.bytes.Bytes, label: str, t: StatsTotals, c
     let cache_pct = format_pct_tenths(t.api_cache_read, t.api_input + t.api_cache_write + t.api_cache_read)
     let proxy_str = "${t.proxy_p50_us}/${t.proxy_p95_us}µs"
     let ttft_str = format_duration_ms(t.ttft_med_ms)
-    let billed_str = format_usd_compact(t.cost_usd)
-    let saved_str = format_usd_compact(t.saved_usd)
+    let billed_str = mark_unpriced(format_usd_compact(t.cost_usd), t.cost_usd, t.unpriced_requests)
+    let saved_str = mark_unpriced(format_usd_compact(t.saved_usd), t.cost_usd, t.unpriced_requests)
 
     out.push_str("  ")
     out.push_str(pad_right_vis(label, 10u64))
@@ -1002,9 +1016,9 @@ priv fn push_bucket_table(
         out.push_str(pad_left_vis("${b.sessions}", 6u64))
         out.push_str(pad_left_vis(stripped_pct, 8u64))
         out.push_str(pad_left_vis(cache_pct, 8u64))
-        out.push_str(pad_left_vis(format_usd_compact(b.cost_usd), 10u64))
+        out.push_str(pad_left_vis(mark_unpriced(format_usd_compact(b.cost_usd), b.cost_usd, b.unpriced_requests), 10u64))
         out.push_str(c_green(color))
-        out.push_str(pad_left_vis(format_usd_compact(b.saved_usd), 10u64))
+        out.push_str(pad_left_vis(mark_unpriced(format_usd_compact(b.saved_usd), b.cost_usd, b.unpriced_requests), 10u64))
         out.push_str(c_reset(color))
         if with_bar {
             let metric: f64 = if b.saved_usd > 0.0 { b.saved_usd } else { b.cost_usd }
@@ -1088,6 +1102,10 @@ pub fn render_stats_text(rep: StatsReport, opts: StatsOptions) -> str {
         out.push_str("\n")
     }
 
+    if rep.all_time.unpriced_requests > 0u64 {
+        out.push_str("  Unpriced requests (all-time): ${rep.all_time.unpriced_requests}. Totals marked + leave them out.\n")
+    }
+
     // Per-pass attribution bar
     let pass_src = if rep.window.pass_savings.total() > 0u64 {
         rep.window.pass_savings
@@ -1155,6 +1173,7 @@ priv fn write_totals_json(mut w: std.json.Writer, t: StatsTotals) {
     w.field_u64("ttft_med_ms", t.ttft_med_ms)
     w.field_u64("fail_open_count", t.fail_open_count)
     w.field_f64("cost_usd", safe_f64(t.cost_usd))
+    w.field_u64("unpriced_requests", t.unpriced_requests)
     w.field_f64("saved_usd", safe_f64(t.saved_usd))
     w.key("pass_savings")
     write_pass_savings_json(mut w, t.pass_savings)
@@ -1185,6 +1204,7 @@ priv fn write_buckets_json(mut w: std.json.Writer, buckets: [StatsBucket]) {
         w.field_f64("stripped_pct", pct_f64(s_num, s_den))
         w.field_f64("cache_hit_pct", pct_f64(b.api_cache_read, cache_den))
         w.field_f64("cost_usd", safe_f64(b.cost_usd))
+        w.field_u64("unpriced_requests", b.unpriced_requests)
         w.field_f64("saved_usd", safe_f64(b.saved_usd))
         w.key("pass_savings")
         write_pass_savings_json(mut w, b.pass_savings)
@@ -1352,6 +1372,7 @@ pub fn build_receipt_summary(rows: [RequestRow], now_ms: i64, opts: ReceiptOptio
         proxy_p95_us: totals.proxy_p95_us,
         ttft_med_ms: totals.ttft_med_ms,
         cost_usd: totals.cost_usd,
+        unpriced_requests: totals.unpriced_requests,
         saved_usd: totals.saved_usd,
         pass_savings: totals.pass_savings,
         models: top_models,
@@ -1376,7 +1397,11 @@ priv fn format_models_csv(models: [str], backticks: bool) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn format_billed_saved_line(cost_usd: f64, saved_usd: f64) -> str {
+priv fn format_billed_saved_line(cost_usd: f64, saved_usd: f64, unpriced: u64) -> str {
+    if unpriced > 0u64 {
+        if cost_usd <= 0.0 { return "unpriced (no list price when recorded)" }
+        return "${format_usd_compact(cost_usd)}+ billed · ${format_usd_compact(saved_usd)}+ saved ($unpriced unpriced)"
+    }
     let billed = format_usd_compact(cost_usd)
     let saved = format_usd_compact(saved_usd)
     let pre = safe_f64(cost_usd) + safe_f64(saved_usd)
@@ -1460,7 +1485,7 @@ pub fn render_receipt_ascii(sum: ReceiptSummary, opts: ReceiptOptions) -> str {
     let stripped_tok = format_tokens_short(sum.stripped_bytes / 4u64)
     let stripped_sz = format_bytes_short(sum.stripped_bytes)
     let cache_pct = format_pct_tenths(sum.api_cache_read, sum.api_input + sum.api_cache_write + sum.api_cache_read)
-    let billed_saved = format_billed_saved_line(sum.cost_usd, sum.saved_usd)
+    let billed_saved = format_billed_saved_line(sum.cost_usd, sum.saved_usd, sum.unpriced_requests)
 
     let sess_word: str = if sum.sessions == 1u64 { "session" } else { "sessions" }
     let req_word: str = if sum.requests == 1u64 { "request" } else { "requests" }
@@ -1527,7 +1552,7 @@ pub fn render_receipt_markdown(sum: ReceiptSummary) -> str {
     let stripped_tok = format_tokens_short(sum.stripped_bytes / 4u64)
     let stripped_sz = format_bytes_short(sum.stripped_bytes)
     let cache_pct = format_pct_tenths(sum.api_cache_read, sum.api_input + sum.api_cache_write + sum.api_cache_read)
-    let billed_saved = format_billed_saved_line(sum.cost_usd, sum.saved_usd)
+    let billed_saved = format_billed_saved_line(sum.cost_usd, sum.saved_usd, sum.unpriced_requests)
     let sess_word: str = if sum.sessions == 1u64 { "session" } else { "sessions" }
     let req_word: str = if sum.requests == 1u64 { "request" } else { "requests" }
 

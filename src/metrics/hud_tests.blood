@@ -426,3 +426,25 @@ test "HUD export command keeps tool search on and honors the server's own export
     let full = render_hud_full(st.snapshot(0u64), HudRenderOpts { width: 88, color: false, tick: 0 })
     assert full.contains("OPENAI_BASE_URL=http://127.0.0.1:7777") && !full.contains("ENABLE_TOOL_SEARCH")
 }
+
+test "HUD and run summary show unpriced instead of zero dollars" {
+    let st = HudState.new(BaselineTotals {}, 7777, "safe", "", 1u64)
+    let unknown = LiveRequestUpdate { status: 200, route: "openai.responses", model: "gpt-9", api_input: 1000, api_output: 10 }
+    st.record(unknown)
+    st.record(LiveRequestUpdate { status: 200, route: "anthropic.count_tokens", api_input: 50 })
+    st.record(LiveRequestUpdate { status: 500, route: "openai.responses", api_input: 50 })
+    let snap = st.snapshot(2u64)
+    assert snap.unpriced_requests == 1
+    let opts = HudRenderOpts { width: 88, color: false, tick: 0 }
+    for text in [render_hud_full(snap, opts), render_hud_compact(snap, opts), render_post_run_summary(snap, opts)] {
+        assert text.contains("unpriced") && !text.contains("$0.00")
+    }
+    assert_box_aligned(render_hud_full(snap, opts), 88u64)
+
+    // A priced request alongside it gives a lower bound.
+    st.record(LiveRequestUpdate { status: 200, route: "openai.responses", api_input: 10, cost_usd: 1.25, saved_usd: 0.5 })
+    let mixed = st.snapshot(3u64)
+    let full = render_hud_full(mixed, opts)
+    assert full.contains("$1.2500+") && full.contains("$0.50+") && !full.contains("unpriced")
+    assert_box_aligned(full, 88u64)
+}

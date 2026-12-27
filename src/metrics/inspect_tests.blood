@@ -134,3 +134,11 @@ test "inspect command missing, corrupt, empty, warm and compressed databases" {
         }
     }
 }
+
+test "inspect shows unpriced for a request without a list price" {
+    let req = inspect_fixture_request()
+    req.cost_usd = 0.0
+    req.saved_usd = 0.0
+    let report = render_inspect_report(req, [], "", .{ width: 99, color: false })
+    assert report.contains("Billed unpriced  Estimated savings unpriced") && !report.contains("$0.0")
+}

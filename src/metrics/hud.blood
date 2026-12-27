@@ -27,6 +27,7 @@ pub struct HudSnapshot {
     pub api_cache_write: u64 = 0,
     pub api_output: u64 = 0,
     pub cost_usd: f64 = 0.0,
+    pub unpriced_requests: u64 = 0,
     pub session_saved_usd: f64 = 0.0,
     pub today_saved_usd: f64 = 0.0,
     pub all_time_saved_usd: f64 = 0.0,
@@ -80,6 +81,7 @@ pub struct HudState {
     pub api_cache_write: u64 = 0,
     pub api_output: u64 = 0,
     pub cost_usd: f64 = 0.0,
+    pub unpriced_requests: u64 = 0,
     pub session_saved_usd: f64 = 0.0,
     pub pass_savings: PassSavingsBytes = PassSavingsBytes {},
     pub last_event_line: str = "",
@@ -209,6 +211,9 @@ pub fn HudState.record(mut s: HudState, upd: LiveRequestUpdate) {
         s.api_cache_write += upd.api_cache_write
         s.api_output += upd.api_output
         s.cost_usd += sanitize_f64_nonneg(upd.cost_usd)
+        if is_unpriced_usage(upd.cost_usd, upd.api_input + upd.api_cache_write + upd.api_cache_read + upd.api_output) {
+            s.unpriced_requests += 1u64
+        }
         s.session_saved_usd += sanitize_f64_nonneg(upd.saved_usd)
         s.pass_savings = PassSavingsBytes.add(s.pass_savings, upd.pass_savings)
 
@@ -305,6 +310,7 @@ pub fn HudState.snapshot(s: HudState, now_ns: u64) -> HudSnapshot {
         api_cache_write: s.api_cache_write,
         api_output: s.api_output,
         cost_usd: sanitize_f64_nonneg(s.cost_usd),
+        unpriced_requests: s.unpriced_requests,
         session_saved_usd: sess_saved,
         today_saved_usd: base_today + sess_saved,
         all_time_saved_usd: base_all + sess_saved,
@@ -703,6 +709,11 @@ priv fn mode_pill(mode_raw: str, color: bool) -> str {
     "${tint}[$label]\x1b[0m"
 }
 
+/// Savings label. Earlier priced sessions can make a total nonzero while this session has no price.
+priv fn hud_saved(snap: HudSnapshot, saved_usd: f64) -> str {
+    mark_unpriced(format_usd_compact(saved_usd), snap.cost_usd + saved_usd, snap.unpriced_requests)
+}
+
 priv fn cache_hit_colored(snap: HudSnapshot, color: bool) -> str {
     let denom = api_prompt_tokens(snap)
     let text = format_pct_tenths(snap.api_cache_read, denom)
@@ -851,10 +862,10 @@ pub fn render_hud_full(snap: HudSnapshot, opts: HudRenderOpts) -> str {
     let cache_str = cache_hit_colored(snap, c)
     let p95_str = if snap.proxy_p95_us > 0u64 { format_latency_us(snap.proxy_p95_us) } else { "0µs" }
     let ttft_str = if snap.ttft_med_ms > 0u64 { format_duration_ms(snap.ttft_med_ms) } else { "--" }
-    let saved_sess = format_usd_compact(snap.session_saved_usd)
-    let saved_today = format_usd_compact(snap.today_saved_usd)
-    let saved_all = format_usd_compact(snap.all_time_saved_usd)
-    let billed = format_usd(snap.cost_usd)
+    let saved_sess = hud_saved(snap, snap.session_saved_usd)
+    let saved_today = hud_saved(snap, snap.today_saved_usd)
+    let saved_all = hud_saved(snap, snap.all_time_saved_usd)
+    let billed = mark_unpriced(format_usd(snap.cost_usd), snap.cost_usd, snap.unpriced_requests)
 
     if content_w >= 84u64 {
         let c1_w: u64 = content_w / 3u64
@@ -980,8 +991,8 @@ pub fn render_hud_compact(snap: HudSnapshot, opts: HudRenderOpts) -> str {
     let stripped_sign = if s_num > 0u64 { "-" } else { "" }
     let cache_str = cache_hit_colored(snap, c)
     let p95_str = format_latency_us(snap.proxy_p95_us)
-    let saved_sess = format_usd_compact(snap.session_saved_usd)
-    let saved_today = format_usd_compact(snap.today_saved_usd)
+    let saved_sess = hud_saved(snap, snap.session_saved_usd)
+    let saved_today = hud_saved(snap, snap.today_saved_usd)
 
     let seg_head = "${red_bold}TRANSFUSION${reset} :${snap.port} ${mode_pill(snap.mode, c)}"
     let seg_tok = " │ ${stripped_sign}${stripped_pct} tok"
@@ -1043,8 +1054,8 @@ pub fn render_post_run_summary(snap: HudSnapshot, opts: HudRenderOpts) -> str {
     let stripped_sign = if s_num > 0u64 { "-" } else { "" }
     let cache_str = cache_hit_colored(snap, c)
     let p95_str = format_latency_us(snap.proxy_p95_us)
-    let billed = format_usd(snap.cost_usd)
-    let saved = format_usd_compact(snap.session_saved_usd)
+    let billed = mark_unpriced(format_usd(snap.cost_usd), snap.cost_usd, snap.unpriced_requests)
+    let saved = hud_saved(snap, snap.session_saved_usd)
 
     "${red_bold}TRANSFUSION${reset} summary │ ${snap.requests} req │ ${stripped_sign}${stripped_pct} tok │ cache ${cache_str} │ p95 ${p95_str} │ billed ${billed} │ saved ${green}${saved}${reset} │ ${dim}transfusion inspect last${reset}"
 }
