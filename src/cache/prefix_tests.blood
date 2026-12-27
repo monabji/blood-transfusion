@@ -1772,7 +1772,7 @@ test "pre-upgrade sessions keep their v1 tools policy, raw tool_addition and raw
             assert x.text.contains(w4b_addition("alpha_tool"))
             let tools = "[${w4b_tool("Bash")}, ${w4b_tool("Read")}]"
             let want: str = if minified {
-                let .Some(m) = transfusion.compress.minify_tools_json(tools) else { assert false; return }
+                let .Some(m) = transfusion.compress.minify_tools_json_legacy_v1(tools) else { assert false; return }
                 std.text.from_utf8_lossy(m.view_of())
             } else {
                 tools.clone()
@@ -1780,6 +1780,66 @@ test "pre-upgrade sessions keep their v1 tools policy, raw tool_addition and raw
             assert x.text.contains("\"tools\":$want,")
             assert w4b_pinned(db)? == "$old_name;sys_raw;"
         }
+    }
+}
+
+/// Tools fixture where every v1/v2 rule difference shows: caps, inline examples and annotations.
+priv const W4B_TOOLS_V1_RAW: str = r####"[
+  {
+    "name": "Read",
+    "description": "### Reads a file.\n\n---\n\nReturns   numbered lines from the workspace. <example>read(1)</example> Accepts an absolute path plus an optional offset and limit. Large files are returned in windows.",
+    "input_schema": {
+      "type": "object",
+      "title": "ReadArgs",
+      "$comment": "root note",
+      "properties": {
+        "path": {"type": "string", "title": "Path", "examples": ["/a", "/b"], "description": "The absolute path to the file to read from disk, normalized and never relative to the workspace root."},
+        "mode": {"enum": ["r", "rb"], "x-google-enum-descriptions": ["text  mode", "binary"], "description": "Selects how bytes are decoded before they are returned to the caller, which matters for binary files. Text mode rejects invalid UTF-8 sequences and reports the offset."}
+      }
+    },
+    "cache_control": {"type": "ephemeral"}
+  },
+  {
+    "name": "Grep",
+    "description": "Searches the workspace index with a regular expression and returns every matching line with its path. Results are ordered by path and then by line number so repeated calls are stable. Use the glob argument to narrow the search before widening the pattern.\n\nExamples:\n- grep(\"fn main\")",
+    "input_schema": {"type": "object"}
+  }
+]"####
+
+/// Output of the original v1 minifier (commit 10d7aba) for `W4B_TOOLS_V1_RAW`. Never regenerate it from current code.
+priv const W4B_TOOLS_V1_GOLDEN: str = r####"[{"name":"Read","description":"Reads a file.\nReturns numbered lines from the workspace. <example>read(1)</example> Accepts an absolute path plus an optional offset and limit. Large files are returned in windows.","input_schema":{"type":"object","title":"ReadArgs","$comment":"root note","properties":{"path":{"type":"string","title":"Path","examples":["/a","/b"],"description":"The absolute path to the file to read from disk, normalized and never relative to the workspace root."},"mode":{"enum":["r","rb"],"x-google-enum-descriptions":["text  mode","binary"],"description":"Selects how bytes are decoded before they are returned to the caller, which matters for binary files...."}}},"cache_control":{"type":"ephemeral"}},{"name":"Grep","description":"Searches the workspace index with a regular expression and returns every matching line with its path. Results are ordered by path and then by line number so repeated calls are stable....","input_schema":{"type":"object"}}]"####
+
+test "persisted tools_minified_v1 sessions replay the historical tools bytes across turns, restarts and modes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-tools-v1-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = dir.join("v1.sqlite")?
+        let bodies: Vec<str> = []
+        for t in 1u64..4u64 {
+            let parts = std.text.split_once(w4b_turn(t), "[${w4b_tool("Bash")}, ${w4b_tool("Read")}]")?
+            bodies.push("${parts.before}$W4B_TOOLS_V1_RAW${parts.after}")
+        }
+        let fp = scan_llm_request(.AnthropicMessages, bodies[0], "").fingerprint
+        provide { sql.sqlite.Open(db, .{}) } {
+            init_telemetry_schema()?
+            assert insert_compressed_block(CompressedBlockRow {
+                session_id: fp.session_id.clone(), tool_use_id: TOOLS_POLICY_KEY, content_hash: fp.tools_hash.clone(),
+                pass_ver: 1, orig_bytes: 0, comp_bytes: 2, comp_text: "v1", pass_name: "tools_minified_v1", unchanged: 0,
+            })?
+        }
+        // Each lifetime starts with cold memory; the repeated body inside it replays from the warm memo.
+        let modes: [transfusion.compress.CompressionMode; 3] = [.Aggressive, .Safe, .Balanced]
+        for mode in modes {
+            for route in [RouteKind.AnthropicMessages, RouteKind.AnthropicCountTokens] {
+                let sent = w4b_lifetime(db, route, mode, [bodies[0].clone(), bodies[1].clone(), bodies[2].clone(), bodies[2].clone()])
+                for x in sent.view_of() {
+                    assert !x.fail_open
+                    assert x.saved.tools == 0u64
+                    assert x.text.contains("\"tools\":$W4B_TOOLS_V1_GOLDEN,\"messages\"")
+                }
+            }
+        }
+        assert w4b_pinned(db)? == "tools_minified_v1;sys_raw;"
     }
 }
 

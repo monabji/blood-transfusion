@@ -3690,6 +3690,9 @@ pub fn process_request_prefix_mode_with_policy(
         let memo_text: str = memo_opt ?? ""
         let min_opt: Option<Vec<u8>> = if memo_text.len() > 0u64 {
             Option.Some(std.bytes.of_str(memo_text))
+        } else if policies[POLICY_TOOLS].name == "tools_minified_v1" {
+            // Pre-upgrade sessions replay the frozen v1 bytes they were pinned with.
+            transfusion.compress.minify_tools_json_legacy_v1(raw)
         } else {
             transfusion.compress.minify_tools_json_for_mode(raw, tools_mode)
         }

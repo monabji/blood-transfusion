@@ -292,3 +292,52 @@ test "tool_addition minifier returns none for other shapes and invalid JSON" {
         assert minify_tool_addition_json(c, CompressionMode.Aggressive) is .None
     }
 }
+
+/// Tools fixture where every v1/v2 rule difference shows: caps, inline examples and annotations.
+priv const TOOLS_V1_RAW: str = r####"[
+  {
+    "name": "Read",
+    "description": "### Reads a file.\n\n---\n\nReturns   numbered lines from the workspace. <example>read(1)</example> Accepts an absolute path plus an optional offset and limit. Large files are returned in windows.",
+    "input_schema": {
+      "type": "object",
+      "title": "ReadArgs",
+      "$comment": "root note",
+      "properties": {
+        "path": {"type": "string", "title": "Path", "examples": ["/a", "/b"], "description": "The absolute path to the file to read from disk, normalized and never relative to the workspace root."},
+        "mode": {"enum": ["r", "rb"], "x-google-enum-descriptions": ["text  mode", "binary"], "description": "Selects how bytes are decoded before they are returned to the caller, which matters for binary files. Text mode rejects invalid UTF-8 sequences and reports the offset."}
+      }
+    },
+    "cache_control": {"type": "ephemeral"}
+  },
+  {
+    "name": "Grep",
+    "description": "Searches the workspace index with a regular expression and returns every matching line with its path. Results are ordered by path and then by line number so repeated calls are stable. Use the glob argument to narrow the search before widening the pattern.\n\nExamples:\n- grep(\"fn main\")",
+    "input_schema": {"type": "object"}
+  }
+]"####
+
+/// Output of the original v1 minifier (commit 10d7aba) for `TOOLS_V1_RAW`. Never regenerate it from current code.
+priv const TOOLS_V1_GOLDEN: str = r####"[{"name":"Read","description":"Reads a file.\nReturns numbered lines from the workspace. <example>read(1)</example> Accepts an absolute path plus an optional offset and limit. Large files are returned in windows.","input_schema":{"type":"object","title":"ReadArgs","$comment":"root note","properties":{"path":{"type":"string","title":"Path","examples":["/a","/b"],"description":"The absolute path to the file to read from disk, normalized and never relative to the workspace root."},"mode":{"enum":["r","rb"],"x-google-enum-descriptions":["text  mode","binary"],"description":"Selects how bytes are decoded before they are returned to the caller, which matters for binary files...."}}},"cache_control":{"type":"ephemeral"}},{"name":"Grep","description":"Searches the workspace index with a regular expression and returns every matching line with its path. Results are ordered by path and then by line number so repeated calls are stable....","input_schema":{"type":"object"}}]"####
+
+test "legacy v1 tools minifier reproduces the historical bytes and fails open" {
+    for _ in 0u64..2u64 {
+        let .Some(v1) = minify_tools_json_legacy_v1(TOOLS_V1_RAW) else { assert false; return }
+        assert std.text.from_utf8_lossy(v1.view_of()) == TOOLS_V1_GOLDEN
+    }
+    // Current modes really do differ here, so the golden cannot pass through the wrong rules.
+    for mode in [CompressionMode.Balanced, CompressionMode.Aggressive] {
+        let now = tools_min_str(TOOLS_V1_RAW, mode)
+        assert now.len() > 0u64 && now != TOOLS_V1_GOLDEN
+    }
+    let refused: [str; 6] = [
+        "",
+        "{bad",
+        "{\"name\":  \"not_array\"}",
+        "[{\"description\":  \"\\uD800\"}]",
+        "[{\"name\":  \"A\",\"name\":\"B\"}]",
+        TOOLS_V1_GOLDEN,
+    ]
+    for raw in refused {
+        assert minify_tools_json_legacy_v1(raw) is .None
+    }
+}
