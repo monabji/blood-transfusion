@@ -143,3 +143,64 @@ test "compact metric formatting rounds at display precision" {
     assert format_duration_ms(1400) == "1.4s"
     assert format_duration_ms(134000) == "2m 14s"
 }
+
+test "long prompts switch every rate just above the threshold, per request" {
+    let route = RouteKind.AnthropicMessages
+    let m = "claude-haiku-5-5"
+    // Uncached input, 5m and 1h cache writes and cache reads all count: exactly 100,000 is still short.
+    let at = UsageTokens { input: 10_000, cache_write: 30_000, cache_write_1h: 20_000, cache_read: 60_000, output: 1000 }
+    let above = UsageTokens { input: 10_000, cache_write: 30_000, cache_write_1h: 20_000, cache_read: 60_001, output: 1000 }
+    assert approx_eq(compute_cost_usd(route, 200, m, at), 0.00735, 1e-12)
+    assert approx_eq(compute_cost_usd(route, 200, m, above), 0.03675005, 1e-12)
+    // Output does not count toward the threshold.
+    let big_output = UsageTokens { input: 100_000, output: 64_000 }
+    assert approx_eq(compute_cost_usd(route, 200, m, big_output), 0.042, 1e-12)
+    // Two short requests never add up to a long one.
+    let half = UsageTokens { cache_read: 60_000 }
+    assert approx_eq(compute_cost_usd(route, 200, m, half) * 2.0, 0.0012, 1e-12)
+    // Savings use the tier of the request as sent.
+    assert approx_eq(compute_saved_usd(route, 200, m, UsageTokens { cache_read: 100_000 }, 0, 4_000_000), 0.01, 1e-12)
+    assert approx_eq(compute_saved_usd(route, 200, m, UsageTokens { cache_read: 100_001 }, 0, 4_000_000), 0.05, 1e-12)
+}
+
+test "haiku tier reproduces costs Claude Code reported on both sides of the threshold" {
+    let route = RouteKind.AnthropicMessages
+    let m = "claude-haiku-5-5"
+    // `balanced` turns 12 and 13 of the 2026-12-27 cache audit, prompts of 99,864 to 102,066 tokens.
+    let a = UsageTokens { input: 4, cache_read: 99_680, cache_write: 180, cache_write_1h: 180, output: 78 }
+    let b = UsageTokens { input: 2, cache_read: 99_860, cache_write: 116, cache_write_1h: 116, output: 64 }
+    let short = compute_cost_usd(route, 200, m, a) + compute_cost_usd(route, 200, m, b)
+    assert approx_eq(short, 0.0021262, 1e-12)
+    let c = UsageTokens { input: 4, cache_read: 99_976, cache_write: 143, cache_write_1h: 143, output: 191 }
+    let d = UsageTokens { input: 2, cache_read: 100_119, cache_write: 1945, cache_write_1h: 1945, output: 108 }
+    let long = compute_cost_usd(route, 200, m, c) + compute_cost_usd(route, 200, m, d)
+    assert approx_eq(long, 0.01284325, 1e-12)
+}
+
+test "OpenAI long-context tier starts above 272,000 input tokens including cached input" {
+    let route = RouteKind.OpenAiResponses
+    let at = UsageTokens { input: 72_000, cache_read: 200_000, output: 1000 }
+    let above = UsageTokens { input: 72_001, cache_read: 200_000, output: 1000 }
+    assert approx_eq(compute_cost_usd(route, 200, "gpt-5.4", at), 0.245, 1e-12)
+    assert approx_eq(compute_cost_usd(route, 200, "openai/gpt-5.4-2026-03-05", above), 0.482505, 1e-12)
+    assert approx_eq(compute_cost_usd(route, 200, "gpt-5.5", above), 0.96501, 1e-12)
+    // Single-price models keep their rate at any length.
+    assert approx_eq(compute_cost_usd(route, 200, "gpt-5.4-mini", above), 0.07350075, 1e-12)
+    assert approx_eq(compute_cost_usd(route, 200, "gpt-4.1", above), 0.252002, 1e-12)
+    assert approx_eq(compute_cost_usd(RouteKind.AnthropicMessages, 200, "claude-sonnet-4-6", above), 0.291003, 1e-12)
+    assert lookup_long_prompt_tier("claude-haiku-4-5") is .None
+}
+
+test "point releases never inherit an older model's price" {
+    let .Some(opus48) = lookup_model_pricing("claude-opus-4-8") else { assert false; return }
+    assert approx_eq(opus48.input_per_mtok, 5.0, 0.0001) && approx_eq(opus48.output_per_mtok, 25.0, 0.0001)
+    let .Some(g52) = lookup_model_pricing("gpt-5.2") else { assert false; return }
+    assert approx_eq(g52.input_per_mtok, 1.75, 0.0001) && approx_eq(g52.output_per_mtok, 14.0, 0.0001)
+    let .Some(g56) = lookup_model_pricing("gpt-5.6-sol") else { assert false; return }
+    assert approx_eq(g56.cache_write_5m_per_mtok, 6.25, 0.0001) && approx_eq(g56.cache_write_1h_per_mtok, 12.5, 0.0001)
+    let .Some(g51) = lookup_model_pricing("gpt-5.1") else { assert false; return }
+    assert approx_eq(g51.input_per_mtok, 1.25, 0.0001)
+    for model in ["gpt-5-pro", "gpt-5.5-pro", "gpt-5.9", "o3-pro"] {
+        assert lookup_model_pricing(model) is .None && lookup_long_prompt_tier(model) is .None
+    }
+}

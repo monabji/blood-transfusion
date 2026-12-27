@@ -10,6 +10,14 @@ pub struct ModelPricing {
     pub output_per_mtok: f64,
 }
 
+/// Rates that replace the base rates for a request with a long prompt.
+@derive(std.Eq, std.Show, Copy)
+pub struct LongPromptTier {
+    /// The tier applies when the prompt is strictly longer than this many tokens.
+    pub above_prompt_tokens: u64,
+    pub pricing: ModelPricing,
+}
+
 /// Normalized token usage counts shared across Anthropic and OpenAI.
 /// Invariant: `input` is ALWAYS uncached input tokens. OpenAI total input/prompt
 /// counts have `cached_tokens` subtracted in `tap.blood` before populating this struct,
@@ -37,6 +45,7 @@ priv fn normalize_model_name(model: str) -> str {
 }
 
 /// Looks up per-million-token pricing for known Anthropic and OpenAI models.
+/// These are the short-prompt rates; use `lookup_request_pricing` to price a request.
 /// More specific prefixes are checked before shorter prefixes.
 /// Unknown models return `Option.None` so costs are never fabricated.
 pub fn lookup_model_pricing(model: str) -> Option<ModelPricing> {
@@ -45,8 +54,9 @@ pub fn lookup_model_pricing(model: str) -> Option<ModelPricing> {
         return .None
     }
 
-    // Anthropic Claude Opus 4.5 / 4.6 / 4.7
-    if m.starts_with("claude-opus-4-7")
+    // Anthropic Claude Opus 4.5 / 4.6 / 4.7 / 4.8
+    if m.starts_with("claude-opus-4-8")
+        || m.starts_with("claude-opus-4-7")
         || m.starts_with("claude-opus-4-6")
         || m.starts_with("claude-opus-4-5")
     {
@@ -81,7 +91,7 @@ pub fn lookup_model_pricing(model: str) -> Option<ModelPricing> {
             output_per_mtok: 15.0,
         })
     }
-    // Anthropic Claude Haiku 5.x (verified live against Claude Code modelUsage list rates)
+    // Anthropic Claude Haiku 5.x, prompts up to 100K tokens (see `lookup_long_prompt_tier`)
     if m.starts_with("claude-haiku-5") {
         return .Some(ModelPricing {
             input_per_mtok: 0.10,
@@ -122,7 +132,97 @@ pub fn lookup_model_pricing(model: str) -> Option<ModelPricing> {
         })
     }
 
-    // OpenAI GPT-5 family
+    // OpenAI Pro models cost several times more than the family prefixes below suggest.
+    if (m.starts_with("gpt-5") && m.contains("-pro")) || m.starts_with("o3-pro") {
+        return .None
+    }
+    // OpenAI GPT-5.2 to GPT-5.6. Cache writes cost extra from GPT-5.6 (30-minute and 12-hour TTL).
+    if m.starts_with("gpt-5.6-sol") {
+        return .Some(ModelPricing {
+            input_per_mtok: 5.0,
+            cache_write_5m_per_mtok: 6.25,
+            cache_write_1h_per_mtok: 12.50,
+            cache_read_per_mtok: 0.50,
+            output_per_mtok: 30.0,
+        })
+    }
+    if m.starts_with("gpt-5.6-terra") {
+        return .Some(ModelPricing {
+            input_per_mtok: 2.0,
+            cache_write_5m_per_mtok: 2.50,
+            cache_write_1h_per_mtok: 5.0,
+            cache_read_per_mtok: 0.20,
+            output_per_mtok: 12.0,
+        })
+    }
+    if m.starts_with("gpt-5.6-luna") {
+        return .Some(ModelPricing {
+            input_per_mtok: 0.20,
+            cache_write_5m_per_mtok: 0.25,
+            cache_write_1h_per_mtok: 0.50,
+            cache_read_per_mtok: 0.02,
+            output_per_mtok: 1.20,
+        })
+    }
+    if m.starts_with("gpt-5.4-mini") {
+        return .Some(ModelPricing {
+            input_per_mtok: 0.75,
+            cache_write_5m_per_mtok: 0.75,
+            cache_write_1h_per_mtok: 0.75,
+            cache_read_per_mtok: 0.075,
+            output_per_mtok: 4.50,
+        })
+    }
+    if m.starts_with("gpt-5.4-nano") {
+        return .Some(ModelPricing {
+            input_per_mtok: 0.20,
+            cache_write_5m_per_mtok: 0.20,
+            cache_write_1h_per_mtok: 0.20,
+            cache_read_per_mtok: 0.02,
+            output_per_mtok: 1.25,
+        })
+    }
+    if m.starts_with("gpt-5.5") {
+        return .Some(ModelPricing {
+            input_per_mtok: 5.0,
+            cache_write_5m_per_mtok: 5.0,
+            cache_write_1h_per_mtok: 5.0,
+            cache_read_per_mtok: 0.50,
+            output_per_mtok: 30.0,
+        })
+    }
+    if m.starts_with("gpt-5.4") {
+        return .Some(ModelPricing {
+            input_per_mtok: 2.50,
+            cache_write_5m_per_mtok: 2.50,
+            cache_write_1h_per_mtok: 2.50,
+            cache_read_per_mtok: 0.25,
+            output_per_mtok: 15.0,
+        })
+    }
+    if m.starts_with("gpt-5.3-codex") {
+        return .Some(ModelPricing {
+            input_per_mtok: 1.75,
+            cache_write_5m_per_mtok: 1.75,
+            cache_write_1h_per_mtok: 1.75,
+            cache_read_per_mtok: 0.175,
+            output_per_mtok: 14.0,
+        })
+    }
+    if m.starts_with("gpt-5.2") {
+        return .Some(ModelPricing {
+            input_per_mtok: 1.75,
+            cache_write_5m_per_mtok: 1.75,
+            cache_write_1h_per_mtok: 1.75,
+            cache_read_per_mtok: 0.175,
+            output_per_mtok: 14.0,
+        })
+    }
+    // Other point releases have their own prices, so never fall through to the GPT-5 rate.
+    if m.starts_with("gpt-5.") && !m.starts_with("gpt-5.1") {
+        return .None
+    }
+    // OpenAI GPT-5 family and GPT-5.1
     if m.starts_with("gpt-5-nano") {
         return .Some(ModelPricing {
             input_per_mtok: 0.05,
@@ -232,7 +332,104 @@ pub fn lookup_model_pricing(model: str) -> Option<ModelPricing> {
     .None
 }
 
-/// Computes provider-accurate billed USD cost from normalized API usage tokens.
+/// Long-prompt rates from the official pricing pages, checked 2026-12-28:
+/// - https://platform.claude.com/docs/en/about-claude/pricing (Haiku 5.5, over 100,000 tokens)
+/// - https://developers.openai.com/api/docs/pricing (GPT-5.4 to GPT-5.6, over 272,000 tokens)
+///
+/// Every other model listed in `lookup_model_pricing` has one price at any prompt length.
+pub fn lookup_long_prompt_tier(model: str) -> Option<LongPromptTier> {
+    let m = normalize_model_name(model)
+    // Unpriced and single-price models that share a prefix with a tiered one.
+    if m.contains("-pro") || m.starts_with("gpt-5.4-mini") || m.starts_with("gpt-5.4-nano") {
+        return .None
+    }
+    if m.starts_with("claude-haiku-5") {
+        return .Some(LongPromptTier {
+            above_prompt_tokens: 100_000,
+            pricing: ModelPricing {
+                input_per_mtok: 0.50,
+                cache_write_5m_per_mtok: 0.625,
+                cache_write_1h_per_mtok: 1.0,
+                cache_read_per_mtok: 0.05,
+                output_per_mtok: 2.50,
+            },
+        })
+    }
+    if m.starts_with("gpt-5.6-sol") {
+        return .Some(LongPromptTier {
+            above_prompt_tokens: 272_000,
+            pricing: ModelPricing {
+                input_per_mtok: 10.0,
+                cache_write_5m_per_mtok: 12.50,
+                cache_write_1h_per_mtok: 25.0,
+                cache_read_per_mtok: 1.0,
+                output_per_mtok: 45.0,
+            },
+        })
+    }
+    if m.starts_with("gpt-5.6-terra") {
+        return .Some(LongPromptTier {
+            above_prompt_tokens: 272_000,
+            pricing: ModelPricing {
+                input_per_mtok: 4.0,
+                cache_write_5m_per_mtok: 5.0,
+                cache_write_1h_per_mtok: 10.0,
+                cache_read_per_mtok: 0.40,
+                output_per_mtok: 18.0,
+            },
+        })
+    }
+    if m.starts_with("gpt-5.6-luna") {
+        return .Some(LongPromptTier {
+            above_prompt_tokens: 272_000,
+            pricing: ModelPricing {
+                input_per_mtok: 0.40,
+                cache_write_5m_per_mtok: 0.50,
+                cache_write_1h_per_mtok: 1.0,
+                cache_read_per_mtok: 0.04,
+                output_per_mtok: 1.80,
+            },
+        })
+    }
+    if m.starts_with("gpt-5.5") {
+        return .Some(LongPromptTier {
+            above_prompt_tokens: 272_000,
+            pricing: ModelPricing {
+                input_per_mtok: 10.0,
+                cache_write_5m_per_mtok: 10.0,
+                cache_write_1h_per_mtok: 10.0,
+                cache_read_per_mtok: 1.0,
+                output_per_mtok: 45.0,
+            },
+        })
+    }
+    if m.starts_with("gpt-5.4") {
+        return .Some(LongPromptTier {
+            above_prompt_tokens: 272_000,
+            pricing: ModelPricing {
+                input_per_mtok: 5.0,
+                cache_write_5m_per_mtok: 5.0,
+                cache_write_1h_per_mtok: 5.0,
+                cache_read_per_mtok: 0.50,
+                output_per_mtok: 22.50,
+            },
+        })
+    }
+    .None
+}
+
+/// Rates for one request. The prompt length counts uncached input, cache writes and cache reads,
+/// but not output. Past the threshold every token of that request, output included, pays the long
+/// rate. `u` must therefore be the usage of a single request, never a sum over several.
+pub fn lookup_request_pricing(model: str, u: UsageTokens) -> Option<ModelPricing> {
+    if lookup_long_prompt_tier(model) is .Some(tier) {
+        let prompt = u.input.saturating_add(u.cache_write).saturating_add(u.cache_read)
+        if prompt > tier.above_prompt_tokens { return .Some(tier.pricing) }
+    }
+    lookup_model_pricing(model)
+}
+
+/// Computes provider-accurate billed USD cost from one request's normalized API usage tokens.
 /// Returns `0.0` for non-2xx responses, `count_tokens` requests, and unknown models.
 pub fn compute_cost_usd(route: RouteKind, status: u16, model: str, u: UsageTokens) -> f64 {
     if status < 200 || status >= 300 {
@@ -241,7 +438,7 @@ pub fn compute_cost_usd(route: RouteKind, status: u16, model: str, u: UsageToken
     if route == RouteKind.AnthropicCountTokens {
         return 0.0
     }
-    let .Some(p) = lookup_model_pricing(model) else {
+    let .Some(p) = lookup_request_pricing(model, u) else {
         return 0.0
     }
     let cache_write_5m: u64 = u.cache_write.saturating_sub(u.cache_write_1h)
@@ -370,13 +567,14 @@ pub fn LiveMetricsState.drain(mut s: LiveMetricsState) -> Vec<LiveRequestUpdate>
 
 /// Estimate the avoided prompt charge at the observed mix of provider rates.
 /// The missing token counts are byte estimates, never reported as billed usage.
+/// Uses the price tier of the request as sent, so avoiding a higher tier is not counted.
 pub fn compute_saved_usd(route: RouteKind, status: u16, model: str, u: UsageTokens, new_stripped_bytes: u64, replayed_stripped_bytes: u64) -> f64 {
     if status < 200 || status >= 300 || route == RouteKind.AnthropicCountTokens {
         return 0.0
     }
     let fresh = u.input.to_f64() + u.cache_write.to_f64()
     if fresh == 0.0 && u.cache_read == 0u64 { return 0.0 }
-    let .Some(p) = lookup_model_pricing(model) else { return 0.0 }
+    let .Some(p) = lookup_request_pricing(model, u) else { return 0.0 }
     let new_rate = if fresh > 0.0 {
         (u.input.to_f64() * p.input_per_mtok
             + u.cache_write.saturating_sub(u.cache_write_1h).to_f64() * p.cache_write_5m_per_mtok
