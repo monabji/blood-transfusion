@@ -464,16 +464,18 @@ priv fn receipt_command(args: ReceiptArgs) -> u8 needs {
 } {
     let opts = args.opts
     opts.color = resolve_color_enabled(args.color_choice, 1)
-    let .Ok(body) = render_receipt_from_db(args.db_path, opts) else {
+    let .Ok(out) = render_receipt_from_db(args.db_path, opts) else {
         std.sys.Stdio.eprintln("transfusion receipt: cannot read telemetry database")
         return 1u8
     }
-    let code = cli_output(body)
+    let code = cli_output(out.text)
     if args.copy {
-        if copy_to_clipboard(strip_ansi(body)) is .Some(tool) {
+        if out.requests == 0u64 {
+            std.sys.Stdio.eprintln("[transfusion] receipt is empty; nothing copied")
+        } else if copy_to_clipboard(strip_ansi(out.text)) is .Some(tool) {
             std.sys.Stdio.eprintln("[copied via $tool]")
         } else {
-            std.sys.Stdio.eprintln("[clipboard unavailable, receipt printed above]")
+            std.sys.Stdio.eprintln("[transfusion] clipboard unavailable")
         }
     }
     code

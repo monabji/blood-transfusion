@@ -573,3 +573,112 @@ test "inspection writer screens both excerpts, metadata and sensitive file paths
         assert query_latest_compressed_request()? is .None
     }
 }
+
+test "load_baseline_totals excludes count_tokens, passthrough, and non-2xx rows" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-base-filt-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("base.sqlite")?
+        provide { sql.sqlite.Open(path, .{}) } {
+            init_telemetry_schema()?
+            let ok = sample_event("ok", false)
+            ok.route = "anthropic.messages"
+            ok.status = 200
+            ok.cost_usd = 1.0
+            ok.saved_usd = 2.0
+            ok.ts_ms = 10
+            insert_telemetry_event(ok)?
+
+            let ct = sample_event("ct", false)
+            ct.route = "anthropic.count_tokens"
+            ct.status = 200
+            ct.cost_usd = 50.0
+            ct.saved_usd = 50.0
+            ct.ts_ms = 10
+            insert_telemetry_event(ct)?
+
+            let pt = sample_event("pt", false)
+            pt.route = "passthrough"
+            pt.status = 200
+            pt.cost_usd = 50.0
+            pt.saved_usd = 50.0
+            pt.ts_ms = 10
+            insert_telemetry_event(pt)?
+
+            let bad = sample_event("bad", false)
+            bad.route = "anthropic.messages"
+            bad.status = 502
+            bad.cost_usd = 50.0
+            bad.saved_usd = 50.0
+            bad.ts_ms = 10
+            insert_telemetry_event(bad)?
+        }
+        let t = load_baseline_totals(path, 5)
+        assert t.all_time_cost_usd == 1.0 && t.all_time_saved_usd == 2.0
+        assert t.today_cost_usd == 1.0 && t.today_saved_usd == 2.0
+    }
+}
+
+test "read-only bsqlite readers handle legacy pre-Phase-4 schema without sidecars" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-legacy-ro-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("legacy.sqlite")?
+        let db = bsqlite.Database.open_rw(path)?
+        let exec_res: Result<bsqlite.Outcome, bsqlite.Error> = try {
+            db.exec("""
+                CREATE TABLE requests (
+                    id TEXT PRIMARY KEY,
+                    ts INTEGER NOT NULL,
+                    session_id TEXT NOT NULL DEFAULT '',
+                    provider TEXT NOT NULL,
+                    route TEXT NOT NULL,
+                    method TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    status INTEGER NOT NULL,
+                    model TEXT NOT NULL DEFAULT '',
+                    stream INTEGER NOT NULL DEFAULT 0,
+                    req_bytes INTEGER NOT NULL DEFAULT 0,
+                    resp_bytes INTEGER NOT NULL DEFAULT 0,
+                    sse_events INTEGER NOT NULL DEFAULT 0,
+                    orig_est_tokens INTEGER NOT NULL DEFAULT 0,
+                    sent_est_tokens INTEGER NOT NULL DEFAULT 0,
+                    api_input INTEGER NOT NULL DEFAULT 0,
+                    api_cache_read INTEGER NOT NULL DEFAULT 0,
+                    api_cache_write INTEGER NOT NULL DEFAULT 0,
+                    api_output INTEGER NOT NULL DEFAULT 0,
+                    proxy_us INTEGER NOT NULL DEFAULT 0,
+                    ttft_ms INTEGER NOT NULL DEFAULT 0,
+                    total_ms INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL NOT NULL DEFAULT 0.0,
+                    saved_usd REAL NOT NULL DEFAULT 0.0,
+                    tap_ok INTEGER NOT NULL DEFAULT 1,
+                    fail_open INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO requests(id, ts, session_id, provider, route, method, path, status, model, api_input, api_cache_read, cost_usd, saved_usd)
+                VALUES('leg_1', 1700000000000, 's1', 'anthropic', 'anthropic.messages', 'POST', '/v1/messages', 200, 'claude-sonnet-4-20250514', 100, 900, 0.01, 0.02);
+            """)?
+        }
+        bsqlite.Database.close(move db)
+        let _ = exec_res?
+        assert !std.sys.Fs.exists("$path-wal")?
+        assert !std.sys.Fs.exists("$path-shm")?
+
+        let .Ok(rows) = read_requests_since_ro(path, 0) else { assert false; return }
+        assert rows.len() == 1u64
+        assert rows[0].id == "leg_1" && rows[0].project == "" && rows[0].mode == "" && rows[0].saved_logs_bytes == 0
+        assert rows[0].api_input == 100 && rows[0].api_cache_read == 900
+
+        let res_last = read_inspect_target_ro(path, "last")
+        assert res_last is .NoCompressedRequests { .. }
+        let res_id = read_inspect_target_ro(path, "leg_1")
+        match res_id {
+            .Found { req, blocks, newer_id: _, has_trace } => {
+                assert req.id == "leg_1" && blocks.len() == 0u64 && !has_trace
+            },
+            _ => assert false,
+        }
+        assert !std.sys.Fs.exists("$path-wal")?
+        assert !std.sys.Fs.exists("$path-shm")?
+    }
+}

@@ -180,40 +180,45 @@ priv fn build_last_event_line(upd: LiveRequestUpdate) -> str {
 
 /// Records one completed request update into the rolling HUD state in O(1) time.
 pub fn HudState.record(mut s: HudState, upd: LiveRequestUpdate) {
-    s.requests += 1u64
     if upd.fail_open {
         s.fail_open_count += 1u64
     }
-    if upd.session_id.len() > 0u64 {
-        let sid = sanitize_single_line(upd.session_id)
-        if sid.len() > 0u64 && !s.seen_sessions.contains_str(sid) {
-            if s.seen_sessions.len() < HUD_MAX_SEEN_SESSIONS {
-                s.seen_sessions.insert(sid, true)
-                s.sessions += 1u64
+    let counted = upd.status >= 200u16 && upd.status < 300u16
+        && upd.route != "anthropic.count_tokens"
+        && upd.route != "passthrough"
+    if counted {
+        s.requests += 1u64
+        if upd.session_id.len() > 0u64 {
+            let sid = sanitize_single_line(upd.session_id)
+            if sid.len() > 0u64 && !s.seen_sessions.contains_str(sid) {
+                if s.seen_sessions.len() < HUD_MAX_SEEN_SESSIONS {
+                    s.seen_sessions.insert(sid, true)
+                    s.sessions += 1u64
+                }
             }
         }
-    }
-    s.orig_est_tokens += upd.orig_est_tokens
-    s.sent_est_tokens += upd.sent_est_tokens
-    s.new_stripped_bytes += upd.new_stripped_bytes
-    s.replayed_stripped_bytes += upd.replayed_stripped_bytes
-    s.api_input += upd.api_input
-    s.api_cache_read += upd.api_cache_read
-    s.api_cache_write += upd.api_cache_write
-    s.api_output += upd.api_output
-    s.cost_usd += sanitize_f64_nonneg(upd.cost_usd)
-    s.session_saved_usd += sanitize_f64_nonneg(upd.saved_usd)
-    s.pass_savings = PassSavingsBytes.add(s.pass_savings, upd.pass_savings)
+        s.orig_est_tokens += upd.orig_est_tokens
+        s.sent_est_tokens += upd.sent_est_tokens
+        s.new_stripped_bytes += upd.new_stripped_bytes
+        s.replayed_stripped_bytes += upd.replayed_stripped_bytes
+        s.api_input += upd.api_input
+        s.api_cache_read += upd.api_cache_read
+        s.api_cache_write += upd.api_cache_write
+        s.api_output += upd.api_output
+        s.cost_usd += sanitize_f64_nonneg(upd.cost_usd)
+        s.session_saved_usd += sanitize_f64_nonneg(upd.saved_usd)
+        s.pass_savings = PassSavingsBytes.add(s.pass_savings, upd.pass_savings)
 
-    let (pc, pn) = ring_push(mut s.proxy_us_ring, s.proxy_us_cursor, s.proxy_us_count, upd.proxy_us)
-    s.proxy_us_cursor = pc
-    s.proxy_us_count = pn
+        let (pc, pn) = ring_push(mut s.proxy_us_ring, s.proxy_us_cursor, s.proxy_us_count, upd.proxy_us)
+        s.proxy_us_cursor = pc
+        s.proxy_us_count = pn
 
-    // Skip non-streaming / failed zero-TTFT samples so they do not skew median TTFT to 0.
-    if upd.ttft_ms > 0u64 {
-        let (tc, tn) = ring_push(mut s.ttft_ms_ring, s.ttft_ms_cursor, s.ttft_ms_count, upd.ttft_ms)
-        s.ttft_ms_cursor = tc
-        s.ttft_ms_count = tn
+        // Skip non-streaming / failed zero-TTFT samples so they do not skew median TTFT to 0.
+        if upd.ttft_ms > 0u64 {
+            let (tc, tn) = ring_push(mut s.ttft_ms_ring, s.ttft_ms_cursor, s.ttft_ms_count, upd.ttft_ms)
+            s.ttft_ms_cursor = tc
+            s.ttft_ms_count = tn
+        }
     }
 
     s.last_event_line = build_last_event_line(upd)
@@ -318,6 +323,37 @@ priv fn utf8_char_len(lead: u8) -> u64 {
     1u64
 }
 
+priv fn skip_csi_body(b: [u8], start: u64) -> u64 {
+    let n = b.len
+    let i = start
+    while i < n {
+        let c = b[i]
+        if c >= 0x40u8 && c <= 0x7Eu8 {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn skip_osc_body(b: [u8], start: u64) -> u64 {
+    let n = b.len
+    let i = start
+    while i < n {
+        if b[i] == 7u8 { // BEL
+            return i + 1u64
+        }
+        if b[i] == 27u8 && i + 1u64 < n && b[i + 1u64] == 92u8 { // ESC '\'
+            return i + 2u64
+        }
+        if b[i] == 0xC2u8 && i + 1u64 < n && b[i + 1u64] == 0x9Cu8 { // 8-bit ST (U+009C)
+            return i + 2u64
+        }
+        i += 1u64
+    }
+    n
+}
+
 /// Advances `i` past an ANSI CSI (`ESC [ ... final`) or OSC (`ESC ] ... BEL/ST`) sequence.
 priv fn skip_ansi_escape(b: [u8], start: u64) -> u64 {
     let n = b.len
@@ -326,28 +362,10 @@ priv fn skip_ansi_escape(b: [u8], start: u64) -> u64 {
     }
     let next = b[start + 1u64]
     if next == 91u8 { // '[' CSI
-        let i = start + 2u64
-        while i < n {
-            let c = b[i]
-            if c >= 0x40u8 && c <= 0x7Eu8 {
-                return i + 1u64
-            }
-            i += 1u64
-        }
-        return n
+        return skip_csi_body(b, start + 2u64)
     }
     if next == 93u8 { // ']' OSC
-        let i = start + 2u64
-        while i < n {
-            if b[i] == 7u8 { // BEL
-                return i + 1u64
-            }
-            if b[i] == 27u8 && i + 1u64 < n && b[i + 1u64] == 92u8 { // ESC '\'
-                return i + 2u64
-            }
-            i += 1u64
-        }
-        return n
+        return skip_osc_body(b, start + 2u64)
     }
     start + 2u64
 }
@@ -396,8 +414,11 @@ priv fn strip_ansi(s: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Removes ANSI escape sequences and control bytes (including CR/LF) from untrusted single-line text.
-priv fn sanitize_single_line(s: str) -> str {
+/// Shared sanitizer for untrusted single-line terminal text.
+/// Strips 7-bit ESC sequences (CSI/OSC/2-byte), C0/DEL controls (turning TAB into space),
+/// UTF-8 C1 controls (`U+0080..U+009F`, including 8-bit CSI/OSC), line/paragraph separators
+/// and bidi overrides (`U+2028..U+202E`, `U+2066..U+2069`).
+pub fn sanitize_terminal_text(s: str) -> str {
     let b: [u8] = s
     let n = b.len
     let out = std.bytes.Bytes.with_capacity(n)
@@ -413,6 +434,31 @@ priv fn sanitize_single_line(s: str) -> str {
             i += 1u64
             continue
         }
+        if c == 0xC2u8 && i + 1u64 < n {
+            let c2 = b[i + 1u64]
+            if c2 == 0x9Bu8 { // 8-bit CSI (U+009B)
+                i = skip_csi_body(b, i + 2u64)
+                continue
+            }
+            if c2 == 0x9Du8 { // 8-bit OSC (U+009D)
+                i = skip_osc_body(b, i + 2u64)
+                continue
+            }
+            if c2 >= 0x80u8 && c2 <= 0x9Fu8 { // C1 control
+                i += 2u64
+                continue
+            }
+        }
+        if c == 0xE2u8 && i + 2u64 < n {
+            let b1 = b[i + 1u64]
+            let b2 = b[i + 2u64]
+            if (b1 == 0x80u8 && b2 >= 0xA8u8 && b2 <= 0xAEu8)
+                || (b1 == 0x81u8 && b2 >= 0xA6u8 && b2 <= 0xA9u8)
+            {
+                i += 3u64
+                continue
+            }
+        }
         let step = utf8_char_len(c)
         if i + step <= n {
             out.push_bytes(b[i..i + step])
@@ -422,6 +468,11 @@ priv fn sanitize_single_line(s: str) -> str {
         }
     }
     std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Removes ANSI escape sequences and control bytes (including CR/LF) from untrusted single-line text.
+priv fn sanitize_single_line(s: str) -> str {
+    sanitize_terminal_text(s)
 }
 
 /// Truncates plain sanitized text to at most `max_cols` Unicode scalars, appending `…` if clipped.
@@ -775,6 +826,14 @@ pub fn render_hud_full(snap: HudSnapshot, opts: HudRenderOpts) -> str {
             push_box_line(mut out, "${dim}       OPENAI_BASE_URL=http://127.0.0.1:${snap.port}${reset}${styled_badge}", content_w, c)
         } else {
             push_box_line(mut out, "${dim}       OPENAI_BASE_URL=http://127.0.0.1:${snap.port}${reset}", content_w, c)
+            if badge.len() > 0u64 {
+                let badge_line = if visible_width("       [copied via $copied]") <= content_w {
+                    "${dim}       [copied via $copied]${reset}"
+                } else {
+                    "${dim}[copied]${reset}"
+                }
+                push_box_line(mut out, badge_line, content_w, c)
+            }
         }
     }
 
@@ -792,7 +851,7 @@ pub fn render_hud_full(snap: HudSnapshot, opts: HudRenderOpts) -> str {
     let saved_all = format_usd_compact(snap.all_time_saved_usd)
     let billed = format_usd(snap.cost_usd)
 
-    if content_w >= 76u64 {
+    if content_w >= 84u64 {
         let c1_w: u64 = content_w / 3u64
         let c2_w: u64 = content_w / 3u64
         let stripped_val = if stripped_bytes > 0u64 {
@@ -825,7 +884,12 @@ pub fn render_hud_full(snap: HudSnapshot, opts: HudRenderOpts) -> str {
     // Per-pass attribution bar + legend
     let pass_total = PassSavingsBytes.total(snap.pass_savings)
     if pass_total == 0u64 {
-        push_box_line(mut out, "${dim}Passes   waiting for compressible tool results...${reset}", content_w, c)
+        let pass_msg = if snap.replayed_stripped_bytes > 0u64 {
+            "replayed from prefix cache"
+        } else {
+            "waiting for compressible tool results..."
+        }
+        push_box_line(mut out, "${dim}Passes   ${pass_msg}${reset}", content_w, c)
     } else {
         let label = "Passes   "
         let size_note = "  ${format_bytes_short(pass_total)}"

@@ -432,9 +432,10 @@ test "DB entrypoints handle missing DB without creating file and roundtrip SQLit
         // Missing DB: render_receipt_from_db returns Ok empty card and MUST NOT create the file
         let rec_missing = render_receipt_from_db(missing_db, ReceiptOptions { color: false })
         match rec_missing {
-            .Ok(card) => {
-                assert card.contains("No LLM requests recorded yet")
-                assert !has_esc_byte(card)
+            .Ok(out) => {
+                assert out.requests == 0u64
+                assert out.text.contains("No LLM requests recorded yet")
+                assert !has_esc_byte(out.text)
             },
             .Err(_) => assert false,
         }
@@ -489,14 +490,81 @@ test "DB entrypoints handle missing DB without creating file and roundtrip SQLit
         assert rc_ok == 0u8
 
         match render_receipt_from_db(real_db, ReceiptOptions { color: false, markdown: true }) {
-            .Ok(md) => {
-                assert md.contains("claude-sonnet-4-20250514")
-                assert md.contains("90.0%") // 4500 / 5000 cache hit
-                assert !md.contains("PRIVATE_DB_PROJECT")
-                assert !md.contains("db_sess_secret_42")
-                assert !md.contains("sk-nope")
+            .Ok(out) => {
+                assert out.requests == 1u64
+                assert out.text.contains("claude-sonnet-4-20250514")
+                assert out.text.contains("90.0%") // 4500 / 5000 cache hit
+                assert !out.text.contains("PRIVATE_DB_PROJECT")
+                assert !out.text.contains("db_sess_secret_42")
+                assert !out.text.contains("sk-nope")
             },
             .Err(_) => assert false,
         }
+    }
+}
+
+test "receipt model allowlist drops private deployments, fine-tunes, ARNs, and secrets" {
+    assert sanitize_generic_model_name("ft:gpt-4.1-mini-2025-04-14:acme-secret-org::9abc1234") == ""
+    assert sanitize_generic_model_name("arn:aws:bedrock:us-east-1:123456789012:inference-profile:acme") == ""
+    assert sanitize_generic_model_name("claude-sonnet-4-20250514:acme-payroll") == ""
+    let collapsed = sanitize_generic_model_name("claude-sonnet-4-acme-internal")
+    assert collapsed == "claude-sonnet-4" && !collapsed.contains("acme")
+    assert sanitize_generic_model_name("sk-ant-api03-abcdef1234567890") == ""
+    assert sanitize_generic_model_name("private-internal-llm") == ""
+    assert sanitize_generic_model_name("anthropic/claude-sonnet-4-20250514") == "claude-sonnet-4-20250514"
+    assert sanitize_generic_model_name("openai/gpt-4.1-mini-2025-04-14") == "gpt-4.1-mini-2025-04-14"
+    assert sanitize_generic_model_name("claude-haiku-5-5") == "claude-haiku-5-5"
+}
+
+test "stats sanitizes terminal escapes, C1, and bidi controls in project_filter and labels" {
+    let hostile = "proj\x1b[31mRED\x1b[0m\u{009B}32mC1\u{202E}BIDI"
+    let rows: Vec<RequestRow> = [
+        mk_row("t1", TEST_NOW_MS, "s1", "anthropic.messages", 200, "claude-sonnet-4\x1b[33m\u{009B}34m\u{202E}", hostile,
+            1000, 9000, 0, 200, 100, 300, 0.05, 0.02, 2000, 2000, 2000, 1000, 500, 500, 0),
+    ]
+    let rep = aggregate_stats(rows.view_of(), TEST_NOW_MS, 7u64, hostile)
+    let out = render_stats_text(rep, StatsOptions { color: false })
+    assert !has_esc_byte(out)
+    assert !out.contains("\u{009B}")
+    assert !out.contains("\u{202E}")
+    assert out.contains("proj")
+}
+
+test "render_receipt_ascii never overflows right border on 3-digit USD totals" {
+    let sum = ReceiptSummary {
+        period_label: "All time",
+        requests: 12345,
+        sessions: 678,
+        stripped_bytes: 40_000_000,
+        new_stripped_bytes: 10_000_000,
+        replayed_stripped_bytes: 30_000_000,
+        api_input: 10_000_000,
+        api_cache_read: 90_000_000,
+        api_output: 2_000_000,
+        proxy_p50_us: 120,
+        proxy_p95_us: 195,
+        ttft_med_ms: 480,
+        cost_usd: 123.45,
+        saved_usd: 456.78,
+        pass_savings: PassSavingsBytes { logs: 4000, dedup: 3000, slicer: 2000, junk: 1000 },
+        models: ["claude-sonnet-4-20250514", "claude-opus-4-6"],
+    }
+    let card = render_receipt_ascii(sum, ReceiptOptions { color: false })
+    assert !has_esc_byte(card)
+    let expected_w: u64 = 0u64
+    let lines = std.text.lines(card)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        if line.len() > 0u64 {
+            let w = visible_char_count(line)
+            if expected_w == 0u64 {
+                expected_w = w
+                assert w == 68u64 // inner_w(64) + 4 border/space cols
+            } else {
+                assert w == expected_w
+            }
+        }
+        i += 1u64
     }
 }

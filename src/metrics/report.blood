@@ -458,45 +458,101 @@ priv fn pct_f64(num: u64, denom: u64) -> f64 {
     tenths.to_f64() / 10.0
 }
 
-priv fn sanitize_generic_model_name(raw: str) -> str {
-    let trimmed = raw
-    if trimmed.len() == 0u64 || trimmed.len() > 80u64 {
-        return ""
+/// Rendered receipt output with counted request total so callers skip copying empty cards.
+pub struct ReceiptOutput {
+    pub text: str,
+    pub requests: u64,
+}
+
+priv fn is_public_model_version_suffix(suffix: [u8]) -> bool {
+    if suffix.len == 0u64 {
+        return true
     }
-    let s: str = if trimmed.starts_with("anthropic/") {
-        let b: [u8] = trimmed
-        std.text.from_utf8_lossy(b[10..b.len])
-    } else if trimmed.starts_with("openai/") {
-        let b: [u8] = trimmed
-        std.text.from_utf8_lossy(b[7..b.len])
-    } else {
-        trimmed.clone()
+    let first = suffix[0]
+    if first != 45u8 && first != 46u8 { // '-' or '.'
+        return false
     }
-    let sb: [u8] = s
-    if sb.len == 0u64 {
-        return ""
-    }
-    // Only allow generic model identifier bytes: [A-Za-z0-9._:-]
     let i: u64 = 0u64
-    while i < sb.len {
-        let c: u8 = sb[i]
-        let ok: bool =
-            (c >= 97u8 && c <= 122u8)
-            || (c >= 65u8 && c <= 90u8)
-            || (c >= 48u8 && c <= 57u8)
-            || c == 45u8 // '-'
-            || c == 46u8 // '.'
-            || c == 95u8 // '_'
-            || c == 58u8 // ':'
+    while i < suffix.len {
+        let c = suffix[i]
+        let ok = (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 46u8
         if !ok {
-            return ""
+            return false
         }
-        if c == 46u8 && i + 1u64 < sb.len && sb[i + 1u64] == 46u8 {
-            return ""
+        if c == 46u8 && i + 1u64 < suffix.len && suffix[i + 1u64] == 46u8 {
+            return false
         }
         i += 1u64
     }
-    s
+    true
+}
+
+priv fn sanitize_generic_model_name(raw: str) -> str {
+    if raw.len() == 0u64 || raw.len() > 80u64 {
+        return ""
+    }
+    let rb: [u8] = raw
+    let ri: u64 = 0u64
+    while ri < rb.len {
+        if rb[ri] == 58u8 { // ':' (fine-tunes, ARNs, deployment tags)
+            return ""
+        }
+        ri += 1u64
+    }
+    if transfusion.compress.contains_credential_pattern(rb) {
+        return ""
+    }
+    let lower = ascii_to_lower(raw)
+    let s: str = if lower.starts_with("anthropic/") {
+        let lb: [u8] = lower
+        std.text.from_utf8_lossy(lb[10..lb.len])
+    } else if lower.starts_with("openai/") {
+        let lb: [u8] = lower
+        std.text.from_utf8_lossy(lb[7..lb.len])
+    } else {
+        lower
+    }
+    if s.len() == 0u64 {
+        return ""
+    }
+    let families: [str; 22] = [
+        "claude-opus-4-7",
+        "claude-opus-4-6",
+        "claude-opus-4-5",
+        "claude-opus-4",
+        "claude-sonnet-4",
+        "claude-3-7-sonnet",
+        "claude-3-5-sonnet",
+        "claude-haiku-5",
+        "claude-haiku-4",
+        "claude-3-5-haiku",
+        "claude-3-haiku",
+        "gpt-5-nano",
+        "gpt-5-mini",
+        "gpt-5",
+        "gpt-4.1-nano",
+        "gpt-4.1-mini",
+        "gpt-4.1",
+        "gpt-4o-mini",
+        "gpt-4o",
+        "o4-mini",
+        "o3-mini",
+        "o3",
+    ]
+    let sb: [u8] = s
+    let fi: u64 = 0u64
+    while fi < families.len {
+        let fam = families[fi]
+        if s.starts_with(fam) {
+            let suffix = sb[fam.len()..sb.len]
+            if is_public_model_version_suffix(suffix) {
+                return s
+            }
+            return fam.clone()
+        }
+        fi += 1u64
+    }
+    ""
 }
 
 // ---------------------------------------------------------------------------
@@ -935,7 +991,7 @@ priv fn push_bucket_table(
         let stripped_pct = format_pct_tenths(s_num, s_den)
         let cache_pct = format_pct_tenths(b.api_cache_read, b.api_input + b.api_cache_write + b.api_cache_read)
         out.push_str("  ")
-        out.push_str(pad_right_vis(truncate_vis(b.label, 21u64), 22u64))
+        out.push_str(pad_right_vis(truncate_vis(sanitize_terminal_text(b.label), 21u64), 22u64))
         out.push_str(pad_left_vis("${b.requests}", 6u64))
         out.push_str(pad_left_vis("${b.sessions}", 6u64))
         out.push_str(pad_left_vis(stripped_pct, 8u64))
@@ -968,14 +1024,15 @@ pub fn render_stats_text(rep: StatsReport, opts: StatsOptions) -> str {
         "last ${rep.window_days}d"
     }
 
+    let proj_clean = sanitize_terminal_text(rep.project_filter)
     out.push_str(c_bold_cyan(color))
     out.push_str("TRANSFUSION · Telemetry & Savings Stats")
     out.push_str(c_reset(color))
     out.push_str("  ")
     out.push_str(c_dim(color))
     out.push_str("($win_label")
-    if rep.project_filter.len() > 0u64 {
-        out.push_str(" · project=${rep.project_filter}")
+    if proj_clean.len() > 0u64 {
+        out.push_str(" · project=$proj_clean")
     }
     out.push_str(")")
     out.push_str(c_reset(color))
@@ -983,8 +1040,8 @@ pub fn render_stats_text(rep: StatsReport, opts: StatsOptions) -> str {
 
     if rep.all_time.requests == 0u64 {
         out.push_str("\n  No LLM requests recorded yet")
-        if rep.project_filter.len() > 0u64 {
-            out.push_str(" for project \"${rep.project_filter}\"")
+        if proj_clean.len() > 0u64 {
+            out.push_str(" for project \"$proj_clean\"")
         }
         out.push_str(".\n  Start proxying traffic with: transfusion run -- claude\n")
         return std.text.from_utf8_lossy(out.view_of())
@@ -1329,7 +1386,12 @@ priv fn rep_push_box_line(mut out: std.bytes.Bytes, inner: str, inner_width: u64
     out.push_str("│")
     out.push_str(c_reset(color))
     out.push_str(" ")
-    out.push_str(pad_right_vis(inner, inner_width))
+    if visible_char_count(inner) > inner_width {
+        let fitted = truncate_vis(strip_ansi(inner), inner_width)
+        out.push_str(pad_right_vis(fitted, inner_width))
+    } else {
+        out.push_str(pad_right_vis(inner, inner_width))
+    }
     out.push_str(" ")
     out.push_str(c_dim(color))
     out.push_str("│")
@@ -1350,7 +1412,7 @@ priv fn rep_push_box_rule(mut out: std.bytes.Bytes, left: str, right: str, inner
 /// Pure (zero effects). Emits ZERO `\x1b` ESC bytes when `opts.color == false`.
 pub fn render_receipt_ascii(sum: ReceiptSummary, opts: ReceiptOptions) -> str {
     let color: bool = opts.color
-    let inner_w: u64 = 58u64
+    let inner_w: u64 = 64u64
     let out = std.bytes.Bytes.with_capacity(1024u64)
 
     rep_push_box_rule(mut out, "╭", "╮", inner_w, color)
@@ -1487,31 +1549,8 @@ priv fn escape_md_pipes(s: str) -> str {
 // DB entrypoints (never create an empty DB file when `db_path` does not exist)
 // ---------------------------------------------------------------------------
 
-priv fn db_file_exists(db_path: str) -> bool needs { std.sys.Fs } {
-    if db_path.len() == 0u64 {
-        return false
-    }
-    try {
-        std.sys.Fs.exists(db_path)?
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-}
-
-priv fn load_all_requests_from_db(db_path: str) -> Result<Vec<RequestRow>, str> needs { std.sys.Fs, std.sys.Clock } {
-    if !db_file_exists(db_path) {
-        let empty: Vec<RequestRow> = []
-        return .Ok(move empty)
-    }
-    try {
-        let rows: Vec<RequestRow> = provide { sql.sqlite.Open(db_path, .{}) } {
-            init_telemetry_schema()?
-            query_requests_since(REPORT_MIN_SAFE_TS_MS)?
-        }
-        .Ok(move rows)
-    } catch {
-        e => .Err("failed to read telemetry DB ($db_path): $e")
-    }
+priv fn load_all_requests_from_db(db_path: str) -> Result<Vec<RequestRow>, str> needs { std.sys.Fs } {
+    read_requests_since_ro(db_path, REPORT_MIN_SAFE_TS_MS)
 }
 
 /// CLI entrypoint for `transfusion stats`.
@@ -1532,7 +1571,7 @@ pub fn run_stats_command(
                 render_stats_text(rep, opts)
             }
             let wrote: bool = try {
-                std.sys.Stdio.write_out(body)?
+                let _ = std.sys.Stdio.write_out_or_broken_pipe(body)?
                 true
             } catch {
                 std.sys.IoError { .. } => false
@@ -1547,22 +1586,23 @@ pub fn run_stats_command(
 }
 
 /// DB entrypoint for `transfusion receipt`.
-/// Returns `Ok(rendered_card)` so callers can print and optionally `--copy` to clipboard.
+/// Returns `Ok(ReceiptOutput)` so callers can print and skip `--copy` when empty.
 /// Never creates an empty DB file when `db_path` is missing.
 pub fn render_receipt_from_db(
     db_path: str,
     opts: ReceiptOptions,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<ReceiptOutput, str> needs { std.sys.Fs, std.sys.Clock } {
     let now_ms: i64 = std.time.wall_ns() / 1_000_000i64
     match load_all_requests_from_db(db_path) {
         .Ok(rows) => {
             let sum = build_receipt_summary(rows.view_of(), now_ms, opts)
+            let requests = sum.requests
             let rendered: str = if opts.markdown {
                 render_receipt_markdown(sum)
             } else {
                 render_receipt_ascii(sum, opts)
             }
-            .Ok(rendered)
+            .Ok(ReceiptOutput { text: rendered, requests })
         },
         .Err(msg) => .Err(msg),
     }

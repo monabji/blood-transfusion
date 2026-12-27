@@ -249,8 +249,8 @@ test "HudState.drain_from drains shared Mutex queue outside lock" {
     assert second == 0u64
     let snap = st.snapshot(1_000_000_000u64)
     assert snap.port == 8888u16
-    assert snap.requests == 2u64
-    assert snap.sessions == 2u64
+    assert snap.requests == 1u64
+    assert snap.sessions == 1u64
     assert snap.fail_open_count == 1u64
     assert snap.ttft_med_ms == 450u64
     assert snap.today_saved_usd >= 0.74 && snap.today_saved_usd <= 0.76
@@ -309,4 +309,98 @@ test "HudTerminal writes flicker-free TTY escapes and restores cursor, plain on 
         assert !contains_byte(err2, 27u8)
         assert err2 == "TRANSFUSION\n"
     }
+}
+
+test "HudState excludes count_tokens, passthrough, and non-2xx from metrics and keeps exact cache hit rate" {
+    let st = HudState.new(BaselineTotals {}, 7777, "safe", "", 0u64)
+    st.record(LiveRequestUpdate {
+        session_id: "s-ct",
+        route: "anthropic.count_tokens",
+        method: "POST",
+        path: "/v1/messages/count_tokens",
+        status: 200,
+        api_input: 50000,
+        api_cache_read: 0,
+        replayed_stripped_bytes: 4000,
+        saved_usd: 9.0,
+        proxy_us: 9000,
+    })
+    st.record(LiveRequestUpdate {
+        session_id: "s-pt",
+        route: "passthrough",
+        method: "HEAD",
+        path: "/api/hello",
+        status: 200,
+        api_input: 1000,
+        proxy_us: 5000,
+    })
+    st.record(LiveRequestUpdate {
+        session_id: "s-err",
+        route: "anthropic.messages",
+        method: "POST",
+        path: "/v1/messages",
+        status: 502,
+        api_input: 20000,
+        fail_open: true,
+        proxy_us: 8000,
+        ttft_ms: 999,
+    })
+    st.record(LiveRequestUpdate {
+        session_id: "s-real",
+        route: "anthropic.messages",
+        method: "POST",
+        path: "/v1/messages",
+        status: 200,
+        model: "claude-sonnet-4-20250514",
+        api_input: 100,
+        api_cache_read: 9900,
+        replayed_stripped_bytes: 1200,
+        cost_usd: 0.05,
+        saved_usd: 0.02,
+        proxy_us: 120,
+        ttft_ms: 300,
+    })
+    let snap = st.snapshot(1_000_000_000u64)
+    assert snap.requests == 1u64
+    assert snap.sessions == 1u64
+    assert snap.fail_open_count == 1u64
+    assert snap.api_input == 100u64
+    assert snap.api_cache_read == 9900u64
+    assert snap.replayed_stripped_bytes == 1200u64
+    assert snap.proxy_p95_us == 120u64
+    assert snap.ttft_med_ms == 300u64
+    let full = render_hud_full(snap, HudRenderOpts { width: 88, color: false, tick: 0 })
+    assert full.contains("99.0%")
+    assert full.contains("replayed from prefix cache")
+    assert !full.contains("waiting for compressible tool results...")
+}
+
+test "sanitize_terminal_text strips ESC, C0, C1, and bidi overrides across HUD renderers" {
+    let hostile = "ok\x1b[31mRED\x1b[0m\u{009B}32mC1\u{009D}osc\x07\u{202E}BIDI\u{2066}ISO\r\n"
+    let clean = sanitize_terminal_text(hostile)
+    assert !contains_byte(clean, 27u8)
+    assert !clean.contains("\u{009B}")
+    assert !clean.contains("\u{009D}")
+    assert !clean.contains("\u{202E}")
+    assert !clean.contains("\u{2066}")
+    assert !contains_byte(clean, 10u8) && !contains_byte(clean, 13u8)
+    assert clean.contains("ok") && clean.contains("RED") && clean.contains("C1") && clean.contains("BIDI")
+
+    let snap = sample_populated_snapshot()
+    snap.last_event_line = hostile.clone()
+    snap.mode = "safe\u{009B}31m\u{202E}"
+    snap.copied_tool = "wl-copy\x1b[2J\u{009B}33m"
+    let full = render_hud_full(snap, HudRenderOpts { width: 80, color: false, tick: 0 })
+    assert !contains_byte(full, 27u8)
+    assert !full.contains("\u{009B}")
+    assert !full.contains("\u{202E}")
+    assert_box_aligned(full, 80u64)
+    // width=80 -> content_w=76 (<84), so uses 2-column grid (has "All-time" row)
+    assert full.contains("All-time")
+
+    // Narrow width 60..72 still displays [copied via ...] on its own line
+    let narrow = render_hud_full(snap, HudRenderOpts { width: 64, color: false, tick: 0 })
+    assert_box_aligned(narrow, 64u64)
+    assert narrow.contains("[copied via wl-copy]")
+    assert !contains_byte(narrow, 27u8)
 }

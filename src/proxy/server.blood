@@ -350,21 +350,22 @@ priv fn publish_completed_request(
     hud_dirty_opt: Option<view std.sync.Atomic<u64>>,
 ) needs { std.sys.Stdio } {
     if live_metrics_opt is .Some(live) {
-        let _ = live.try_with { mut state =>
-            state.push(LiveRequestUpdate {
-                ts_ms: ev.ts_ms, session_id: ev.session_id.clone(), provider: ev.provider.clone(),
-                route: ev.route.clone(), method: ev.method.clone(), path: ev.path.clone(),
-                status: ev.status, model: ev.model.clone(), mode: ev.mode.clone(),
-                orig_est_tokens: ev.orig_est_tokens, sent_est_tokens: ev.sent_est_tokens,
-                new_stripped_bytes: ev.new_stripped_bytes, replayed_stripped_bytes: ev.replayed_stripped_bytes,
-                api_input: ev.api_input, api_cache_read: ev.api_cache_read, api_cache_write: ev.api_cache_write,
-                api_output: ev.api_output, proxy_us: ev.proxy_us, ttft_ms: ev.ttft_ms, total_ms: ev.total_ms,
-                cost_usd: ev.cost_usd, saved_usd: ev.saved_usd, fail_open: ev.fail_open, tap_ok: ev.tap_ok,
-                pass_savings: PassSavingsBytes {
-                    logs: ev.saved_logs_bytes, dedup: ev.saved_dedup_bytes, junk: ev.saved_junk_bytes,
-                    slicer: ev.saved_slicer_bytes, tools: ev.saved_tools_bytes,
-                },
-            })
+        let upd = LiveRequestUpdate {
+            ts_ms: ev.ts_ms, session_id: ev.session_id.clone(), provider: ev.provider.clone(),
+            route: ev.route.clone(), method: ev.method.clone(), path: ev.path.clone(),
+            status: ev.status, model: ev.model.clone(), mode: ev.mode.clone(),
+            orig_est_tokens: ev.orig_est_tokens, sent_est_tokens: ev.sent_est_tokens,
+            new_stripped_bytes: ev.new_stripped_bytes, replayed_stripped_bytes: ev.replayed_stripped_bytes,
+            api_input: ev.api_input, api_cache_read: ev.api_cache_read, api_cache_write: ev.api_cache_write,
+            api_output: ev.api_output, proxy_us: ev.proxy_us, ttft_ms: ev.ttft_ms, total_ms: ev.total_ms,
+            cost_usd: ev.cost_usd, saved_usd: ev.saved_usd, fail_open: ev.fail_open, tap_ok: ev.tap_ok,
+            pass_savings: PassSavingsBytes {
+                logs: ev.saved_logs_bytes, dedup: ev.saved_dedup_bytes, junk: ev.saved_junk_bytes,
+                slicer: ev.saved_slicer_bytes, tools: ev.saved_tools_bytes,
+            },
+        }
+        live.with { mut state =>
+            state.push(move upd)
         }
     }
     if hud_dirty_opt is .Some(dirty) {
@@ -796,9 +797,11 @@ pub fn handle_client_connection(
                         let pct = format_pct_tenths(orig_est_tokens.saturating_sub(sent_est_tokens), orig_est_tokens)
                         " | stripped=$size (~$tokens tok, $pct) est.saved=${format_usd_compact(saved_usd)}"
                     } else { "" }
-                    let m_disp: str = if final_model.len() > 0 { final_model.clone() } else { "-" }
+                    let m_disp: str = if final_model.len() > 0 { sanitize_terminal_text(final_model) } else { "-" }
+                    let log_ct_clean = sanitize_terminal_text(log_ct)
+                    let safe_path_clean = sanitize_terminal_text(safe_path)
                     std.sys.Stdio.eprintln(
-                        "[transfusion] $method_str $safe_path -> $up_status | $m_disp | ct=$log_ct enc=$enc_name | tok=${summary.usage.input}/${summary.usage.cache_read}/${summary.usage.cache_write}/${summary.usage.output} | $cost_str | local=${local_us}us ttft=${ttft_ms}ms total=${format_duration_ms(total_ms)}$savings"
+                        "[transfusion] $method_str $safe_path_clean -> $up_status | $m_disp | ct=$log_ct_clean enc=$enc_name | tok=${summary.usage.input}/${summary.usage.cache_read}/${summary.usage.cache_write}/${summary.usage.output} | $cost_str | local=${local_us}us ttft=${ttft_ms}ms total=${format_duration_ms(total_ms)}$savings"
                     )
                 }
 
@@ -892,9 +895,12 @@ priv layer ConsoleClipboard: ServerClipboard needs { std.sys.Process } {
     fn copy(tools: [ClipboardTool], text: str) -> Option<str> { copy_with_tools(tools, text) }
 }
 
-priv fn effective_hud_mode(cfg: ProxyConfig, tty: bool) -> HudMode {
+priv fn effective_hud_mode(cfg: ProxyConfig, tty: bool, width: u16) -> HudMode {
     if cfg.quiet { return .Off }
-    if cfg.hud_mode == .Auto { return if tty { HudMode.Full } else { HudMode.Off } }
+    if cfg.hud_mode == .Auto {
+        if !tty { return HudMode.Off }
+        return if width < 60u16 { HudMode.Compact } else { HudMode.Full }
+    }
     cfg.hud_mode
 }
 
@@ -918,7 +924,6 @@ priv fn draw_live_hud(
 
 // Startup I/O is optional. Only the accept loop consumes its results and writes frames.
 priv enum StartupUpdate {
-    Baseline(BaselineTotals),
     Clipboard(Option<str>),
 }
 
@@ -934,13 +939,14 @@ priv fn collect_startup_updates(
         pending -= 1
         changed = true
         match update {
-            .Baseline(totals) => { hud.baseline = totals },
             .Clipboard(tool) => {
                 if tool is .Some(name) {
                     hud.copied_tool = name.clone()
                     if !cfg.quiet && cfg.hud_mode == .Off {
                         std.sys.Stdio.eprintln("[copied via $name]")
                     }
+                } else if !cfg.quiet && cfg.hud_mode == .Off {
+                    std.sys.Stdio.eprintln("[transfusion] clipboard unavailable")
                 }
             },
         }
@@ -986,7 +992,7 @@ pub fn run_proxy_server_with_hooks(
     std.tasks.Tasks,
 } fails { std.sys.IoError } {
     provide { EmbeddedDisplay, EmbeddedClipboard } {
-        serve_loop(cfg, stop_flag, bound_port_out, live_metrics_opt, hud_dirty_opt, [])?
+        serve_loop(cfg, stop_flag, bound_port_out, live_metrics_opt, hud_dirty_opt, [], false)?
     }
 }
 
@@ -997,6 +1003,7 @@ priv fn serve_loop(
     live_metrics_opt: Option<view std.sync.Mutex<LiveMetricsState>>,
     hud_dirty_opt: Option<view std.sync.Atomic<u64>>,
     tools: [ClipboardTool],
+    copy_export: bool,
 ) needs {
     http.Tls,
     http.HostLookup,
@@ -1016,6 +1023,7 @@ priv fn serve_loop(
             std.sys.IoError { .. } | std.NotFound {} => "default"
         }
     }
+    resolved.project = sanitize_terminal_text(transfusion.compress.redact_credentials_in_text(resolved.project))
     let listener = http.listen(cfg.port)?
     defer { std.sys.Net.close(move listener) ?? () }
     std.sys.Net.set_nonblocking(listener, true)?
@@ -1043,7 +1051,7 @@ priv fn serve_loop(
     }
 
     let tty = std.sys.Stdio.is_tty(2)
-    let mode = effective_hud_mode(cfg, tty)
+    let mode = effective_hud_mode(cfg, tty, ServerDisplay.width())
     let active = mode != HudMode.Off
     resolved.hud_mode = mode
     resolved.quiet = cfg.quiet || active
@@ -1084,6 +1092,11 @@ priv fn serve_loop(
             DEFAULT_SNAPSHOT_LRU_MAX_ENTRIES,
             resolved.quiet,
         )
+        if active {
+            let now_ms = std.time.wall_ns() / 1_000_000i64
+            let today = (now_ms / 86_400_000i64) * 86_400_000i64
+            hud.baseline = load_baseline_totals(cfg.db_path, today)
+        }
     }
     if !resolved.quiet {
         std.sys.Stdio.eprintln(
@@ -1095,6 +1108,9 @@ priv fn serve_loop(
     let updates = std.sync.Channel.new<StartupUpdate>(2)
     let pending = 0u64
     let tick = 0u64
+    if copy_export && tools.len == 0 && resolved.copied_export_tool.len() == 0 && !cfg.quiet {
+        std.sys.Stdio.eprintln("[transfusion] clipboard unavailable")
+    }
     scope {
         let startup: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         if tools.len > 0 && resolved.copied_export_tool.len() == 0 {
@@ -1102,16 +1118,6 @@ priv fn serve_loop(
             let task = fork {
                 let tool = ServerClipboard.copy(tools, export_line)
                 let _ = updates.try_send(StartupUpdate.Clipboard(tool))
-            }
-            startup.push_linear(move task)
-        }
-        if active && !cfg.no_db && cfg.db_path.len() > 0 {
-            pending += 1
-            let now_ms = std.time.wall_ns() / 1_000_000i64
-            let today = (now_ms / 86_400_000i64) * 86_400_000i64
-            let task = fork {
-                let totals = load_baseline_totals(cfg.db_path, today)
-                let _ = updates.try_send(StartupUpdate.Baseline(totals))
             }
             startup.push_linear(move task)
         }
@@ -1277,14 +1283,15 @@ pub fn run_proxy_server(
 } fails { std.sys.IoError } {
     let stop_flag = std.sync.Atomic.new<bool>(false)
     let bound_port_out = std.sync.Atomic.new<u64>(0u64)
-    if !copy_export && effective_hud_mode(cfg, std.sys.Stdio.is_tty(2)) == .Off {
+    let is_tty = std.sys.Stdio.is_tty(2)
+    if !copy_export && effective_hud_mode(cfg, is_tty, if is_tty { detect_terminal_width(2) } else { 80u16 }) == .Off {
         return run_proxy_server_controlled(cfg, stop_flag, bound_port_out)?
     }
     let resolved = cfg.clone()
     resolved.color_choice = if resolve_color_enabled(cfg.color_choice, 2) { ColorChoice.Always } else { ColorChoice.Never }
     let tools: Vec<ClipboardTool> = if copy_export { clipboard_tools() } else { [] }
     provide { ConsoleDisplay, ConsoleClipboard } {
-        serve_loop(resolved, stop_flag, bound_port_out, Option.None, Option.None, tools.view_of())?
+        serve_loop(resolved, stop_flag, bound_port_out, Option.None, Option.None, tools.view_of(), copy_export)?
     }
 }
 

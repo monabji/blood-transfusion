@@ -203,8 +203,83 @@ curl -q --noproxy '*' -fsS --max-time 8 -o /dev/null -H 'Content-Type: applicati
             let stats = std.sys.Stdio.Capture.stdout_text()?
             assert stats.contains(project) && stats.contains("\"api_input\":1000") && !stats.contains(secret)
             let .Ok(receipt) = render_receipt_from_db(db_path, ReceiptOptions { markdown: true }) else { assert false; return }
-            assert receipt.contains("Savings Receipt") && !receipt.contains(secret)
-            assert !receipt.contains(project) && !receipt.contains(session)
+            assert receipt.requests == 1u64
+            assert receipt.text.contains("Savings Receipt") && !receipt.text.contains(secret)
+            assert !receipt.text.contains(project) && !receipt.text.contains(session)
         }
+    }
+}
+
+test "CLI --project sanitizes terminal escapes, C1, and bidi controls" {
+    let .Ok(.Stats(s)) = parse_cli_args(["stats", "--project", "app\x1b[31mRED\u{009B}32mC1\u{202E}BIDI"]) else { assert false; return }
+    assert !s.project.contains("\x1b")
+    assert !s.project.contains("\u{009B}")
+    assert !s.project.contains("\u{202E}")
+    assert s.project.contains("app")
+}
+
+test "CLI inspect, stats, and receipt read chmod 444 legacy DB without creating WAL/SHM sidecars" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-ro-cli-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("readonly.sqlite")?
+        let db = bsqlite.Database.open_rw(db_path)?
+        let exec_res: Result<bsqlite.Outcome, bsqlite.Error> = try {
+            db.exec("""
+                CREATE TABLE requests (
+                    id TEXT PRIMARY KEY,
+                    ts INTEGER NOT NULL,
+                    session_id TEXT NOT NULL DEFAULT '',
+                    provider TEXT NOT NULL,
+                    route TEXT NOT NULL,
+                    method TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    status INTEGER NOT NULL,
+                    model TEXT NOT NULL DEFAULT '',
+                    stream INTEGER NOT NULL DEFAULT 0,
+                    req_bytes INTEGER NOT NULL DEFAULT 0,
+                    resp_bytes INTEGER NOT NULL DEFAULT 0,
+                    sse_events INTEGER NOT NULL DEFAULT 0,
+                    orig_est_tokens INTEGER NOT NULL DEFAULT 0,
+                    sent_est_tokens INTEGER NOT NULL DEFAULT 0,
+                    api_input INTEGER NOT NULL DEFAULT 0,
+                    api_cache_read INTEGER NOT NULL DEFAULT 0,
+                    api_cache_write INTEGER NOT NULL DEFAULT 0,
+                    api_output INTEGER NOT NULL DEFAULT 0,
+                    proxy_us INTEGER NOT NULL DEFAULT 0,
+                    ttft_ms INTEGER NOT NULL DEFAULT 0,
+                    total_ms INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL NOT NULL DEFAULT 0.0,
+                    saved_usd REAL NOT NULL DEFAULT 0.0,
+                    tap_ok INTEGER NOT NULL DEFAULT 1,
+                    fail_open INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO requests(id, ts, session_id, provider, route, method, path, status, model, api_input, api_cache_read, cost_usd, saved_usd)
+                VALUES('ro_1', 1798372800000, 's1', 'anthropic', 'anthropic.messages', 'POST', '/v1/messages', 200, 'claude-sonnet-4-20250514', 100, 9900, 0.01, 0.02);
+            """)?
+        }
+        bsqlite.Database.close(move db)
+        let _ = exec_res?
+        let ch_cmd = std.sys.command("chmod")
+        ch_cmd.args = ["444", db_path.clone()]
+        let ch_proc = std.sys.spawn_io(ch_cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Null,
+            own_group: false, reset_sigpipe: true, detached: false,
+        })?
+        let ch_exit = ch_proc.close_exit()?
+        assert ch_exit == std.sys.Exit.Code { code: 0u8 }
+
+        provide { std.sys.Stdio.Capture } {
+            assert run_inspect_command(db_path, "ro_1", InspectOptions { color: false }) == 0u8
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("Request ro_1")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_stats_command(db_path, "", StatsOptions { color: false, days: 0 }) == 0u8
+            let st_out = std.sys.Stdio.Capture.stdout_text()?
+            assert st_out.contains("99.0%") && !st_out.contains("\x1b")
+            let .Ok(rec) = render_receipt_from_db(db_path, ReceiptOptions { color: false }) else { assert false; return }
+            assert rec.requests == 1u64 && rec.text.contains("99.0%")
+        }
+        assert !std.sys.Fs.exists("$db_path-wal")?
+        assert !std.sys.Fs.exists("$db_path-shm")?
     }
 }

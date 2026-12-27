@@ -167,51 +167,46 @@ pub fn render_inspect_report(req: RequestRow, blocks: [InspectionRow], note: str
     out.finish()
 }
 
-priv fn inspect_lookup(target: str, opts: InspectOptions) -> Option<str> needs { sql.Db } fails { sql.Error } {
-    let latest = target == "" || target == "last"
-    let selected = if latest { query_latest_compressed_request()? } else { query_request_by_id_or_prefix(target)? }
-    let .Some(req) = selected else {
-        if !latest { return .None }
-        if query_latest_request()? is .None { return .Some("No requests recorded yet. Run transfusion run -- claude first.\n") }
-        return .Some("No newly compressed blocks recorded. Requests may be passthrough or warm-cache replays.\n")
-    }
-    let note = ""
-    if latest {
-        if query_latest_request()? is .Some(newest) {
-            if newest.id != req.id {
-                note = "Showing latest request with newly compressed blocks (newer request ${newest.id} had no new compressions)."
-            }
-        }
-    }
-    let blocks = query_inspections_for_request(req.id)?
-    if blocks.len() == 0u64 && query_trace_for_request(req.id)? is .Some(_) {
-        note = "A trace exists for this request (--record)."
-    }
-    .Some(render_inspect_report(req, blocks, note, opts))
-}
-
 pub fn run_inspect_command(db_path: str, target: str, opts: InspectOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let _ = std.time.wall_ns()
     try {
-        if !std.sys.Fs.exists(db_path)? {
-            let _ = std.sys.Stdio.write_out_or_broken_pipe("No telemetry database yet. Start transfusion or run transfusion run -- claude first.\n")?
-            return 0u8
+        match read_inspect_target_ro(db_path, target) {
+            .MissingDb => {
+                let _ = std.sys.Stdio.write_out_or_broken_pipe("No telemetry database yet. Start transfusion or run transfusion run -- claude first.\n")?
+                0u8
+            },
+            .EmptyDb => {
+                let _ = std.sys.Stdio.write_out_or_broken_pipe("No requests recorded yet. Run transfusion run -- claude first.\n")?
+                0u8
+            },
+            .NoCompressedRequests { latest_id: _ } => {
+                let _ = std.sys.Stdio.write_out_or_broken_pipe("No newly compressed blocks recorded. Requests may be passthrough or warm-cache replays.\n")?
+                0u8
+            },
+            .NotFound | .Ambiguous => {
+                std.sys.Stdio.eprintln("transfusion inspect: request not found or ambiguous prefix. Try a longer ID.")
+                1u8
+            },
+            .Found { req, blocks, newer_id, has_trace } => {
+                let note = ""
+                if newer_id.len() > 0u64 {
+                    note = "Showing latest request with newly compressed blocks (newer request $newer_id had no new compressions)."
+                }
+                if blocks.len() == 0u64 && has_trace {
+                    note = "A trace exists for this request (--record)."
+                }
+                let report = render_inspect_report(req, blocks, note, opts)
+                let _ = std.sys.Stdio.write_out_or_broken_pipe(report)?
+                0u8
+            },
+            .Error(_) => {
+                std.sys.Stdio.eprintln("transfusion inspect: cannot read telemetry. Check the database or start the latest transfusion to update its schema.")
+                1u8
+            },
         }
-        let result = provide { sql.sqlite.Open(db_path.clone(), .{}) } {
-            inspect_lookup(target, opts)?
-        }
-        let .Some(report) = result else {
-            std.sys.Stdio.eprintln("transfusion inspect: request not found or ambiguous prefix. Try a longer ID.")
-            return 1u8
-        }
-        let _ = std.sys.Stdio.write_out_or_broken_pipe(report)?
-        0u8
     } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("transfusion inspect: check database permissions and output stream.")
-            1u8
-        }
-        e => {
-            std.sys.Stdio.eprintln("transfusion inspect: cannot read telemetry. Check the database or start the latest transfusion to update its schema.")
             1u8
         }
     }

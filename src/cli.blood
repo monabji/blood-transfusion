@@ -162,7 +162,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         if value.len() == 0 { return .Err("missing value for $key") }
         match key {
             "--db" => { cfg.db_path = value.clone() },
-            "--project" => { cfg.project = transfusion.compress.redact_credentials_in_text(value) },
+            "--project" => { cfg.project = sanitize_terminal_text(transfusion.compress.redact_credentials_in_text(value)) },
             "--upstream" => { cfg.force_upstream = .Some(value.clone()) },
             "--anthropic-upstream" => { cfg.anthropic_upstream = value.clone() },
             "--openai-upstream" => { cfg.openai_upstream = value.clone() },
@@ -401,21 +401,45 @@ pub fn run_wrapped_agent(args: RunArgs) -> u8 needs {
         let proxy = fork {
             try {
                 provide { EmbeddedDisplay, ConsoleClipboard } {
-                    serve_loop(cfg, stop, bound, Option.Some(live), Option.Some(dirty), tools.view_of())?
+                    serve_loop(cfg, stop, bound, Option.Some(live), Option.Some(dirty), [], false)?
                 }
             } catch {
                 std.sys.IoError { .. } => proxy_failed.store(true, .Release)
             }
         }
+        let sig_abort: Option<u8> = Option.None
         while bound.load(.Acquire) == 0 && !proxy_failed.load(.Acquire) && std.perf.now_ns() - start < 5_000_000_000u64 {
+            let sig = std.sys.Signals.try_recv(signals) ?? Option.None
+            if sig is .Some(.Int) {
+                sig_abort = Option.Some(130u8)
+                break
+            }
+            if sig is .Some(.Term) {
+                sig_abort = Option.Some(143u8)
+                break
+            }
             try { std.tasks.sleep(std.time.millis(10))? } catch { std.tasks.Cancelled {} => break }
         }
-        let port = bound.load(.Acquire).to_u16()
-        if proxy_failed.load(.Acquire) || port == 0 {
-            std.sys.Stdio.eprintln("transfusion run: proxy failed to start on 127.0.0.1:${cfg.port}")
+        if sig_abort is .Some(sig_code) {
+            code = sig_code
         } else {
-            hud.set_port(port)
-            code = run_child(args, port, signals, live, dirty, mut hud)
+            let port = bound.load(.Acquire).to_u16()
+            if proxy_failed.load(.Acquire) || port == 0 {
+                std.sys.Stdio.eprintln("transfusion run: proxy failed to start on 127.0.0.1:${cfg.port}")
+            } else {
+                if args.copy_export {
+                    let export_line = "export ANTHROPIC_BASE_URL=http://127.0.0.1:$port OPENAI_BASE_URL=http://127.0.0.1:$port"
+                    if copy_with_tools(tools.view_of(), export_line) is .Some(tool) {
+                        if !args.cfg.quiet {
+                            std.sys.Stdio.eprintln("[transfusion] export command copied via $tool")
+                        }
+                    } else if !args.cfg.quiet {
+                        std.sys.Stdio.eprintln("[transfusion] clipboard unavailable")
+                    }
+                }
+                hud.set_port(port)
+                code = run_child(args, port, signals, live, dirty, mut hud)
+            }
         }
         stop.store(true, .Release)
         let _ = std.tasks.Task.join_ok(move proxy)
