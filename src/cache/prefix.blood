@@ -501,7 +501,7 @@ priv fn is_shell_range_command(cmd: [u8]) -> bool {
     let b: [u8] = lower
     let chain_start: u64 = 0u64
     let seg_start: u64 = 0u64
-    let pipe_depth: u64 = 0u64
+    let first_pipe_end = b.len
     let in_sq: bool = false
     let in_dq: bool = false
     let i: u64 = 0u64
@@ -538,20 +538,19 @@ priv fn is_shell_range_command(cmd: [u8]) -> bool {
         if at_end || is_chain_sep || is_pipe_sep {
             let seg = std.text.from_utf8_lossy(b[seg_start..i])
             if segment_has_head_or_tail_range(seg) {
-                if pipe_depth == 0u64 {
+                if first_pipe_end == b.len {
                     return true
                 }
-                let first_pipe_end: u64 = std.bytes.find_byte(b, chain_start, i, 124u8)
                 let first_seg = std.text.from_utf8_lossy(b[chain_start..first_pipe_end])
                 if first_cmd_token_is_file_dump(first_seg) {
                     return true
                 }
             }
             if is_pipe_sep {
-                pipe_depth += 1u64
+                if first_pipe_end == b.len { first_pipe_end = i }
                 seg_start = i + 1u64
             } else if is_chain_sep {
-                pipe_depth = 0u64
+                first_pipe_end = b.len
                 chain_start = i + sep_len
                 seg_start = chain_start
             }

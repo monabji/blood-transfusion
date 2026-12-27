@@ -1444,6 +1444,7 @@ test "OpenAI reminder-only arrays retain the last genuine prompt and awk FNR byp
     assert is_shell_range_command("cd /tmp/repo && tail -20 app.log")
     assert is_shell_range_command("cat src/big_parser.rs | head -n 50")
     assert is_shell_range_command("nl -ba src/big_parser.rs | tail -20")
+    assert is_shell_range_command(r#"FOO="a|b" cat file | head -20"#)
     assert is_shell_range_command("ENV=1 cat src/big_parser.rs | head -30")
     // Piped test/build runners ending in `| tail -N` or `| head -n N` must NOT bypass compression.
     assert !is_shell_range_command("python3 -m unittest -v 2>&1 | tail -20")

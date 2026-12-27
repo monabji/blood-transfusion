@@ -43,3 +43,12 @@ test "bench cache-check detects historical OpenAI changes and allows appends" {
         assert c.field("breakpoints_checked")?.as_u64()? == 2
     }
 }
+
+test "bench cache-check ignores null cache_control and hashes model before checkpoints" {
+    let previous: Vec<BenchPoint> = []
+    let a = r#"{"messages":[{"cache_control":null},{"cache_control":{"type":"ephemeral"}}],"model":"a"}"#
+    let b = r#"{"messages":[{"cache_control":null},{"cache_control":{"type":"ephemeral"}}],"model":"b"}"#
+    assert bench_compare(a, .AnthropicMessages, mut previous)? == 0
+    assert previous.len() == 1
+    assert bench_compare(b, .AnthropicMessages, mut previous)? == 1
+}

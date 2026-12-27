@@ -208,6 +208,7 @@ priv fn detect_gutter(bytes: [u8], spans: [LineSpan]) -> GutterInfo {
     let trailing_is_meta: bool = false
     let code_end_idx: u64 = 0u64
     let in_gutter_prefix: bool = true
+    let read_wrapper = false
 
     let i: u64 = 0u64
     while i < spans.len {
@@ -222,9 +223,15 @@ priv fn detect_gutter(bytes: [u8], spans: [LineSpan]) -> GutterInfo {
             i += 1u64
             continue
         }
-        let (ln_opt, _) = strip_line_gutter(line)
+        let (ln_opt, offset) = strip_line_gutter(line)
         match ln_opt {
             .Some(ln) => {
+                // Bare sequential numeric keys are valid YAML. Only a leading read
+                // wrapper disambiguates a colon, including a blank numbered line.
+                let delimiter = if line[offset - 1] == 32u8 { offset - 2 } else { offset - 1 }
+                if !read_wrapper && line[delimiter] == 58u8 {
+                    return GutterInfo { has_gutter: false, start_line: 1u64, first_code_idx: 0u64, code_end_idx: spans.len, code_line_count: spans.len }
+                }
                 if gutter_lines == 0u64 {
                     first_num = ln
                     first_code_idx = i
@@ -243,6 +250,11 @@ priv fn detect_gutter(bytes: [u8], spans: [LineSpan]) -> GutterInfo {
                     let tr_line = trim_ascii_slice(line)
                     trailing_is_meta = tr_line.len > 0u64 && (tr_line[0] == 60u8 || tr_line[0] == 40u8)
                 } else {
+                    if gutter_lines == 0 && !read_wrapper {
+                        let header = trim_ascii_slice(line)
+                        read_wrapper = bytes_starts_with(header, b"Read file ") || bytes_starts_with(header, b"<file")
+                            || bytes_starts_with(header, b"<path") || bytes_starts_with(header, b"<content>")
+                    }
                     non_empty_before += 1u64
                     // Allow up to 2 leading wrapper lines (e.g. OpenCode `<file>`).
                     if non_empty_before > 2u64 {

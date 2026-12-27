@@ -28,7 +28,7 @@ priv fn bench_offsets(mut p: std.json.Pull, mut ends: Vec<u64>) fails { std.json
             let marked = false
             while true {
                 let .Some(k) = p.next_field_key()? else { break }
-                if std.json.key_eq(k, "cache_control") { marked = true }
+                if std.json.key_eq(k, "cache_control") && !(p.peek_kind()? is .Null) { marked = true }
                 bench_offsets(mut p, mut ends)?
             }
             if marked { ends.push(p.offset()) }
@@ -47,7 +47,7 @@ priv fn bench_compare(body: [u8], route: RouteKind, mut previous: Vec<BenchPoint
     let ends: Vec<u64> = []
     let fallback: u64 = 0
     // Provider prompt order is independent of the request envelope's field order.
-    let fields: [str; 5] = ["tools", "system", "instructions", "messages", "input"]
+    let fields: [str; 6] = ["model", "tools", "system", "instructions", "messages", "input"]
     for name in fields {
         let .Some(value) = root.opt_field(name)? else { continue }
         let raw = value.raw()?

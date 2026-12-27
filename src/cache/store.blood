@@ -1500,6 +1500,7 @@ pub fn load_baseline_totals(db_path: str, today_start_ms: i64) -> BaselineTotals
 pub fn read_recorded_request_bodies_ro(db_path: str) -> Vec<BenchPayload> needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(db_path)?
     defer bsqlite.Database.close(move db)
+    if !ro_table_exists(mut db, "traces")? { fail bsqlite.Error.NotFound }
     let rows = db.query("SELECT r.id, r.route, r.session_id, t.req_body FROM traces t JOIN requests r ON r.id = t.request_id WHERE t.req_truncated = 0 ORDER BY r.ts, r.rowid")?
     let out: Vec<BenchPayload> = []
     let i: u64 = 0
@@ -1508,7 +1509,7 @@ pub fn read_recorded_request_bodies_ro(db_path: str) -> Vec<BenchPayload> needs 
         if route != RouteKind.Passthrough {
             let body = ro_val_str(rows, i, 3)
             let valid = try {
-                let p = std.json.Pull.new(body)
+                let p = std.json.Pull.with_surrogates(body, std.json.Surrogates.Reject)
                 let object = p.peek_kind()? is .Object
                 p.skip_value()?
                 object && p.at_end()

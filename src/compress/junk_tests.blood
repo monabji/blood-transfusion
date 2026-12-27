@@ -297,3 +297,15 @@ test "junk compacts large JSON fixtures wrapped with OpenCode v2.6.7 colon line-
     assert out.comp_text.contains("\"records\": array[120]")
     assert out.comp_text.contains("[use offset/limit to inspect specific lines]")
 }
+
+test "numeric YAML keys survive gutter detection, dedup, junk and logs" {
+    let yaml = "1: foo\n2: bar\n3: baz\n4: qux"
+    let spans = split_line_spans(yaml)
+    assert !detect_gutter(yaml, spans.view_of()).has_gutter
+    assert extract_unguttered_bytes(yaml) is .None
+    let inp = CompressInput { tool_name: "Read", file_path: "items.yaml", meta_known: true, content: yaml.clone() }
+    let prev = FileSnapshotRef { content_hash: "old", turn_seen: 1, content: "1: foo\n2: bar\n3: baz\n4: old" }
+    assert dedup_file_read(inp, prev).comp_text == yaml
+    assert guard_junk_blob(inp).comp_text == yaml
+    assert compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: yaml.clone() }).comp_text == yaml
+}

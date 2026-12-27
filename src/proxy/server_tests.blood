@@ -73,7 +73,7 @@ test "local 200KB payload parse, route classify, meta extract, and prep stays un
     assert elapsed_ns < 5_000_000u64
 }
 
-priv fn mock_handle_conn(move fd: std.os.Fd) needs { std.sys.Net } {
+priv fn mock_handle_conn(move fd: std.os.Fd, client_closed: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
     defer std.sys.Net.close_quiet(move fd)
     let rx = std.bytes.Bytes.with_capacity(8192)
     let req_res = read_one_request(fd, mut rx)
@@ -170,6 +170,19 @@ priv fn mock_handle_conn(move fd: std.os.Fd) needs { std.sys.Net } {
         let _ = try { std.sys.Net.send(fd, head_str)?; true } catch { std.sys.IoError { .. } => false }
         let w = std.bytes.Bytes.new()
         encode_http_chunk(mut w, sse)
+        if target.contains("eof=") {
+            let _ = try { std.sys.Net.send(fd, w)?; true } catch { std.sys.IoError { .. } => false }
+            // Both cases deliver valid usage and [DONE]. Only the complete case
+            // terminates chunked framing, after the downstream client has closed.
+            if target.contains("eof=truncated") { return }
+            let tries: u64 = 0
+            while !client_closed.load(.Acquire) && tries < 400 {
+                std.time.sleep(std.time.millis(5))
+                tries += 1
+            }
+            if !client_closed.load(.Acquire) { return }
+            w.clear()
+        }
         w.push_str("0\r\n\r\n")
         let _ = try { std.sys.Net.send(fd, w)?; true } catch { std.sys.IoError { .. } => false }
         return
@@ -182,7 +195,15 @@ priv fn mock_handle_conn(move fd: std.os.Fd) needs { std.sys.Net } {
 priv fn run_mock_upstream(
     stop: std.sync.Atomic<bool>,
     port_out: std.sync.Atomic<u64>,
-) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    run_mock_with_close_signal(stop, port_out, std.sync.Atomic.new<bool>(false))?
+}
+
+priv fn run_mock_with_close_signal(
+    stop: std.sync.Atomic<bool>,
+    port_out: std.sync.Atomic<u64>,
+    client_closed: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let listener = http.listen(0u16)?
     defer { std.sys.Net.close(move listener) ?? () }
     std.sys.Net.set_nonblocking(listener, true)?
@@ -201,7 +222,7 @@ priv fn run_mock_upstream(
         while true {
             let acc_res: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(listener)? }
             match move acc_res {
-                .Ok(fd) => mock_handle_conn(move fd),
+                .Ok(fd) => mock_handle_conn(move fd, client_closed),
                 .Err(_) => break,
             }
         }
@@ -808,5 +829,63 @@ test "loopback E2E proxy redacts recorded trace bodies and fails open on inacces
         }
         assert ok2
         assert std.text.from_utf8_lossy(echoed.view_of()) == agg_s
+    }
+}
+
+priv fn close_after_done(port: u16, request: str) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, request)?
+    let out = std.bytes.Bytes.with_capacity(4096)
+    while std.sys.Net.recv(fd, mut out)? > 0 {
+        if std.text.from_utf8_lossy(out.view_of()).contains("data: [DONE]\n\n") { return true }
+    }
+    false
+}
+
+test "loopback tap accepts upstream EOF after client closes at DONE and rejects truncated framing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("tap-eof-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("tap.sqlite")?
+        let mock_stop = std.sync.Atomic.new<bool>(false)
+        let mock_port = std.sync.Atomic.new<u64>(0)
+        let client_closed = std.sync.Atomic.new<bool>(false)
+        let proxy_stop = std.sync.Atomic.new<bool>(false)
+        let proxy_port = std.sync.Atomic.new<u64>(0)
+        let ok = false
+        scope {
+            let mock = fork {
+                let _ = try { run_mock_with_close_signal(mock_stop, mock_port, client_closed)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            let mp = wait_for_port(mock_port)
+            let cfg = ProxyConfig {
+                port: 0u16, force_upstream: .Some("http://127.0.0.1:$mp"), db_path: db_path.clone(),
+                allow_http: true, allow_private_ips: true, quiet: true, watch_signals: false,
+            }
+            let proxy = fork {
+                let _ = try { run_proxy_server_controlled(cfg, proxy_stop, proxy_port)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            let pp = wait_for_port(proxy_port)
+            let body = r#"{"model":"gpt-4o","stream":true,"messages":[]}"#
+            let headers = "HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+            ok = try {
+                let done = close_after_done(pp, "POST /v1/chat/completions?eof=complete $headers")?
+                client_closed.store(true, .Release)
+                let truncated = send_raw_http(pp, "POST /v1/chat/completions?eof=truncated $headers")?
+                done && truncated.contains("data: [DONE]")
+            } catch { std.sys.IoError { .. } => false }
+            proxy_stop.store(true, .Release)
+            mock_stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move proxy)
+            let _ = std.tasks.Task.join_ok(move mock)
+        }
+        assert ok
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let complete = sql.query_one<RequestRow>("SELECT * FROM requests WHERE path = ?", [sql.text("/v1/chat/completions?eof=complete")])?
+            let truncated = sql.query_one<RequestRow>("SELECT * FROM requests WHERE path = ?", [sql.text("/v1/chat/completions?eof=truncated")])?
+            assert complete.tap_ok == 1
+            assert truncated.tap_ok == 0
+        }
     }
 }

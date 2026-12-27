@@ -90,25 +90,29 @@ pub fn bench_pass_bytes(mut w: std.json.Writer, p: PassSavingsBytes) {
 }
 
 priv fn bench_passes(mut w: std.json.Writer, res: PrefixProcessResult) {
-    let p = res.pass_savings
+    let logs = res.pass_savings.logs > 0
+    let dedup = res.pass_savings.dedup > 0
+    let junk = res.pass_savings.junk > 0
+    let slicer = res.pass_savings.slicer > 0
+    let tools = res.pass_savings.tools > 0
     for block in res.inspections.view_of() {
         if block.orig_bytes <= block.comp_bytes { continue }
         match block.pass_name {
-            "logs" => p.logs = 1,
-            "dedup" | "dedup_unchanged" | "dedup_diff" => p.dedup = 1,
-            "junk" => p.junk = 1,
-            "slicer" => p.slicer = 1,
-            "tools" | "tools_minified_v1" => p.tools = 1,
+            "logs" => logs = true,
+            "dedup" | "dedup_unchanged" | "dedup_diff" => dedup = true,
+            "junk" => junk = true,
+            "slicer" => slicer = true,
+            "tools" | "tools_minified_v1" => tools = true,
             _ => (),
         }
     }
     w.key("passes")
     w.begin_array()
-    if p.logs > 0 { w.str("logs") }
-    if p.dedup > 0 { w.str("dedup") }
-    if p.junk > 0 { w.str("junk") }
-    if p.slicer > 0 { w.str("slicer") }
-    if p.tools > 0 { w.str("tools") }
+    if logs { w.str("logs") }
+    if dedup { w.str("dedup") }
+    if junk { w.str("junk") }
+    if slicer { w.str("slicer") }
+    if tools { w.str("tools") }
     w.end_array()
 }
 
@@ -188,7 +192,10 @@ priv fn bench_timings(mut w: std.json.Writer, key: str, rows: [BenchPayload], mu
 pub fn bench_replay(args: BenchReplayArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let input = if args.from_db == "" { bench_read(args.corpus) } else {
         try { Option.Some(read_recorded_request_bodies_ro(args.from_db)?) }
-        catch { _ => { std.sys.Stdio.eprintln("transfusion bench: cannot read recorded requests"); return 1 } }
+        catch {
+            bsqlite.Error.NotFound => { std.sys.Stdio.eprintln("transfusion bench: missing traces table, capture requests with --record"); return 1 },
+            _ => { std.sys.Stdio.eprintln("transfusion bench: cannot read recorded requests"); return 1 },
+        }
     }
     let .Some(rows) = move input else {
         std.sys.Stdio.eprintln("transfusion bench: cannot read corpus or invalid JSONL")
@@ -227,7 +234,7 @@ pub fn bench_replay(args: BenchReplayArgs) -> u8 needs { std.sys.Fs, std.sys.Std
             let start = if timed { std.perf.now_ns() } else { 0u64 }
             let res = process_request_prefix_mode_with_policy(row.route, row.body, "", row.session_id, args.mode, .MemoryOnly, cache, .None)
             if timed { samples.push(std.perf.now_ns() - start) }
-            if iter == args.warmup || iter == args.warmup + 1 {
+            if iter >= args.warmup {
                 let hash = match res.rewritten {
                     .Some(bytes) => sha256_hex(bytes.view_of()),
                     .None => sha256_hex(row.body),

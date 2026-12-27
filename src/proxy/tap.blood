@@ -407,7 +407,8 @@ priv fn copy_vec_bytes(src: [u8]) -> Vec<u8> {
     b.into_vec()
 }
 
-// Streaming providers often send null placeholders until the final usage event.
+// Fail open on non-object values, including streaming null placeholders.
+// Malformed JSON still propagates std.json.Bad to the tap.
 priv fn tap_object(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
     let .Some(child) = cur.opt_field(key)? else { return .None }
     if child.kind()? is .Object { return .Some(child) }
