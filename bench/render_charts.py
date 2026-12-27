@@ -551,6 +551,13 @@ def _live_cache_rows(
     return rows, anthropic.get("driver") if rows else None
 
 
+def _restricted_tools(audit: Optional[Dict[str, Any]]) -> bool:
+    """Older Claude Code audits passed --tools Read, which loads every MCP schema upfront."""
+    part_b = (audit or {}).get("part_b") or {}
+    setup = part_b.get("setup") or {}
+    return part_b.get("driver") == "claude" and setup.get("tool_loading") != "default"
+
+
 def render_cache_integrity(
     bench2: Optional[Dict[str, Any]],
     turns_csv: List[Dict[str, str]],
@@ -664,6 +671,15 @@ def render_cache_integrity(
     pill_y = target_y + 3
     lines.append(f'<rect x="{pill_x:.1f}" y="{pill_y:.1f}" width="{pill_w:.1f}" height="{pill_h:.1f}" rx="3" fill="{C_PANEL}" fill-opacity="0.96"/>')
     lines.append(svg_text(pill_x + 4, pill_y + 9.8, "95% target", size=9, fill="#0d9488", weight="600", anchor="start"))
+
+    if live_rows and live_driver == "claude" and _restricted_tools(
+        anthropic_audit if live_rows[0].get("driver") == "claude" and not turns_csv else bench2
+    ):
+        cx, cy = px + pw / 2, py + ph * 0.68
+        lines.append(f'<rect x="{cx - 200:.1f}" y="{cy - 22:.1f}" width="400" height="58" rx="6" fill="#fef2f2" stroke="#b91c1c"/>')
+        lines.append(svg_text(cx, cy - 4, "Not a normal session: do not use for cost or savings", size=12, fill="#b91c1c", weight="700", anchor="middle"))
+        lines.append(svg_text(cx, cy + 12, "This run used --tools Read, so every request carried all MCP tool", size=10.5, fill="#b91c1c", anchor="middle"))
+        lines.append(svg_text(cx, cy + 26, "schemas. Large cached prefixes also raise the hit rate.", size=10.5, fill="#b91c1c", anchor="middle"))
 
     # Legend inside panel bottom
     lg_x = lx + 18
@@ -991,11 +1007,11 @@ def render_pass_attribution(
     lines = svg_header(
         w,
         h,
-        "Per-Pass Savings Attribution",
+        "Bytes Stripped per Pass",
         "Contribution of each compression pass across the Benchmark 1 corpus and Benchmark 3 live agent eval.",
     )
-    lines.append(svg_text(32, 38, "Per-Pass Savings Attribution — Where the Token Reduction Comes From", size=20, weight="700"))
-    lines.append(svg_text(32, 60, "New bytes stripped by each pure compression pass (excluding replayed prefix-cache savings)", size=12, fill=C_MUTED))
+    lines.append(svg_text(32, 38, "Bytes Stripped per Pass — Where the Payload Reduction Comes From", size=20, weight="700"))
+    lines.append(svg_text(32, 60, "New bytes removed by each pure compression pass, not tokens or dollars (excludes bytes replayed from the prefix cache)", size=12, fill=C_MUTED))
 
     # Legend strip
     lx = 32

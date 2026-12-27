@@ -49,6 +49,18 @@ class ChartTest(unittest.TestCase):
         self.assertIn("Hit Rate % (opencode-nvidia)", svg)
         self.assertNotIn("(claude)", svg)
 
+    def test_restricted_tools_run_is_labelled_invalid(self):
+        note = "do not use for cost or savings"
+        self.assertIn(note, self.cache(SKIPPED, [], live("claude", 98)))
+        normal = live("claude", 98)
+        normal["part_b"]["setup"] = {"tool_loading": "default"}
+        self.assertNotIn(note, self.cache(SKIPPED, [], normal))
+        turns = [row("claude", "safe", t, 98) for t in (1, 2)]
+        self.assertNotIn(note, self.cache(normal, turns, live("claude", 98)))
+        self.assertIn(note, self.cache(live("claude", 98), turns, None))
+        turns = [row("opencode-nvidia", "safe", t, 50) for t in (1, 2)]
+        self.assertNotIn(note, self.cache(live("opencode-nvidia", 50), turns, live("claude", 98)))
+
     def test_no_live_run_says_so(self):
         for anthropic in (None, SKIPPED):
             svg = self.cache(SKIPPED, [], anthropic)
