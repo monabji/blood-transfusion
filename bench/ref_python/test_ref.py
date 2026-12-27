@@ -40,6 +40,13 @@ class PassTests(unittest.TestCase):
         self.assertIsNone(ref.json_summary(wrapped(4079)))
         self.assertIsNone(ref.gutter(["1:no space", "2:no space"]))
 
+    def test_numeric_yaml_keys(self):
+        yaml = "1: foo\n2: bar\n3: baz\n4: qux"
+        self.assertIsNone(ref.gutter(yaml.splitlines()))
+        self.assertEqual(ref.extract_unguttered_bytes(yaml), yaml)
+        self.assertIsNone(ref.logs(yaml))
+        self.assertIsNone(ref.junk(yaml, "items.yaml", "read_file"))
+
     def test_opencode_runners(self):
         passes = ["ok", "skipped 'slow'", "expected failure"] * 10
         tail = ["test_f (X) ... FAIL", "test_e (X) ... ERROR", "FAIL: test_f",
@@ -51,7 +58,7 @@ class PassTests(unittest.TestCase):
         self.assertEqual(ref.logs(node), "[transfusion: 30 passing/progress lines omitted]\n✖ boom")
 
     def test_shell_range_chains(self):
-        for cmd in ("head -n 3 file", "run | tail -20 && X=y cat file | head -5",
+        for cmd in ('FOO="a|b" cat file | head -20', "head -n 3 file", "run | tail -20 && X=y cat file | head -5",
                     "run || nl file | sort | tail -n 5", "run; bat file | tail -2",
                     "run | tail -2\nget-content a | head -3"):
             self.assertTrue(ref.is_shell_range_command(cmd), cmd)

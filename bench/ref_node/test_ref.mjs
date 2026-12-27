@@ -339,7 +339,8 @@ test("OpenCode colon gutters and blank lines are removed before checking the JSO
   const item = '{ "a": [1, 2], "b": "x,y" }';
   const array = ["[", ...Array(400).fill(item + ","), item, "]"]
     .map((row, i) => `${i + 1}: ${row}`).join("\n");
-  assert.ok(compact(array).compText.includes(`first[0]: ${item}\nfirst[1]: ${item}\nlast[400]: ${item}`));
+  assert.ok(!compact(array)?.compText.includes("large JSON"));
+  assert.ok(compact("Read file items.json\n" + array).compText.includes(`first[0]: ${item}\nfirst[1]: ${item}\nlast[400]: ${item}`));
   for (const input of [wrapped(4079), data.replaceAll(": ", ":")]) {
     assert.ok(!compact(input)?.compText.includes("large JSON"));
   }
@@ -360,7 +361,7 @@ test("OpenCode test runners preserve failures, traceback text and summaries", ()
 });
 
 test("head and tail bypass direct reads and file pipelines within each shell chain", () => {
-  for (const cmd of ["head -n 3 file", "run | tail -20 && X=y cat file | head -5",
+  for (const cmd of ['FOO="a|b" cat file | head -20', "head -n 3 file", "run | tail -20 && X=y cat file | head -5",
     "run || nl file | sort | tail -n 5", "run; bat file | tail -2",
     "run | tail -2\nget-content a | head -3"]) {
     assert.equal(isShellRangeCommand(cmd), true, cmd);
@@ -385,4 +386,13 @@ test("OpenAI dedup markers count consecutive tool outputs as one one-based turn"
   const sent = JSON.parse(out.outStr).messages;
   assert.equal(sent[3].content, content);
   assert.match(sent[5].content, /unchanged since turn 3 of ledger.txt/);
+});
+
+test("numeric YAML keys survive dedup, junk and logs", () => {
+  const content = "1: foo\n2: bar\n3: baz\n4: qux";
+  const input = { metaKnown: true, toolName: "Read", filePath: "items.yaml", content, contentHash: sha256(content) };
+  const old = content.replace("qux", "old");
+  assert.equal(dedupFileReadOpt(input, { content: Buffer.from(old), contentHash: sha256(old), turnSeen: 1 }), null);
+  assert.equal(guardJunkBlobOpt(input), null);
+  assert.equal(compactLogsOpt({ ...input, toolName: "Bash" }), null);
 });

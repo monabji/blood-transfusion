@@ -47,6 +47,7 @@ def is_shell_range_command(cmd):
     ):
         return True
     chain = start = i = 0
+    first_pipe = None
     quote = ""
     while i <= len(lower):
         c = lower[i:i + 1]
@@ -62,13 +63,16 @@ def is_shell_range_command(cmd):
             if HEAD_TAIL.search(lower[start:i]):
                 if start == chain:
                     return True
-                first = lower[chain:lower.index("|", chain, i)].lstrip()
+                first = lower[chain:first_pipe].lstrip()
                 tokens = re.split(r"[ \t]+", first)
                 if next((t for t in tokens if "=" not in t), "") in FILE_DUMPS:
                     return True
             start = i + 1 + pair
             if pair or c != "|":
                 chain = start
+                first_pipe = None
+            elif first_pipe is None:
+                first_pipe = i
             i = start
         else:
             i += 1
@@ -131,12 +135,15 @@ def lines(s):
 
 
 def gutter(rows):
+    read_wrapper = False
     seq = count = before = prev = 0
     for i, row in enumerate(rows):
         if not row.rstrip("\r\n"):
             continue
         m = GUTTER.match(row)
         if m and (num := int(m[1])):
+            if not read_wrapper and row[m.end(1)] == ":":
+                return
             if not count:
                 first, start = i, num
             seq += not count or prev + 1 == num
@@ -150,6 +157,8 @@ def gutter(rows):
                 return
             break
         else:
+            if not count and row.strip(" \t\r\n").startswith(("Read file ", "<file", "<path", "<content>")):
+                read_wrapper = True
             before += 1
             if before > 2:
                 return

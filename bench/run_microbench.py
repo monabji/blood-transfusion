@@ -22,13 +22,13 @@ from pathlib import Path
 
 def run_cmd_capture_rss(cmd):
     """Spawn cmd and capture its exact external peak RSS (KiB) via os.wait4."""
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    _, status, rusage = os.wait4(proc.pid, 0)
-    stdout = proc.stdout.read() if proc.stdout else ""
-    stderr = proc.stderr.read() if proc.stderr else ""
-    proc.stdout.close() if proc.stdout else None
-    proc.stderr.close() if proc.stderr else None
-    returncode = os.waitstatus_to_exitcode(status)
+    with tempfile.TemporaryFile(mode="w+t") as out, tempfile.TemporaryFile(mode="w+t") as err:
+        proc = subprocess.Popen(cmd, stdout=out, stderr=err)
+        _, status, rusage = os.wait4(proc.pid, 0)
+        proc.returncode = returncode = os.waitstatus_to_exitcode(status)
+        out.seek(0)
+        err.seek(0)
+        stdout, stderr = out.read(), err.read()
     # On Linux, ru_maxrss is in KiB.
     ext_rss_kib = int(rusage.ru_maxrss)
     if returncode != 0:
@@ -78,14 +78,31 @@ def safe_file_size(path_str):
         return 0
 
 
+def cpu_setting(name):
+    try:
+        return (Path("/sys/devices/system/cpu/cpu0/cpufreq") / name).read_text().strip()
+    except OSError:
+        return None
+
+
 def collect_machine_metadata(transfusion_bin, python_ref, node_ref):
     python_bin = shutil.which("python3") or sys.executable
     node_bin = shutil.which("node") or ""
+    freq = cpu_setting("scaling_cur_freq")
+    try:
+        profile = subprocess.check_output(
+            ["powerprofilesctl", "get"], stderr=subprocess.DEVNULL, text=True, timeout=2
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        profile = None
     return {
         "os": platform.system(),
         "kernel": platform.release(),
         "arch": platform.machine(),
         "cpu_model": get_cpu_model(),
+        "power_profile": profile or "unknown",
+        "cpu_governor": cpu_setting("scaling_governor") or "unknown",
+        "cpu_freq_khz": int(freq) if freq and freq.isdecimal() else None,
         "cpu_cores": os.cpu_count() or 0,
         "ram_total_kib": get_total_ram_kib(),
         "versions": {

@@ -252,6 +252,7 @@ function detectGutter(buf, spans) {
   let trailingIsMeta = false;
   let codeEndIdx = 0;
   let inGutterPrefix = true;
+  let readWrapper = false;
 
   for (let i = 0; i < spans.length; i++) {
     const sp = spans[i];
@@ -261,8 +262,12 @@ function detectGutter(buf, spans) {
       trailingNonEmpty++;
       continue;
     }
-    const [ln] = stripLineGutter(line);
+    const [ln, offset] = stripLineGutter(line);
     if (ln !== null) {
+      const delimiter = line[offset - 1] === 32 ? offset - 2 : offset - 1;
+      if (!readWrapper && line[delimiter] === 58) {
+        return { hasGutter: false, startLine: 1, firstCodeIdx: 0, codeEndIdx: spans.length, codeLineCount: spans.length };
+      }
       if (gutterLines === 0) {
         firstNum = ln;
         firstCodeIdx = i;
@@ -279,6 +284,10 @@ function detectGutter(buf, spans) {
       const trLine = trimAsciiSlice(line);
       trailingIsMeta = trLine.length > 0 && (trLine[0] === 60 || trLine[0] === 40);
     } else {
+      if (!gutterLines && !readWrapper) {
+        const header = trimAsciiSlice(line).subarray(0, 10).toString("utf8");
+        readWrapper = ["Read file ", "<file", "<path", "<content>"].some(prefix => header.startsWith(prefix));
+      }
       nonEmptyBefore++;
       if (nonEmptyBefore > 2) {
         return {
@@ -717,6 +726,7 @@ export function isShellRangeCommand(cmd) {
   const lower = asciiLowerStr(cmd || "");
   if (/sed -(?:n|en|rn|-quiet|-silent)/.test(lower) || hasAwkNrFilter(lower)) return true;
   let chain = 0;
+  let firstPipe = null;
   let start = 0;
   let quote = "";
   for (let i = 0; i <= lower.length; i++) {
@@ -737,12 +747,15 @@ export function isShellRangeCommand(cmd) {
     const seg = lower.slice(start, i);
     if (seg.includes("head -n") || seg.includes("tail -n") || hasHeadOrTailNumFlag(seg)) {
       if (start === chain) return true;
-      const first = lower.slice(chain, lower.indexOf("|", chain)).trimStart();
+      const first = lower.slice(chain, firstPipe).trimStart();
       if (FILE_DUMPS.has(first.split(/[ \t]+/).find(t => !t.includes("=")))) return true;
     }
     if (pair) i++;
     start = i + 1;
-    if (pair || c !== "|") chain = start;
+    if (pair || c !== "|") {
+      chain = start;
+      firstPipe = null;
+    } else if (firstPipe === null) firstPipe = i;
   }
   return false;
 }

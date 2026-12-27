@@ -5,12 +5,13 @@ Runs Blood, Python, and Node.js in subprocesses on a sample JSONL corpus across
 each requested mode and checks:
   1. fail_open_count == 0 for all 3 engines
   2. deterministic == True and determinism_mismatches == 0 for all 3 engines
-  3. Same pass set triggered on each payload (`passes` field)
+  3. Identical SHA-256 and same pass set triggered on each payload (`passes` field)
   4. Aggregate stripped bytes (orig_bytes - sent_bytes) within ±tolerance-pct
   5. passthrough / escape-hatch / sensitive-path payloads remain unmodified
 """
 
 import argparse
+from collections import Counter
 import json
 import subprocess
 import sys
@@ -61,6 +62,10 @@ def main():
 
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     corpus_meta = load_corpus_meta(args.corpus)
+    coverage = Counter(
+        (rec.get("category") or "flagged").lower()
+        for rec in corpus_meta.values() if is_bypass_expected(rec)
+    )
     all_ok = True
 
     with tempfile.TemporaryDirectory(prefix="transfusion-parity-") as tmpdir:
@@ -173,10 +178,14 @@ def main():
                 eng: {p["id"]: p for p in reports[eng].get("per_payload", [])}
                 for eng in ("blood", "python", "node")
             }
-            all_ids = sorted(set(by_id["blood"]) | set(by_id["python"]) | set(by_id["node"]))
+            all_ids = sorted(set(corpus_meta) | set(by_id["blood"]) | set(by_id["python"]) | set(by_id["node"]))
+            hash_diffs = []
             pass_diffs = []
             bypass_fails = []
             for pid in all_ids:
+                hashes = [entries.get(pid, {}).get("sha256") for entries in by_id.values()]
+                if not all(hashes) or not hashes[0] == hashes[1] == hashes[2]:
+                    hash_diffs.append(pid)
                 bp = sorted(by_id["blood"].get(pid, {}).get("passes", []))
                 pp = sorted(by_id["python"].get(pid, {}).get("passes", []))
                 np_ = sorted(by_id["node"].get(pid, {}).get("passes", []))
@@ -189,10 +198,16 @@ def main():
                         entry = by_id[eng].get(pid)
                         if not entry:
                             bypass_fails.append((pid, eng, "missing"))
-                        elif entry.get("passes") and entry.get("sent_bytes") != entry.get("orig_bytes"):
+                        elif entry.get("orig_bytes") is None or entry.get("sent_bytes") != entry["orig_bytes"]:
                             bypass_fails.append(
-                                (pid, eng, f"sent={entry['sent_bytes']} orig={entry['orig_bytes']} passes={entry['passes']}")
+                                (pid, eng, f"sent={entry.get('sent_bytes')} orig={entry.get('orig_bytes')} passes={entry.get('passes')}")
                             )
+
+            if hash_diffs:
+                all_ok = False
+                print(f"[FAIL] Missing or mismatched SHA-256 for {len(hash_diffs)} payload(s): {', '.join(hash_diffs)}")
+            else:
+                print(f"[OK]   All {len(all_ids)} payload SHA-256 hashes match across blood, python, node.")
 
             if pass_diffs:
                 all_ok = False
@@ -209,7 +224,8 @@ def main():
                 for pid, eng, reason in bypass_fails:
                     print(f"  {pid} ({eng}): {reason}")
             else:
-                print("[OK]   All passthrough/escape-hatch/sensitive-path payloads remained unmodified.")
+                counts = ", ".join(f"{cat}={count}" for cat, count in sorted(coverage.items()))
+                print(f"[OK]   Bypass byte counts verified ({counts or '0 bypass payloads'}).")
 
     if all_ok:
         print("\nPARITY CHECK PASSED")
