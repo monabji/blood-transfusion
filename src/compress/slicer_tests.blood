@@ -650,3 +650,38 @@ export function* regexAfterOtherKeywords(x: any): any {
     assert cpp_out.comp_text.contains("int verify_cpp_entry(int x) {")
     assert cpp_out.comp_text.contains("return x + 88;")
 }
+
+test "slicer handles TS default and instanceof regex keywords while guarding property access and identifiers" {
+    let ts_re = std.bytes.Bytes.new()
+    ts_re.push_str(r#"export default /foo}/;
+export function divGuardAndInstanceof(a: any, obj: any): number {
+  const mydefault = 8;
+  const myinstanceof = 6;
+  const d1 = mydefault / 2; if (a) { const s1 = "x/y"; }
+  const d2 = obj.default / 2; if (a) { const s2 = "x/y"; }
+  const d3 = myinstanceof / 2; if (a) { const s3 = "x/y"; }
+  const d4 = obj.instanceof / 2; if (a) { const s4 = "x/y"; }
+  const r1 = a instanceof /foo}/;
+  return d1 + d2 + d3 + d4 + (r1 ? 1 : 0);
+}
+"#)
+    let ti: u64 = 0u64
+    while ti < 12u64 {
+        ts_re.push_str("export function padDef_$ti(n: number): number {\n")
+        let tj: u64 = 0u64
+        while tj < 22u64 {
+            ts_re.push_str("  const v$tj = n + $tj;\n")
+            tj += 1u64
+        }
+        ts_re.push_str("  return v0;\n}\n")
+        ti += 1u64
+    }
+    ts_re.push_str("export function targetAfterDefInst(s: string): number {\n  return s.length + 21;\n}\n")
+    let out = slice_code_query_aware(
+        CompressInput { tool_name: "Read", file_path: "def_inst.ts", meta_known: true, content: std.text.from_utf8_lossy(ts_re.view_of()) },
+        CompressContext { latest_user_prompt: "fix targetAfterDefInst" },
+    )
+    assert out.changed
+    assert out.comp_text.contains("export function targetAfterDefInst(s: string): number {")
+    assert out.comp_text.contains("return s.length + 21;")
+}

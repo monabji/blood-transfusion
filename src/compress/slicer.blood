@@ -460,6 +460,12 @@ priv fn is_ts_regex_keyword_before(code: [u8], slash_pos: u64) -> bool {
     if wlen == 6u64 {
         return word == b"return" || word == b"typeof" || word == b"delete"
     }
+    if wlen == 7u64 {
+        return word == b"default"
+    }
+    if wlen == 10u64 {
+        return word == b"instanceof"
+    }
     false
 }
 

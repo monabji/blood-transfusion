@@ -117,4 +117,30 @@ test "redact_credentials_in_text bounds PEM redaction and respects JSON quote bo
     let pem_json_esc = "{\"key\":\"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADAN\\nBgkqhkiG9w0B\\n-----END PRIVATE KEY-----\",\"ok\":true}"
     let r_json_esc = redact_credentials_in_text(pem_json_esc)
     assert r_json_esc == "{\"key\":\"<redacted-private-key>\",\"ok\":true}"
+
+    // (d) RFC 1421 encrypted PEM block (multiline and JSON-escaped) with Proc-Type & DEK-Info is fully redacted
+    let pem_encrypted = "hdr\n-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n\nMIIEowIBAAKCAQEA+abcd/ef==\n-----END RSA PRIVATE KEY-----\ntlr"
+    let r_encrypted = redact_credentials_in_text(pem_encrypted)
+    assert r_encrypted == "hdr\n<redacted-private-key>\ntlr"
+
+    let pem_enc_json = "{\"k\":\"-----BEGIN RSA PRIVATE KEY-----\\nProc-Type: 4,ENCRYPTED\\nDEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\\n\\nMIIE\\/abc\\/def==\\n-----END RSA PRIVATE KEY-----\",\"ok\":true}"
+    let r_enc_json = redact_credentials_in_text(pem_enc_json)
+    assert r_enc_json == "{\"k\":\"<redacted-private-key>\",\"ok\":true}"
+
+    // (e) JSON-escaped \/ inside a PEM private key body is fully redacted
+    let pem_slash_json = "{\"k\":\"-----BEGIN PRIVATE KEY-----\\nMIIEvQ\\/IBADAN\\nBgkqhkiG\\/9w0B==\\n-----END PRIVATE KEY-----\",\"ok\":true}"
+    let r_slash_json = redact_credentials_in_text(pem_slash_json)
+    assert r_slash_json == "{\"k\":\"<redacted-private-key>\",\"ok\":true}"
+
+    // (f) Unclosed PRIVATE KEY followed by non-PEM prose with colons/commas stops at newline and does NOT over-redact
+    let pem_prose = "-----BEGIN PRIVATE KEY-----\nNote: this prose has colons, commas, and dashes - keep it!\nSecond safe line: ok, really.\n-----END PRIVATE KEY-----"
+    let r_prose = redact_credentials_in_text(pem_prose)
+    assert r_prose == "<redacted-private-key>\nNote: this prose has colons, commas, and dashes - keep it!\nSecond safe line: ok, really.\n-----END PRIVATE KEY-----"
+
+    // (g) Proc-Type/DEK-Info header followed by non-PEM prose (no valid closing body) does NOT over-redact
+    let pem_hdr_prose = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nNote: not a key, keep me!\n-----END RSA PRIVATE KEY-----"
+    let r_hdr_prose = redact_credentials_in_text(pem_hdr_prose)
+    assert r_hdr_prose.contains("<redacted-private-key>")
+    assert r_hdr_prose.contains("Note: not a key, keep me!")
+    assert r_hdr_prose.contains("-----END RSA PRIVATE KEY-----")
 }

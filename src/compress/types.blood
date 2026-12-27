@@ -748,6 +748,74 @@ priv fn is_valid_pem_body_byte(c: u8) -> bool {
         || c == 13u8 // '\r'
 }
 
+priv fn is_valid_pem_header_byte(c: u8) -> bool {
+    is_valid_pem_body_byte(c) || c == 58u8 || c == 44u8 || c == 45u8 // ':', ',', '-'
+}
+
+/// Advances `start` past leading RFC 1421 encrypted PEM header lines (`Proc-Type:` / `DEK-Info:`)
+/// immediately following `-----BEGIN ... PRIVATE KEY-----`.
+/// Supports both literal line breaks and JSON-escaped `\n` / `\r`.
+priv fn skip_leading_pem_headers(bytes: [u8], start: u64, scan_lim: u64) -> u64 {
+    let bounded: [u8] = bytes[0..scan_lim]
+    let p: u64 = start
+    let header_lines: u64 = 0u64
+    while p < scan_lim && header_lines < 4u64 {
+        let next_line: u64 = p
+        let saw_break: bool = false
+        while next_line < scan_lim {
+            let b: u8 = bytes[next_line]
+            if b == 10u8 || b == 13u8 {
+                saw_break = true
+                next_line += 1u64
+                continue
+            }
+            if b == 32u8 || b == 9u8 {
+                next_line += 1u64
+                continue
+            }
+            if b == 92u8 && next_line + 1u64 < scan_lim && (bytes[next_line + 1u64] == 110u8 || bytes[next_line + 1u64] == 114u8) {
+                saw_break = true
+                next_line += 2u64
+                continue
+            }
+            break
+        }
+        if !saw_break || next_line >= scan_lim {
+            break
+        }
+        let hdr_len: u64 = if match_ci_at(bounded, next_line, b"proc-type:") {
+            10u64
+        } else if match_ci_at(bounded, next_line, b"dek-info:") {
+            9u64
+        } else {
+            0u64
+        }
+        if hdr_len == 0u64 {
+            break
+        }
+        let hp: u64 = next_line + hdr_len
+        while hp < scan_lim {
+            let hb: u8 = bytes[hp]
+            if hb == 10u8 || hb == 13u8 {
+                break
+            }
+            if hb == 92u8 && hp + 1u64 < scan_lim && (bytes[hp + 1u64] == 110u8 || bytes[hp + 1u64] == 114u8) {
+                break
+            }
+            if hb == 45u8 && match_exact_at(bounded, hp, b"-----") {
+                return p
+            }
+            if !is_valid_pem_header_byte(hb) {
+                return p
+            }
+            hp += 1u64
+        }
+        p = hp
+        header_lines += 1u64
+    }
+    p
+}
+
 /// Pure single-pass O(n) credential redactor for `--record` trace bodies.
 /// Fast-paths zero-allocation clone when `contains_credential_pattern` returns false.
 pub fn redact_credentials_in_text(text: str) -> str {
@@ -777,7 +845,7 @@ pub fn redact_credentials_in_text(text: str) -> str {
                     out.push_str("<redacted-private-key>")
                     let after_hdr: u64 = hdr_end + 5u64
                     let scan_lim: u64 = if after_hdr + 16_384u64 < n { after_hdr + 16_384u64 } else { n }
-                    let p: u64 = after_hdr
+                    let p: u64 = skip_leading_pem_headers(bytes, after_hdr, scan_lim)
                     let matched_end: Option<u64> = Option.None
                     while p < scan_lim {
                         let pb: u8 = bytes[p]
@@ -797,7 +865,7 @@ pub fn redact_credentials_in_text(text: str) -> str {
                         if pb == 92u8 {
                             if p + 1u64 < scan_lim {
                                 let nx: u8 = bytes[p + 1u64]
-                                if nx == 110u8 || nx == 114u8 || nx == 92u8 {
+                                if nx == 110u8 || nx == 114u8 || nx == 92u8 || nx == 47u8 {
                                     p += 2u64
                                     continue
                                 }
