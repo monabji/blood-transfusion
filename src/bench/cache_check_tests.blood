@@ -52,3 +52,30 @@ test "bench cache-check ignores null cache_control and hashes model before check
     assert previous.len() == 1
     assert bench_compare(b, .AnthropicMessages, mut previous)? == 1
 }
+
+test "bench cache-check keeps system, tools and tool_addition prefixes across a 15-turn restart in all modes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bench-system-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("trajectory.jsonl")?
+        let out = dir.join("report.json")?
+        let lines = std.bytes.Bytes.new()
+        let turn: u64 = 1u64
+        while turn <= 15u64 {
+            lines.push_str("{\"turn\":$turn,\"route\":\"anthropic.messages\",\"client_session_id\":\"s\",\"body\":${w4b_turn(turn)}}\n")
+            turn += 1u64
+        }
+        std.sys.Fs.write_atomic(path, std.text.from_utf8_lossy(lines.view_of()))?
+        let modes: [transfusion.compress.CompressionMode; 4] = [.Passthrough, .Safe, .Balanced, .Aggressive]
+        for mode in modes {
+            assert bench_cache_check(BenchCacheCheckArgs { trajectory: path.clone(), restart_turn: 8, mode, out: out.clone() }) == 0
+            let json = std.sys.Fs.read_text(out)?
+            let c = std.json.Cursor.new(json)
+            assert c.field("prefix_breaks")?.as_u64()? == 0
+            assert c.field("breakpoints_checked")?.as_u64()? > 100
+            assert c.field("fail_open_count")?.as_u64()? == 0
+            let system = c.field("pass_bytes")?.field("system")?.as_u64()?
+            assert (system > 0) == (mode != transfusion.compress.CompressionMode.Passthrough)
+        }
+    }
+}

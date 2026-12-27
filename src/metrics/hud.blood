@@ -560,19 +560,19 @@ priv fn cache_hit_pct_tenths(snap: HudSnapshot) -> u64 {
     (snap.api_cache_read.to_f64() * 1000.0 / denom.to_f64() + 0.5).to_u64()
 }
 
-/// Allocates `target_sum` integer units across 5 pass byte counts using the largest-remainder method.
-/// Order: `[logs, dedup, slicer, junk, tools]`. Guarantees sum == `target_sum` when `total > 0`.
-priv fn allocate_shares(vals: [u64; 5], total: u64, target_sum: u64) -> [u64; 5] {
-    let out: [u64; 5] = [0, 0, 0, 0, 0]
+/// Allocates `target_sum` integer units across 6 pass byte counts using the largest-remainder method.
+/// Order: `[logs, dedup, slicer, junk, tools, system]`. Guarantees sum == `target_sum` when `total > 0`.
+priv fn allocate_shares(vals: [u64; 6], total: u64, target_sum: u64) -> [u64; 6] {
+    let out: [u64; 6] = [0, 0, 0, 0, 0, 0]
     if total == 0u64 || target_sum == 0u64 {
         return out
     }
-    let rems: [f64; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    let rems: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     let used: u64 = 0
     let target_f = target_sum.to_f64()
     let total_f = total.to_f64()
     let i: u64 = 0
-    while i < 5u64 {
+    while i < 6u64 {
         if vals[i] > 0u64 {
             let exact = vals[i].to_f64() * target_f / total_f
             let fl = exact.to_u64()
@@ -588,7 +588,7 @@ priv fn allocate_shares(vals: [u64; 5], total: u64, target_sum: u64) -> [u64; 5]
         let best_idx: u64 = 0
         let found: bool = false
         let j: u64 = 0
-        while j < 5u64 {
+        while j < 6u64 {
             if vals[j] > 0u64 {
                 if !found || rems[j] > rems[best_idx]
                     || (rems[j] == rems[best_idx] && vals[j] > vals[best_idx])
@@ -607,8 +607,8 @@ priv fn allocate_shares(vals: [u64; 5], total: u64, target_sum: u64) -> [u64; 5]
     out
 }
 
-priv fn pass_vals_array(p: PassSavingsBytes) -> [u64; 5] {
-    [p.logs, p.dedup, p.slicer, p.junk, p.tools]
+priv fn pass_vals_array(p: PassSavingsBytes) -> [u64; 6] {
+    [p.logs, p.dedup, p.slicer, p.junk, p.tools, p.system]
 }
 
 priv fn format_pass_legend(p: PassSavingsBytes, color: bool) -> str {
@@ -618,14 +618,14 @@ priv fn format_pass_legend(p: PassSavingsBytes, color: bool) -> str {
         return ""
     }
     let pcts = allocate_shares(vals, total, 100u64)
-    let names: [str; 5] = ["Logs", "Dedup", "Slicer", "Junk", "Tools"]
-    let colors: [str; 5] = ["\x1b[31m", "\x1b[36m", "\x1b[33m", "\x1b[35m", "\x1b[32m"]
+    let names: [str; 6] = ["Logs", "Dedup", "Slicer", "Junk", "Tools", "System"]
+    let colors: [str; 6] = ["\x1b[31m", "\x1b[36m", "\x1b[33m", "\x1b[35m", "\x1b[32m", "\x1b[34m"]
     let reset = ansi_code(color, "\x1b[0m")
     let out = std.bytes.Bytes.with_capacity(96)
     let first: bool = true
     let i: u64 = 0
-    while i < 5u64 {
-        // Always show Logs, Dedup, Slicer, Junk; show Tools when non-zero.
+    while i < 6u64 {
+        // Always show Logs, Dedup, Slicer, Junk; show Tools and System when non-zero.
         if i < 4u64 || vals[i] > 0u64 {
             if !first {
                 out.push_str(" | ")
@@ -650,13 +650,13 @@ priv fn format_pass_bar(p: PassSavingsBytes, bar_width: u64, color: bool) -> str
         return ""
     }
     let segs = allocate_shares(vals, total, bar_width)
-    let glyphs: [str; 5] = ["█", "▓", "▒", "░", "▪"]
-    let colors: [str; 5] = ["\x1b[31m", "\x1b[36m", "\x1b[33m", "\x1b[35m", "\x1b[32m"]
+    let glyphs: [str; 6] = ["█", "▓", "▒", "░", "▪", "▫"]
+    let colors: [str; 6] = ["\x1b[31m", "\x1b[36m", "\x1b[33m", "\x1b[35m", "\x1b[32m", "\x1b[34m"]
     let reset = ansi_code(color, "\x1b[0m")
     let out = std.bytes.Bytes.with_capacity(bar_width * 12u64)
     let used: u64 = 0
     let i: u64 = 0
-    while i < 5u64 {
+    while i < 6u64 {
         if segs[i] > 0u64 {
             if color { out.push_str(colors[i]) }
             push_repeat_str(mut out, glyphs[i], segs[i])

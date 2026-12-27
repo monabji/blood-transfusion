@@ -291,10 +291,11 @@ pub struct PassSavingsBytes {
     pub junk: u64 = 0,
     pub slicer: u64 = 0,
     pub tools: u64 = 0,
+    pub system: u64 = 0,
 }
 
 pub fn PassSavingsBytes.total(p: PassSavingsBytes) -> u64 {
-    p.logs + p.dedup + p.junk + p.slicer + p.tools
+    p.logs + p.dedup + p.junk + p.slicer + p.tools + p.system
 }
 
 pub fn PassSavingsBytes.add(a: PassSavingsBytes, b: PassSavingsBytes) -> PassSavingsBytes {
@@ -304,6 +305,7 @@ pub fn PassSavingsBytes.add(a: PassSavingsBytes, b: PassSavingsBytes) -> PassSav
         junk: a.junk + b.junk,
         slicer: a.slicer + b.slicer,
         tools: a.tools + b.tools,
+        system: a.system + b.system,
     }
 }
 

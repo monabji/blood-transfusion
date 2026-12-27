@@ -381,6 +381,7 @@ priv fn publish_completed_request(
             pass_savings: PassSavingsBytes {
                 logs: ev.saved_logs_bytes, dedup: ev.saved_dedup_bytes, junk: ev.saved_junk_bytes,
                 slicer: ev.saved_slicer_bytes, tools: ev.saved_tools_bytes,
+                system: ev.saved_system_bytes,
             },
         }
         live.with { mut state =>
@@ -629,6 +630,7 @@ pub fn handle_client_connection(
                                 saved_junk_bytes: pass_savings.junk,
                                 saved_slicer_bytes: pass_savings.slicer,
                                 saved_tools_bytes: pass_savings.tools,
+                                saved_system_bytes: pass_savings.system,
                                 inspections: move inspections,
                             }
                             publish_completed_request(move event, store_ch, db_enabled, cfg.quiet, live_metrics_opt, hud_dirty_opt)
@@ -871,6 +873,7 @@ pub fn handle_client_connection(
                         saved_junk_bytes: pass_savings.junk,
                         saved_slicer_bytes: pass_savings.slicer,
                         saved_tools_bytes: pass_savings.tools,
+                        saved_system_bytes: pass_savings.system,
                         inspections: move inspections,
                     }
                     publish_completed_request(move event, store_ch, db_enabled, cfg.quiet, live_metrics_opt, hud_dirty_opt)

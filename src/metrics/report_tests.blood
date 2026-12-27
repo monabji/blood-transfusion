@@ -185,6 +185,9 @@ test "honest cache hit %, pass pcts sum to 100, and zero-row handling" {
     // Pass percentages must sum to exact 100
     let p = compute_pass_pcts(PassSavingsBytes { logs: 1, dedup: 1, slicer: 1, junk: 0, tools: 0 })
     assert p.logs + p.dedup + p.slicer + p.junk + p.tools == 100u64
+    let p_six = compute_pass_pcts(PassSavingsBytes { logs: 1, dedup: 1, slicer: 1, junk: 1, tools: 1, system: 1 })
+    assert p_six.logs + p_six.dedup + p_six.slicer + p_six.junk + p_six.tools + p_six.system == 100u64
+    assert p_six.system > 0u64
     let p_zero = compute_pass_pcts(PassSavingsBytes {})
     assert p_zero.logs == 0u64 && p_zero.dedup == 0u64 && p_zero.slicer == 0u64
 
@@ -567,4 +570,27 @@ test "render_receipt_ascii never overflows right border on 3-digit USD totals" {
         }
         i += 1u64
     }
+}
+
+test "stats and receipt attribute the System pass only when it saved bytes" {
+    let six = PassSavingsBytes { logs: 200, dedup: 200, junk: 150, slicer: 150, tools: 150, system: 150 }
+    assert format_pass_split_line(six) == "Logs 20% | Dedup 20% | Slicer 15% | Junk 15% | Tools 15% | System 15%"
+    assert !format_pass_split_line(PassSavingsBytes { logs: 1 }).contains("System")
+    let bar = rep_format_pass_bar(six, 40u64, false)
+    assert visible_char_count(bar) == 40u64 && bar.contains("▫")
+
+    let sum = ReceiptSummary { requests: 1, sessions: 1, pass_savings: six }
+    let card = render_receipt_ascii(sum, ReceiptOptions {})
+    assert card.contains("System 15%") && card.contains("Logs 20%") && !card.contains("…")
+    assert render_receipt_markdown(sum).contains("System 15%")
+
+    let row = mk_row("s", TEST_NOW_MS, "s1", "anthropic.messages", 200, "gpt-4.1", "alpha",
+        1, 0, 0, 1, 1, 1, 0.0, 0.0, 900, 0, 0, 0, 0, 0, 0)
+    row.saved_system_bytes = 900
+    assert row_pass_savings(row) == PassSavingsBytes { system: 900 }
+    let w = std.json.Writer.new()
+    write_pass_savings_json(mut w, row_pass_savings(row))
+    let json = w.finish()
+    let c = std.json.Cursor.new(json)
+    assert c.field("system")?.as_u64()? == 900u64 && c.field("total")?.as_u64()? == 900u64
 }

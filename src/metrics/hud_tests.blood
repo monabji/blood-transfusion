@@ -112,7 +112,13 @@ test "render_hud_full aligns box borders exactly at widths 60, 88, and 120 clamp
     with_tools.pass_savings = PassSavingsBytes { logs: 333, dedup: 333, junk: 1, slicer: 333, tools: 100 }
     let full = render_hud_full(with_tools, HudRenderOpts { width: 88, color: false, tick: 0 })
     assert_box_aligned(full, 88u64)
-    assert full.contains("Tools")
+    assert full.contains("Tools") && !full.contains("System")
+    with_tools.pass_savings.system = 200
+    for width in [60u16, 88u16, 110u16] {
+        let six = render_hud_full(with_tools, HudRenderOpts { width, color: true, tick: 0 })
+        assert_box_aligned(six, width.to_u64())
+    }
+    assert render_hud_full(with_tools, HudRenderOpts { width: 88, color: false, tick: 0 }).contains("Tools 8% | System 15%")
     assert full.contains("copied via wl-copy")
     assert full.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:7777")
 }

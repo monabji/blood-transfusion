@@ -95,6 +95,7 @@ pub fn bench_pass_bytes(mut w: std.json.Writer, p: PassSavingsBytes) {
     w.field_u64("junk", p.junk)
     w.field_u64("slicer", p.slicer)
     w.field_u64("tools", p.tools)
+    w.field_u64("system", p.system)
     w.end_object()
 }
 
@@ -104,6 +105,7 @@ priv fn bench_passes(mut w: std.json.Writer, res: PrefixProcessResult) {
     let junk = res.pass_savings.junk > 0
     let slicer = res.pass_savings.slicer > 0
     let tools = res.pass_savings.tools > 0
+    let system = res.pass_savings.system > 0
     for block in res.inspections.view_of() {
         if block.orig_bytes <= block.comp_bytes { continue }
         match block.pass_name {
@@ -112,6 +114,7 @@ priv fn bench_passes(mut w: std.json.Writer, res: PrefixProcessResult) {
             "junk" => junk = true,
             "slicer" => slicer = true,
             "tools" | "tools_minified_v1" => tools = true,
+            "system" => system = true,
             _ => (),
         }
     }
@@ -122,6 +125,7 @@ priv fn bench_passes(mut w: std.json.Writer, res: PrefixProcessResult) {
     if junk { w.str("junk") }
     if slicer { w.str("slicer") }
     if tools { w.str("tools") }
+    if system { w.str("system") }
     w.end_array()
 }
 

@@ -468,8 +468,11 @@ test "legacy requests migrate with zero savings and empty project" {
         init_telemetry_schema()?
         init_telemetry_schema()?
         let row = sql.query_one<RequestRow>("SELECT * FROM requests WHERE id = 'old'", [])?
-        assert row.project == "" && row.mode == "" && row.saved_logs_bytes == 0
-        insert_telemetry_event(sample_event("new", false))?
+        assert row.project == "" && row.mode == "" && row.saved_logs_bytes == 0 && row.saved_system_bytes == 0
+        let ev = sample_event("new", false)
+        ev.saved_system_bytes = 77
+        insert_telemetry_event(ev)?
+        assert sql.query_one<RequestRow>("SELECT * FROM requests WHERE id = 'new'", [])?.saved_system_bytes == 77
     }
 }
 
@@ -666,7 +669,7 @@ test "read-only bsqlite readers handle legacy pre-Phase-4 schema without sidecar
 
         let .Ok(rows) = read_requests_since_ro(path, 0) else { assert false; return }
         assert rows.len() == 1u64
-        assert rows[0].id == "leg_1" && rows[0].project == "" && rows[0].mode == "" && rows[0].saved_logs_bytes == 0
+        assert rows[0].id == "leg_1" && rows[0].project == "" && rows[0].mode == "" && rows[0].saved_logs_bytes == 0 && rows[0].saved_system_bytes == 0
         assert rows[0].api_input == 100 && rows[0].api_cache_read == 900
 
         let res_last = read_inspect_target_ro(path, "last")
@@ -680,5 +683,32 @@ test "read-only bsqlite readers handle legacy pre-Phase-4 schema without sidecar
         }
         assert !std.sys.Fs.exists("$path-wal")?
         assert !std.sys.Fs.exists("$path-shm")?
+    }
+}
+
+test "stores written before the System pass gain its column and stay readable without it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-pre-system-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("pre.sqlite")?
+        provide { sql.sqlite.Open(path, .{}) } {
+            init_telemetry_schema()?
+            let ev = sample_event("old", false)
+            ev.saved_tools_bytes = 5
+            insert_telemetry_event(ev)?
+            let _ = sql.exec("ALTER TABLE requests DROP COLUMN saved_system_bytes", [])?
+        }
+        let .Ok(before) = read_requests_since_ro(path, 0) else { assert false; return }
+        assert before.len() == 1u64 && before[0].saved_tools_bytes == 5 && before[0].saved_system_bytes == 0
+        provide { sql.sqlite.Open(path, .{}) } {
+            init_telemetry_schema()?
+            init_telemetry_schema()?
+            let ev = sample_event("new", false)
+            ev.ts_ms += 1
+            ev.saved_system_bytes = 9
+            insert_telemetry_event(ev)?
+        }
+        let .Ok(after) = read_requests_since_ro(path, 0) else { assert false; return }
+        assert after.len() == 2u64 && after[0].saved_system_bytes == 0 && after[1].saved_system_bytes == 9
     }
 }
