@@ -138,7 +138,7 @@ priv fn run_bench_spike() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(
         "bench-phase2 (200KB 10-block warm LRU, n=$pn/$iters): p50=${pp50_us}us p95=${pp95_us}us p99=${pp99_us}us\n"
     )?
-    if n != iters || pn != iters || pp95_us >= 1000u64 {
+    if n != iters || pn != iters || p95_us >= 1000u64 || pp95_us >= 1000u64 {
         fail std.sys.IoError { kind: .Other { code: 1 }, path: "bench-spike" }
     }
 
@@ -251,7 +251,7 @@ priv fn run_bench_spike() needs { std.sys.Stdio } fails { std.sys.IoError } {
         || slice_p95 >= 1000u64
         || tools_p95 >= 1000u64
         || e2e_p95 >= 1000u64
-        || adv_p95 >= 1500u64
+        || adv_p95 >= 1000u64
         || cold_safe_p95 >= 1000u64
         || cold_bal_p95 >= 1000u64
     {
