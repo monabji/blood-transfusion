@@ -396,7 +396,7 @@ def unittest_summary(t):
 
 
 def runner(rows):
-    unittest_hits = 0
+    node_markers = node_checks = unittest_hits = 0
     hits = [0] * 6
     for raw in rows:
         t = raw.strip()
@@ -408,6 +408,8 @@ def runner(rows):
             or " (" in t and t.endswith((") ... FAIL", ") ... ERROR", ") ... unexpected success"))
             or unittest_summary(t)
         )
+        node_markers += t.startswith(("ℹ tests ", "ℹ pass ", "ℹ fail ", "✖ failing tests:"))
+        node_checks += t.startswith("✔ ")
         hits[1] += t.startswith(JEST + ("FAIL ", "Test Suites:", "Test Files "))
         hits[2] += (
             t.startswith(CARGO + ("test result:", "ok listed="))
@@ -437,6 +439,8 @@ def runner(rows):
         hits[5] += t.startswith(GIT + ("diff --git ", "CONFLICT "))
     if unittest_hits >= 2:
         return "unittest"
+    if node_markers and node_markers + node_checks >= 2:
+        return "node"
     return next((i for i, n in enumerate(hits) if n >= 2), -1)
 
 
@@ -455,6 +459,8 @@ def passing(kind, t, failed):
         )
     if kind == "unittest":
         return not failed and unittest_pass(t)
+    if kind == "node":
+        return t.startswith("✔ ")
     if kind == 1:
         return t.startswith(JEST + ("○ ",))
     if kind == 2:
@@ -491,7 +497,9 @@ def logs(s, tool=""):
         for i, row in enumerate(rows):
             raw = row.removesuffix("\r")
             t = raw.strip()
-            if kind == "unittest":
+            if kind == "node":
+                failed |= t.startswith("✖ failing tests:")
+            elif kind == "unittest":
                 if t.startswith(("FAIL: ", "ERROR: ", "====================")):
                     failed = True
                 elif unittest_summary(t):
@@ -520,6 +528,11 @@ def logs(s, tool=""):
                 )
             if diff:
                 yield "diff", row
+            elif kind == "node" and (
+                t.startswith(("✖ ", "ℹ "))
+                or failed and not (FRAME.match(t) or raw.startswith("\t") and FRAME.match(raw))
+            ):
+                yield "verbatim", raw
             elif passing(kind, t, failed):
                 yield "pass", raw
             elif FRAME.match(t) or raw.startswith("\t") and FRAME.match(raw):
@@ -986,6 +999,10 @@ def declaration(t, lang, parent):
             return m.groups()
         if m := re.match(r"(?:const|let|var)\s+(\w+).*=>\s*(?:\{|$)", t):
             return "fn", m[1]
+        if not parent and (m := re.match(r"""(test|it|describe)\(\s*(["'])((?:\\.|(?!\2)[^\\])*)\2""", t)):
+            title = re.sub(r"\\.", " ", m[3])
+            label = re.sub("[^A-Za-z0-9]+", "_", title).strip("_")[:40].rstrip("_")
+            return ("describe" if m[1] == "describe" else "test"), label or "untitled"
         if parent and (m := re.match(r"(?:(?:get|set) )?(\w+)\s*[(<]", t)):
             if m[1] not in CONTROL:
                 return "method", m[1]
@@ -1114,20 +1131,22 @@ def brace_symbols(code, lang):
     result = []
     parent = ""
     until = -1
+    inside_class = False
     i = 0
     while i < len(code):
         if i > until:
             parent = ""
+            inside_class = False
         start = i
         i += 1
         if depth[start] and not (parent and depth[start] == 1):
             continue
-        decl = declaration(code[start].strip(), lang, parent)
+        decl = declaration(code[start].strip(), lang, inside_class)
         if not decl:
             continue
         kind, name = decl
         for j in range(start, min(start + (2 if kind == "type" else 8), len(code))):
-            if j > start and declaration(code[j].strip(), lang, parent):
+            if j > start and declaration(code[j].strip(), lang, inside_class):
                 break
             if "{" in masked[j]:
                 end = j
@@ -1135,6 +1154,7 @@ def brace_symbols(code, lang):
                     end += 1
                 container = kind in (
                     "class",
+                    "describe",
                     "namespace",
                     "impl",
                     "mod",
@@ -1144,6 +1164,7 @@ def brace_symbols(code, lang):
                 result.append((start, j, end, kind, name, parent, container))
                 if container:
                     parent, until = name, end
+                    inside_class = kind == "class"
                 i = (j if container else end) + 1
                 break
             if ";" in masked[j]:
@@ -1242,54 +1263,115 @@ def slice_code(s, path, context):
                 int(x) for x in re.findall(re.escape(prefix) + r"(\d{1,7})", src, re.I)
             )
             refs = refs[:32]
-    scored = []
+    def doc(line):
+        t = line.strip()
+        if py:
+            return t.startswith(("@", "#"))
+        return t == "*" or t.startswith(("//", "/*", "* ", "*/", "#[", "@"))
+
+    def name_score(name, exact, part):
+        return exact * (name.lower() in terms) + part * sum(
+            t.lower() in terms for t in SPLIT.split(name)
+        )
+
+    def callee(token):
+        return token.lower() if len(token) >= 4 else token
+
+    blocks = []
+    kept = set()
+    relevant = set()
+    calls = set()
+    functions = []
     for a, j, k, kind, name, parent, container in symbols:
         if container:
             continue
-        while a and code[a - 1].strip().startswith(
-            ("@", "#") if py else ("//", "/*", "* ", "*/", "#[", "@")
-        ):
+        while a and doc(code[a - 1]):
             a -= 1
-        score = 100 * (name.lower() in terms) + 120 * any(
-            numbers[a] <= v <= numbers[k] for v in refs
-        )
-        score += 35 * sum(t.lower() in terms for t in SPLIT.split(name))
+        i = len(blocks)
+        blocks.append((a, j, k, kind, name, parent))
+        if k - a < 6 or k <= j or (a < 35 and k - a < 60):
+            kept.add(i)
+        if kind in ("fn", "function", "func", "def", "method"):
+            functions.append(i)
+        score = name_score(name, 100, 35) + name_score(parent, 50, 20)
+        if any(numbers[a] <= v <= numbers[k] for v in refs):
+            score += 120
+        tokens = IDENT.findall("".join(rows[first + j : first + k + 1]))
         if score < 35 and k > j:
-            hits = {
-                t.lower()
-                for t in IDENT.findall("".join(rows[first + j : first + k + 1]))
-            } & terms
-            score += min(60, 15 * len(hits))
-        label = (
-            kind
-            + " "
-            + (parent + ("." if lang in ("ts", "py") else "::") if parent else "")
-            + name
-        )
-        scored.append(
-            (
-                a,
-                j,
-                k,
-                label,
-                score,
-                kind in ("struct", "enum", "type", "interface") and k - a < 25,
-            )
-        )
-    relevant = any(x[4] >= 35 for x in scored)
-    fallback = [x[0] for x in scored if not x[5]]
-    preserve = set(fallback[:2] + fallback[-1:])
+            score += 15 * len({t.lower() for t in tokens} & terms)
+        if score >= 35:
+            relevant.add(i)
+            calls.update(map(callee, tokens))
+
+    if relevant:
+        kept.update(relevant)
+        # Only direct references from the original relevant set, in declaration order.
+        promoted = 0
+        for i, (_, _, _, kind, name, _) in enumerate(blocks):
+            if i not in kept and kind != "test" and len(name) >= 3 and callee(name) in calls:
+                kept.add(i)
+                promoted += 1
+                if promoted == 8:
+                    break
+    else:
+        kept.update(functions[:2] + functions[-1:])
+        for i, (a, _, k, kind, _, _) in enumerate(blocks):
+            if kind in ("struct", "enum", "type", "interface") and k - a < 25:
+                kept.add(i)
+
+    tail = count - 15
+    drop = bytearray(count)
+    for i, (_, j, k, *_) in enumerate(blocks):
+        if i not in kept:
+            left, right = max(35, j + 1), min(tail, k + int(py))
+            drop[left:right] = b"\1" * max(0, right - left)
+
+    i = 0
+    while i < len(blocks):
+        a, j, k, _, _, parent = blocks[i]
+        if i in kept or a < 35 or k >= tail:
+            i += 1
+            continue
+        stop = i + 1
+        while stop < len(blocks) and stop not in kept:
+            start, _, last, _, _, owner = blocks[stop]
+            if last >= tail or owner != parent or any(
+                line.strip() and not doc(line) for line in code[k + 1 : start]
+            ):
+                break
+            k = last
+            stop += 1
+        if stop - i >= 3:
+            while not py and a < j and code[a].strip().startswith("*"):
+                a += 1
+            drop[a : k + 1] = b"\1" * (k + 1 - a)
+        i = stop
+
     out = rows[:first]
     cursor = omitted = 0
-    for a, j, k, label, score, small_type in scored:
-        if k - a < 6 or score >= 35 or not relevant and (small_type or a in preserve):
-            continue
-        left, right = max(35, j + 1), k + int(py)
-        if right - left < 4:
-            continue
+    sep = "." if lang in ("ts", "py") else "::"
+    block_index = 0
+    for match in re.finditer(b"\1{4,}", drop):
+        left, right = match.span()
         out.extend(rows[first + cursor : first + left])
+        labels = []
+        extra = 0
+        while block_index < len(blocks) and blocks[block_index][2] < left:
+            block_index += 1
+        index = block_index
+        while index < len(blocks) and blocks[index][0] < right:
+            _, _, _, kind, name, parent = blocks[index]
+            index += 1
+            label = kind + " " + (parent + sep if parent else "") + name
+            if label not in labels:
+                if len(labels) < 5:
+                    labels.append(label)
+                else:
+                    extra += 1
+        if extra:
+            labels.append(f"+{extra} more")
         out.append(
-            f"{'#' if py else '//'} ... [lines {numbers[left]}-{numbers[right - 1]} omitted by transfusion: {label}] ...\n"
+            f"{'#' if py else '//'} ... [lines {numbers[left]}-{numbers[right - 1]} omitted by transfusion: {', '.join(labels)}] ...\n"
         )
         cursor = right
         omitted += right - left

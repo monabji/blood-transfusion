@@ -9,6 +9,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from bench import generate_corpus as corpus
 from bench import run_cache_audit as audit
 from bench.generate_trajectory_15turn import trajectory
@@ -176,6 +179,38 @@ class PassTests(unittest.TestCase):
                 ref.slice_code(src + "/* unclosed", "pricing." + lang, ())
             )
         self.assertIsNone(ref.brace_lines(["const bad = \x60open"], "ts"))
+
+    def test_node_runner(self):
+        details = "✖ failed\nℹ tests 15\n✖ failing tests:\n" + "✔ evidence\n" * 4
+        trace = "    at run (node:internal/test_runner)\n" * 3
+        out = ref.logs("✔ passed test\n" * 14 + details + trace, "bash")
+        self.assertIn("14 passing/progress lines omitted", out)
+        self.assertIn(details, out)
+        self.assertIn("3 third-party/stdlib stack frames omitted", out)
+
+    def test_slicer_callees_and_windows(self):
+        def function(i):
+            call = {8: "helper16", 16: "helper20"}.get(i, "other")
+            return f"function helper{i}() {{\n" + f"  {call}({i});\n" * 10 + "}\n"
+
+        src = "".join(map(function, range(30)))
+        out = ref.slice_code(src, "sample.js", ("helper8",))
+        for i in (2, 8, 16, 29):
+            self.assertIn(function(i), out)
+        self.assertNotIn(function(20), out)
+        self.assertIn("lines 37-96 omitted by transfusion: function helper3, function helper4", out)
+        self.assertIn(", +6 more]", out)
+
+    def test_test_title_labels(self):
+        tests = [
+            f'it("handles: value-{i}", () => {{\n' + "  verify();\n" * 9 + "});\n"
+            for i in range(30)
+        ]
+        src = 'describe("core rules", () => {\n' + "".join(tests) + "});\n"
+        out = ref.slice_code(src, "sample.ts", ())
+        self.assertIn("test core_rules.handles_value_4", out)
+        self.assertIn(tests[-1], out)
+        self.assertIsNone(ref.slice_code(src, "sample.ts", ("core_rules",)))
 
     def test_minify_and_pin(self):
         schemas = corpus.tools(ROUTE, 2)
