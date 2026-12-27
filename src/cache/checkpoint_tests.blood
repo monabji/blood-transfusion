@@ -602,3 +602,30 @@ test "concurrent turns of one session all match the full path" {
         let _ = std.sync.Mutex.into_inner(move full)
     }
 }
+
+test "garbage right after a reused message fails open like the full path" {
+    let garbage: [str; 16] = [".5", "e5", "E+1", "5", "-", "0", "x1", "]", "}", "\"", ",", ",,", "null", "{}", " .5", "[]"]
+    for route in [RouteKind.AnthropicMessages, RouteKind.OpenAiChatCompletions, RouteKind.OpenAiResponses] {
+        let t = cpt_twins(4096u64)
+        let s = cpt_script(9u64)
+        let i: u64 = 0u64
+        while i < 4u64 { cpt_step(mut s); i += 1u64 }
+        let body = cpt_render(route, s.items, CptShape { breakpoint: false })
+        let raw: [u8] = body
+        let scan = new_scan_state()
+        assert scan_whole_body(route, raw, Option.None, mut scan)
+        for m in scan.marks.view_of() {
+            for g in garbage {
+                // Seed the checkpoint again: a rejected body discards it.
+                assert cpt_compare(t, CptRequest { route, body: body.clone() }, StorePolicy.MemoryOnly) is .Ok(_)
+                let b = std.bytes.Bytes.new()
+                b.push_bytes(raw[0u64..m.end])
+                b.push_str(g)
+                b.push_bytes(raw[m.end..raw.len])
+                let bad = CptRequest { route, body: std.text.from_utf8_lossy(b.view_of()) }
+                if cpt_compare(t, bad, StorePolicy.MemoryOnly) is .Err(why) { std.test.fail_msg("garbage '$g' at ${m.end}: $why") }
+            }
+        }
+        cpt_close(move t)
+    }
+}

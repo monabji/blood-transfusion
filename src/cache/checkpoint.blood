@@ -405,7 +405,8 @@ priv fn resume_scan_at(
     let doc = std.bytes.Bytes.with_capacity(body.len - from + 32u64)
     doc.push_str("{\"")
     doc.push_str(items_key(route))
-    doc.push_str("\":[0")
+    // Self-delimiting: a number would absorb garbage such as `.5` that the whole document rejects.
+    doc.push_str("\":[{}")
     let skipped: u64 = doc.len()
     doc.push_bytes(body[from..body.len])
 
