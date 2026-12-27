@@ -679,3 +679,42 @@ priv fn cpt_forget_call(mut st: PrefixCacheState, id: str) {
     }
     for k in dead.view_of() { let _ = st.blocks.remove(k) }
 }
+
+/// Sends one growing session through a store queue nobody drains except every fourth turn.
+priv fn cpt_queue_run(checkpoints: bool) -> Vec<str> {
+    let sent: Vec<str> = []
+    let store_ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(2)
+    let mu = std.sync.Mutex.new(cpt_state(checkpoints, 4096u64))
+    let s = cpt_script(41u64)
+    let turn: u64 = 0u64
+    while turn < 24u64 {
+        cpt_step(mut s)
+        let body = cpt_render(RouteKind.AnthropicMessages, s.items, CptShape { billing: "q$turn" })
+        // Every seventh turn the database is reported unavailable.
+        let down: bool = turn % 7u64 == 6u64
+        let ch_opt: Option<view std.sync.Channel<StoreCommand>> = if down { Option.None } else { Option.Some(store_ch) }
+        let r = process_request_prefix_mode_with_policy(
+            RouteKind.AnthropicMessages, body, "", "", .Balanced,
+            if down { StorePolicy.Unavailable } else { StorePolicy.Persistent }, mu, ch_opt,
+        )
+        let state = mu.with { mut st => cpt_blocks_state(st) }
+        sent.push("${cpt_summary(r)}#$state#${sha256_hex(match r.rewritten { .Some(nb) => std.text.from_utf8_lossy(nb.view_of()), .None => body.clone() })}")
+        if turn % 4u64 == 3u64 {
+            while store_ch.try_recv() is .Ok(c) { release_store_command(move c) }
+        }
+        turn += 1u64
+    }
+    std.sync.Channel.close(store_ch)
+    std.sync.Channel.close_drain(move store_ch) { move c => release_store_command(move c) }
+    let _ = std.sync.Mutex.into_inner(move mu)
+    sent
+}
+
+test "a saturated or unavailable store rolls back and recovers like the full path" {
+    let fast = cpt_queue_run(true)
+    assert fast == cpt_queue_run(false)
+    let failed: u64 = 0u64
+    for line in fast.view_of() { if line.contains("|true|true|") { failed += 1u64 } }
+    // Both failure kinds and recoveries must have happened.
+    assert failed > 3u64 && failed < 20u64
+}
