@@ -3004,11 +3004,6 @@ priv struct StagedBlock {
     key: str,
     tool_use_id: str,
     content_hash: str,
-    orig_bytes: u64,
-    comp_bytes: u64,
-    stored_comp_text: str,
-    pass_name: str,
-    unchanged: bool,
     entry: BlockCacheEntry,
     edit_idx: Option<u64>,
     span_start: u64,
@@ -3570,11 +3565,6 @@ priv fn resolve_scanned_request(
                     key: policies[sl].cache_key.clone(),
                     tool_use_id: policies[sl].row_key.clone(),
                     content_hash: policies[sl].content_hash.clone(),
-                    orig_bytes: 0u64,
-                    comp_bytes: pol_comp.len(),
-                    stored_comp_text: pol_comp.clone(),
-                    pass_name: pinned.clone(),
-                    unchanged: pol_unch,
                     entry: BlockCacheEntry {
                         pass_ver: transfusion.compress.PIPELINE_PASS_VER,
                         orig_bytes: 0u64,
@@ -3808,7 +3798,7 @@ priv fn resolve_scanned_request(
                     || is_ascii_whitespace_only(out.comp_text)
                     || comp_len >= orig_len
                     || comp_len > MAX_PERSIST_BLOCK_BYTES
-                let stored_comp_text: str = if unchanged { "" } else { out.comp_text.clone() }
+                let stored_comp_text: str = if unchanged { "" } else { move out.comp_text }
                 let comp_bytes_val: u64 = if unchanged { orig_len } else { comp_len }
 
                 let edit_idx_opt: Option<u64> = if !unchanged {
@@ -3831,8 +3821,8 @@ priv fn resolve_scanned_request(
                         pass_ver: out.pass_ver,
                         orig_bytes: t.orig_bytes,
                         comp_bytes: comp_bytes_val,
-                        comp_text: stored_comp_text.clone(),
-                        pass_name: out.pass_name.clone(),
+                        comp_text: move stored_comp_text,
+                        pass_name: move out.pass_name,
                         unchanged,
                     }
                     staged_blocks.push(StagedBlock {
@@ -3841,11 +3831,6 @@ priv fn resolve_scanned_request(
                         key: keys[i].clone(),
                         tool_use_id: eff_block_keys[i].clone(),
                         content_hash: t.content_hash.clone(),
-                        orig_bytes: t.orig_bytes,
-                        comp_bytes: comp_bytes_val,
-                        stored_comp_text,
-                        pass_name: out.pass_name,
-                        unchanged,
                         entry: new_entry,
                         edit_idx: edit_idx_opt,
                         span_start: t.span_start,
@@ -3888,11 +3873,11 @@ priv fn resolve_scanned_request(
                             tool_use_id: sb.tool_use_id.clone(),
                             content_hash: sb.content_hash.clone(),
                             pass_ver: win.pass_ver,
-                            orig_bytes: sb.orig_bytes.to_i64(),
-                            comp_bytes: sb.comp_bytes.to_i64(),
-                            comp_text: sb.stored_comp_text.clone(),
-                            pass_name: sb.pass_name.clone(),
-                            unchanged: if sb.unchanged { 1 } else { 0 },
+                            orig_bytes: win.orig_bytes.to_i64(),
+                            comp_bytes: win.comp_bytes.to_i64(),
+                            comp_text: move win.comp_text,
+                            pass_name: move win.pass_name,
+                            unchanged: if win.unchanged { 1 } else { 0 },
                         })
                     }
                 } else {
