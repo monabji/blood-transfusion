@@ -13,7 +13,8 @@ All visualization and reporting scripts use **Python 3 stdlib only** (no `matplo
 | `verify_parity.py` | Verifies byte-identical compression output parity across Blood, Node.js, and Python. |
 | `run_microbench.py` | **Benchmark 1:** Compares Blood vs. Node.js vs. Python (`p50`/`p95`/`p99` µs, Peak RSS via `VmHWM` + `wait4`, binary/runtime sizes, pass attribution). |
 | `run_cache_audit.py` | **Benchmark 2:** Part A deterministic 15-turn prefix audit (with turn-8 SQLite restart & naive baseline contrast) + Part B live server-side KV cache audit. |
-| `run_agent_eval.py` | **Benchmark 3:** 24-task / 72-run A/B coding-agent eval (`passthrough` vs. `safe` vs. `balanced`) measuring Pass@1, tokens, failed `Edit` rate, TTFT, wall time, and billed vs. list-rate equiv. USD. |
+| `run_agent_eval.py` | **Benchmark 3:** 24-task / 96-run coding-agent eval (`passthrough`, `safe`, `balanced`, `aggressive`) measuring Pass@1, tokens, failed `Edit` rate, TTFT, wall time, retries, and usage-priced cost. |
+| `bill_breakdown.py` | Splits recorded Claude Haiku 5.5 cost into input, cache read, cache write and output, from the Benchmark 2C and 3 CSVs. Offline. |
 | `render_charts.py` | Pure-Python SVG renderer producing `latency_comparison.svg`, `cache_integrity.svg`, `agent_ab_eval.svg`, and `pass_attribution.svg`. |
 | `generate_report.py` | Deterministic report generator producing `bench/RESULTS.md` directly from raw JSON/CSV artifacts (zero hardcoded numbers). |
 | `ref_node/` | Node.js reference implementation of all 5 compression passes + tests. |
@@ -46,25 +47,35 @@ python3 bench/run_microbench.py \
 
 ### Benchmark 2 — Prompt-Cache Integrity Audit
 ```bash
-# Offline deterministic 15-turn prefix check only (no API calls)
+# Offline deterministic 15-turn prefix check, all four modes (no API calls)
 python3 bench/run_cache_audit.py --skip-live
 
-# Live audit via OpenCode / NVIDIA NIM
-python3 bench/run_cache_audit.py --driver opencode-nvidia
-
-# Live audit via Anthropic API (isolated dir so main bench2_cache_audit.json is not overwritten)
-python3 bench/run_cache_audit.py --driver anthropic-http --results-dir /tmp/tf_anthropic_audit
+# Live audit via Claude Code. The separate directory keeps the offline files intact.
+# Without --include-aggressive only passthrough, safe and balanced run.
+python3 bench/run_cache_audit.py --driver claude --include-aggressive --results-dir /tmp/tf_anthropic_audit
 cp /tmp/tf_anthropic_audit/bench2_cache_audit.json bench/results/bench2_cache_audit_anthropic.json
+cp /tmp/tf_anthropic_audit/bench2_cache_turns.csv bench/results/bench2_cache_turns_anthropic.csv
+
+# Optional live audit via OpenCode / NVIDIA NIM (overwrites the unsuffixed files)
+python3 bench/run_cache_audit.py --driver opencode-nvidia --include-aggressive
 ```
+`--driver anthropic-http` sends the trajectory directly to the Messages API and needs `ANTHROPIC_API_KEY`.
 
 ### Benchmark 3 — End-to-End Agent Quality A/B Eval
 ```bash
-# NVIDIA NIM via OpenCode
-python3 bench/run_agent_eval.py --driver opencode-nvidia --concurrency 2 --resume
-
-# Live Anthropic via Claude Code
-python3 bench/run_agent_eval.py --driver claude --concurrency 2 --resume
+# Live Anthropic via Claude Code. --modes defaults to the first three modes only.
+python3 bench/run_agent_eval.py --driver claude \
+  --modes passthrough,safe,balanced,aggressive --concurrency 3
 ```
+Add `--resume` to continue an interrupted run. For a fresh run, point `--jsonl`, `--out-json` and `--out-csv` at a new directory so old rows are not reused.
+
+### Cost by Token Type
+```bash
+python3 bench/bill_breakdown.py \
+  --turns bench/results/bench2_cache_turns_anthropic.csv \
+  --eval bench/results/bench3_agent_eval.csv
+```
+The script reads rates from `src/metrics/pricing.blood`. It exits with an error if the recorded totals do not fit those rates.
 
 ### Rendering Charts & Report
 ```bash
@@ -74,7 +85,26 @@ python3 bench/generate_report.py \
   --out bench/RESULTS.md \
   --charts-dir bench/charts
 ```
-Both scripts auto-detect `bench/results/bench2_cache_audit_anthropic.json` if present (or accept `--anthropic-audit <path>`).
+Both scripts auto-detect `bench/results/bench2_cache_audit_anthropic.json` if present (or accept `--anthropic-audit <path>`). The report includes the token-type cost tables, cost and time including retries, and a table of targets met and missed.
+
+## Provenance of the Checked-In Live Results
+
+- **Model and driver:** `claude-haiku-5-5` through Claude Code, one run on 2026-12-27.
+- **Build:** the live runs used a release build of commit `2e2204d`. Later commits changed prefix storage and the tool minifier. Replaying the 500-payload corpus in `safe`, `balanced` and `aggressive` gave the same SHA-256 for all 1,500 outputs on that build and on the later `main` build. This covers compression output, not live cost or timing.
+- **Offline audit:** `bench2_cache_audit.json` holds only the deterministic check, rerun on the later `main` build. `bench2_cache_turns.csv` has a header and no rows because no live turns ran with it.
+- **NVIDIA:** there is no current result. Repeated attempts got HTTP 429 on turn 1, and the older NVIDIA numbers were removed because they came from an earlier build.
+
+The artifacts do not record a commit or binary hash, so update this section whenever you replace them.
+
+## Reading the Results
+
+- **Cost** is provider-reported token usage priced by the proxy at list rates. It is not an invoice.
+- **Retries** are discarded transport attempts. The `total_attempt_*` fields include their cost and time. Extra agent turns are normal requests and count in every total.
+- **Wall time** in Benchmark 2 is the full agent command for each turn. In Benchmark 3, all-attempt wall is summed over tasks that may overlap, so it is not elapsed suite time.
+- **TTFT** is the first upstream response body chunk, which can arrive before any generated text.
+- **Stripped bytes** are bytes removed from requests. Do not convert them, including tool-schema bytes, into token savings.
+- **Sample size** is one live run per mode, or one per task and mode. Agent paths vary between runs, so small differences do not show a saving, a speedup or an accuracy change.
+- **Cache warmth** is not controlled. Compare `first_turn_cache_read` across modes before comparing Benchmark 2 costs.
 
 ## Replaying Your Own Recorded Sessions
 
@@ -87,5 +117,5 @@ If you captured local traffic using `transfusion --record`, you can replay it di
 ## Security & Honesty Notes
 
 - Never commit API keys, `*.sqlite` databases, or raw session traces.
-- Reports separate provider-reported `actual_billed_usd` (e.g., `$0.00` on free/dev tiers) from list-rate equivalents (`equiv_sonnet4_usd`, `equiv_gpt41_usd`).
+- Despite its name, `actual_billed_usd` is priced by the proxy from provider-reported usage (`$0.00` when the model is unpriced or on a free tier). `equiv_sonnet4_usd` and `equiv_gpt41_usd` are synthetic list-rate estimates for other models.
 - All benchmark numbers, deltas, and caveats in `RESULTS.md` and `charts/*.svg` are computed dynamically from the raw files in `bench/results/`.
