@@ -146,6 +146,17 @@ Package {
   - **Shared namespace hygiene & atomics:** All files in `src/` (outside `src/compress/`) share `namespace transfusion`, so private helper names must be unique across modules (e.g., `rep_push_box_line`). Blood rejects copying an atomic from `Option`, so use `Option<view std.sync.Atomic<u64>>` for optional atomic hooks.
   - **Broken-pipe safety:** Use `std.sys.Stdio.write_out_or_broken_pipe(bytes)?` for CLI report output (`inspect`, `stats`, `receipt`) so piping to `head` exits cleanly instead of hitting `SIGPIPE`.
   - **Struct layout hot-path tip:** Keep `Vec` scratch stacks (like `tmpl_stack: Vec<u64>`) outside hot lexer state structs (`BraceLexState`) when only one language uses them, keeping cold-path slicing under `< 1ms` p95.
+- **Phase 5 verified `v0.0.24` notes & live OpenCode quirks:**
+  - **`std.os.args()` excludes `argv[0]`:** `src/bench/replay.blood` reads `/proc/self/exe` to report the running binary size instead of relying on `args[0]`.
+  - **Pre-existing debug-only test failure:** `src/cache/prefix_tests.blood:256` fails in debug `blood test` (reproduced on untouched `HEAD`); `blood test --release` passes `149/149`.
+  - **Lint advisory left intentionally:** `blood lint` emits one `unmarked_copy` advisory on `BraceLexState` (kept without `@derive(Copy)` to satisfy `large_copy_struct`); left untouched.
+  - **Live OpenCode `v2.6.7` + NVIDIA NIM integration fixes:**
+    - `tap.blood`: tolerate `usage: null` / non-object placeholder fields on intermediate OpenAI SSE chunks without tripping `tap_ok`.
+    - `server.blood`: track `upstream_eof` separately from client-socket RST and compute `tap_ok_final = summary.tap_ok && upstream_eof`.
+    - Read-output colon gutters: gate OpenCode `<digits>: ` gutters behind unambiguous wrapper headers so numeric YAML keys are not stripped as line numbers.
+    - Large guttered JSON: strip gutters before JSON compaction when unambiguous wrapper headers are present.
+    - Test-log signatures: recognize `python3 -m unittest -v` and `node --test --test-reporter=spec` (`✔ `) output in Pass 1.
+    - Shell range escape hatch: parse `&&`/`||`/`;` chains and track the first unquoted pipe per segment so piped test runners (e.g., `unittest ... | tail -20`) do not falsely trigger range bypass while genuine piped file dumps (e.g., `FOO="a|b" cat file | head -20`) still bypass compression.
 
 ---
 
@@ -211,3 +222,9 @@ Package {
   - `bench-phase3-cold-bal` (`n=50/50`): `p50=957us`, `p95=990us`, `p99=1013us`
 - **Live CLI smoke tests & audits:** Verified `--version`, `--help`, missing-DB non-creation, hostile `--project` ESC stripping (`0` `0x1b` bytes), loopback mock Anthropic `transfusion run` (`exit 0`, `saved $0.0013`, `p95 177us`), `inspect last`, `stats` / `stats --json`, `receipt` / `receipt --markdown`, `chmod 444` rollback-journal DB reads, `0` secret leaks across SQLite dump and CLI outputs, `0` project/session leaks in `receipt`, and clean `--port 0 --compact --no-db` `SIGINT` shutdown (`exit 0`).
 - **Reviews completed:** **Gemini Helium High** (0 P0, 1 P1, 6 P2) and **Gemini Neon High** (0 P0, 4 P1, 5 P2) — all confirmed P1/P2 findings resolved with regression tests.
+
+### Phase 5 (Rigorous Benchmarking — see `bench/RESULTS.md`)
+- **Static & test gates:** `blood test --release` passes `149/149` (pre-existing debug-only failure at `src/cache/prefix_tests.blood:256`); `blood lint` has only the intentional `unmarked_copy` advisory on `BraceLexState`.
+- **Bench 1 (500 payloads, `balanced`, `session_replay`):** `73.5%` reduction (`safe`: `64.2%`), Blood `8.16 MiB` (`p50=918 µs`, `p95=9,165 µs`, `277.8 MiB` `VmHWM` RSS; `6.1×` faster p95 than Node.js `v26.12.0` `62.86 MiB`, `15.8×` faster than Python `3.14.8` `71.9 KiB` stub+ref excluding `libpython`/stdlib). Buckets: `10–25 KiB` `271 µs`, `25–100 KiB` `898 µs`, `100–250 KiB` `2,413 µs` (`2.41 ms`, exceeds `1 ms` on battery `power-saver`/`powersave` governor).
+- **Bench 2A/2B/2C:** Deterministic 15-turn Anthropic audit: `0` breaks across `37` breakpoints (vs. `9` naive stateless in `balanced`/`aggressive`). Live `opencode-nvidia`: `balanced` `94.4%` hit rate (`$0.0000`). Live Anthropic `claude`: `balanced` `99.0%` hit rate, `-22.3%` cache writes (`35,408` → `27,511`), `-6.2%` billed USD (`$0.038147` → `$0.035789`).
+- **Bench 3 (24 tasks × 3 modes, `proxy_priced`):** `passthrough` `95.8%` (`23/24`, `$0.2448`), `safe` `95.8%` (`23/24`, `$0.2453`), `balanced` `91.7%` (`22/24`, `$0.2459`), `0` failed edits in all modes (`js_07_template_engine` regressed in `balanced`; `js_01_event_emitter` failed in all 3 modes). See `bench/RESULTS.md` for full per-task, per-pass, and caveat tables.

@@ -134,28 +134,28 @@ To win over Hacker News, X, and power users paying $100–$200/mo, TRANSFUSION m
 
 ---
 
-## Phase 5 — Rigorous Benchmarking (The HN Proof)
+## Phase 5 — Rigorous Benchmarking (The HN Proof) *(Completed with caveats noted)*
 **Objective:** Produce bulletproof, reproducible numbers that withstand senior-engineer scrutiny.
 
 ### Deliverables
-- [ ] **Benchmark 1 — Microbenchmark (Why Blood?):**
-  - Replay 500 real captured payloads (10KB → 2MB) through the full pipeline.
-  - Compare **Blood** vs. a clean **Python** and **Node.js** reference implementation doing the exact same passes: p50/p95/p99 latency (µs), peak RSS, and binary size.
-- [ ] **Benchmark 2 — Live Prompt-Cache Integrity Audit:**
-  - Replay identical 15-turn coding trajectories against the live Anthropic API (`off` vs. `safe` vs. `balanced`).
-  - Publish exact `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens`, and **actual billed `$`** proving cache hit rate stays ≥95%.
-- [ ] **Benchmark 3 — End-to-End Agent Quality A/B Eval:**
-  - Run Claude Code / OpenCode on **20–30 reproducible real coding tasks** (e.g., SWE-bench Verified slice or multi-file bugfix/refactor repos) in A/B mode (`Baseline` vs. `Safe` vs. `Balanced`).
-  - Measure & publish:
-    - **Task Pass@1** (proving no accuracy regression)
-    - **Total Billed Cost ($)** across the whole task (proving savings survive output tokens & retries)
-    - **Average Turns & Failed `Edit` Rate**
-    - **Median TTFT & Total Wall-Clock Time**
-- [ ] **Per-Pass Attribution Table:** Show exactly how much each pass contributes so engineers trust the methodology.
-- [ ] Publish the entire `bench/` harness so anyone can re-run it on their own sessions.
+- [x] **Benchmark 1 — Microbenchmark (Why Blood?):**
+  - Replayed 500 payloads (`10 KB` → `2 MB`, `warmup=1`, `iters=3`, `1,500` `session_replay` / `500` `cold_isolated` samples) through the full pipeline in **Blood** (`transfusion 0.1.0`, `8.16 MiB`), **Node.js** (`v26.12.0`, `62.86 MiB` runtime + ref), and **Python** (`3.14.8`, `71.9 KiB` stub + ref; excludes `libpython`/stdlib).
+  - *Results (`balanced`, `session_replay`):* corpus size reduction **73.5%** (`safe`: **64.2%**); Blood p50 **918 µs** / p95 **9,165 µs (9.16 ms)** / p99 **17,176 µs** / Peak RSS **277.8 MiB** (`VmHWM`) — **6.1×** faster p95 than Node.js (**56,233 µs**, **1,101.4 MiB**) and **15.8×** faster p95 than Python (**144,603 µs**, **271.0 MiB**). Byte-for-byte determinism `PASS` and `fail_open=0` across all modes and engines.
+  - *Bucket caveat (`balanced`, `session_replay`):* `10 KiB–25 KiB` p95 **271 µs** (`< 1 ms`) and `25 KiB–100 KiB` p95 **898 µs** (`< 1 ms`), while `100 KiB–250 KiB` p95 is **2,413 µs (2.41 ms)** (exceeds `1 ms`; still **8.7×** faster than Node.js and **29.3×** faster than Python). Run occurred on battery `power-saver` / `powersave` governor (not recorded in `bench1_microbench.json` metadata).
+- [x] **Benchmark 2 — Live Prompt-Cache Integrity Audit:**
+  - **Part A (deterministic 15-turn Anthropic `cache_control` replay, restart @ T8, 37 breakpoints):** **0** prefix breaks and `fail_open=0` across all 4 modes (`safe`: **57.8%** reduction, `balanced`: **67.2%**, `aggressive`: **70.0%**), vs. **9** prefix breaks for a naive stateless baseline in `balanced`/`aggressive`.
+  - **Part B (live `opencode-nvidia` KV cache):** `passthrough` **92.8%** hit rate (`165,471` in / `2,147,904` cache read / `0` write / `38,051` out, unpriced `$0.0000`), `safe` **91.9%** (`89,237` / `1,017,984` / `0` / `8,522`, unpriced `$0.0000`), `balanced` **94.4%** (`78,905` / `1,334,784` / `0` / `12,483`, unpriced `$0.0000`), `0` fail-open / `0` HTTP errors.
+  - **Part C (live Anthropic `claude`, 15-turn session):** `passthrough` **98.8%** hit rate (`83` in / `2,869,236` read / `35,408` write / `4,730` out, **`$0.038147`** billed), `safe` **98.9%** (`92` / `3,138,918` / `34,976` / `5,736`, **`$0.041262`** billed), `balanced` **99.0%** (`88` / `2,792,534` / `27,511` write — **-22.3%** cache writes / `4,705` out, **`$0.035789`** billed — **-6.2%** billed USD), `0` fail-open / `0` HTTP errors.
+- [x] **Benchmark 3 — End-to-End Agent Quality A/B Eval:**
+  - Ran **24** reproducible coding tasks × **3** modes (`72` runs, `cost_provenance: proxy_priced`, prompted multi-file bugfix catalog with generated contextual helper functions).
+  - *Results:* `passthrough` **95.8%** Pass@1 (`23/24`, `4.96` avg turns, `0.0%` failed edits `0/37`, `1,046 ms` median TTFT, `19.0 s` wall, **`$0.2448`** billed / `$5.3991` Sonnet 4 equiv. / `$2.4554` GPT-4.1 equiv.); `safe` **95.8%** (`23/24`, `5.04` turns, `0/35` failed edits, `1,030 ms` TTFT, `19.3 s` wall, **`$0.2453`** billed / `$5.4249` Sonnet 4 equiv. / `$2.5025` GPT-4.1 equiv.); `balanced` **91.7%** (`22/24`, `5.29` turns, `0/31` failed edits, `1,028 ms` TTFT, `20.2 s` wall, **`$0.2459`** billed / `$5.4733` Sonnet 4 equiv. / `$2.6143` GPT-4.1 equiv.).
+  - *Honest accuracy & cost caveats:* `js_07_template_engine` passed in `passthrough`/`safe` and failed hidden tests in `balanced` (`0` failed edits in all 3 modes); `js_01_event_emitter` failed in all 3 modes. Actual billed USD was nearly flat (`$0.2448` / `$0.2453` / `$0.2459`) because Claude Code's fixed system prompt dominates short ~5-turn runs and slightly higher turns (`4.96` → `5.29`) offset `tool_result` savings — contrasted with the 15-turn live Anthropic session in Benchmark 2C (**-22.3%** cache writes, **-6.2%** billed USD).
+- [x] **Per-Pass Attribution Table:** Published in `bench/RESULTS.md` across Bench 1 corpus (`safe` `74.20 MiB`, `balanced` `85.41 MiB`, `aggressive` `85.93 MiB`), Bench 2B/2C live audits, and Bench 3 (`safe` `23.3 KiB`, `balanced` `123.9 KiB` new stripped).
+- [x] Publish the entire `bench/` harness (Python stdlib-only scripts, `ref_node/`, `ref_python/`, `tasks/`, `fixtures/`, `bench/README.md`, and `transfusion bench replay` / `cache-check`).
 
 ### Exit Criteria
-- Reproducible benchmark report checked into `bench/RESULTS.md` with raw JSON/CSV data and charts.
+- [x] Reproducible benchmark report checked into `bench/RESULTS.md` with raw JSON/CSV data (`bench/results/`) and 4 SVG charts (`bench/charts/`).
+- [ ] *Unfulfilled headline targets (explicitly disclosed):* `balanced` `100 KiB–250 KiB` p95 is **2,413 µs (2.41 ms)** (above `1 ms` on battery `power-saver`/`powersave` governor), and Benchmark 3 short ~5-turn tasks did **not** show lower total billed USD (`$0.2448` → `$0.2459`) or Pass@1 parity for `balanced` (`22/24` vs. `23/24`, while `safe` held `23/24`).
 
 ---
 
