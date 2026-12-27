@@ -123,11 +123,7 @@ pub fn ResponseTap.on_chunk(mut tap: ResponseTap, raw_chunk: [u8]) {
                 },
                 .Ok(p0) => {
                     let produced: u64 = p0
-                    if tap.inflate_scratch.len() > 0 {
-                        let snap = copy_vec_bytes(tap.inflate_scratch.view_of())
-                        tap.inflate_scratch.clear()
-                        tap.feed_decoded(snap.view_of())
-                    }
+                    tap.consume_inflated()
                     while produced >= TAP_STEP_OUT_BYTES && !tap.degraded {
                         let drain_res: Result<u64, std.compress.gzip.Error> = try {
                             tap.inflate_scratch.clear()
@@ -147,11 +143,7 @@ pub fn ResponseTap.on_chunk(mut tap: ResponseTap, raw_chunk: [u8]) {
                             },
                             .Ok(n) => {
                                 produced = n
-                                if tap.inflate_scratch.len() > 0 {
-                                    let snap = copy_vec_bytes(tap.inflate_scratch.view_of())
-                                    tap.inflate_scratch.clear()
-                                    tap.feed_decoded(snap.view_of())
-                                }
+                                tap.consume_inflated()
                                 if n == 0 { break }
                             },
                         }
@@ -178,11 +170,7 @@ pub fn ResponseTap.on_chunk(mut tap: ResponseTap, raw_chunk: [u8]) {
                 },
                 .Ok(p0) => {
                     let produced: u64 = p0
-                    if tap.inflate_scratch.len() > 0 {
-                        let snap = copy_vec_bytes(tap.inflate_scratch.view_of())
-                        tap.inflate_scratch.clear()
-                        tap.feed_decoded(snap.view_of())
-                    }
+                    tap.consume_inflated()
                     while produced >= TAP_STEP_OUT_BYTES && !tap.degraded {
                         let drain_res: Result<u64, std.compress.zstd.Error> = try {
                             tap.inflate_scratch.clear()
@@ -202,11 +190,7 @@ pub fn ResponseTap.on_chunk(mut tap: ResponseTap, raw_chunk: [u8]) {
                             },
                             .Ok(n) => {
                                 produced = n
-                                if tap.inflate_scratch.len() > 0 {
-                                    let snap = copy_vec_bytes(tap.inflate_scratch.view_of())
-                                    tap.inflate_scratch.clear()
-                                    tap.feed_decoded(snap.view_of())
-                                }
+                                tap.consume_inflated()
                                 if n == 0 { break }
                             },
                         }
@@ -239,11 +223,7 @@ pub fn ResponseTap.finish(mut tap: ResponseTap) -> TapSummary {
                     | std.compress.gzip.Error.ChecksumMismatch
                     | std.compress.gzip.Error.OutputTooLarge => false
                 }
-                if tap.inflate_scratch.len() > 0 {
-                    let snap = copy_vec_bytes(tap.inflate_scratch.view_of())
-                    tap.inflate_scratch.clear()
-                    tap.feed_decoded(snap.view_of())
-                }
+                tap.consume_inflated()
                 if !ok {
                     tap.degraded = true
                 }
@@ -263,11 +243,7 @@ pub fn ResponseTap.finish(mut tap: ResponseTap) -> TapSummary {
                     | std.compress.zstd.Error.ChecksumMismatch
                     | std.compress.zstd.Error.Truncated => false
                 }
-                if tap.inflate_scratch.len() > 0 {
-                    let snap = copy_vec_bytes(tap.inflate_scratch.view_of())
-                    tap.inflate_scratch.clear()
-                    tap.feed_decoded(snap.view_of())
-                }
+                tap.consume_inflated()
                 if !ok {
                     tap.degraded = true
                 }
@@ -461,10 +437,14 @@ priv fn ResponseTap.parse_json_body(mut tap: ResponseTap, body: [u8]) {
     }
 }
 
-priv fn copy_vec_bytes(src: [u8]) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(src.len)
-    b.push_bytes(src)
-    b.into_vec()
+// Lend the decoder buffer to the passive parser without allocating a copy
+// for each chunk. Return its capacity to the decoder for the next step.
+priv fn ResponseTap.consume_inflated(mut tap: ResponseTap) {
+    if tap.inflate_scratch.len() == 0 { return }
+    let decoded = std.mem.replace(mut tap.inflate_scratch, [])
+    tap.feed_decoded(decoded.view_of())
+    decoded.clear()
+    tap.inflate_scratch = move decoded
 }
 
 // Fail open on non-object values, including streaming null placeholders.
