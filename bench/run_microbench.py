@@ -161,6 +161,7 @@ def write_attribution_csv(out_path, runs):
         "junk_bytes",
         "slicer_bytes",
         "tools_bytes",
+        "system_bytes",
     ]
     with open(out_path, "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=fieldnames)
@@ -182,6 +183,7 @@ def write_attribution_csv(out_path, runs):
                         "junk_bytes": pb.get("junk", 0),
                         "slicer_bytes": pb.get("slicer", 0),
                         "tools_bytes": pb.get("tools", 0),
+                        "system_bytes": pb.get("system", 0),
                     }
                 )
 

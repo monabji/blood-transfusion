@@ -81,6 +81,7 @@ PASS_DEFS = [
     ("junk", "Junk Guard", "#d97706"),
     ("slicer", "Query Slicer", "#dc2626"),
     ("tools", "Tool Minifier", "#7c3aed"),
+    ("system", "System", "#db2777"),
 ]
 
 
@@ -989,6 +990,7 @@ def render_pass_attribution(
                     "junk": safe_float(r.get("junk_bytes"), 0.0) or 0.0,
                     "slicer": safe_float(r.get("slicer_bytes"), 0.0) or 0.0,
                     "tools": safe_float(r.get("tools_bytes"), 0.0) or 0.0,
+                    "system": safe_float(r.get("system_bytes"), 0.0) or 0.0,
                 },
             )
         )
@@ -1022,6 +1024,10 @@ def render_pass_attribution(
                     "junk": safe_float(s.get("total_saved_junk_bytes"), 0.0) or 0.0,
                     "slicer": safe_float(s.get("total_saved_slicer_bytes"), 0.0) or 0.0,
                     "tools": safe_float(s.get("total_saved_tools_bytes"), 0.0) or 0.0,
+                    "system": safe_float(
+                        s.get("total_saved_system_bytes", s.get("saved_system_bytes")), 0.0
+                    )
+                    or 0.0,
                 },
             )
         )

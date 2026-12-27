@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TRAJECTORY = ROOT / "bench/fixtures/trajectory_15turn_anthropic.jsonl"
 MODES = ("passthrough", "safe", "balanced", "aggressive")
 DRIVERS = ("opencode-nvidia", "claude", "anthropic-http")
-METRICS = "api_input api_cache_read api_cache_write api_output orig_est_tokens sent_est_tokens proxy_us ttft_ms total_ms saved_logs_bytes saved_dedup_bytes saved_junk_bytes saved_slicer_bytes saved_tools_bytes new_stripped_bytes replayed_stripped_bytes cost_usd".split()
+METRICS = "api_input api_cache_read api_cache_write api_output orig_est_tokens sent_est_tokens proxy_us ttft_ms total_ms saved_logs_bytes saved_dedup_bytes saved_junk_bytes saved_slicer_bytes saved_tools_bytes saved_system_bytes new_stripped_bytes replayed_stripped_bytes cost_usd".split()
 FIELDS = [
     "driver",
     "mode",
@@ -113,8 +113,12 @@ def audit_db(path):
 def read_turn(path, after, driver, mode, turn):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
+        cols = {row[1] for row in db.execute("PRAGMA table_info(requests)")}
+        metric_exprs = [
+            k if k in cols else f"0 AS {k}" for k in METRICS
+        ]
         rows = db.execute(
-            f"SELECT rowid AS seq, status,tap_ok,fail_open,{','.join(METRICS)} FROM requests WHERE rowid>? AND route IN ('anthropic.messages','openai.chat_completions','openai.responses') ORDER BY rowid",
+            f"SELECT rowid AS seq, status,tap_ok,fail_open,{','.join(metric_exprs)} FROM requests WHERE rowid>? AND route IN ('anthropic.messages','openai.chat_completions','openai.responses') ORDER BY rowid",
             (after,),
         ).fetchall()
     if not rows:

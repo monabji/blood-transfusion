@@ -315,6 +315,7 @@ def _empty_db_metrics() -> Dict[str, Any]:
         "saved_junk_bytes": 0,
         "saved_slicer_bytes": 0,
         "saved_tools_bytes": 0,
+        "saved_system_bytes": 0,
         "proxy_p50_us": 0.0,
         "proxy_p95_us": 0.0,
         "ttft_median_ms": 0.0,
@@ -350,14 +351,20 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
         if err_row and int(err_row["n"] or 0) > 0:
             saw_transient_http = True
 
+        cols = {row[1] for row in cur.execute("PRAGMA table_info(requests)")}
+        saved_system_expr = (
+            "saved_system_bytes"
+            if "saved_system_bytes" in cols
+            else "0 AS saved_system_bytes"
+        )
         rows = cur.execute(
-            """
+            f"""
             SELECT
                 api_input, api_cache_read, api_cache_write, api_output,
                 orig_est_tokens, sent_est_tokens,
                 new_stripped_bytes, replayed_stripped_bytes,
                 saved_logs_bytes, saved_dedup_bytes, saved_junk_bytes,
-                saved_slicer_bytes, saved_tools_bytes,
+                saved_slicer_bytes, saved_tools_bytes, {saved_system_expr},
                 proxy_us, ttft_ms, cost_usd, fail_open, tap_ok
             FROM requests
             WHERE status >= 200 AND status < 300
@@ -415,6 +422,7 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
         "saved_junk_bytes": sum(int(r["saved_junk_bytes"] or 0) for r in rows),
         "saved_slicer_bytes": sum(int(r["saved_slicer_bytes"] or 0) for r in rows),
         "saved_tools_bytes": sum(int(r["saved_tools_bytes"] or 0) for r in rows),
+        "saved_system_bytes": sum(int(r["saved_system_bytes"] or 0) for r in rows),
         "proxy_p50_us": round(_percentile(proxy_us, 50.0), 2),
         "proxy_p95_us": round(_percentile(proxy_us, 95.0), 2),
         "ttft_median_ms": round(float(statistics.median(ttft_ms)), 2) if ttft_ms else 0.0,
@@ -1035,6 +1043,7 @@ def aggregate_results(
             "total_saved_junk_bytes": sum(int(r.get("saved_junk_bytes", 0)) for r in rows),
             "total_saved_slicer_bytes": sum(int(r.get("saved_slicer_bytes", 0)) for r in rows),
             "total_saved_tools_bytes": sum(int(r.get("saved_tools_bytes", 0)) for r in rows),
+            "total_saved_system_bytes": sum(int(r.get("saved_system_bytes", 0) or 0) for r in rows),
             "edit_calls": edit_calls,
             "failed_edit_calls": failed_edit,
             "failed_edit_rate_pct": failed_edit_rate_pct,

@@ -744,8 +744,8 @@ def build_report(
     lines.extend([
         "## Per-Pass Savings Attribution",
         "",
-        "| Dataset | Mode | Logs | Dedup/Diff | Junk Guard | Query Slicer | Tool Minifier | Total New Stripped |",
-        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Dataset | Mode | Logs | Dedup/Diff | Junk Guard | Query Slicer | Tool Minifier | System | Total New Stripped |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
     if pass_csv:
         for r in pass_csv:
@@ -756,7 +756,7 @@ def build_report(
                 f"| Bench 1 (corpus) | {md_cell(MODE_LABELS.get(m, m))} | "
                 f"{fmt_bytes(r.get('logs_bytes'))} | {fmt_bytes(r.get('dedup_bytes'))} | "
                 f"{fmt_bytes(r.get('junk_bytes'))} | {fmt_bytes(r.get('slicer_bytes'))} | "
-                f"{fmt_bytes(r.get('tools_bytes'))} | {fmt_bytes(r.get('new_stripped_bytes'))} |"
+                f"{fmt_bytes(r.get('tools_bytes'))} | {fmt_bytes(safe_int(r.get('system_bytes', 0)))} | {fmt_bytes(r.get('new_stripped_bytes'))} |"
             )
     if bench2 and isinstance(bench2.get("part_b"), dict) and not bench2["part_b"].get("skipped", False):
         for m in ("safe", "balanced"):
@@ -767,7 +767,7 @@ def build_report(
                     f"| Bench 2 (live) | {md_cell(MODE_LABELS.get(m, m))} | "
                     f"{fmt_bytes(tot.get('saved_logs_bytes', 0))} | {fmt_bytes(tot.get('saved_dedup_bytes', 0))} | "
                     f"{fmt_bytes(tot.get('saved_junk_bytes', 0))} | {fmt_bytes(tot.get('saved_slicer_bytes', 0))} | "
-                    f"{fmt_bytes(tot.get('saved_tools_bytes', 0))} | {fmt_bytes(tot.get('new_stripped_bytes', 0))} |"
+                    f"{fmt_bytes(tot.get('saved_tools_bytes', 0))} | {fmt_bytes(safe_int(tot.get('saved_system_bytes', 0)))} | {fmt_bytes(tot.get('new_stripped_bytes', 0))} |"
                 )
     if anth_live:
         for m in ("safe", "balanced"):
@@ -778,7 +778,7 @@ def build_report(
                     f"| Bench 2C (Anthropic live) | {md_cell(MODE_LABELS.get(m, m))} | "
                     f"{fmt_bytes(tot.get('saved_logs_bytes', 0))} | {fmt_bytes(tot.get('saved_dedup_bytes', 0))} | "
                     f"{fmt_bytes(tot.get('saved_junk_bytes', 0))} | {fmt_bytes(tot.get('saved_slicer_bytes', 0))} | "
-                    f"{fmt_bytes(tot.get('saved_tools_bytes', 0))} | {fmt_bytes(tot.get('new_stripped_bytes', 0))} |"
+                    f"{fmt_bytes(tot.get('saved_tools_bytes', 0))} | {fmt_bytes(safe_int(tot.get('saved_system_bytes', 0)))} | {fmt_bytes(tot.get('new_stripped_bytes', 0))} |"
                 )
     if b3_summary:
         for m in ("safe", "balanced"):
@@ -788,7 +788,7 @@ def build_report(
                     f"| Bench 3 (agent eval) | {md_cell(MODE_LABELS.get(m, m))} | "
                     f"{fmt_bytes(s.get('total_saved_logs_bytes', 0))} | {fmt_bytes(s.get('total_saved_dedup_bytes', 0))} | "
                     f"{fmt_bytes(s.get('total_saved_junk_bytes', 0))} | {fmt_bytes(s.get('total_saved_slicer_bytes', 0))} | "
-                    f"{fmt_bytes(s.get('total_saved_tools_bytes', 0))} | {fmt_bytes(s.get('total_new_stripped_bytes', 0))} |"
+                    f"{fmt_bytes(s.get('total_saved_tools_bytes', 0))} | {fmt_bytes(safe_int(s.get('total_saved_system_bytes', s.get('saved_system_bytes', 0))))} | {fmt_bytes(s.get('total_new_stripped_bytes', 0))} |"
                 )
     lines.append("")
 
