@@ -2473,6 +2473,15 @@ priv fn openai_array_prompt(body: [u8], raw: [u8]) -> str fails { std.json.Bad }
     last
 }
 
+priv fn stripped_bytes(e: BlockCacheEntry) -> u64 {
+    if e.unchanged { 0u64 } else { e.orig_bytes.saturating_sub(e.comp_bytes) }
+}
+
+/// Rough prompt size of a request body. Agent requests, mostly source code in JSON, take about 3.5 bytes a token.
+priv fn estimate_prompt_tokens(body_bytes: u64) -> u64 {
+    body_bytes * 2u64 / 7u64
+}
+
 priv fn extract_compress_context(body: [u8], scan: ScannedRequest, preserve_repair_targets: bool = false) -> transfusion.compress.CompressContext fails { std.json.Bad } {
     let prompt_b = std.bytes.Bytes.new()
     let prompt_scratch = std.bytes.Bytes.new()
@@ -3692,6 +3701,20 @@ priv fn resolve_scanned_request(
         }
     } else {
         transfusion.compress.CompressContext {}
+    }
+
+    if need_ctx {
+        // The stored outcome is replayed for good, so a later, longer prompt never changes this choice.
+        let cut: u64 = 0u64
+        for it in settled.items.view_of() { cut += it.stripped }
+        let ci: u64 = n_settled
+        while ci < n_targets {
+            if cached_entries[ci] is .Some(e) { cut += stripped_bytes(e) }
+            else if db_resolved[ci] is .Some(e) { cut += stripped_bytes(e) }
+            ci += 1u64
+        }
+        let tier: u64 = if lookup_long_prompt_tier(scan.model) is .Some(t) { t.above_prompt_tokens } else { 0u64 }
+        comp_ctx.min_slice_savings = transfusion.compress.balanced_slice_floor(estimate_prompt_tokens(body.len.saturating_sub(cut)), tier)
     }
 
     // Move zero-copy last-decoded target buffer out AFTER extract_compress_context borrows `scan`.

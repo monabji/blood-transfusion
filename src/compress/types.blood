@@ -53,6 +53,8 @@ pub struct CompressContext {
     pub latest_user_prompt: str = "",
     pub recent_error_text: str = "",
     pub recent_tool_args: str = "",
+    /// Balanced slices source only when it removes at least this many bytes. See `balanced_slice_floor`.
+    pub min_slice_savings: u64 = BALANCED_MIN_SLICE_SAVINGS,
 }
 
 /// Pure immutable input for one `tool_result` block.

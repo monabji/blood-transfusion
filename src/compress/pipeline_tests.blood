@@ -205,4 +205,17 @@ test "Balanced leaves source whole unless the cut clears its savings floor and A
     assert run_compression_pipeline(CompressionMode.Aggressive, small, Option.None, ctx).pass_name == "slicer"
     let cut = run_compression_pipeline(CompressionMode.Balanced, large, Option.None, ctx)
     assert cut.pass_name == "slicer" && large.content.len() - cut.comp_text.len() >= BALANCED_MIN_SLICE_SAVINGS
+    // On the way to a long-prompt price a smaller cut is enough.
+    let near = CompressContext { latest_user_prompt: "Fix validate_sig", min_slice_savings: balanced_slice_floor(60_000u64, 100_000u64) }
+    assert run_compression_pipeline(CompressionMode.Balanced, small, Option.None, near).pass_name == "slicer"
+}
+
+test "the slicing floor drops only between half of a long-prompt price and that price" {
+    for (prompt, tier, floor) in [
+        (0u64, 0u64, BALANCED_MIN_SLICE_SAVINGS), (90_000u64, 0u64, BALANCED_MIN_SLICE_SAVINGS),
+        (49_999u64, 100_000u64, BALANCED_MIN_SLICE_SAVINGS), (50_000u64, 100_000u64, NEAR_TIER_MIN_SLICE_SAVINGS),
+        (99_999u64, 100_000u64, NEAR_TIER_MIN_SLICE_SAVINGS), (100_000u64, 100_000u64, BALANCED_MIN_SLICE_SAVINGS),
+    ] {
+        assert balanced_slice_floor(prompt, tier) == floor
+    }
 }

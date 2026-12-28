@@ -23,6 +23,21 @@ priv fn accept_opt(orig_len: u64, move out_opt: Option<CompressOutcome>) -> Opti
 /// has no floor.
 pub const BALANCED_MIN_SLICE_SAVINGS: u64 = 16_384u64
 
+/// Floor while a session is on its way to a model's long-prompt price. Crossing that line raises the price of
+/// every token in every later request, so keeping the session below it for longer pays for smaller cuts.
+pub const NEAR_TIER_MIN_SLICE_SAVINGS: u64 = 4_096u64
+
+/// The Balanced floor for new content in a request of about `prompt_tokens`, where every request above
+/// `tier_tokens` costs more (0 when the model has one price). Past the line nothing can bring the session back
+/// under it, so the usual floor applies again.
+pub fn balanced_slice_floor(prompt_tokens: u64, tier_tokens: u64) -> u64 {
+    if prompt_tokens >= tier_tokens / 2u64 && prompt_tokens < tier_tokens {
+        NEAR_TIER_MIN_SLICE_SAVINGS
+    } else {
+        BALANCED_MIN_SLICE_SAVINGS
+    }
+}
+
 pub fn run_compression_pipeline(
     mode: CompressionMode,
     inp: CompressInput,
@@ -68,7 +83,7 @@ pub fn run_compression_pipeline(
     // 4. Pass 4 (query-aware line-number-preserving code slicer — Balanced / Aggressive only).
     if mode == CompressionMode.Balanced || mode == CompressionMode.Aggressive {
         if accept_opt(orig_len, slice_code_query_aware_opt(inp, ctx)) is .Some(slice_out) {
-            if mode == CompressionMode.Aggressive || orig_len - slice_out.comp_text.len() >= BALANCED_MIN_SLICE_SAVINGS {
+            if mode == CompressionMode.Aggressive || orig_len - slice_out.comp_text.len() >= ctx.min_slice_savings {
                 return slice_out
             }
         }

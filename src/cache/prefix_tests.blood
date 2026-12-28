@@ -2534,3 +2534,35 @@ test "a batch its sender gave up on is not saved, and an existing row wins over 
         std.sync.Channel.close_drain(move ch) { move c => release_store_command(move c) }
     }
 }
+
+test "smaller cuts are kept only on the way to the model's long-prompt price, and stay once made" {
+    // A cut of 4 to 16 KB, between the two floors.
+    let whole = make_p3_rust_file(0u64)
+    let end: u64 = find_subslice(whole, 0u64, "pub fn helper_16<") ?? 0u64
+    let rs: str = std.text.from_utf8_lossy(whole[0u64..end])
+    for (model, pad, sliced) in [
+        ("claude-haiku-5-5", 0u64, false), ("claude-haiku-5-5", 260_000u64, true), ("claude-haiku-5-5", 420_000u64, false),
+        ("claude-sonnet-5-6", 260_000u64, false),
+    ] {
+        let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+        let body = near_tier_body(model, pad, rs, "")
+        let p = process_request_prefix_mode(.AnthropicMessages, body, "", "", .Balanced, mu, Option.None)
+        assert !p.fail_open && (p.blocks_modified == 1u64) == sliced
+        // The session then grows past the line. What was sent stays the same.
+        let grown = near_tier_body(model, pad, rs, w4b_repeat("z", 300_000u64))
+        let q = process_request_prefix_mode(.AnthropicMessages, grown, "", "", .Balanced, mu, Option.None)
+        assert !q.fail_open && (q.blocks_modified == 1u64) == sliced
+        let _ = std.sync.Mutex.into_inner(move mu)
+    }
+}
+
+/// One file read after `pad` bytes of earlier talk, then `more` if there is any.
+priv fn near_tier_body(model: str, pad: u64, code: str, more: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"${w4b_repeat("a", pad)} Fix validate_sig\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"nt\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/big.rs\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"nt\",\"content\":")
+    std.json.push_str(mut b, code)
+    b.push_str("}]}")
+    if more.len > 0u64 { b.push_str(",{\"role\":\"assistant\",\"content\":\"ok\"},{\"role\":\"user\",\"content\":\"$more\"}") }
+    b.push_str("]}")
+    b.to_str() ?? ""
+}
