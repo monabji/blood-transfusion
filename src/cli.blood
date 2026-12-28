@@ -129,6 +129,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         if proxy {
             match arg {
                 "--passthrough" => { cfg.mode = .Passthrough; continue },
+                "--preserve-repair-targets" => { cfg.preserve_repair_targets = true; continue },
                 "--no-db" => { cfg.no_db = true; continue },
                 "--record" => { cfg.record = true; continue },
                 "--allow-http" => { cfg.allow_http = true; cfg.allow_private_ips = true; continue },
