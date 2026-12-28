@@ -2507,6 +2507,10 @@ test "a batch its sender gave up on is not saved, and an existing row wins over 
         let dir = std.r#test.TempDir.with_prefix("transfusion-batch-claim-")?
         defer std.r#test.TempDir.close(move dir)?
         let db_path = dir.join("s.sqlite")?
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            init_telemetry_schema()?
+            let _ = sql.exec("CREATE TRIGGER skip_block BEFORE INSERT ON compressed_blocks WHEN NEW.tool_use_id = 'ignored' BEGIN SELECT RAISE(IGNORE); END", [])?
+        }
         let healthy = std.sync.Atomic.new<bool>(true)
         let row = CompressedBlockRow {
             session_id: "s", tool_use_id: "t", content_hash: "h", pass_ver: 1, orig_bytes: 9, comp_bytes: 5,
@@ -2527,6 +2531,14 @@ test "a batch its sender gave up on is not saved, and an existing row wins over 
             other.comp_text = "other"
             let .Some(two) = save_blocks(ch, [move other], []) else { assert false; return }
             assert two[0].comp_text == "first"
+            let accepted = row.clone()
+            accepted.tool_use_id = "accepted"
+            let ignored = row.clone()
+            ignored.tool_use_id = "ignored"
+            assert save_blocks(ch, [move accepted, move ignored], []) is .None
+            let verify: Vec<BlockLookupKey> = [BlockLookupKey { session_id: "s", tool_use_id: "accepted", content_hash: "h" }]
+            let .Some(after) = lookup_blocks_read_through(ch, move verify, STORE_READY_TIMEOUT_NS) else { assert false; return }
+            assert after[0] is .Absent
             assert healthy.load(.Acquire)
             std.sync.Channel.close(ch)
             let _ = std.tasks.Task.join_ok(move worker)

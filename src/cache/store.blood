@@ -1083,7 +1083,11 @@ pub fn run_store_worker(
                                             winners.push(row.clone())
                                         } else {
                                             // An earlier writer, possibly another process, already fixed this block.
-                                            winners.push(lookup_compressed_block(row.session_id, row.tool_use_id, row.content_hash)? ?? row.clone())
+                                            let .Some(saved) = lookup_compressed_block(row.session_id, row.tool_use_id, row.content_hash)? else {
+                                                // IGNORE may suppress an insert without a conflicting row.
+                                                fail sql.Error.Transaction
+                                            }
+                                            winners.push(move saved)
                                         }
                                     }
                                     for row in snapshots.view_of() {
