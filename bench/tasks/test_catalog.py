@@ -23,6 +23,7 @@ from bench.tasks.catalog import (
     TASKS,
     TaskSpec,
     apply_reference_fix,
+    get_task,
     inject_hidden_tests,
     materialize_task,
 )
@@ -261,6 +262,25 @@ class TestCatalogSuite(unittest.TestCase):
     def test_all_tasks_offline(self) -> None:
         rc = run_all_validations()
         self.assertEqual(rc, 0, "One or more catalog tasks failed offline validation")
+
+    def test_csv_refactor_grader_uses_pristine_golden_fixtures(self) -> None:
+        from bench.run_agent_eval import _run_verification_tests
+
+        task = get_task("repo_refactor_csv")
+        for rel in ("results/bench1_latency_by_bucket.csv", "results/bench1_pass_attribution.csv"):
+            for change in ("edit", "delete"):
+                with self.subTest(path=rel, change=change), tempfile.TemporaryDirectory() as tmp:
+                    root = materialize_task(task.task_id, tmp)
+                    apply_reference_fix(task.task_id, root)
+                    if change == "edit":
+                        (root / rel).write_text("candidate output\n", encoding="utf-8")
+                    else:
+                        (root / rel).unlink()
+                    visible, hidden, tampered, overlaid, paths, error = _run_verification_tests(task, root)
+                    self.assertTrue(visible and hidden, error)
+                    self.assertTrue(tampered)
+                    self.assertEqual(paths, [rel])
+                    self.assertEqual(overlaid, [task.primary_source])
 
 
 if __name__ == "__main__":

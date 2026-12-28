@@ -35,6 +35,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from bench.benchmark_controls import add_cache_ttl, cache_label, claude_env, per_solved, priced
 from bench.tasks.catalog import TASKS, TaskSpec, get_task, inject_hidden_tests, materialize_task
+from bench.tasks.repository import GOLDEN_CSVS
 
 DEFAULT_MODELS = {
     "opencode-nvidia": "nvidia/qwen/qwen4-35b-a3b",
@@ -535,8 +536,8 @@ def _is_safe_rel_path(rel_posix: str) -> bool:
     return True
 
 
-def _is_protected_path(rel_posix: str, hidden_paths: Set[str], fixture_path: str) -> bool:
-    if rel_posix in hidden_paths or rel_posix == fixture_path:
+def _is_protected_path(rel_posix: str, protected_paths: Set[str]) -> bool:
+    if rel_posix in protected_paths:
         return True
     parts = Path(rel_posix).parts
     if not parts:
@@ -566,8 +567,9 @@ def _collect_and_overlay_changes(
     verify_dir: Path,
 ) -> Tuple[List[str], List[str], bool]:
     """Overlay only safe, non-test agent changes onto a pristine materialized verify_dir."""
-    hidden_paths = {Path(p).as_posix() for p in task.hidden_tests.keys()}
-    fixture_path = Path(task.fixture_path).as_posix()
+    protected_paths = {Path(p).as_posix() for p in (*task.hidden_tests, task.fixture_path)}
+    if task.task_id.startswith("repo_"):
+        protected_paths.update(GOLDEN_CSVS)
     agent_root_resolved = agent_workspace.resolve()
     verify_root_resolved = verify_dir.resolve()
 
@@ -591,7 +593,7 @@ def _collect_and_overlay_changes(
             dpath = dp / dname
             rel_d = dpath.relative_to(agent_workspace).as_posix()
             if dpath.is_symlink():
-                if _is_protected_path(rel_d, hidden_paths, fixture_path):
+                if _is_protected_path(rel_d, protected_paths):
                     tampered_tests = True
                     tampered_paths.append(rel_d)
                 continue
@@ -608,7 +610,7 @@ def _collect_and_overlay_changes(
                 continue
 
             if fpath.is_symlink() or _has_symlink_component(agent_workspace, rel_path):
-                if _is_protected_path(rel_posix, hidden_paths, fixture_path):
+                if _is_protected_path(rel_posix, protected_paths):
                     tampered_tests = True
                     tampered_paths.append(rel_posix)
                 continue
@@ -617,7 +619,7 @@ def _collect_and_overlay_changes(
                 resolved_src = fpath.resolve(strict=True)
                 resolved_src.relative_to(agent_root_resolved)
             except (OSError, ValueError):
-                if _is_protected_path(rel_posix, hidden_paths, fixture_path):
+                if _is_protected_path(rel_posix, protected_paths):
                     tampered_tests = True
                     tampered_paths.append(rel_posix)
                 continue
@@ -626,7 +628,7 @@ def _collect_and_overlay_changes(
                 continue
 
             data = fpath.read_bytes()
-            if _is_protected_path(rel_posix, hidden_paths, fixture_path):
+            if _is_protected_path(rel_posix, protected_paths):
                 if rel_posix not in baseline_bytes or data != baseline_bytes[rel_posix]:
                     tampered_tests = True
                     tampered_paths.append(rel_posix)
@@ -646,9 +648,8 @@ def _collect_and_overlay_changes(
                 overlaid_files.append(rel_posix)
 
     for rel_posix in sorted(baseline_bytes):
-        if _is_protected_path(rel_posix, hidden_paths, fixture_path):
-            agent_p = agent_workspace / rel_posix
-            if not agent_p.exists() or agent_p.is_symlink():
+        if _is_protected_path(rel_posix, protected_paths):
+            if not (agent_workspace / rel_posix).is_file() or _has_symlink_component(agent_workspace, Path(rel_posix)):
                 if rel_posix not in tampered_paths:
                     tampered_tests = True
                     tampered_paths.append(rel_posix)

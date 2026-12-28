@@ -8,6 +8,7 @@ from .catalog import TaskSpec
 
 REVISION = "eb1615a5e358d6a3afc91130675df0a552dbc819"
 REPORT = "results/bench1_microbench.json"
+GOLDEN_CSVS = ("results/bench1_latency_by_bucket.csv", "results/bench1_pass_attribution.csv")
 SOURCE = "run_microbench.py"
 COMMAND = ("python3", "-m", "unittest", "discover", "-s", "tests", "-v")
 
@@ -196,7 +197,7 @@ def repository_task(task_id):
     title, prompt, visible, hidden, fix = CASES[task_id]()
     files = {path: snapshot(path) for path in (
         SOURCE, "generate_corpus.py", "ref_python/transfusion_ref.py", REPORT,
-        "results/bench1_latency_by_bucket.csv", "results/bench1_pass_attribution.csv",
+        *GOLDEN_CSVS,
     )}
     prompt += "\nWork offline. Leave tests and results unchanged. Run " + " ".join(COMMAND)
     files["README.md"] = f"# {title}\n\nTransfusion bench/ at {REVISION}.\n\n{prompt}\n"
