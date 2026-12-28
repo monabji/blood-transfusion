@@ -144,3 +144,36 @@ test "redact_credentials_in_text bounds PEM redaction and respects JSON quote bo
     assert r_hdr_prose.contains("Note: not a key, keep me!")
     assert r_hdr_prose.contains("-----END RSA PRIVATE KEY-----")
 }
+
+test "opt-in repair targets retain exact code while lookups and unrelated reads still slice" {
+    let inp = CompressInput {
+        tool_name: "Read",
+        file_path: "/work/src/parser.rs",
+        meta_known: true,
+        content: make_rust_file(true, false),
+    }
+    let prompt = "Fix `validate_sig` in `src/parser.rs`"
+    let normal = CompressContext { latest_user_prompt: prompt.clone() }
+    let repair = CompressContext { latest_user_prompt: prompt, preserve_repair_targets: true }
+    let mode = CompressionMode.Balanced
+    assert run_compression_pipeline(mode, inp, Option.None, normal).pass_name == "slicer"
+    let kept = run_compression_pipeline(mode, inp, Option.None, repair)
+    assert !kept.changed
+    assert kept.comp_text == inp.content
+    assert kept == run_compression_pipeline(mode, inp, Option.None, repair)
+
+    let lookup = CompressContext {
+        latest_user_prompt: "Read `validate_sig` in `src/parser.rs`",
+        preserve_repair_targets: true,
+    }
+    assert run_compression_pipeline(mode, inp, Option.None, lookup).pass_name == "slicer"
+    let other = CompressContext {
+        latest_user_prompt: "Fix `validate_sig` in `rc/parser.rs`",
+        recent_tool_args: "Fix `src/parser.rs`",
+        preserve_repair_targets: true,
+    }
+    assert run_compression_pipeline(mode, inp, Option.None, other).pass_name == "slicer"
+    assert !named_repair_target("Fix `parser.rs", inp.file_path)
+    assert !named_repair_target("Fixture `parser.rs`", inp.file_path)
+    assert named_repair_target("  FIX `parser.rs`", inp.file_path)
+}

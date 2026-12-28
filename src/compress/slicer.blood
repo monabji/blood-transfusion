@@ -2135,6 +2135,31 @@ priv fn coalesced_run_start(lang: SliceLang, bytes: [u8], spans: [LineSpan], cod
     at
 }
 
+// The coding trials used "Fix ..." with backtick-quoted source paths. Keep
+// this experiment narrow: tool arguments and diagnostics cannot opt a file in.
+priv fn named_repair_target(prompt: str, path: [u8]) -> bool {
+    let text = trim_ascii_slice(prompt)
+    if path.len == 0u64 || !match_ci_at(text, 0u64, b"fix ") {
+        return false
+    }
+    let pos: u64 = 4u64
+    while pos < text.len {
+        let open = std.bytes.find_byte(text, pos, text.len, 96u8)
+        if open == text.len { break }
+        let end = std.bytes.find_byte(text, open + 1u64, text.len, 96u8)
+        if end == text.len { break }
+        let name = text[open + 1u64..end]
+        if name.len > 0u64 && bytes_ends_with(path, name) {
+            let start = path.len - name.len
+            if start == 0u64 || path[start - 1u64] == 47u8 || path[start - 1u64] == 92u8 {
+                return true
+            }
+        }
+        pos = end + 1u64
+    }
+    false
+}
+
 priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> Option<CompressOutcome> {
     if inp.has_explicit_range || inp.is_error || inp.is_multi_part {
         return .None
@@ -2145,6 +2170,9 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
         return .None
     }
 
+    if ctx.preserve_repair_targets && named_repair_target(ctx.latest_user_prompt, inp.file_path) {
+        return .None
+    }
     let spans = split_line_spans(bytes)
     let gutter = detect_gutter(bytes, spans.view_of())
     let first_code_idx: u64 = if gutter.has_gutter { gutter.first_code_idx } else { 0u64 }

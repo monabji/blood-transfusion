@@ -41,7 +41,13 @@ priv fn bench_offsets(mut p: std.json.Pull, mut ends: Vec<u64>) fails { std.json
     }
 }
 
-priv fn bench_compare(body: [u8], route: RouteKind, mut previous: Vec<BenchPoint>) -> u64 fails { std.json.Bad } {
+/// Prompt bytes in provider order and the end offset of every applicable cache breakpoint within them.
+priv struct BenchPrompt {
+    bytes: std.bytes.Bytes,
+    ends: Vec<u64>,
+}
+
+priv fn bench_prompt(body: [u8], route: RouteKind) -> BenchPrompt fails { std.json.Bad } {
     let root = std.json.Cursor.new(body)
     let prefix = std.bytes.Bytes.new()
     let ends: Vec<u64> = []
@@ -70,13 +76,18 @@ priv fn bench_compare(body: [u8], route: RouteKind, mut previous: Vec<BenchPoint
         for end in local.view_of() { ends.push(base + end) }
     }
     if ends.len() == 0 && route != RouteKind.AnthropicMessages && fallback > 0 { ends.push(fallback) }
+    BenchPrompt { bytes: move prefix, ends: move ends }
+}
+
+priv fn bench_compare(body: [u8], route: RouteKind, mut previous: Vec<BenchPoint>) -> u64 fails { std.json.Bad } {
+    let prompt = bench_prompt(body, route)?
     let broken: u64 = 0
-    let bytes = prefix.view_of()
+    let bytes = prompt.bytes.view_of()
     for point in previous.view_of() {
         if point.end > bytes.len || sha256_hex(bytes[0..point.end]) != point.hash { broken += 1 }
     }
     previous.clear()
-    for end in ends.view_of() {
+    for end in prompt.ends.view_of() {
         previous.push(BenchPoint { end, hash: sha256_hex(bytes[0..end]) })
     }
     broken

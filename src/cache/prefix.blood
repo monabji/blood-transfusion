@@ -6,6 +6,8 @@ priv const DB_READ_THROUGH_TIMEOUT_NS: u64 = 5_000_000u64 // 5 ms total request 
 priv const TOOLS_POLICY_KEY: str = "__session_tools_policy__"
 priv const TOOLS_MIN_MEMO_KEY: str = "__session_tools_min_v1__"
 priv const SYS_POLICY_KEY: str = "__session_sys_policy__"
+priv const REPAIR_POLICY_KEY: str = "__session_repair_policy__"
+priv const REPAIR_POLICY_ON: str = "repair_targets_v1"
 priv const SPAN_MIN_MEMO_KEY: str = "__session_span_min_v1__"
 // Below this many raw JSON bytes a system text can never reach Pass 6's 1 KiB decoded floor.
 priv const SYS_SPAN_MIN_RAW_BYTES: u64 = 1024u64
@@ -2462,7 +2464,7 @@ priv fn openai_array_prompt(body: [u8], raw: [u8]) -> str fails { std.json.Bad }
     last
 }
 
-priv fn extract_compress_context(body: [u8], scan: ScannedRequest) -> transfusion.compress.CompressContext fails { std.json.Bad } {
+priv fn extract_compress_context(body: [u8], scan: ScannedRequest, preserve_repair_targets: bool = false) -> transfusion.compress.CompressContext fails { std.json.Bad } {
     let prompt_b = std.bytes.Bytes.new()
     let prompt_scratch = std.bytes.Bytes.new()
     for (s, e) in scan.latest_user_spans.view_of() {
@@ -2490,6 +2492,7 @@ priv fn extract_compress_context(body: [u8], scan: ScannedRequest) -> transfusio
         ai += 1u64
     }
     transfusion.compress.CompressContext {
+        preserve_repair_targets,
         latest_user_prompt: std.text.from_utf8_lossy(prompt_b.view_of()),
         recent_error_text: std.text.from_utf8_lossy(err_b.view_of()),
         recent_tool_args: std.text.from_utf8_lossy(arg_b.view_of()),
@@ -3050,6 +3053,7 @@ priv struct PolicySlot {
 
 priv const POLICY_TOOLS: u64 = 0u64
 priv const POLICY_SYSTEM: u64 = 1u64
+priv const POLICY_REPAIR: u64 = 2u64
 
 /// Policy hash of a session part, or the SHA-256 of nothing when the session has no such part. Both
 /// are fixed for a given `session_id`, which already covers the system, tools and first-user hashes.
@@ -3160,7 +3164,7 @@ priv fn hydrate_db_block_entry(row: CompressedBlockRow, fallback_orig_bytes: u64
     }
 }
 
-/// Production Phase 3 entrypoint with explicit `StorePolicy`:
+/// Production entrypoint with explicit `StorePolicy`:
 /// - `StorePolicy.Unavailable`: fails open immediately (zero compression, zero `tools[]` minification).
 /// - `StorePolicy.MemoryOnly` (`--no-db`): never evicts a pinned block or policy. Once one does not fit, every
 ///   later miss stays raw while retained entries keep replaying.
@@ -3177,6 +3181,25 @@ pub fn process_request_prefix_mode_with_policy(
     store_policy: StorePolicy,
     cache_mu: view std.sync.Mutex<PrefixCacheState>,
     store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
+) -> PrefixProcessResult {
+    process_request_prefix_fixed_repair(
+        route, body, content_encoding, client_session_id, mode, store_policy, cache_mu, store_ch_opt, false,
+    )
+}
+
+/// Body of `process_request_prefix_mode_with_policy`, with `CompressContext.preserve_repair_targets` fixed by
+/// the caller for every miss. The option is not pinned in any store, so only an offline benchmark arm that owns
+/// a private MemoryOnly cache may set it. Everything else goes through the wrapper above, which passes false.
+priv fn process_request_prefix_fixed_repair(
+    route: RouteKind,
+    body: [u8],
+    content_encoding: str,
+    client_session_id: str,
+    mode: transfusion.compress.CompressionMode,
+    store_policy: StorePolicy,
+    cache_mu: view std.sync.Mutex<PrefixCacheState>,
+    store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
+    preserve_repair_targets: bool,
 ) -> PrefixProcessResult {
     let res = PrefixProcessResult {
         orig_bytes: body.len,
@@ -3232,7 +3255,7 @@ pub fn process_request_prefix_mode_with_policy(
     }
     let scan = finish_scan(route, client_session_id, mut state)
 
-    res = resolve_scanned_request(route, body, mode, store_policy, cache_mu, store_ch_opt, mut scan, mut settled)
+    res = resolve_scanned_request(route, body, mode, preserve_repair_targets, store_policy, cache_mu, store_ch_opt, mut scan, mut settled)
 
     // Put the advanced (or a new) checkpoint back. Any failure discards it: the next turn starts over.
     let keep: bool = !is_readonly_route && !res.fail_open && scan.fingerprint.valid
@@ -3283,6 +3306,7 @@ priv fn resolve_scanned_request(
     route: RouteKind,
     body: [u8],
     mode: transfusion.compress.CompressionMode,
+    preserve_repair_targets: bool,
     store_policy: StorePolicy,
     cache_mu: view std.sync.Mutex<PrefixCacheState>,
     store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
@@ -3334,6 +3358,11 @@ priv fn resolve_scanned_request(
             active: has_tools_policy_key || scan.system_spans.len() > 0u64,
             row_key: SYS_POLICY_KEY,
             content_hash: policy_content_hash(scan.fingerprint.system_hash),
+        },
+        PolicySlot {
+            active: store_policy == StorePolicy.Persistent && n_targets > 0u64,
+            row_key: REPAIR_POLICY_KEY,
+            content_hash: session_id.clone(),
         },
     ]
     let ps: u64 = 0u64
@@ -3442,8 +3471,7 @@ priv fn resolve_scanned_request(
 
     // Step 1: ONE short Mutex lock to batch-check BlockLru for all targets + pinned session policies.
     let cached_entries: Vec<Option<BlockCacheEntry>> = Vec.with_capacity<Option<BlockCacheEntry>>(n_targets)
-    let policy_keys: [str; 2] = [policies[POLICY_TOOLS].cache_key.clone(), policies[POLICY_SYSTEM].cache_key.clone()]
-    let policy_cached: Vec<Option<BlockCacheEntry>> = Vec.with_capacity<Option<BlockCacheEntry>>(2u64)
+    let policy_cached: Vec<Option<BlockCacheEntry>> = Vec.with_capacity<Option<BlockCacheEntry>>(policies.len())
     let blocks_evicted: bool = false
     let stage_blocks: bool = !is_readonly_route || memory_only
     let misses_stay_raw: bool = false
@@ -3454,13 +3482,15 @@ priv fn resolve_scanned_request(
                 cached_entries.push(Option.None)
             } else {
                 let hit = st.blocks.get(keys[li])
-                if hit is .Some(_) { fresh[li - n_settled].handle = st.blocks.handle(keys[li]) }
+                if hit is .Some(_) {
+                    fresh[li - n_settled].handle = st.blocks.handle(keys[li])
+                }
                 cached_entries.push(move hit)
             }
             li += 1u64
         }
-        for pkey in policy_keys {
-            policy_cached.push(if pkey.len() > 0u64 { st.blocks.get(pkey) } else { Option.None })
+        for slot in policies.view_of() {
+            policy_cached.push(if slot.active { st.blocks.get(slot.cache_key) } else { Option.None })
         }
         blocks_evicted = st.blocks.evictions() > 0u64
         misses_stay_raw = memory_only && (blocks_evicted || st.blocks.sealed())
@@ -3480,7 +3510,9 @@ priv fn resolve_scanned_request(
     let pm: u64 = 0u64
     while pm < policies.len() {
         policies[pm].entry = policy_cached[pm].clone()
-        if policies[pm].active && (policies[pm].entry is .None) {
+        if policies[pm].active && (policies[pm].entry is .None)
+            && (pm != POLICY_REPAIR || miss_indices.len() > 0u64)
+        {
             policy_miss.push(pm)
         }
         pm += 1u64
@@ -3569,11 +3601,33 @@ priv fn resolve_scanned_request(
         }
     }
 
-    // Resolve the session-pinned Pass 5 / Pass 6 policies (never shift mid-session across mode changes).
+    let has_any_confirmed_miss: bool = false
+    let hc: u64 = 0u64
+    while hc < n_targets {
+        if !bypassed[hc] && (cached_entries[hc] is .None) && (db_resolved[hc] is .None) {
+            has_any_confirmed_miss = true
+            break
+        }
+        hc += 1u64
+    }
+    // Repair preservation is replay-only. Queue admission can precede a failed
+    // commit, and the local LRU cannot settle a policy race between SQLite users.
+    // Pinning a new policy would require durable, cross-process agreement before
+    // forwarding, including on prompt-only first turns. A legacy policy row
+    // cannot tell us which bytes were forwarded for a missing memo.
+    if has_any_confirmed_miss && policies[POLICY_REPAIR].entry is .Some(repair)
+        && repair.pass_name == REPAIR_POLICY_ON
+    {
+        res.replayed_stripped_bytes = 0u64
+        res.fail_open = true
+        return res
+    }
+
+    // Resolve the session-pinned tools and system policies.
     let staged_blocks: Vec<StagedBlock> = []
     let staged_snaps: Vec<FileSnapshotEntry> = []
     let sl: u64 = 0u64
-    while sl < policies.len() {
+    while sl < POLICY_REPAIR {
         if policies[sl].entry is .Some(pe) {
             policies[sl].name = pe.pass_name.clone()
         } else if policies[sl].active && !misses_stay_raw {
@@ -3608,23 +3662,14 @@ priv fn resolve_scanned_request(
         sl += 1u64
     }
 
-    // Lazily materialize query context ONLY when there is >= 1 confirmed miss and Balanced/Aggressive mode.
-    let has_any_confirmed_miss: bool = false
-    let hc: u64 = 0u64
-    while hc < n_targets {
-        if !bypassed[hc] && (cached_entries[hc] is .None) && (db_resolved[hc] is .None) {
-            has_any_confirmed_miss = true
-            break
-        }
-        hc += 1u64
-    }
+    // Lazily materialize query context only for misses in Balanced and Aggressive modes.
     let need_ctx: bool =
         has_any_confirmed_miss
         && (mode == transfusion.compress.CompressionMode.Balanced
             || mode == transfusion.compress.CompressionMode.Aggressive)
     let comp_ctx: transfusion.compress.CompressContext = if need_ctx {
         try {
-            extract_compress_context(body, scan)?
+            extract_compress_context(body, scan, preserve_repair_targets)?
         } catch {
             std.json.Bad { .. } => {
                 res.fail_open = true
