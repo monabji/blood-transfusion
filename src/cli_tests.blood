@@ -331,3 +331,11 @@ test "Short cache applies only to the wrapped conversation and only on explicit 
     assert env[0] == "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=1h"
     assert build_child_env(vars.view_of(), 4321, b.cfg)[0] == "CLAUDE_CODE_PROMPT_CACHE_TTL=1h"
 }
+
+test "proxy commands reject the unavailable repair-preservation flag" {
+    let .Err(serve) = parse_cli_args(["--preserve-repair-targets", "--mode=balanced"]) else { assert false; return }
+    let .Err(run) = parse_cli_args(["run", "--preserve-repair-targets", "--", "claude"]) else { assert false; return }
+    assert serve.contains("unavailable")
+    assert run == serve
+    assert parse_cli_args(["--mode=balanced"]) is .Ok(.Serve(_))
+}

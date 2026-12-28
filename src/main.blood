@@ -451,8 +451,6 @@ Proxy options
   --mode MODE               safe (default, logs/dedup/junk), balanced (+slicing),
                             aggressive (+tool schemas), passthrough (telemetry only)
   --passthrough             Alias for --mode passthrough
-  --preserve-repair-targets  Benchmark option. Skip slicing named repair files in balanced or
-                             aggressive mode. Pinned for new opted-in sessions.
   --no-db                   Disable SQLite persistence
   --record                  Record sanitized request and response traces
   --record-max-bytes N      Limit each recorded body (default 20971520)

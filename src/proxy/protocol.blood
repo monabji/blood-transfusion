@@ -37,7 +37,6 @@ pub struct ProxyConfig {
     pub cache_max_bytes: u64 = DEFAULT_LRU_MAX_BYTES,
     pub warm_load_limit: u64 = 4096,
     pub mode: transfusion.compress.CompressionMode = transfusion.compress.CompressionMode.Safe,
-    pub preserve_repair_targets: bool = false,
 }
 
 @derive(std.Eq, std.Show, Copy)

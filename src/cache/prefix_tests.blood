@@ -2339,3 +2339,60 @@ test "A cold scan hands escaped tool results to the resolver without retaining t
     assert scan.decoded[1].idx == 2u64 && scan.decoded[1].buf.view_of() == std.bytes.of_str(b).view_of()
     assert state.ctx.decoded.len() == 0u64 && state.ctx.decoded_capacity == 0u64
 }
+
+test "legacy repair policy replays a full memo across restart and fails open if the memo is lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-repair-replay-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = dir.join("repair.sqlite")?
+        let source = make_p3_rust_file(0u64)
+        let first_user = r#"{"role":"user","content":"Fix `big_parser.rs`"}"#
+        let read = r#"{"role":"assistant","content":[{"type":"tool_use","id":"read","name":"Read","input":{"file_path":"src/big_parser.rs"}}]}"#
+        let result = "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"read\",\"content\":${w4b_json_str(source)}}]}"
+        let later = r#"{"role":"assistant","content":"I read the file."},{"role":"user","content":"Explain validate_sig"}"#
+        let first = "{\"messages\":[$first_user,$read,$result]}"
+        let continued = "{\"messages\":[$first_user,$read,$result,$later]}"
+        let scan = scan_llm_request(.AnthropicMessages, first, "")
+        assert scan.targets.len() == 1u64
+        let sid = scan.fingerprint.session_id
+        let target = scan.targets[0]
+
+        // A genuinely absent policy lets Balanced slice this fixture under the later prompt.
+        let control = w4b_lifetime(dir.join("control.sqlite")?, .AnthropicMessages, .Balanced, [continued.clone()])
+        assert !control[0].fail_open && control[0].text.contains("omitted by transfusion")
+
+        provide { sql.sqlite.Open(db, .{}) } {
+            init_telemetry_schema()?
+            assert insert_compressed_block(CompressedBlockRow {
+                session_id: sid.clone(), tool_use_id: REPAIR_POLICY_KEY, content_hash: sid.clone(),
+                pass_ver: 1, pass_name: REPAIR_POLICY_ON, orig_bytes: 0, comp_bytes: 0, comp_text: "", unchanged: 1,
+            })?
+            assert insert_compressed_block(CompressedBlockRow {
+                session_id: sid.clone(), tool_use_id: target.block_key.clone(), content_hash: target.content_hash.clone(),
+                pass_ver: 1, pass_name: "", orig_bytes: target.orig_bytes.to_i64(),
+                comp_bytes: target.orig_bytes.to_i64(), comp_text: "", unchanged: 1,
+            })?
+        }
+        for mode in [transfusion.compress.CompressionMode.Safe, .Balanced] {
+            let replay = w4b_lifetime(db, .AnthropicMessages, mode, [first.clone(), continued.clone()])
+            assert !replay[0].fail_open && replay[0].text == first
+            assert !replay[1].fail_open && replay[1].text == continued
+        }
+        provide { sql.sqlite.Open(db, .{}) } {
+            assert sql.exec(
+                "DELETE FROM compressed_blocks WHERE session_id = ? AND tool_use_id = ?",
+                [sql.text(sid), sql.text(target.block_key)],
+            )? == 1
+        }
+        for route in [RouteKind.AnthropicMessages, .AnthropicCountTokens] {
+            let fallback = w4b_lifetime(db, route, .Balanced, [continued.clone(), continued.clone()])
+            for sent in fallback.view_of() {
+                assert sent.fail_open && sent.text == continued
+                assert sent.fresh == 0u64 && sent.replayed == 0u64
+            }
+        }
+        provide { sql.sqlite.Open(db, .{}) } {
+            assert lookup_compressed_block(sid, target.block_key, target.content_hash)? is .None
+        }
+    }
+}
