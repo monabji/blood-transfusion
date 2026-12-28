@@ -35,7 +35,10 @@ def check(binary, path):
 
 def main():
     binary, scan = sys.argv[1:]
-    paths = [r.split("\t")[3] for r in open(scan) if r.startswith(("slicer\t", "below_floor\t"))]
+    with open(scan) as rows:
+        paths = [r.rstrip("\r\n").split("\t")[3] for r in rows if r.startswith(("slicer\t", "below_floor\t"))]
+    if not paths:
+        sys.exit("No source slices found in the scan")
     bad = []
     with ThreadPoolExecutor(16) as pool:
         for path, job in [(p, pool.submit(check, binary, p)) for p in paths]:
