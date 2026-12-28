@@ -1,0 +1,187 @@
+{
+  "candidates": 4200,
+  "reasons": {
+    "below_floor": 962,
+    "credential": 39,
+    "few_symbols": 141,
+    "junk": 2,
+    "slicer": 2357,
+    "small_cut": 668,
+    "unbalanced": 30
+  },
+  "repositories": {
+    "BurntSushi_ripgrep": {
+      "files": 38,
+      "original": 1902160,
+      "sent": 951739
+    },
+    "astral-sh_ruff": {
+      "files": 406,
+      "original": 24795551,
+      "sent": 9043652
+    },
+    "axios_axios": {
+      "files": 19,
+      "original": 1045666,
+      "sent": 967790
+    },
+    "clap-rs_clap": {
+      "files": 38,
+      "original": 1785824,
+      "sent": 557985
+    },
+    "django_django": {
+      "files": 293,
+      "original": 15317619,
+      "sent": 7323305
+    },
+    "etcd-io_etcd": {
+      "files": 75,
+      "original": 2960256,
+      "sent": 1504547
+    },
+    "expressjs_express": {
+      "files": 9,
+      "original": 236706,
+      "sent": 153834
+    },
+    "facebook_react": {
+      "files": 345,
+      "original": 20001661,
+      "sent": 6799802
+    },
+    "fastapi_fastapi": {
+      "files": 42,
+      "original": 2291560,
+      "sent": 1282003
+    },
+    "gin-gonic_gin": {
+      "files": 13,
+      "original": 569588,
+      "sent": 159173
+    },
+    "gohugoio_hugo": {
+      "files": 130,
+      "original": 4968626,
+      "sent": 2886679
+    },
+    "microsoft_TypeScript": {
+      "files": 807,
+      "original": 42315584,
+      "sent": 29670399
+    },
+    "pallets_click": {
+      "files": 18,
+      "original": 809259,
+      "sent": 437666
+    },
+    "pallets_flask": {
+      "files": 10,
+      "original": 392519,
+      "sent": 140927
+    },
+    "pallets_jinja": {
+      "files": 17,
+      "original": 654685,
+      "sent": 326432
+    },
+    "pandas-dev_pandas": {
+      "files": 425,
+      "original": 23301344,
+      "sent": 8012996
+    },
+    "prometheus_prometheus": {
+      "files": 229,
+      "original": 13713809,
+      "sent": 5475966
+    },
+    "psf_requests": {
+      "files": 7,
+      "original": 338282,
+      "sent": 224384
+    },
+    "pytest-dev_pytest": {
+      "files": 70,
+      "original": 4042516,
+      "sent": 1153434
+    },
+    "python_mypy": {
+      "files": 132,
+      "original": 8728627,
+      "sent": 3735407
+    },
+    "redis_redis": {
+      "files": 179,
+      "original": 13317338,
+      "sent": 4821063
+    },
+    "scikit-learn_scikit-learn": {
+      "files": 290,
+      "original": 14046343,
+      "sent": 6449255
+    },
+    "scrapy_scrapy": {
+      "files": 76,
+      "original": 2487324,
+      "sent": 1380166
+    },
+    "serde-rs_serde": {
+      "files": 20,
+      "original": 1124464,
+      "sent": 607003
+    },
+    "sqlalchemy_sqlalchemy": {
+      "files": 281,
+      "original": 21975471,
+      "sent": 6915316
+    },
+    "tokio-rs_tokio": {
+      "files": 96,
+      "original": 3610034,
+      "sent": 1940067
+    },
+    "vitejs_vite": {
+      "files": 53,
+      "original": 2184550,
+      "sent": 1083266
+    },
+    "vuejs_core": {
+      "files": 81,
+      "original": 3514483,
+      "sent": 1467025
+    }
+  },
+  "revisions": {
+    "BurntSushi_ripgrep": "496a9db8afade4e21334133af92fabff15f7cf4e",
+    "astral-sh_ruff": "a9021780829f902e04e3ab0f1991c66e1f09c220",
+    "axios_axios": "336118113ba94460b58e93842315e8701163ab9f",
+    "clap-rs_clap": "275db34ea9ac56b0f07bba784ab77a535bb492cc",
+    "django_django": "bb4be85f88aa6535bcebf2cf2f7ea5661d8b45b5",
+    "etcd-io_etcd": "f85a0b355cd1fc7a80dd6bc58e0ecde7e41262c1",
+    "expressjs_express": "43fca52d28a422c8be48fd489cbd4f2d6152bab6",
+    "facebook_react": "599f5cd016e136d27f191af4312be13d20284397",
+    "fastapi_fastapi": "daed8bb9bb6b89cfff877aa7014fe82d6352add1",
+    "gin-gonic_gin": "83c3daf63456e7c05774e27678c345cad2f11a8d",
+    "gohugoio_hugo": "a6bbad4293536ad2ce1d22e36deef122e5a8ae11",
+    "google_guava": "8828ed0cfa6f7c2b396982d87648854f5e8fc7a1",
+    "microsoft_TypeScript": "89f33179f4362995cc4a9d523e49493f52127b31",
+    "pallets_click": "fb0a8e1a6283e5267478120a6cc0a01909fff3b0",
+    "pallets_flask": "49943b5a94413a530761350f04e896f76e8d620e",
+    "pallets_jinja": "b09c8735acaa4c2672efd24a254c417c161c0ded",
+    "pandas-dev_pandas": "e398c4f39b69f77267604d3497d8a5d25175c459",
+    "prometheus_prometheus": "af9983c9b63dba93ac6ae78f1bc2b806bce8aec5",
+    "psf_requests": "411597aec6a58dd07c89e27edfd3c092fc5a9cb8",
+    "pytest-dev_pytest": "eccdf3e55b5701fc05ac7b0361fb377b65b07695",
+    "python_mypy": "9f6f0680a80c4207713fad4ebe059daedb1207f0",
+    "redis_redis": "e87fb44daec432e9da9b34c77222eb3fb7501dd3",
+    "scikit-learn_scikit-learn": "d7914e80432c3d0ae44911ab67b4aeb0e3c2d391",
+    "scrapy_scrapy": "7fe6b3c90a273d1a749fbb363731e9c9361d17bc",
+    "serde-rs_serde": "8efca92505350244fc238dedb719d9d28b00bb21",
+    "spring-projects_spring-framework": "e10abffd4398bfd17280ced2a992d348c8f0de8a",
+    "sqlalchemy_sqlalchemy": "f33348ac54a4a406ceb1031050d389d9ad0c05c6",
+    "tokio-rs_tokio": "96a844a2f519b94690bba31e7f7d526339e3933f",
+    "vitejs_vite": "744c1c3c6a98234674b51a081467c4c17e16337f",
+    "vuejs_core": "79fb253e7fc416c8d38f2473cec57aa9527a74df"
+  },
+  "unreadable": 1
+}
