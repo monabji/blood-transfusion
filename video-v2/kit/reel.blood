@@ -1,0 +1,29 @@
+/// Where each shot sits on the conformed reel: first picture and count, at 30 pictures a second.
+namespace bloodshot.txkit
+
+@derive(Copy)
+pub struct Take { pub first: u64, pub count: u64 }
+
+pub const R_DROP: Take = Take { first: 0, count: 70 }
+pub const R_FLOOD: Take = Take { first: 70, count: 176 }
+pub const R_SICK: Take = Take { first: 246, count: 140 }
+pub const R_NEAR: Take = Take { first: 386, count: 66 }
+pub const R_BAG: Take = Take { first: 452, count: 165 }
+pub const R_TITLE: Take = Take { first: 617, count: 215 }
+pub const R_VEIN: Take = Take { first: 832, count: 150 }
+pub const R_PRESS: Take = Take { first: 982, count: 160 }
+pub const R_BLADE: Take = Take { first: 1142, count: 220 }
+pub const R_VIALS: Take = Take { first: 1362, count: 190 }
+pub const R_COLUMNS: Take = Take { first: 1552, count: 210 }
+pub const R_BULLET: Take = Take { first: 1762, count: 205 }
+pub const R_CONSOLE: Take = Take { first: 1967, count: 54 }
+pub const R_POWER: Take = Take { first: 2021, count: 145 }
+pub const R_END: Take = Take { first: 2166, count: 266 }
+
+/// Source time of the picture showing `t` seconds into a take played at `rate` pictures a second.
+pub fn Take.at(k: Take, t: f64, rate: f64) -> u64 {
+    let f = std.f64.floor(std.f64.max(t, 0.0) * rate + 0.001).to_u64()
+    let f = std.num.min(f, k.count - 1)
+    // Land in the middle of the picture, away from both edges.
+    ((k.first + f) * 2 + 1) * 1_000_000_000 / 60
+}

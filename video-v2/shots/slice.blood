@@ -1,0 +1,299 @@
+/// The slice. A tower of real code, one breath of silence, and only what matters left standing.
+namespace bloodshot.shots
+
+priv const PITCH: f32 = 0.056
+/// Where the shot turns, in seconds.
+pub const FLY: f32 = 1.12
+pub const FLURRY: [f32; 8] = [1.40, 1.47, 1.54, 1.61, 1.68, 1.75, 1.82, 1.95]
+pub const SLIDE: f32 = 2.42
+pub const BREAK: f32 = 2.86
+pub const JOIN: f32 = 3.80
+
+/// Height at the middle of the tower, and tilt. Top to bottom. The flat ones bound the two kept slabs.
+priv const CUTS_Y: [f32; 11] = [5.63, 4.56, 3.64, 1.12, 0.12, -0.98, -2.02, -5.10, -6.70, -8.60, -10.4]
+priv const CUTS_M: [f32; 11] = [0.20, -0.27, 0.0, 0.30, -0.24, 0.28, 0.0, -0.30, 0.22, -0.26, 0.2]
+
+priv fn row(line: f32) -> f32 { (120.5 - line) * PITCH }
+
+@derive(Copy)
+struct Tile { x: f32, y: f32, w: f32, h: f32, ink: f32, a: f32, b: f32, c: f32, piece: u64 }
+
+pub struct Slice {
+    taps: u32
+    tiles: Vec<Tile>
+    chips: bloodshot.Patch3D
+    glyphs: bloodshot.Map3D
+    slab: [bloodshot.MeshId; 2]
+    face: [bloodshot.MeshId; 2]
+    page: [bloodshot.Map3D; 2]
+    nums: Vec<bloodshot.MeshId>
+    num: [bloodshot.Map3D; 2]
+    strip: bloodshot.MeshId
+    back: bloodshot.MeshId
+    mark: bloodshot.Map3D
+    far: Vec<bloodshot.Map3D>
+    wall: bloodshot.MeshId
+    beam: bloodshot.MeshId
+    panel: bloodshot.MeshId
+    soft: bloodshot.Map3D
+}
+
+/// Which piece of the tower a point belongs to, counted from the top.
+priv fn piece_of(x: f32, y: f32) -> u64 {
+    let n: u64 = 0
+    for i in 0..CUTS_Y.len { if y < CUTS_Y[i] + CUTS_M[i] * x { n += 1 } }
+    n
+}
+
+/// How far piece `k` has slid along its cut.
+priv fn slip(k: u64, t: f32) -> bloodshot.V3 {
+    let own = t - SLIDE - 0.018 * ((k * 7) % 5).to_f32()
+    let u = ui.clamp01(own / 0.60)
+    let m = if k == 0 { CUTS_M[0] } else { CUTS_M[k - 1] }
+    let side: f32 = if k % 2 == 0 { 1.0 } else { -1.0 }
+    let dx = side * (0.02 * ui.clamp01(own / 0.05) + 1.15 * u * u)
+    v(dx, dx * m + (5.0 - k.to_f32()) * 0.030 * u, 0.0)
+}
+
+/// Time as the debris feels it: a blow, a long held breath, a blow.
+priv fn warp(s: f32) -> f32 {
+    if s <= 0.0 { return 0.0 }
+    0.62 * (1.0 - std.f32.exp(-s * 5.5)) + 0.17 * s
+}
+
+priv struct Storm { tiles: Vec<Tile>, t: f32 }
+
+priv const CORNER: [[f32; 3]; 8] = [[-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0], [-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [1.0, 1.0, -1.0], [-1.0, 1.0, -1.0]]
+priv const QUADS: [[u64; 4]; 6] = [[0, 1, 2, 3], [5, 4, 7, 6], [4, 0, 3, 7], [1, 5, 6, 2], [3, 2, 6, 7], [4, 5, 1, 0]]
+priv const NORMALS: [[f32; 3]; 6] = [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]]
+
+priv fn turn(p: bloodshot.V3, k: bloodshot.V3, c: f32, s: f32) -> bloodshot.V3 { p.mul(c).add(k.cross(p).mul(s)).add(k.mul(k.dot(p) * (1.0 - c))) }
+
+impl bloodshot.PatchSource for Storm {
+    fn sample_vertex(s: Storm, index: u64, t_ns: u64) -> bloodshot.PatchVertex {
+        let _ = t_ns
+        let q = s.tiles[index / 24]
+        let side = (index % 24) / 4
+        let k = CORNER[QUADS[side][index % 4]]
+        let n = NORMALS[side]
+        let local = v(k[0] * q.w * 0.5, k[1] * q.h * 0.5, k[2] * 0.007)
+        let nrm = v(n[0], n[1], n[2])
+        let at = v(q.x, q.y, 0.043).add(slip(q.piece, s.t))
+        // Cracks run outward from the middle of the join, and the glyphs let go behind them.
+        let go = BREAK + 0.030 * std.f32.sqrt(q.x * q.x + q.y * q.y) + 0.10 * q.a
+        let age = s.t - go
+        if age <= 0.0 { return bloodshot.PatchVertex { point: at.add(local), normal: nrm } }
+        let w = warp(age)
+        let after = std.f32.max(s.t - JOIN, 0.0)
+        let blown = 1.0 - std.f32.exp(-after * 2.6)
+        let spread = v((q.b - 0.5) * 2.0, (q.c - 0.5) * 2.0, 0.0)
+        let ang = q.a * std.f32.TAU + q.c * 9.0
+        let reach = 0.35 + 3.4 * q.b * q.b
+        // Out toward the lens, and around it: the middle of the frame stays open for the join.
+        let push = v(std.f32.cos(ang) * (0.35 + 1.3 * q.c) + q.x * 0.55, std.f32.sin(ang) * (0.25 + 1.0 * q.c) + spread.y * 0.4, reach - 1.1 * (1.0 - q.c) * (1.0 - q.b))
+        let point = at.add(push.mul(w * 1.25))
+        let away = v(point.x, point.y * 0.9, point.z * 0.35)
+        let d = std.f32.max(away.length(), 0.15)
+        point = point.add(away.mul((2.6 / d + 0.7) * blown * (0.5 + q.a))).add(v(0.0, -0.10 * w * w - 0.55 * after * after * (0.3 + q.b), 0.0))
+        let axis = v(q.a - 0.5, q.b - 0.5, q.c - 0.4).unit()
+        let spin = (w * 1.7 + blown * 2.5) * (1.0 + 2.0 * q.c) * (if q.b > 0.5 { 1.0 } else { -1.0 })
+        let c = std.f32.cos(spin)
+        let sn = std.f32.sin(spin)
+        // Later they burn out.
+        let size = 1.0 - bloodshot.txkit.smooth(after, 0.55 + 1.3 * q.a, 1.2 + 1.6 * q.a)
+        bloodshot.PatchVertex { point: point.add(turn(local, axis, c, sn).mul(std.f32.max(size, 0.0005))), normal: turn(nrm, axis, c, sn) }
+    }
+}
+
+/// The two kept slabs: they drift in the open, then come together hard.
+priv fn kept(k: u64, t: f32) -> bloodshot.Transform3D {
+    let rows: f32 = if k == 0 { 29.0 } else { 31.0 }
+    let first: f32 = if k == 0 { 56.0 } else { 157.0 }
+    let from = row(first + (rows - 1.0) * 0.5)
+    let home = if k == 0 { 0.075 + rows * PITCH * 0.5 } else { -0.075 - rows * PITCH * 0.5 }
+    let sign: f32 = if k == 0 { 1.0 } else { -1.0 }
+    let u = ui.clamp01((t - BREAK) / (JOIN - BREAK))
+    let come = std.f32.pow(u, 4.2)
+    let drift = bloodshot.txkit.smooth(t, BREAK, BREAK + 0.5) * (1.0 - std.f32.pow(u, 3.0))
+    let rebound = sign * 0.030 * bloodshot.txkit.ring(t, JOIN, 9.0, 11.0).abs()
+    let p = v(0.0, from + (home - from) * come + rebound, 0.0).add(slip(if k == 0 { 3 } else { 7 }, std.f32.min(t, BREAK)).mul(1.0 - come)).add(v(sign * 0.10, sign * 0.15, 0.22 * sign).mul(drift))
+    bloodshot.Transform3D.at(p).rotated_about(v(0.0, 0.0, 1.0), sign * 0.09 * drift).rotated_about(v(0.0, 1.0, 0.0), -sign * 0.34 * drift).rotated_about(v(1.0, 0.0, 0.0), sign * 0.16 * drift)
+}
+
+priv fn glow(map: bloodshot.Map3D, k: bloodshot.V3) -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: grey(0.010), roughness: 0.22, clearcoat: 0.8, coat_roughness: 0.05, emission: k, emissive_map: map, reflection_set: 1u32 }
+}
+
+priv fn lens(t: f32) -> bloodshot.Camera3D {
+    // Up the face of it, a hand's width off the glass.
+    let u = ui.clamp01(t / FLY)
+    let y = -11.4 + 9.2 * (0.55 * u + 0.45 * u * u * u)
+    let eye = v(-0.50 + 0.42 * u, y, 0.44 + 0.30 * u)
+    let aim = v(-0.72 + 0.10 * u, y + 2.1, -0.05)
+    let focal: f32 = 0.024
+    // Off the tower, and back until it stands in the dark.
+    let k = bloodshot.txkit.smooth(t, 0.92, 1.44)
+    let wide = v(3.5 - 0.30 * (t - 1.4), -1.5 + 0.20 * (t - 1.4), 8.0 - 0.95 * (t - 1.4))
+    eye = eye.lerp(wide, k)
+    aim = aim.lerp(v(0.0, 0.35, 0.0), k)
+    // Into the storm.
+    let s = bloodshot.txkit.smooth(t, BREAK - 0.05, JOIN + 0.02)
+    let mid = v(0.95, 0.10, 3.15)
+    eye = eye.lerp(mid, std.f32.pow(s, 0.8))
+    aim = aim.lerp(v(-0.10, 0.0, 0.0), s)
+    // Then down onto the line where it was joined.
+    let q = bloodshot.txkit.snap(t, JOIN + 0.05, JOIN + 1.7)
+    let late = std.f32.max(t - JOIN - 0.6, 0.0)
+    eye = eye.lerp(v(-0.52 + 0.050 * late, -0.08, 2.04 - 0.045 * late), q)
+    aim = aim.lerp(v(-0.12 - 0.006 * late, 0.0, 0.0), q)
+    let jolt = bloodshot.txkit.ring(t, JOIN, 11.0, 7.0) * 0.035
+    eye = eye.add(v(jolt * 0.4, jolt, 0.0))
+    focal = bloodshot.txkit.mix(bloodshot.txkit.mix(0.024, 0.027, k), 0.036, s)
+    let far = eye.sub(aim).length()
+    let stop = bloodshot.txkit.mix(bloodshot.txkit.mix(7.0, 5.0, k), bloodshot.txkit.mix(1.9, 3.2, q), s)
+    let c = bloodshot.Camera3D.photograph(eye, aim, if t < 1.0 { 1.5 } else { far }, 0.024, focal, stop)
+    bloodshot.Camera3D { roll_deg: 10.0 * (1.0 - k) - 9.0 * k * (1.0 - s) + 3.0 * s * (1.0 - q) - 1.2 * q, ..c }
+}
+
+impl bloodshot.Painter for Slice {
+    fn draw(r: Slice, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("s", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let t = bloodshot.secs(sample.t_ns)
+        let trace = bloodshot.Trace3D { spp: 32u32 / r.taps, bounces: 4u32, exposure: 1.0, environment: v(0.0, 0.0, 0.0), coverage_filter: 0.5, firefly_limit: 6.0 }
+        // The lens smears while the tower is whole. After that the shutter itself is sampled, debris and all.
+        let whole = t < SLIDE - 0.01
+        if whole { stage.scene3d.begin_shutter(lens(t), lens(t + 0.0095), trace) } else { stage.scene3d.begin(lens(t), trace) }
+        let o = v(0.0, 0.0, 0.0)
+        let up = v(0.0, 1.0, 0.0)
+        let hush = 1.0 - 0.55 * bloodshot.txkit.smooth(t, 1.95, 2.10) * (1.0 - bloodshot.txkit.smooth(t, BREAK - 0.02, BREAK + 0.10))
+        let hit = std.f32.exp(-std.f32.max(t - JOIN, 0.0) * 5.0) * bloodshot.txkit.smooth(t, JOIN - 0.01, JOIN + 0.02)
+        silk(mut stage.scene3d, r.panel, r.soft, v(-7.0, 2.0, -1.4), o, up, 2.2, 18.0, v(5.0, 5.4, 6.2).mul(hush))
+        silk(mut stage.scene3d, r.panel, r.soft, v(7.0, -1.0, -1.2), o, up, 2.6, 18.0, v(13.0, 1.3, 1.1).mul(hush))
+        silk(mut stage.scene3d, r.panel, r.soft, v(-3.6, 1.5, 5.5), o, up, 1.6, 14.0, v(1.0, 1.06, 1.2).mul(hush))
+        silk(mut stage.scene3d, r.panel, r.soft, v(5.0, 6.0, 4.0), o, up, 5.0, 2.0, v(2.6, 0.5, 0.45).mul(hush))
+        // A city of files behind it, going out as the blade falls.
+        let city = 0.20 * (1.0 - 0.88 * bloodshot.txkit.smooth(t, 1.95, BREAK + 0.3))
+        for i in 0..26 {
+            let deep = (i / 6).to_f32()
+            let x = ((i % 6).to_f32() - 2.5) * 4.3 + 1.4 * (bloodshot.txkit.hash(i, 5) - 0.5) + (if (i / 6) % 2 == 0 { 0.0 } else { 2.1 })
+            let at = v(x, 6.0 * (bloodshot.txkit.hash(i, 9) - 0.5), -3.6 - deep * 3.4)
+            for j in 0..12 {
+                stage.scene3d.instance(r.wall, bloodshot.Transform3D.at(at.add(v(0.0, (j.to_f32() - 5.5) * 2.016, 0.0))), bloodshot.Material3D { reflection_set: 0u32, ..glow(r.far[(i + j) % r.far.len()], grey(city * (1.0 - 0.17 * deep))) })
+            }
+        }
+        // The pieces that go.
+        let flare = 1.0 + 2.2 * std.f32.exp(-std.f32.max(t - BREAK, 0.0) * 4.0) * bloodshot.txkit.smooth(t, BREAK - 0.03, BREAK + 0.05)
+        let fade = 1.0 - bloodshot.txkit.smooth(t, JOIN + 0.4, JOIN + 2.4)
+        if fade > 0.01 {
+            let skin = bloodshot.Material3D {
+                albedo: grey(0.012), roughness: 0.20, clearcoat: 0.9, coat_roughness: 0.04, reflection_set: 1u32, emission: v(1.50, 1.34, 1.30).mul(flare * fade * (1.0 + 0.7 * bloodshot.txkit.smooth(t, BREAK, BREAK + 0.2))), emissive_map: r.glyphs
+            }
+            if whole { stage.scene3d.instance(r.chips.mesh, bloodshot.Transform3D {}, skin) }
+            else { stage.scene3d.sampled_instance(r.chips, Storm { tiles: r.tiles.clone(), t }, 0, bloodshot.Transform3D {}, skin) }
+        }
+        // The two that stay.
+        for k in 0..2 {
+            let m = kept(k, t)
+            let rows: u64 = if k == 0 { 29 } else { 31 }
+            stage.scene3d.instance(r.slab[k], m, bloodshot.Material3D { albedo: grey(0.012), roughness: 0.22, clearcoat: 0.9, coat_roughness: 0.05, reflection_set: 1u32 })
+            stage.scene3d.instance(r.face[k], m.compose(bloodshot.Transform3D.at(v(0.0, 0.0, 0.0502))), glow(r.page[k], v(1.50, 1.36, 1.32).mul(1.0 - 0.18 * bloodshot.txkit.smooth(t, JOIN, JOIN + 1.0))))
+            for i in 0..rows {
+                // The numbers light in turn, top to bottom, straight across the cut.
+                let line = (if k == 0 { 0 } else { 29 }) + i
+                let when = t - JOIN - 0.45 - line.to_f32() * 0.036
+                let on = if when > 0.0 { std.f32.exp(-when * 3.4) * ui.clamp01(when / 0.05) } else { 0.0 }
+                let base = v(0.62, 0.13, 0.13).lerp(v(1.5, 0.30, 0.26), bloodshot.txkit.smooth(when, 0.0, 0.2))
+                stage.scene3d.instance(r.nums[line], m.compose(bloodshot.Transform3D.at(v(-1.1, (rows.to_f32() * 0.5 - 0.5 - i.to_f32()) * PITCH, 0.0506))), glow(r.num[k], base.add(v(7.0, 2.6, 2.2).mul(on))))
+            }
+        }
+        // What was taken out is written on the join.
+        if t > JOIN - 0.02 {
+            stage.scene3d.instance(r.back, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.05, 0.001, 0.002), roughness: 0.22, clearcoat: 0.9, coat_roughness: 0.05, emission: v(0.035, 0.001, 0.0015).mul(1.0 + 40.0 * hit) })
+            stage.scene3d.instance(r.strip, bloodshot.Transform3D.at(v(0.0, 0.0, 0.0506)), glow(r.mark, v(2.4, 0.20, 0.17).mul(1.0 + 5.0 * hit)))
+        }
+        // Cuts: a hair of light crosses the frame, and the wound stays lit.
+        for i in 0..CUTS_Y.len {
+            let order = [6u64, 2, 4, 8, 0, 5, 9, 3, 1, 7, 10][i]
+            let at = if order < 8 { FLURRY[order] } else { FLURRY[order - 8] + 0.03 }
+            let a = t - at
+            if a < 0.0 || t > BREAK + 0.35 { continue }
+            let m = CUTS_M[i]
+            let l = std.f32.sqrt(1.0 + m * m)
+            let dir = v(1.0 / l, m / l, 0.0)
+            let up2 = v(-m / l, 1.0 / l, 0.0)
+            let run = 1.0 - std.f32.exp(-a * 60.0)
+            let live = std.f32.exp(-a * 9.0)
+            if live > 0.02 {
+                let long = std.f32.max(44.0 * run, 0.05)
+                let hub = v(0.0, CUTS_Y[i], 0.07).add(dir.mul((if i % 2 == 0 { -1.0 } else { 1.0 }) * (22.0 - long * 0.5)))
+                stage.scene3d.instance(r.beam, bloodshot.Transform3D { origin: hub, x: dir.mul(long), y: up2.mul(0.004 + 0.026 * live), z: v(0.0, 0.0, 0.006) }, bloodshot.Material3D { albedo: grey(0.0), emission: v(46.0, 7.0, 5.5).mul(live) })
+            }
+            let ember = (0.35 + 2.0 * std.f32.exp(-a * 4.0) + 1.5 * bloodshot.txkit.smooth(t, SLIDE, SLIDE + 0.3)) * (1.0 - bloodshot.txkit.smooth(t, BREAK, BREAK + 0.3))
+            let mid = v(0.0, CUTS_Y[i], 0.0).add(slip(i, t)).add(slip(i + 1, t)).mul(1.0)
+            stage.scene3d.instance(r.beam, bloodshot.Transform3D { origin: v(mid.x * 0.5, CUTS_Y[i] + (mid.y - CUTS_Y[i]) * 0.5, 0.0), x: dir.mul(2.40 * l), y: up2.mul(0.006 + 0.004 * bloodshot.txkit.smooth(t, SLIDE, BREAK)), z: v(0.0, 0.0, 0.104) }, bloodshot.Material3D { albedo: grey(0.0), emission: v(3.4, 0.24, 0.16).mul(ember) })
+        }
+        // They meet: a sheet of red light leaves the join.
+        if hit > 0.01 {
+            let far = 1.2 + 9.0 * (1.0 - std.f32.exp(-(t - JOIN) * 9.0))
+            stage.scene3d.instance(r.beam, bloodshot.Transform3D { origin: v(0.0, 0.0, 0.0), x: v(far * 2.0, 0.0, 0.0), y: v(0.0, 0.012 * hit + 0.001, 0.0), z: v(0.0, 0.0, 0.09) }, bloodshot.Material3D { albedo: grey(0.0), emission: v(60.0, 6.0, 4.6).mul(hit * hit) })
+        }
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { bloom_threshold: 0.9, bloom_intensity: 0.20, bloom_radius_px: 36.0, star_intensity: 0.0, vignette: 0.3 })
+    }
+}
+
+priv fn num_at(d: [u8], o: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(d, o)) }
+
+priv fn tile_mesh(d: [u8], mut tiles: Vec<Tile>) -> bloodshot.Mesh3D {
+    let n = std.bytes.load_u32_le(d, 0).to_u64()
+    let m = bloodshot.Mesh3D {}
+    for i in 0..n {
+        let o = 4 + i * 48
+        let q = Tile { x: num_at(d, o), y: num_at(d, o + 4), w: num_at(d, o + 8), h: num_at(d, o + 12), ink: num_at(d, o + 32), a: num_at(d, o + 36), b: num_at(d, o + 40), c: num_at(d, o + 44), piece: piece_of(num_at(d, o), num_at(d, o + 4)) }
+        let (u0, u1, v0, v1) = (num_at(d, o + 16), num_at(d, o + 20), num_at(d, o + 24), num_at(d, o + 28))
+        for side in 0..6 {
+            let nn = NORMALS[side]
+            let base = m.positions.len()
+            for j in 0..4 {
+                let k = CORNER[QUADS[side][j]]
+                // Only the front carries the letter. The rest is plain glass, from the empty first cell.
+                let uu = if side == 0 { if k[0] < 0.0 { u0 } else { u1 } } else { 0.001 }
+                let vv = if side == 0 { if k[1] > 0.0 { v0 } else { v1 } } else { 0.999 }
+                m.vertex(v(q.x + k[0] * q.w * 0.5, q.y + k[1] * q.h * 0.5, 0.043 + k[2] * 0.007), v(nn[0], nn[1], nn[2]), uu, vv)
+            }
+            m.triangle(base, base + 1, base + 2)
+            m.triangle(base, base + 2, base + 3)
+        }
+        tiles.push(q)
+    }
+    m
+}
+
+pub fn slice_scene() -> bloodshot.Scene<Slice> needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let nums: Vec<bloodshot.MeshId> = []
+    for k in 0..2 {
+        let rows: u64 = if k == 0 { 29 } else { 31 }
+        for i in 0..rows { nums.push(g.add(card(0.200, PITCH, i.to_f32() / rows.to_f32(), (i + 1).to_f32() / rows.to_f32()))) }
+    }
+    let far: Vec<bloodshot.Map3D> = []
+    for i in 0..4 { far.push(picture(mut g, "far$i")?) }
+    let dir = std.sys.Env.var("TX_TEX") ?? "../tex"
+    let raw = try { std.sys.Fs.read("$dir/tiles.bin")? } catch { _ => fail bloodshot.Error { kind: bloodshot.ErrorKind.Host, detail: "no tiles" } }
+    let tiles: Vec<Tile> = []
+    let rest = tile_mesh(raw.view_of(), mut tiles)
+    let taps = env_u64("TX_TAPS", 1).to_u32()
+    let rig = Slice {
+        taps
+        glyphs: picture(mut g, "glyphs")?
+        slab: [g.add(bloodshot.Mesh3D.slab_segs(v(2.4, 29.0 * PITCH, 0.10), 0.006, 2)), g.add(bloodshot.Mesh3D.slab_segs(v(2.4, 31.0 * PITCH, 0.10), 0.006, 2))]
+        face: [g.add(card(2.4, 29.0 * PITCH, 0.0, 1.0)), g.add(card(2.4, 31.0 * PITCH, 0.0, 1.0))]
+        page: [picture(mut g, "keep1")?, picture(mut g, "keep2")?], num: [picture(mut g, "keep1_n")?, picture(mut g, "keep2_n")?], nums: move nums
+        strip: g.add(card(2.4, 0.150, 0.0, 1.0)), back: g.add(bloodshot.Mesh3D.slab_segs(v(2.4, 0.150, 0.10), 0.004, 2)), mark: picture(mut g, "marker")?, far: move far
+        wall: g.add(card(2.4, 2.016, 0.0, 1.0)), beam: g.add(bloodshot.Mesh3D.slab_segs(v(1.0, 1.0, 1.0), 0.0, 0)), panel: g.add(bloodshot.Mesh3D.panel()), soft: g.softbox_map(128u32, 0.45)?
+        chips: g.add_patch(move rest)?, tiles: move tiles
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Slice")
+    seq.seek(bloodshot.ms(7600))
+    bloodshot.Scene<Slice> { title: "Slice", duration_ns: bloodshot.ms(7600), rig: move rig, geometry: move g, spec: bloodshot.CanvasSpec { shutter_samples: bloodshot.SubSamples(taps.to_u8()), ..fast_spec() }, tl: seq.compile_timeline()?, audio: [] }
+}

@@ -1,0 +1,164 @@
+/// The artery. Red cells in plasma, and the dark matter that does not belong there.
+namespace bloodshot.shots
+
+pub struct Vein {
+    wall: bloodshot.MeshId
+    cell: bloodshot.MeshId
+    clot: Vec<bloodshot.MeshId>
+    ring: bloodshot.MeshId
+    halo: bloodshot.MeshId
+    panel: bloodshot.MeshId
+    /// Before the transfusion: no gate, twice the waste, and a pulse that drives it round again.
+    sick: bool
+}
+
+priv const RATE: f32 = 5.2
+priv const SPAN: f32 = 46.0
+priv const GATE: f32 = -17.0
+
+/// Centreline of the vessel.
+priv fn way(z: f32) -> bloodshot.V3 {
+    v(0.75 * std.f32.sin(z * 0.13) + 0.25 * std.f32.sin(z * 0.31 + 1.0), 0.55 * std.f32.sin(z * 0.11 + 2.0), z)
+}
+
+priv fn wall_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let n: u64 = 96
+    let k: u64 = 420
+    for i in 0..(k + 1) {
+        let z = 6.0 - i.to_f32() / k.to_f32() * 60.0
+        let c = way(z)
+        for j in 0..(n + 1) {
+            let th = j.to_f32() / n.to_f32() * std.f32.TAU
+            // Folds of muscle around the lumen, softened by the endothelium.
+            let fold = 0.05 * std.f32.sin(z * 2.6 + 1.6 * std.f32.sin(th * 2.0 + z * 0.4)) + 0.035 * std.f32.sin(th * 7.0 + z * 0.9 + 2.0 * std.f32.sin(z * 0.7))
+                + 0.014 * std.f32.sin(th * 19.0 - z * 2.2) + 0.010 * std.f32.sin(z * 9.0 + th * 3.0)
+            let r = 1.62 + fold
+            m.vertex(v(c.x + std.f32.cos(th) * r, c.y + std.f32.sin(th) * r, z), v(-std.f32.cos(th), -std.f32.sin(th), 0.0), th, z)
+        }
+    }
+    let row = n + 1
+    for i in 0..k { for j in 0..n {
+        let p = i * row + j
+        m.triangle(p, p + 1, p + row)
+        m.triangle(p + 1, p + row + 1, p + row)
+    } }
+    bloodshot.mesh_recompute_normals(mut m)
+    m
+}
+
+/// A biconcave disc, 1 unit in radius.
+priv fn cell_mesh() -> bloodshot.Mesh3D {
+    let path: Vec<bloodshot.Profile3D> = []
+    let n: u64 = 26
+    for i in 0..(n + 1) {
+        let r = std.f32.sin(i.to_f32() / n.to_f32() * std.f32.PI * 0.5)
+        let h = 0.5 * std.f32.sqrt(std.f32.max(1.0 - r * r, 0.0)) * (0.207 + 2.003 * r * r - 1.123 * r * r * r * r)
+        path.push(bloodshot.profile3d(r, -h))
+    }
+    for i in 1..(n + 1) {
+        let r = std.f32.sin((n - i).to_f32() / n.to_f32() * std.f32.PI * 0.5)
+        let h = 0.5 * std.f32.sqrt(std.f32.max(1.0 - r * r, 0.0)) * (0.207 + 2.003 * r * r - 1.123 * r * r * r * r)
+        path.push(bloodshot.profile3d(r, h))
+    }
+    bloodshot.Mesh3D.lathe(path.view_of(), 48)
+}
+
+/// Waste: jagged, dry, black.
+priv fn clot_mesh(key: u64) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.sphere(1.0, 3)
+    for i in 0..m.positions.len() {
+        let p = m.positions[i]
+        let k = key.to_f32() * 1.7
+        let f = 0.72 + 0.20 * std.f32.sin(p.x * 3.1 + k) * std.f32.sin(p.y * 2.7 - k) + 0.16 * std.f32.sin(p.z * 5.3 + p.x * 4.0 + k * 2.0) + 0.10 * std.f32.sin(p.y * 11.0 + p.z * 9.0 + k)
+        let q = std.f32.floor(f * 9.0) / 9.0 * 0.6 + f * 0.4
+        m.positions[i] = p.mul(q)
+    }
+    bloodshot.mesh_recompute_normals(mut m)
+    m.creased_normals(20.0)
+}
+
+impl bloodshot.Painter for Vein {
+    fn draw(r: Vein, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("s", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let t = bloodshot.secs(sample.t_ns)
+        // The lens drifts downstream slower than the flow, then follows it through the gate.
+        let z = if r.sick {
+            let d = 2.0 - t * 1.6
+            for q in [1.80f32, 2.72, 3.53] { d -= 3.6 * bloodshot.txkit.snap(t, q - 0.06, q + 0.62) }
+            d
+        } else { 2.0 - t * 2.2 - 11.0 * bloodshot.txkit.smooth(t, 1.6, 4.6) }
+        let c = way(z)
+        let ahead = way(z - 5.0)
+        let eye = c.add(v(0.10, -0.12, 0.0))
+        let cam0 = bloodshot.Camera3D.photograph(eye, ahead, 3.4, 0.024, 0.020, 0.28)
+        let cam = bloodshot.Camera3D { roll_deg: 7.0 * std.f32.sin(t * 0.7), ..cam0 }
+        stage.scene3d.begin(cam, bloodshot.Trace3D {
+            spp: if r.sick { 5u32 } else { 9u32 }, bounces: 5u32, exposure: 1.0, environment: v(0.0, 0.0, 0.0), coverage_filter: 0.5, firefly_limit: 5.0
+            fog: bloodshot.Fog {}
+        })
+        let cells = bloodshot.Material3D { albedo: v(0.50, 0.010, 0.012), roughness: 0.34, clearcoat: 0.7, coat_roughness: 0.16, subsurface: 0.012 }
+        let waste = bloodshot.Material3D { albedo: v(0.012, 0.011, 0.012), roughness: 0.55, clearcoat: 0.35, coat_roughness: 0.30 }
+        let gate = way(GATE)
+        // Behind the gate the light is cold and low. Past it, everything runs warm.
+        stage.scene3d.softbox(r.panel, eye.add(v(0.5, 1.0, 0.4)), v(0.30, 0.0, 0.0), v(0.0, 0.0, 0.30), v(7.0, 5.0, 4.4).mul(if r.sick { 2.0 } else { 1.0 }))
+        for k in 0..5 {
+            let lz = 3.0 - k.to_f32() * 4.2
+            let q = way(lz)
+            stage.scene3d.softbox(r.panel, v(q.x - 0.4, q.y + 1.25, lz), v(0.40, 0.0, 0.0), v(0.0, 0.0, 0.8), v(11.0, 9.0, 8.6).mul(if r.sick { 3.2 } else { 1.0 }))
+        }
+        for k in 0..5 {
+            let lz = GATE - 1.5 - k.to_f32() * 5.0
+            let q = way(lz)
+            stage.scene3d.softbox(r.panel, v(q.x, q.y + 1.30, lz), v(0.45, 0.0, 0.0), v(0.0, 0.0, 1.0), if r.sick { v(35.0, 26.0, 24.0) } else { v(30.0, 13.0, 9.5) })
+        }
+        let dir = way(GATE - 0.1).sub(way(GATE + 0.1)).unit()
+        let ring = bloodshot.Transform3D.align_y(gate, dir)
+        if !r.sick {
+        stage.scene3d.instance(r.ring, ring, bloodshot.Material3D { albedo: grey(0.72), metallic: 1.0, roughness: 0.16 })
+        stage.scene3d.instance(r.halo, ring, bloodshot.Material3D { albedo: grey(0.02), emission: v(16.0, 13.5, 12.0) })
+        }
+        stage.scene3d.instance(r.wall, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.30, 0.022, 0.020), roughness: 0.38, clearcoat: 0.8, coat_roughness: 0.20 })
+        for i in 0..760 {
+            let k: u64 = i
+
+            let junk = k % 5 < 2
+            let speed = RATE * (0.85 + 0.3 * bloodshot.txkit.hash(k, 7))
+            let along = bloodshot.txkit.hash(k, 1) * SPAN + t * speed
+            let wrapped = along - std.f32.floor(along / SPAN) * SPAN
+            let zz = 5.0 - wrapped
+            // The gate keeps what does not belong.
+            if junk && !r.sick && zz < GATE + 0.2 { continue }
+            let a = bloodshot.txkit.hash(k, 2) * std.f32.TAU + 0.12 * wrapped * (bloodshot.txkit.hash(k, 9) - 0.5)
+            let rad = std.f32.sqrt(bloodshot.txkit.hash(k, 3)) * (if junk { 1.15 } else { 1.32 })
+            let base = way(zz)
+            let p = v(base.x + std.f32.cos(a) * rad, base.y + std.f32.sin(a) * rad, zz)
+            if p.distance(eye) < 0.55 { continue }
+            let axis = v(bloodshot.txkit.hash(k, 4) - 0.5, bloodshot.txkit.hash(k, 5) - 0.5, bloodshot.txkit.hash(k, 6) - 0.5).unit()
+            let spin = t * (0.8 + 2.0 * bloodshot.txkit.hash(k, 8)) + bloodshot.txkit.hash(k, 10) * 9.0
+            let size: f32 = if junk {
+                // It breaks up on the light as it arrives.
+                (0.15 + 0.22 * bloodshot.txkit.hash(k, 11)) * (if r.sick { 1.0 } else { bloodshot.txkit.smooth(zz, GATE + 0.2, GATE + 1.1) })
+            } else { 0.20 + 0.05 * bloodshot.txkit.hash(k, 11) }
+            if size < 0.004 { continue }
+            let pose = bloodshot.Transform3D.at(p).rotated_about(axis, spin).scaled(size, size, size)
+            stage.scene3d.instance(if junk { r.clot[k % r.clot.len()] } else { r.cell }, pose, if junk { waste.clone() } else { cells.clone() })
+        }
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { bloom_threshold: 1.2, bloom_intensity: 0.10, bloom_radius_px: 34.0, vignette: 0.35 })
+    }
+}
+
+pub fn vein_scene(sick: bool) -> bloodshot.Scene<Vein> fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let clot: Vec<bloodshot.MeshId> = []
+    for k in 0..5 { clot.push(g.add(clot_mesh(k))) }
+    let rig = Vein {
+        wall: g.add(wall_mesh()), cell: g.add(cell_mesh()), clot
+        ring: g.add(bloodshot.Mesh3D.ring(1.42, 1.80, 0.34, 0.05, 160)), halo: g.add(bloodshot.Mesh3D.ring(1.395, 1.44, 0.07, 0.01, 160))
+        panel: g.add(bloodshot.Mesh3D.panel()), sick
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Flow")
+    seq.seek(bloodshot.ms(6000))
+    bloodshot.Scene<Vein> { title: "Vein", duration_ns: bloodshot.ms(6000), rig: move rig, geometry: move g, spec: bloodshot.CanvasSpec { shutter_samples: bloodshot.SubSamples(4u8), ..spec() }, tl: seq.compile_timeline()?, audio: [] }
+}

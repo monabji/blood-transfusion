@@ -1,0 +1,68 @@
+/// The title. A living mass of blood in a black room, sixty pictures a second.
+namespace bloodshot.shots
+
+pub struct Creature { panel: bloodshot.MeshId, soft: bloodshot.Map3D, takes: Takes }
+
+pub const BURST: f32 = 3.30
+
+pub fn fast_spec() -> bloodshot.CanvasSpec { bloodshot.CanvasSpec { fps: bloodshot.Fps(60u32), ..bloodshot.CanvasSpec.hd1080p60() } }
+
+/// Nearly black until the light catches it, then arterial.
+pub fn dark_blood(k: f32) -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: v(0.075, 0.0012, 0.0022).lerp(v(0.36, 0.0034, 0.0064), k), roughness: 0.15, base_ior: 1.40, clearcoat: 1.0, coat_roughness: 0.02, coat_ior: 1.45, reflection_set: 1u32 }
+}
+
+/// A backlit silk with a soft falloff: it is seen only in the wet skin of things.
+pub fn silk(mut s: bloodshot.Scene3D, panel: bloodshot.MeshId, soft: bloodshot.Map3D, at: bloodshot.V3, to: bloodshot.V3, up: bloodshot.V3, w: f32, h: f32, peak: bloodshot.V3) {
+    let z = to.sub(at).unit()
+    let x = up.cross(z).unit()
+    s.scrim(panel, bloodshot.Transform3D { origin: at, x: x.mul(w), y: z.cross(x).mul(h), z }, soft, peak, 1u32)
+}
+
+impl bloodshot.Painter for Creature {
+    fn draw(r: Creature, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("s", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let t = bloodshot.secs(sample.t_ns)
+        let f = (t * 60.0 + 0.5).to_u64()
+        // Close and drifting while it hunts. The burst throws the lens back.
+        let near = v(-1.15 + 0.42 * t, 0.42 - 0.16 * t, 4.05 - 0.24 * t)
+        let back = bloodshot.txkit.snap(t, BURST - 0.02, BURST + 1.15)
+        let far = v(0.42 - 0.10 * (t - BURST), -0.28 + 0.05 * (t - BURST), 7.20 - 0.10 * (t - BURST))
+        let kick = bloodshot.txkit.ring(t, BURST, 7.0, 4.2) * 0.05
+        let eye = near.lerp(far, back).add(v(kick * 0.6, kick, 0.0))
+        let aim = v(-0.30 + 0.09 * t, 0.0, 0.0).lerp(v(0.0, 0.06, 0.0), back)
+        let cam = bloodshot.Camera3D.photograph(eye, aim, eye.sub(aim).length() - 0.12, 0.024, 0.038, bloodshot.txkit.mix(1.5, 5.6, back))
+        let roll = (-7.0 + 2.6 * t) * (1.0 - back) + kick * 14.0
+        stage.scene3d.begin(bloodshot.Camera3D { roll_deg: roll, ..cam }, bloodshot.Trace3D {
+            spp: 24u32, bounces: 4u32, exposure: 1.0, environment: v(0.0, 0.0, 0.0), coverage_filter: 0.5, firefly_limit: 5.0
+        })
+        let up = v(0.0, 1.0, 0.0)
+        let lit = 3.4 * bloodshot.txkit.smooth(t, -0.1, 0.12)
+        let hit = 1.0 + 0.9 * std.f32.exp(-std.f32.max(t - BURST, 0.0) * 4.0) * bloodshot.txkit.smooth(t, BURST - 0.02, BURST + 0.05)
+        // Lamps give the red its body. Silks draw the wet edges.
+        let o = v(0.0, 0.0, 0.0)
+        let back_up = v(0.0, 0.0, 1.0)
+        stage.scene3d.area_light(r.panel, v(0.0, 6.4, 0.4), o, back_up, 9.0, 0.35, v(84.0, 81.0, 78.0).mul(lit * hit))
+        stage.scene3d.area_light(r.panel, v(-7.4, 1.6, -2.4), o, up, 0.4, 6.0, v(96.0, 104.0, 120.0).mul(lit))
+        stage.scene3d.area_light(r.panel, v(7.6, 0.6, -2.4), o, up, 1.2, 6.0, v(84.0, 7.6, 6.4).mul(lit * hit))
+        stage.scene3d.area_light(r.panel, v(-5.4 + 0.9 * t, 3.4, 7.0), o, up, 0.4, 3.0, v(52.0, 50.0, 48.0).mul(lit * bloodshot.txkit.mix(0.55, 1.0, back)))
+        silk(mut stage.scene3d, r.panel, r.soft, v(-2.0, 5.2, 3.0), o, back_up, 10.0, 2.4, v(9.0, 8.8, 8.6).mul(lit * hit * 0.30))
+        silk(mut stage.scene3d, r.panel, r.soft, v(-6.0, 0.4, 2.0), o, up, 2.4, 7.0, v(9.0, 9.6, 10.6).mul(lit * 0.30))
+        silk(mut stage.scene3d, r.panel, r.soft, v(6.2, -0.6, 2.6), o, up, 2.4, 7.0, v(16.0, 2.2, 1.9).mul(lit * hit * 0.30))
+        silk(mut stage.scene3d, r.panel, r.soft, v(1.0, -4.8, 3.4), o, back_up, 9.0, 1.6, v(5.0, 4.6, 4.6).mul(lit * 0.30))
+        // One slow glint crosses the finished name.
+        let gx = -9.0 + 18.0 * bloodshot.txkit.sat((t - 4.7) / 1.9)
+        silk(mut stage.scene3d, r.panel, r.soft, v(gx, 1.0, 5.2), v(gx * 0.35, 0.3, 0.0), up, 1.3, 7.0, v(26.0, 25.0, 24.0).mul(bloodshot.txkit.smooth(t, 4.6, 4.9)))
+        if r.takes.at(f) is .Some(id) { stage.scene3d.instance(id, bloodshot.Transform3D {}, dark_blood(bloodshot.txkit.mix(0.42, 1.0, bloodshot.txkit.smooth(t, BURST - 0.1, BURST + 1.0)))) }
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { bloom_threshold: 1.0, bloom_intensity: 0.16, bloom_radius_px: 34.0, star_intensity: 0.0, vignette: 0.3 })
+    }
+}
+
+pub fn creature_scene() -> bloodshot.Scene<Creature> needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let rig = Creature { panel: g.add(bloodshot.Mesh3D.panel()), soft: g.softbox_map(128u32, 0.45)?, takes: Takes.load(mut g, 470)? }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Creature")
+    seq.seek(bloodshot.ms(7800))
+    bloodshot.Scene<Creature> { title: "Creature", duration_ns: bloodshot.ms(7800), rig: move rig, geometry: move g, spec: fast_spec(), tl: seq.compile_timeline()?, audio: [] }
+}

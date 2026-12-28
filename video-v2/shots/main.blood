@@ -1,0 +1,89 @@
+/// The path-traced shots of the Blood Transfusion launch film.
+/// TX_SHOT picks one, TX_SIM names the baked frames, TX_FROM and TX_TO the window to load.
+namespace bloodshot.shots
+
+pub fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+pub fn grey(k: f32) -> bloodshot.V3 { bloodshot.v3(k, k, k) }
+
+pub fn env_u64(name: str, or: u64) -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(s) { return std.num.parse_u64(s) ?? or }
+    or
+}
+
+/// Baked liquid frames for a window of the shot. Frames outside it draw nothing.
+pub struct Takes { pub first: u64, pub ids: Vec<bloodshot.MeshId>, pub front: Vec<f32> = [] }
+
+pub fn Takes.load(mut g: bloodshot.Geometry3D, last: u64) -> Takes needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } { Takes.load_part(mut g, last, "")? }
+
+/// The same window from a sibling folder.
+pub fn Takes.load_part(mut g: bloodshot.Geometry3D, last: u64, part: str) -> Takes needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    // A held splash needs one frame and no more.
+    let held = env_u64("TX_FREEZE", 0)
+    // Some shots run a while before the liquid does.
+    let lead = env_u64("TX_LEAD", 0)
+    let from = env_u64("TX_FROM", 0)
+    let first = if held > 0 { held } else if from > lead { from - lead } else { 0 }
+    let end = if held > 0 { held + 1 } else { { let to = std.num.min(env_u64("TX_TO", last), last); if to > lead { to - lead } else { 0 } } }
+    let out = Takes { first, ids: [] }
+    let .Some(dir) = std.sys.Env.var("TX_SIM") else { return out }
+    if dir.ends_with("none") { return out }
+    for f in first..end {
+        let raw = try { std.sys.Fs.read("$dir$part/$f.mesh")? } catch { _ => fail bloodshot.Error { kind: bloodshot.ErrorKind.Host, detail: "no baked frame $f in $dir" } }
+        let m = bloodshot.txkit.unpack_mesh(raw.view_of())
+        let z: f32 = -100.0
+        for p in m.positions { if p.y < 0.6 { z = std.f32.max(z, p.z) } }
+        out.front.push(z)
+        out.ids.push(g.add(move m))
+    }
+    out
+}
+
+pub fn Takes.at(t: Takes, f: u64) -> Option<bloodshot.MeshId> {
+    if f < t.first || f - t.first >= t.ids.len() { return .None }
+    .Some(t.ids[f - t.first])
+}
+
+pub fn Takes.reach(t: Takes, f: u64) -> f32 {
+    if f < t.first || f - t.first >= t.front.len() { return -100.0 }
+    t.front[f - t.first]
+}
+
+pub fn spec() -> bloodshot.CanvasSpec { bloodshot.CanvasSpec { fps: bloodshot.Fps(30u32), ..bloodshot.CanvasSpec.hd1080p60() } }
+
+/// Deep venous red with a wet skin.
+pub fn blood() -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: v(0.30, 0.0035, 0.006), roughness: 0.16, base_ior: 1.37, clearcoat: 1.0, coat_roughness: 0.03, coat_ior: 1.40 }
+}
+
+/// Blood as a liquid: thin sheets glow, deep pools go black.
+pub fn clear_blood() -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: grey(1.0), ior: 1.37, transmission: 1.0, roughness: 0.0, sigma_a: v(1.6, 34.0, 40.0), transparent_shadows: true }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        let name = std.sys.Env.var("TX_SHOT") ?? "flood"
+        try {
+            match name {
+                "flood" => bloodshot.run_cli(flood_scene()?)
+                "console" => bloodshot.run_cli(console_scene()?)
+                "power" => bloodshot.run_cli(power_scene()?)
+                "vials" => bloodshot.run_cli(vials_scene()?)
+                "columns" => bloodshot.run_cli(columns_scene()?)
+                "press" => bloodshot.run_cli(press_scene()?)
+                "blade" => bloodshot.run_cli(blade_scene()?)
+                "creature" => bloodshot.run_cli(creature_scene()?)
+                "slice" => bloodshot.run_cli(slice_scene()?)
+                "pool" => bloodshot.run_cli(pool_scene()?)
+                "title" => bloodshot.run_cli(title_scene(false)?)
+                "end" => bloodshot.run_cli(title_scene(true)?)
+                "vein" => bloodshot.run_cli(vein_scene(false)?)
+                "sick" => bloodshot.run_cli(vein_scene(true)?)
+                "bag" => bloodshot.run_cli(bag_scene()?)
+                "drop" | "bullet" => bloodshot.run_cli(drop_scene(false)?)
+                "near" => bloodshot.run_cli(drop_scene(true)?)
+                _ => { std.sys.Stdio.eprintln("unknown shot $name"); 1u8 }
+            }
+        } catch { e => { std.sys.Stdio.eprintln(e.detail); 1u8 } }
+    }
+}

@@ -1,0 +1,168 @@
+/// The title. Letters cut into black stone, and blood finding its way through them.
+namespace bloodshot.shots
+
+priv const PX: f32 = 200.0
+priv const DEEP: f32 = 0.11
+
+pub struct Field { w: u64, h: u64, depth: Vec<f32>, arrive: Vec<f32>, dome: Vec<f32> }
+
+pub struct Title {
+    slab: bloodshot.MeshId
+    panel: bloodshot.MeshId
+    soft: bloodshot.Map3D
+    wet: bloodshot.Patch3D
+    field: Field
+    cells: Vec<u32>
+    /// The last shot: the letters are full, and the light beats.
+    last: bool
+}
+
+pub fn read_field(path: str) -> Field needs { std.sys.Fs } fails { bloodshot.Error } {
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => fail bloodshot.Error { kind: bloodshot.ErrorKind.Host, detail: "no field at $path" } }
+    let w = std.bytes.load_u32_le(raw, 0).to_u64()
+    let h = std.bytes.load_u32_le(raw, 4).to_u64()
+    let depth = Vec.with_capacity<f32>(w * h)
+    let arrive = Vec.with_capacity<f32>(w * h)
+    for i in 0..(w * h) { depth.push(std.f32.from_bits(std.bytes.load_u32_le(raw, 8 + i * 4))) }
+    for i in 0..(w * h) { arrive.push(std.f32.from_bits(std.bytes.load_u32_le(raw, 8 + (w * h + i) * 4))) }
+    let dome = Vec.with_capacity<f32>(w * h)
+    for i in 0..(w * h) { dome.push(std.f32.from_bits(std.bytes.load_u32_le(raw, 8 + (2 * w * h + i) * 4))) }
+    Field { w, h, depth: move depth, arrive: move arrive, dome: move dome }
+}
+
+priv fn place(f: Field, x: u64, y: u64, z: f32) -> bloodshot.V3 {
+    v((x.to_f32() - f.w.to_f32() * 0.5) / PX, (f.h.to_f32() * 0.5 - y.to_f32()) / PX, z)
+}
+
+/// Stone height: polished face, a hairline chamfer, a flat floor.
+priv fn stone(d: f32) -> f32 {
+    let cut = bloodshot.txkit.smooth(d, -1.2, 2.6)
+    -DEEP * cut
+}
+
+priv fn slab_mesh(f: Field) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    for y in 0..f.h { for x in 0..f.w {
+        let xa = if x > 0 { x - 1 } else { x }
+        let xb = if x + 1 < f.w { x + 1 } else { x }
+        let ya = if y > 0 { y - 1 } else { y }
+        let yb = if y + 1 < f.h { y + 1 } else { y }
+        let dx = (stone(f.depth[y * f.w + xb]) - stone(f.depth[y * f.w + xa])) * PX * 0.5
+        let dy = (stone(f.depth[ya * f.w + x]) - stone(f.depth[yb * f.w + x])) * PX * 0.5
+        m.vertex(place(f, x, y, stone(f.depth[y * f.w + x])), v(-dx, -dy, 1.0).unit(), x.to_f32() / f.w.to_f32(), y.to_f32() / f.h.to_f32())
+    } }
+    for y in 0..(f.h - 1) { for x in 0..(f.w - 1) {
+        let p = y * f.w + x
+        m.triangle(p, p + f.w, p + 1)
+        m.triangle(p + 1, p + f.w, p + f.w + 1)
+    } }
+    // The stone runs on past the frame.
+    let z = stone(-50.0) - 0.00006
+    // They tuck under the relief by two cells, so no gap opens at its last row and column.
+    let x1 = f.w.to_f32() * 0.5 / PX - 0.012
+    let y1 = f.h.to_f32() * 0.5 / PX - 0.012
+    m.push_quad([v(-40.0, y1, z), v(40.0, y1, z), v(40.0, 40.0, z), v(-40.0, 40.0, z)], bloodshot.UV3D { u: 0.0, v: 0.0 }, bloodshot.UV3D { u: 1.0, v: 1.0 })
+    m.push_quad([v(-40.0, -40.0, z), v(40.0, -40.0, z), v(40.0, -y1, z), v(-40.0, -y1, z)], bloodshot.UV3D { u: 0.0, v: 0.0 }, bloodshot.UV3D { u: 1.0, v: 1.0 })
+    m.push_quad([v(-40.0, -y1, z), v(-x1, -y1, z), v(-x1, y1, z), v(-40.0, y1, z)], bloodshot.UV3D { u: 0.0, v: 0.0 }, bloodshot.UV3D { u: 1.0, v: 1.0 })
+    m.push_quad([v(x1, -y1, z), v(40.0, -y1, z), v(40.0, y1, z), v(x1, y1, z)], bloodshot.UV3D { u: 0.0, v: 0.0 }, bloodshot.UV3D { u: 1.0, v: 1.0 })
+    m
+}
+
+/// The liquid over one cell at time `t`: a bead at the front, then a full, domed channel.
+priv fn level(f: Field, k: u64, t: f32) -> f32 {
+    let d = f.depth[k]
+    let age = t - f.arrive[k]
+    if age <= 0.0 { return -DEEP - 0.02 }
+    let fill = std.f32.sqrt(ui.clamp01(age / 0.13))
+    let dome = 0.0042 * f.dome[k]
+    // The surge leaves a ripple that dies out behind the front.
+    let wave = 0.012 * std.f32.sin(age * 46.0) * std.f32.exp(-age * 5.0) * ui.clamp01(d / 5.0)
+    -DEEP + (DEEP - 0.004 + dome + wave) * fill
+}
+
+priv struct Flow { f: Field, cells: Vec<u32>, t: f32 }
+
+impl bloodshot.PatchSource for Flow {
+    fn sample_vertex(s: Flow, index: u64, t_ns: u64) -> bloodshot.PatchVertex {
+        let _ = t_ns
+        let k = s.cells[index].to_u64()
+        let w = s.f.w
+        let dx = (level(s.f, k + 1, s.t) - level(s.f, k - 1, s.t)) * PX * 0.5
+        let dy = (level(s.f, k - w, s.t) - level(s.f, k + w, s.t)) * PX * 0.5
+        bloodshot.PatchVertex { point: place(s.f, k % w, k / w, level(s.f, k, s.t)), normal: v(-dx, -dy, 1.0).unit() }
+    }
+}
+
+pub fn Title.flow(r: Title, mut s: bloodshot.Scene3D, t: f32) {
+    s.sampled_instance(r.wet, Flow { f: r.field.clone(), cells: r.cells.clone(), t }, 0, bloodshot.Transform3D {}, blood())
+}
+
+impl bloodshot.Painter for Title {
+    fn draw(r: Title, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("s", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let t = bloodshot.secs(sample.t_ns)
+        let glide = t * 0.62
+        let rise = if r.last { 1.0 } else { bloodshot.txkit.smooth(t, 1.7, 3.5) }
+        let push = t * 0.05
+        let near = v(-3.35 + glide * 2.0, 0.25 - glide * 0.35, 1.05)
+        let near_aim = v(-2.35 + glide * 2.0, 0.95 - glide * 0.5, 0.0)
+        let far = if r.last { v(0.55 - t * 0.09, -1.35 + t * 0.05, 8.9 - t * 0.09) } else { v(0.0, -0.9 + push, 7.9 - push * 2.4) }
+        let eye = near.lerp(far, rise)
+        let aim = near_aim.lerp(v(0.0, if r.last { -0.42 } else { 0.20 }, 0.0), std.f32.pow(rise, 0.7))
+        let reach = eye.sub(aim).length()
+        let cam = bloodshot.Camera3D.photograph(eye, aim, reach, 0.024, 0.038, 1.6 + 6.0 * rise)
+        let cam2 = bloodshot.Camera3D { lens_radius: cam.lens_radius * 1.6, roll_deg: -9.0 * (1.0 - rise), ..cam }
+        stage.scene3d.begin(cam2, bloodshot.Trace3D {
+            spp: 40u32, bounces: 5u32, exposure: 1.35, environment: v(0.0, 0.0, 0.0), coverage_filter: 0.5, firefly_limit: 5.0
+        })
+        let up = v(0.0, 1.0, 0.0)
+        let sweep = if r.last { -7.0 + 1.7 * t } else { -6.0 + 3.0 * t }
+        let pulse: f32 = 1.0
+        if r.last { for k in 0..5 { let q = t - 2.75 - k.to_f32(); if q > 0.0 { pulse += 0.75 * std.f32.exp(-q * 5.5) * ui.clamp01(q / 0.05) } } }
+        stage.scene3d.area_light(r.panel, v(0.0, 6.4, 3.4), v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 9.0, 0.7, v(420.0, 405.0, 385.0).mul(pulse * (if r.last { bloodshot.txkit.smooth(t, 0.0, 1.6) } else { 1.0 })))
+        stage.scene3d.area_light(r.panel, if r.last { v(-12.0, 1.0, 6.5) } else { v(-7.5, -1.0, 2.6) }, v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 0.6, 5.0, v(120.0, 135.0, 155.0).mul(if r.last { 3.0 } else { 1.0 }))
+        stage.scene3d.area_light(r.panel, v(sweep, if r.last { 5.6 } else { -3.6 }, 4.6), v(sweep * 0.5, 0.0, 0.0), up, 0.7, 2.6, v(70.0, 66.0, 62.0).mul(if r.last { 2.6 } else { 1.0 }))
+        stage.scene3d.instance(r.slab, bloodshot.Transform3D {}, bloodshot.Material3D {
+            albedo: v(0.016, 0.017, 0.019), roughness: 0.44, clearcoat: 0.35, coat_roughness: 0.22
+        })
+        // The first drops arrive as the shot opens.
+        r.flow(mut stage.scene3d, if r.last { 60.0 } else { (t - 0.05) * 0.86 })
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { bloom_threshold: 1.3, bloom_intensity: 0.06, bloom_radius_px: 30.0, vignette: 0.3 })
+    }
+}
+
+pub fn title_scene(last: bool) -> bloodshot.Scene<Title> needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let field = read_field(std.sys.Env.var("TX_FIELD") ?? "../sim/title.bin")?
+    let slab = g.add(slab_mesh(field))
+    let panel = g.add(bloodshot.Mesh3D.panel())
+    let soft = g.softbox_map(128u32, 0.45)?
+    // Only cells inside the cut, plus a margin that stays under the stone.
+    let cells: Vec<u32> = []
+    let slot = Vec.filled<u32>(field.w * field.h, 0u32)
+    let rest = bloodshot.Mesh3D {}
+    for y in 1..(field.h - 1) { for x in 1..(field.w - 1) {
+        let k = y * field.w + x
+        if field.depth[k] < -1.4 { continue }
+        cells.push(k.to_u32())
+        slot[k] = cells.len().to_u32()
+        rest.vertex(place(field, x, y, level(field, k, 90.0)), v(0.0, 0.0, 1.0), 0.0, 0.0)
+    } }
+    for c in cells {
+        let k = c.to_u64()
+        let a = slot[k].to_u64()
+        let b = slot[k + 1].to_u64()
+        let d = slot[k + field.w].to_u64()
+        let e = slot[k + field.w + 1].to_u64()
+        if b != 0 && d != 0 { rest.triangle(a - 1, d - 1, b - 1) }
+        if b != 0 && d != 0 && e != 0 { rest.triangle(b - 1, d - 1, e - 1) }
+    }
+    let wet = g.add_patch(move rest)?
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Title")
+    seq.seek(bloodshot.ms(9500))
+    bloodshot.Scene<Title> {
+        title: "Title", duration_ns: bloodshot.ms(9500), rig: Title { slab, panel, soft, wet, field: move field, cells: move cells, last }
+        geometry: move g, spec: spec(), tl: seq.compile_timeline()?, audio: []
+    }
+}

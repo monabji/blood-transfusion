@@ -1,0 +1,255 @@
+/// The unit of blood: a clear vinyl bag, heavy, backlit, slowly turning on its hook.
+namespace bloodshot.shots
+
+priv const HW: f32 = 0.64
+priv const HH: f32 = 0.92
+priv const SIDES: u64 = 200
+priv const RINGS: u64 = 60
+
+priv fn rim(th: f32) -> bloodshot.V3 {
+    // A rounded rectangle as a superellipse, softer at the shoulders.
+    let c = std.f32.cos(th)
+    let s = std.f32.sin(th)
+    let e: f32 = 7.0
+    let k = std.f32.pow(std.f32.pow(c.abs(), e) + std.f32.pow(s.abs(), e), -1.0 / e)
+    v(c * k * HW, s * k * HH, 0.0)
+}
+
+/// Half thickness of the filled bag. Liquid settles, so the lower third is fullest.
+priv fn swell(x: f32, y: f32) -> f32 {
+    let u = ui.clamp01((x / HW).abs())
+    let w = y / HH
+    let across = std.f32.pow(1.0 - std.f32.pow(u, 2.4), 0.55)
+    let along = std.f32.pow(ui.clamp01(1.0 - std.f32.pow(w.abs(), 3.2)), 0.60)
+    let head = 0.55 + 0.45 * bloodshot.txkit.smooth(-w, -0.75, 0.15)
+    // Vinyl under load: creases radiate from the welded corners and the hanger.
+    let crease = 0.016 * std.f32.sin(x * 19.0 + 3.0 * std.f32.sin(y * 4.0)) * bloodshot.txkit.smooth(w, 0.30, 0.95)
+        + 0.012 * std.f32.sin((x.abs() * 14.0 + y * 17.0)) * bloodshot.txkit.smooth(w.abs() + u, 1.15, 1.75)
+        + 0.006 * std.f32.sin(y * 31.0 + 5.0 * x) * u * u
+    std.f32.max(0.235 * across * along * head + crease * across * along * 1.6, 0.0)
+}
+
+priv fn bag_mesh(scale: f32, level: f32, flange: bool) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    for side in 0..2 {
+        let sg: f32 = if side == 0 { 1.0 } else { -1.0 }
+        let base = m.positions.len()
+        for i in 0..(RINGS + 1) {
+            let a = i.to_f32() / RINGS.to_f32()
+            let r = 1.0 - (1.0 - a) * (1.0 - a)
+            for j in 0..SIDES {
+                let e = rim(j.to_f32() / SIDES.to_f32() * std.f32.TAU)
+                let x = e.x * r
+                let y = e.y * r
+                let z = swell(x * 0.9995, y * 0.9995) * scale
+                let yy = if y * scale > level { level } else { y * scale }
+                m.vertex(v(x * scale, yy, z * sg), v(0.0, 0.0, sg), x, y)
+            }
+        }
+        for i in 0..RINGS { for j in 0..SIDES {
+            let j2 = (j + 1) % SIDES
+            let p = base + i * SIDES + j
+            let q = base + i * SIDES + j2
+            if side == 0 {
+                if i > 0 { m.triangle(p, p + SIDES, q) }
+                m.triangle(q, p + SIDES, q + SIDES)
+            } else {
+                if i > 0 { m.triangle(p, q, p + SIDES) }
+                m.triangle(q, q + SIDES, p + SIDES)
+            }
+        } }
+    }
+    let _ = flange
+    bloodshot.mesh_recompute_normals(mut m)
+    if level < 5.0 { m = m.creased_normals(42.0) }
+    m
+}
+
+/// The heat-welded border with two hanger holes.
+priv fn weld_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let row = SIDES + 1
+    for i in 0..5 {
+        let k = [0.0f32, 0.35, 0.5, 0.65, 1.0][i]
+        for j in 0..row {
+            let th = j.to_f32() / SIDES.to_f32() * std.f32.TAU
+            let e = rim(th)
+            let far = v(e.x / HW * (HW + 0.060), e.y / HH * (HH + (if e.y > 0.0 { 0.17 } else { 0.115 })), 0.0)
+            let ripple = 0.004 * std.f32.sin(th * 70.0) + 0.006 * std.f32.sin(th * 9.0)
+            m.vertex(e.lerp(far, k).add(v(0.0, 0.0, ripple * k)), v(0.0, 0.0, 1.0), k, th)
+        }
+    }
+    for i in 0..4 { for j in 0..SIDES {
+        let p = i * row + j
+        m.triangle(p, p + row, p + 1)
+        m.triangle(p + 1, p + row, p + row + 1)
+    } }
+    bloodshot.mesh_recompute_normals(mut m)
+    m.solidified(0.012, 0.0)
+}
+
+priv const LW: f32 = 0.47
+priv const LH: f32 = 0.50
+priv const LY: f32 = 0.02
+
+priv fn label_mesh() -> bloodshot.Mesh3D {
+    let n: u64 = 70
+    let m = bloodshot.Mesh3D {}
+    for i in 0..(n + 1) { for j in 0..(n + 1) {
+        let y = (i.to_f32() / n.to_f32() * 2.0 - 1.0) * LH
+        let x = (j.to_f32() / n.to_f32() * 2.0 - 1.0) * LW
+        m.vertex(v(x, y + LY, swell(x, y + LY) + 0.010), v(0.0, 0.0, 1.0), x / LW * 0.5 + 0.5, 0.5 + y / LH * 0.5)
+    } }
+    let row = n + 1
+    for i in 0..n { for j in 0..n {
+        let p = i * row + j
+        m.triangle(p, p + 1, p + row)
+        m.triangle(p + 1, p + row + 1, p + row)
+    } }
+    bloodshot.mesh_recompute_normals(mut m)
+    m
+}
+
+priv fn ink(r: f32, g: f32, b: f32) -> bloodshot.Rgba2D { bloodshot.Rgba2D { r, g, b, a: 1.0 } }
+priv fn at2(x: f32, y: f32) -> bloodshot.Point2 { bloodshot.pt2(x, y) }
+
+priv fn say(mut c: bloodshot.Color2D, s: str, x: f32, y: f32, px: f32, face: u8, right: bool, k: bloodshot.Rgba2D) needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    c.draw_text(s, bloodshot.TextRasterOptions { size_px: px, face, x_px: x, y_px: y, align: if right { .Right } else { .Left }, color: k, tracking_em: 0.02 })?
+}
+
+priv fn bars(mut c: bloodshot.Color2D, x0: f32, x1: f32, y0: f32, y1: f32, key: u64) {
+    let x = x0
+    let i: u64 = 0
+    while x < x1 {
+        let w = 3.0 + 3.6 * std.f32.floor(bloodshot.txkit.hash(i, key) * 4.0)
+        if i % 2 == 0 { c.draw_line(at2(x + w * 0.5, y0), at2(x + w * 0.5, y1), w, ink(0.012, 0.012, 0.014)) }
+        x += w
+        i += 1
+    }
+}
+
+priv fn label_art() -> bloodshot.Color2D needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    let c = bloodshot.Color2D.fill(1504u32, 1600u32, ink(0.80, 0.79, 0.76))
+    let k = ink(0.012, 0.012, 0.014)
+    let red = ink(0.42, 0.006, 0.012)
+    bars(mut c, 70.0, 760.0, 70.0, 230.0, 3)
+    say(mut c, "BT 0001 7306 97", 70.0, 236.0, 44.0, ui.FACE_REGULAR, false, k)?
+    say(mut c, "UNIT", 1434.0, 60.0, 44.0, ui.FACE_REGULAR, true, k)?
+    say(mut c, "1 / 1", 1434.0, 110.0, 120.0, ui.FACE_BOLD, true, k)?
+    c.draw_line(at2(60.0, 320.0), at2(1444.0, 320.0), 5.0, k)
+    c.draw_line(at2(975.0, 320.0), at2(975.0, 860.0), 5.0, k)
+    c.draw_line(at2(60.0, 860.0), at2(1444.0, 860.0), 5.0, k)
+    say(mut c, "BLOOD", 66.0, 350.0, 220.0, ui.FACE_BOLD, false, red)?
+    say(mut c, "TRANSFUSION", 72.0, 590.0, 117.0, ui.FACE_BOLD, false, red)?
+    say(mut c, "For coding agents", 72.0, 750.0, 58.0, ui.FACE_REGULAR, false, k)?
+    say(mut c, "BT+", 1430.0, 440.0, 212.0, ui.FACE_BOLD, true, k)?
+    say(mut c, "UNIVERSAL DONOR", 1430.0, 756.0, 43.0, ui.FACE_REGULAR, true, k)?
+    say(mut c, "Compatible", 72.0, 900.0, 44.0, ui.FACE_REGULAR, false, k)?
+    say(mut c, "Claude Code   Codex   OpenCode", 72.0, 955.0, 76.0, ui.FACE_BOLD, false, k)?
+    c.draw_line(at2(60.0, 1070.0), at2(1444.0, 1070.0), 5.0, k)
+    say(mut c, "Administer", 72.0, 1100.0, 44.0, ui.FACE_REGULAR, false, k)?
+    say(mut c, "127.0.0.1", 72.0, 1155.0, 76.0, ui.FACE_BOLD, false, k)?
+    say(mut c, "Onset", 760.0, 1100.0, 44.0, ui.FACE_REGULAR, false, k)?
+    say(mut c, "173 \u{00B5}s", 760.0, 1155.0, 76.0, ui.FACE_BOLD, false, k)?
+    bars(mut c, 72.0, 1434.0, 1320.0, 1500.0, 11)
+    c
+}
+
+pub struct Bag {
+    shell: bloodshot.MeshId
+    liquid: bloodshot.MeshId
+    weld: bloodshot.MeshId
+    label: bloodshot.MeshId
+    art: bloodshot.Map3D
+    port: bloodshot.MeshId
+    line: bloodshot.MeshId
+    core: bloodshot.MeshId
+    hook: bloodshot.MeshId
+    panel: bloodshot.MeshId
+    soft: bloodshot.Map3D
+}
+
+pub fn Bag.build(mut g: bloodshot.Geometry3D) -> Bag needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    let line = bloodshot.Mesh3D {}
+    let core = bloodshot.Mesh3D {}
+    // The giving set leaves the centre port and falls out of frame.
+    let prev = v(0.0, -HH - 0.30, 0.0)
+    for i in 1..90 {
+        let a = i.to_f32() / 90.0
+        let q = v(0.10 * std.f32.sin(a * 5.0) * a, -HH - 0.30 - a * 4.0, 0.12 * std.f32.sin(a * 3.0) * a)
+        line.push_tube(prev, q, bloodshot.TubeOptions { r0: 0.034, r1: 0.034, segments: 20, cap: false })
+        core.push_tube(prev, q, bloodshot.TubeOptions { r0: 0.023, r1: 0.023, segments: 16, cap: false })
+        prev = q
+    }
+    let hook = bloodshot.Mesh3D {}
+    hook.push_tube(v(0.0, 3.2, 0.0), v(0.0, 1.42, 0.0), bloodshot.TubeOptions { r0: 0.022, r1: 0.022, segments: 24 })
+    let last = v(0.0, 1.42, 0.0)
+    for i in 1..25 {
+        let a = i.to_f32() / 24.0 * std.f32.PI * 1.35
+        let q = v(0.10 - 0.10 * std.f32.cos(a), 1.42 - 0.10 * std.f32.sin(a) * 1.4, 0.0)
+        hook.push_tube(last, q, bloodshot.TubeOptions { r0: 0.022, r1: 0.022, segments: 24 })
+        last = q
+    }
+    Bag {
+        shell: g.add(bag_mesh(1.0, 9.0, true)), liquid: g.add(bag_mesh(0.968, 0.62, false)), weld: g.add(weld_mesh())
+        label: g.add(label_mesh()), art: label_art()?.upload_srgb(mut g)?
+        port: g.add(bloodshot.Mesh3D.lathe([
+            bloodshot.profile3d(0.0, -0.14), bloodshot.profile3d(0.040, -0.14), bloodshot.profile3d(0.048, -0.132), bloodshot.profile3d(0.048, -0.02)
+            bloodshot.profile3d(0.066, -0.01), bloodshot.profile3d(0.066, 0.02), bloodshot.profile3d(0.050, 0.03), bloodshot.profile3d(0.050, 0.12), bloodshot.profile3d(0.0, 0.12)
+        ], 48))
+        line: g.add(line), core: g.add(core), hook: g.add(hook)
+        panel: g.add(bloodshot.Mesh3D.panel()), soft: g.softbox_map(128u32, 0.45)?
+    }
+}
+
+pub fn Bag.draw(b: Bag, mut s: bloodshot.Scene3D, at: bloodshot.Transform3D) {
+    let vinyl = bloodshot.Material3D {
+        albedo: v(0.97, 0.97, 0.98), ior: 1.42, thin_thickness: 0.006, transmission: 1.0, roughness: 0.06, transparent_shadows: true
+    }
+    let chrome = bloodshot.Material3D { albedo: grey(0.80), metallic: 1.0, roughness: 0.14 }
+    let blood_dark = bloodshot.Material3D { albedo: v(0.20, 0.0016, 0.0036), roughness: 0.22, base_ior: 1.37, clearcoat: 1.0, coat_roughness: 0.05, subsurface: 0.0 }
+    s.instance(b.liquid, at, blood_dark.clone())
+    s.instance(b.shell, at, vinyl.clone())
+    s.instance(b.weld, at, bloodshot.Material3D { albedo: v(0.90, 0.91, 0.93), ior: 1.42, thin_thickness: 0.012, transmission: 1.0, roughness: 0.22, transparent_shadows: true })
+    s.instance(b.label, at, bloodshot.Material3D { albedo: grey(0.92), roughness: 0.55, clearcoat: 0.25, coat_roughness: 0.2, albedo_map: b.art })
+    for k in 0..3 {
+        let x = (k.to_f32() - 1.0) * 0.24
+        s.instance(b.port, at.compose(bloodshot.Transform3D.at(v(x, -HH - 0.10, 0.0))), bloodshot.Material3D { albedo: v(0.70, 0.68, 0.64), roughness: 0.3, clearcoat: 0.6, coat_roughness: 0.1 })
+    }
+    s.instance(b.core, at, blood_dark.clone())
+    s.instance(b.line, at, vinyl)
+    s.instance(b.hook, bloodshot.Transform3D {}, chrome)
+}
+
+pub struct BagShot { bag: Bag }
+
+impl bloodshot.Painter for BagShot {
+    fn draw(r: BagShot, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("s", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let t = bloodshot.secs(sample.t_ns)
+        let u = bloodshot.txkit.smooth(t, -1.0, 6.0)
+        let eye = v(-0.5 + 0.5 * u, -0.35 + 0.35 * u, 5.6 - 1.4 * u)
+        let cam = bloodshot.Camera3D.photograph(eye, v(0.0, 0.02, 0.0), eye.length() - 0.18, 0.024, 0.050, 0.22)
+        stage.scene3d.begin(cam, bloodshot.Trace3D {
+            spp: 32u32, bounces: 9u32, exposure: 1.0, environment: v(0.004, 0.005, 0.006), coverage_filter: 0.5, firefly_limit: 6.0
+        })
+        let up = v(0.0, 1.0, 0.0)
+        // Two tall strips carve the edges; a low red glow sits in the room behind.
+        stage.scene3d.area_light(r.bag.panel, v(-2.6, 0.6, -1.2), v(0.0, 0.0, 0.0), up, 0.5, 3.6, v(150.0, 165.0, 185.0))
+        stage.scene3d.area_light(r.bag.panel, v(2.8, 0.4, -0.9), v(0.0, 0.0, 0.0), up, 0.4, 3.2, v(95.0, 100.0, 110.0))
+        stage.scene3d.area_light(r.bag.panel, v(-2.6, 2.6, 3.0), v(0.0, 0.1, 0.0), up, 1.0, 1.0, v(105.0, 100.0, 92.0))
+        let sway = 0.05 * std.f32.sin(t * 1.3)
+        let at = bloodshot.Transform3D.at(v(0.10, 1.30, 0.0)).yaw(0.62 - 0.62 * bloodshot.txkit.smooth(t, -0.5, 4.2)).rotated_about(v(0.0, 0.0, 1.0), sway).compose(bloodshot.Transform3D.at(v(-0.10, -1.30, 0.0)))
+        r.bag.draw(mut stage.scene3d, at)
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { bloom_threshold: 1.3, bloom_intensity: 0.06, bloom_radius_px: 30.0, vignette: 0.3 })
+    }
+}
+
+pub fn bag_scene() -> bloodshot.Scene<BagShot> needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let rig = BagShot { bag: Bag.build(mut g)? }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Unit")
+    seq.seek(bloodshot.ms(6000))
+    bloodshot.Scene<BagShot> { title: "Bag", duration_ns: bloodshot.ms(6000), rig: move rig, geometry: move g, spec: spec(), tl: seq.compile_timeline()?, audio: [] }
+}
