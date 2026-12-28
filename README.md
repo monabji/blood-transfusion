@@ -1,6 +1,4 @@
-<video controls width="100%" src="video/blood-transfusion-launch.mp4"></video>
-
-[Watch the launch video](video/blood-transfusion-launch.mp4)
+https://github.com/user-attachments/assets/54939f84-4fa1-4e5e-9e0f-17d7d6a69c42
 
 # Blood Transfusion
 
