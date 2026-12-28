@@ -51,13 +51,13 @@ def questions(source):
     return [(name, count) for _, name, count in ranked[:2]]
 
 
-def plan():
-    sources = {m: (STDLIB / f"{m}.py").read_text(encoding="utf-8") for m in MODULES}
+def plan(modules=MODULES, revisits=REVISITS):
+    sources = {m: (STDLIB / f"{m}.py").read_text(encoding="utf-8") for m in modules}
     ask = "how many `return` statements are inside the function `{}`? Reply with only the number."
     turns = [(f"Read all of `{m}.py`. Then answer: " + ask.format(questions(sources[m])[0][0]),
-              questions(sources[m])[0][1]) for m in MODULES]
+              questions(sources[m])[0][1]) for m in modules]
     turns += [(f"In `{m}.py`, " + ask.format(questions(sources[m])[1][0]), questions(sources[m])[1][1])
-              for m in REVISITS]
+              for m in revisits]
     return sources, turns
 
 
