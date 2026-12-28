@@ -149,12 +149,12 @@ test "slicer keeps relevant Rust function verbatim with lifetimes, raw strings, 
     // Relevant function kept 100% verbatim including raw string and line gutter
     assert out.comp_text.contains("let marker = r#\"{\"brace\": \"}\"}\"#;")
     // Runs of non-relevant functions collapsed with exact markers and symbol names
-    assert out.comp_text.contains("// ... [lines 53-202 omitted by transfusion: fn helper_fn_3, fn parse_headers, fn helper_fn_5, fn helper_fn_6, fn helper_fn_7, +1 more] ...\n")
-    assert out.comp_text.contains("// ... [lines 228-327 omitted by transfusion: fn helper_fn_10, fn helper_fn_11, fn helper_fn_12, fn helper_fn_13] ...\n")
+    assert out.comp_text.contains("// ... [lines 53-202 omitted by transfusion: fn helper_fn_3 53-77, parse_headers 78-102, helper_fn_5 103-127, helper_fn_6 128-152, helper_fn_7 153-177, helper_fn_8 178-202] ...\n")
+    assert out.comp_text.contains("// ... [lines 228-327 omitted by transfusion: fn helper_fn_10 228-252, helper_fn_11 253-277, helper_fn_12 278-302, helper_fn_13 303-327] ...\n")
     // Trailing <system-reminder> preserved verbatim
     assert out.comp_text.contains("<system-reminder>Always verify edits.</system-reminder>")
     // Footer hint present
-    assert out.comp_text.contains("offset/limit")
+    assert out.comp_text.contains("offset and limit")
     // Determinism
     let out2 = slice_code_query_aware(
         CompressInput { tool_name: "Read", file_path: "src/parser.rs", meta_known: true, content: code.clone() },
@@ -171,7 +171,7 @@ test "slicer supports TS, Python, Go, Blood, and C++ and skips small files or ex
     assert ts_out.changed
     assert ts_out.comp_text.contains("public verifyToken(raw: string): number {")
     assert ts_out.comp_text.contains("const x15 = raw.length + 15;")
-    assert ts_out.comp_text.contains("method AuthService.utilMethod10")
+    assert ts_out.comp_text.contains("utilMethod10 ")
 
     let py_out = slice_code_query_aware(
         CompressInput { tool_name: "Read", file_path: "pkg/hash.py", meta_known: true, content: make_py_file() },
@@ -179,7 +179,7 @@ test "slicer supports TS, Python, Go, Blood, and C++ and skips small files or ex
     )
     assert py_out.changed
     assert py_out.comp_text.contains("# ... [lines ")
-    assert py_out.comp_text.contains("def unused_step_10")
+    assert py_out.comp_text.contains("unused_step_10 ")
     assert py_out.comp_text.contains("val_18 = len(data) + 18")
 
     let go_out = slice_code_query_aware(
@@ -188,7 +188,7 @@ test "slicer supports TS, Python, Go, Blood, and C++ and skips small files or ex
     )
     assert go_out.changed
     assert go_out.comp_text.contains("func (s *Srv) HandleWebhook")
-    assert go_out.comp_text.contains("func helperGo10")
+    assert go_out.comp_text.contains("helperGo10 ")
 
     let bl_out = slice_code_query_aware(
         CompressInput { tool_name: "Read", file_path: "cache.blood", meta_known: true, content: make_blood_file() },
@@ -196,7 +196,7 @@ test "slicer supports TS, Python, Go, Blood, and C++ and skips small files or ex
     )
     assert bl_out.changed
     assert bl_out.comp_text.contains("pub fn check_prefix")
-    assert bl_out.comp_text.contains("fn step_10")
+    assert bl_out.comp_text.contains("step_10 ")
 
     let cpp_out = slice_code_query_aware(
         CompressInput { tool_name: "Read", file_path: "frame.cpp", meta_known: true, content: make_cpp_file() },
@@ -204,7 +204,7 @@ test "slicer supports TS, Python, Go, Blood, and C++ and skips small files or ex
     )
     assert cpp_out.changed
     assert cpp_out.comp_text.contains("int decode_frame(int x)")
-    assert cpp_out.comp_text.contains("fn pad_fn_5")
+    assert cpp_out.comp_text.contains("pad_fn_5")
 
     // <= 250 lines untouched
     let small = "pub fn a() {\n  let x = 1;\n}\n"
@@ -912,7 +912,7 @@ test "slicer scores methods by their container name" {
     }
     // The other class stays visible as header + one marker for its methods + closing brace.
     assert out.comp_text.contains("class MetricSink {\n// ... [lines ")
-    assert out.comp_text.contains("omitted by transfusion: method MetricSink.op10, method MetricSink.op11, method MetricSink.op12, method MetricSink.op13] ...\n\n}\n")
+    assert out.comp_text.contains("omitted by transfusion: method MetricSink.op10 128-139, op11 141-152, op12 154-165, op13 167-178] ...\n\n}\n")
     assert_edit_safe(src, out.comp_text)
 
     // One of two container words is only +20, below the threshold by itself.
@@ -992,7 +992,7 @@ test "slicer keeps the last 15 code lines verbatim" {
     let out = slice_for("exports.js", src, "fix wantedEntry")
     assert out.changed
     // 8 export lines plus the last 7 lines of trail5, which the window cuts rather than coalesces.
-    assert out.comp_text.contains("trail4] ...\nfunction trail5(n) {\n// ... [lines 353-356 omitted by transfusion: function trail5] ...\n  const v4 = n + 4;\n")
+    assert out.comp_text.contains("trail4 340-351] ...\nfunction trail5(n) {\n// ... [lines 353-356 omitted by transfusion: function trail5] ...\n  const v4 = n + 4;\n")
     assert out.comp_text.contains("  return v0;\n}\nmodule.exports = {\n  trail0,\n")
     assert out.comp_text.contains("  trail5,\n};\n// [transfusion: kept ")
     assert_edit_safe(src, out.comp_text)
@@ -1013,7 +1013,7 @@ test "slicer coalesces 3+ adjacent omitted symbols and leaves shorter or interru
     let src = std.text.from_utf8_lossy(b.view_of())
     let out = slice_for("runs.js", src, "fix wantedEntry")
     assert out.changed
-    assert out.comp_text.contains("function two0(n) {\n// ... [lines 38-47 omitted by transfusion: function two0] ...\n}\nfunction two1(n) {\n// ... [lines 50-59 omitted by transfusion: function two1] ...\n}\nconst LIMIT = 5;\n// ... [lines 62-153 omitted by transfusion: function run0, function run1, function more0, function more1, function more2, +2 more] ...\nfunction wantedEntry(d) {\n")
+    assert out.comp_text.contains("function two0(n) {\n// ... [lines 38-47 omitted by transfusion: function two0] ...\n}\nfunction two1(n) {\n// ... [lines 50-59 omitted by transfusion: function two1] ...\n}\nconst LIMIT = 5;\n// ... [lines 62-153 omitted by transfusion: function run0 62-78, run1 79-90, more0 94-105, more1 106-117, more2 118-129, more3 130-141, more4 142-153] ...\nfunction wantedEntry(d) {\n")
     // A comment opened above the run is closed above the marker.
     assert out.comp_text.contains("/*\nplain block text\n*/\n// ... [lines 160-")
     assert out == slice_for("runs.js", src, "fix wantedEntry")
@@ -1050,7 +1050,7 @@ test "slicer coalesces 3+ adjacent omitted symbols and leaves shorter or interru
     let pout = slice_for("store.py", psrc, "fix wanted_entry")
     // Both runs are contiguous up to the blank line between them, which stays.
     assert pout.changed
-    assert pout.comp_text.contains("def Store.step_3] ...\n\n# ... [lines 82-")
+    assert pout.comp_text.contains("step_3 71-80] ...\n\n# ... [lines 82-")
     assert_edit_safe(psrc, pout.comp_text)
 
     // Escape hatch: an explicit range is never sliced.
@@ -1105,9 +1105,9 @@ test "slicer recognizes top-level test, it, and describe blocks" {
     assert out.changed
     assert out.comp_text.contains("it('wildcard listeners fire', () => {\n  assert.equal(t9 + 0, `}0`);\n")
     assert out.comp_text.contains("  assert.equal(t9 + 9, `}9`);\n});\n")
-    assert out.comp_text.contains("omitted by transfusion: test case_number_3, test case_number_4, test case_number_5, test case_number_6, test case_number_7, +1 more] ...\n\nit('wildcard")
+    assert out.comp_text.contains("omitted by transfusion: test case_number_3 41-52, case_number_4 54-65, case_number_5 67-78, case_number_6 80-91, case_number_7 93-104, case_number_8 106-117] ...\n\nit('wildcard")
     assert out.comp_text.contains("describe('Router', () => {\n// ... [lines ")
-    assert out.comp_text.contains("omitted by transfusion: test Router.route_0, test Router.route_1, test Router.route_2, test Router.route_3, test Router.route_4] ...\n});\n")
+    assert out.comp_text.contains("omitted by transfusion: test Router.route_0 211-222, route_1 223-234, route_2 235-246, route_3 247-258, route_4 259-270] ...\n});\n")
     assert_edit_safe(src, out.comp_text)
 
     // Querying the describe title keeps its tests (container score plus body match or both words).
@@ -1219,4 +1219,27 @@ test "a backticked function name without underscores focuses the slice like a sn
     // Unquoted, the ordinary words match every body and nothing can be dropped.
     assert !slice_code_query_aware(inp, CompressContext { latest_user_prompt: "$words save?" }).changed
     assert !slice_code_query_aware(inp, CompressContext { latest_user_prompt: "$words `missing`?" }).changed
+}
+
+priv fn seen(move path: str, move code: str) -> str {
+    outline(CompressInput { tool_name: "Read", file_path: path, meta_known: true, content: code })
+}
+
+test "slicer sees definitions with wrapped headers, nested classes and module wrappers" {
+    let args = std.bytes.Bytes.new()
+    for n in [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64] { args.push_str("        a$n: int = {},\n") }
+    let wrapped = std.text.from_utf8_lossy(args.view_of())
+    let py = seen("m.py", "class Mapper(\n${wrapped}):\n    class Meta:\n        ordering = 1\n\n    def save(\n${wrapped}    ) -> None:\n        pass\n\nif True:\n    def under_if():\n        pass\n")
+    assert py.contains("class .Mapper (container)") && py.contains("def Mapper.save") && py.contains("def .under_if")
+
+    let c = seen("m.c", "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\nstatic int\nbsd_style(int a)\n{\n  return a;\n}\n\nstatic inline leaf_t wrapped_args(leaf_t *leaf,\n    uint8_t code) {\n  return *leaf;\n}\n${"\n// pad".repeat(400u64)}\n}\n")
+    assert c.contains("fn .bsd_style") && c.contains("fn .wrapped_args")
+
+    let js = seen("m.js", "( function( root ) {\nfunction inner(a) {\n  return a;\n}\nroot.set = function( b ) {\n  return b;\n};\nconst patch: Fn = (\n  n1,\n  n2 = {},\n) => {\n  return n1;\n}\nconst sum = (\n  1 + 2\n)\n${"\n// pad".repeat(400u64)}\n} )( this );\n")
+    assert js.contains("function .inner") && js.contains("fn .set") && js.contains("fn .patch") && !js.contains(".sum")
+
+    // JSX closing tags and apostrophes in text neither open a regex nor a string.
+    assert seen("m.jsx", "function A() {\n  return <div>Don't {x}</div>;\n}\nfunction B() {\n  return <p>{f(<b>a</b>, c)}</p>;\n}\n").contains("parsed=true lines=6 symbols=2")
+    // Rust string literals may span lines and hold braces.
+    assert seen("m.rs", "fn a() {\n    let s = \"open {\n  still {\";\n}\nfn b() {\n    p(\"x \\\n  }\");\n}\n").contains("parsed=true lines=8 symbols=2")
 }
