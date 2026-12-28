@@ -31,6 +31,8 @@ def report(path):
     for i, name in [(1, "cost"), (2, "time")]:
         ratios = [totals([p[True]])[i] / totals([p[False]])[i] for p in pairs.values()]
         print(f"  {name} wins {sum(x < 1 for x in ratios)}/{len(pairs)}, median {100*(median(ratios)-1):+.1f}%")
+        if a[0] and b[0]:
+            print(f"  {name} per solve: {a[i]/a[0]:.6g} -> {b[i]/b[0]:.6g}")
 
 
 if __name__ == "__main__":

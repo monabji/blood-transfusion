@@ -26,12 +26,18 @@ def job(binary, model, task_id, quick, profile):
             cmd += ["--mode=safe"]
             if profile == "local":
                 cmd.append("--local-tools")
+            if profile == "full":
+                assert task.primary_source in task.prompt
+                cmd += ["--context-file", task.primary_source]
+                if model != MODELS["luna"]:
+                    cmd.append("--stable-prompt")
         else:
             cmd += ["--passthrough"]
         env = claude_env(os.environ.copy(), "5m")
         if model == MODELS["luna"]:
             cmd += ["--codex-chatgpt", "--", "codex", "exec", "--sandbox", "workspace-write",
-                    "--web-search", "disabled", "--no-subagents", "--ignore-user-config",
+                    "--web-search", "disabled", "--no-subagents",
+                    *([] if profile == "full" else ["--ignore-user-config"]),
                     "--skip-git-repo-check", "-m", model, "--effort", "medium", "--json"]
         else:
             cmd += ["--", "claude", "-p", "--model", model, "--permission-mode", "acceptEdits",
@@ -55,7 +61,7 @@ def job(binary, model, task_id, quick, profile):
             for r in requests)
         return dict(profile=profile, task=task_id, model=model, quick=quick, seconds=seconds, rc=rc, timeout=timeout,
                     solved=rc == 0 and visible and hidden and not tampered, complete=complete,
-                    requests=requests)
+                    context_skipped="context unavailable" in err or "declined context" in err, requests=requests)
 
 
 if __name__ == "__main__":
@@ -64,13 +70,21 @@ if __name__ == "__main__":
     parser.add_argument("model", choices=MODELS)
     parser.add_argument("output", type=Path)
     parser.add_argument("--rounds", type=int, default=1)
-    parser.add_argument("--profile", choices=["brief", "local", "safe"], default="brief")
+    parser.add_argument("--profile", choices=["brief", "local", "safe", "full"], default="brief")
+    parser.add_argument("--extended", action="store_true")
+    parser.add_argument("--start-pair", type=int, default=1, help="1-based index, retains original order")
     args = parser.parse_args()
+    if args.extended:
+        TASKS += ["py_03_lru_ttl_cache", "js_03_retry_backoff", "py_04_csv_dialect", "js_04_glob_matcher"]
+    if not 1 <= args.start_pair <= len(TASKS):
+        parser.error("start pair outside task range")
     if args.model == "luna" and args.profile == "local":
         parser.error("Local tools requires Claude")
     with args.output.open("x") as f:
         for rep in range(args.rounds):
             for index, task in enumerate(TASKS):
+                if index + 1 < args.start_pair:
+                    continue
                 first = bool((index + rep) % 2)
                 for quick in (first, not first):
                     row = job(args.binary.resolve(), MODELS[args.model], task, quick, args.profile)
