@@ -37,6 +37,8 @@ from bench.benchmark_controls import add_cache_ttl, cache_label, claude_env, per
 from bench.tasks.catalog import TASKS, TaskSpec, get_task, inject_hidden_tests, materialize_task
 from bench.tasks.repository import GOLDEN_CSVS
 
+ATTEMPT_USAGE_RULE = "all_inference_requests_priced_v1"
+
 DEFAULT_MODELS = {
     "opencode-nvidia": "nvidia/qwen/qwen4-35b-a3b",
     "claude": "claude-haiku-5-5",
@@ -849,6 +851,7 @@ def run_single(
             _cleanup_db(db_path)
             shutil.rmtree(tmp_root, ignore_errors=True)
 
+        last_record["attempt_usage_rule"] = ATTEMPT_USAGE_RULE
         last_record["attempt_usage_complete"] = usage_complete
         last_record["total_attempt_actual_billed_usd"] = (
             round(total_attempt_actual_billed_usd, 8) if usage_complete else None
@@ -937,12 +940,14 @@ def _record_key(
     )
 
 
-def _attempt_usage_complete(row: Dict[str, Any]) -> bool:
-    if "attempt_usage_complete" not in row:
-        return priced(row)
-    return (row["attempt_usage_complete"] is True
-            and row.get("cost_provenance") == "proxy_priced"
-            and (row.get("total_attempt_actual_billed_usd") or 0) > 0)
+def attempt_cost(row: Dict[str, Any]) -> Optional[float]:
+    """Return a total only when the corrected rule verified every attempt."""
+    if (row.get("attempt_usage_rule") != ATTEMPT_USAGE_RULE
+            or row.get("attempt_usage_complete") is not True
+            or row.get("cost_provenance") != "proxy_priced"):
+        return None
+    cost = row.get("total_attempt_actual_billed_usd")
+    return cost if type(cost) in (int, float) and 0 < cost < float("inf") else None
 
 
 def _dedupe_latest(
@@ -959,11 +964,13 @@ def _dedupe_latest(
         if prev is not None and prev.get("transport_error"):
             # A resumed job adds new attempts to the previous exhausted retry budget.
             rec = dict(rec)
-            rec["attempt_usage_complete"] = _attempt_usage_complete(prev) and _attempt_usage_complete(rec)
+            previous_cost, current_cost = attempt_cost(prev), attempt_cost(rec)
+            rec["attempt_usage_complete"] = previous_cost is not None and current_cost is not None
             rec["total_attempt_actual_billed_usd"] = (
-                round(rec["total_attempt_actual_billed_usd"] + prev["total_attempt_actual_billed_usd"], 8)
-                if rec["attempt_usage_complete"] else None
+                round(previous_cost + current_cost, 8) if rec["attempt_usage_complete"] else None
             )
+            if prev.get("attempt_usage_rule") != ATTEMPT_USAGE_RULE:
+                rec.pop("attempt_usage_rule", None)
             for field in ("attempts", "total_attempt_api_input", "total_attempt_api_cache_read",
                           "total_attempt_api_cache_write", "total_attempt_api_output",
                           "total_attempt_wall_s"):
@@ -971,7 +978,7 @@ def _dedupe_latest(
                     rec[field] += prev[field]
                 else:
                     rec.pop(field, None)
-        if not _attempt_usage_complete(rec):
+        if attempt_cost(rec) is None:
             rec = dict(rec, total_attempt_actual_billed_usd=None, attempt_usage_complete=False)
         latest[key] = rec
     return sorted(
@@ -1044,7 +1051,7 @@ def aggregate_results(
         final_usage_complete = bool(rows) and all(r.get("usage_complete", True) for r in rows)
         mode_cost_provenance = (
             "proxy_priced"
-            if any(float(r.get("actual_billed_usd", 0.0)) > 0.0 for r in rows)
+            if any(float(r.get("actual_billed_usd", 0.0)) > 0.0 for r in all_mode_rows)
             else "unpriced_or_free_tier"
         )
         total_attempt_in = sum(
@@ -1056,11 +1063,9 @@ def aggregate_results(
         total_attempt_out = sum(
             int(r.get("total_attempt_api_output", r.get("api_output", 0))) for r in all_mode_rows
         )
-        attempt_usage_complete = bool(all_mode_rows) and all(map(_attempt_usage_complete, all_mode_rows))
-        total_attempt_usd = (
-            round(sum(float(r["total_attempt_actual_billed_usd"]) for r in all_mode_rows), 8)
-            if attempt_usage_complete else None
-        )
+        attempt_costs = [attempt_cost(r) for r in all_mode_rows]
+        attempt_usage_complete = bool(attempt_costs) and None not in attempt_costs
+        total_attempt_usd = round(sum(attempt_costs), 8) if attempt_usage_complete else None
 
         requests = [v for r in rows for v in r.get("request_proxy_us", [])]
         streams = [v for r in rows for v in r.get("stream_ttft_ms", [])]
@@ -1102,6 +1107,7 @@ def aggregate_results(
                 if all("attempts" in r for r in all_mode_rows) else None
             ),
             "total_attempt_api_output": total_attempt_out,
+            "attempt_usage_rule": ATTEMPT_USAGE_RULE if attempt_usage_complete else None,
             "attempt_usage_complete": attempt_usage_complete,
             "total_attempt_actual_billed_usd": total_attempt_usd,
             "cache_hit_pct": round((total_cr / cache_denom) * 100.0, 2) if cache_denom else 0.0,

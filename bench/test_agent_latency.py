@@ -36,7 +36,8 @@ class AgentLatencyTests(unittest.TestCase):
 
     def test_resumed_retries_and_unsolved_jobs_are_charged_once(self):
         job = dict(mode="safe", task_id="a", cache_ttl="5m", turns=1, tap_ok_count=1,
-                   attempts=1, cost_provenance="proxy_priced", attempt_usage_complete=True,
+                   attempts=1, cost_provenance="proxy_priced",
+                   attempt_usage_rule=runner.ATTEMPT_USAGE_RULE, attempt_usage_complete=True,
                    total_attempt_actual_billed_usd=2, total_attempt_wall_s=10, passed=True)
         failed = dict(job, transport_error=True, passed=False, attempts=3,
                       total_attempt_actual_billed_usd=5, total_attempt_wall_s=16)
@@ -48,7 +49,13 @@ class AgentLatencyTests(unittest.TestCase):
         self.assertEqual(item["usd_per_solved_task"], 14)
         self.assertEqual(item["wall_s_per_solved_task"], 52)
         self.assertEqual(job["attempts"], 1)
-        for incomplete in [dict(failed, attempt_usage_complete=False),
+        legacy = dict(failed)
+        del legacy["attempt_usage_rule"]
+        _, mixed = runner.aggregate_results([job, dict(legacy, task_id="b")], ["safe"])
+        self.assertIsNone(mixed[0]["total_attempt_actual_billed_usd"])
+        self.assertEqual(mixed[0]["tasks_passed"], 1)
+        self.assertEqual(mixed[0]["total_attempt_wall_s"], 26)
+        for incomplete in [legacy, dict(failed, attempt_usage_complete=False),
                            dict(failed, cost_provenance="unpriced_or_free_tier")]:
             _, csv = runner.aggregate_results([incomplete, job], ["safe"])
             self.assertIsNone(csv[0]["total_attempt_actual_billed_usd"])
@@ -101,7 +108,8 @@ class AgentLatencyTests(unittest.TestCase):
 
     def test_incomplete_costs_and_deltas_are_suppressed_in_report(self):
         base = dict(mode="passthrough", task_id="a", turns=1, tap_ok_count=1,
-                    attempts=1, cost_provenance="proxy_priced", attempt_usage_complete=False,
+                    attempts=1, cost_provenance="proxy_priced",
+                   attempt_usage_rule=runner.ATTEMPT_USAGE_RULE, attempt_usage_complete=False,
                     actual_billed_usd=2, usage_complete=False, total_attempt_actual_billed_usd=2,
                     total_attempt_wall_s=10, passed=True)
         safe = dict(base, mode="safe", attempt_usage_complete=True, usage_complete=True,
@@ -112,18 +120,29 @@ class AgentLatencyTests(unittest.TestCase):
         self.assertIsNone(csv[0]["actual_billed_usd"])
         self.assertIsNone(csv[0]["usd_per_solved_task"])
         self.assertEqual(csv[1]["total_attempt_actual_billed_usd"], 1)
-        # Cover older summaries carrying numeric subtotals alongside an incomplete run.
+        # The old coverage flag could be true after a priced 200 and unpriced 429.
+        legacy = dict(base, attempt_usage_complete=True, usage_complete=True)
+        del legacy["attempt_usage_rule"]
         summary = result["summary"]["passthrough"]
-        del summary["attempt_usage_complete"]
-        summary.update(total_attempt_actual_billed_usd=2, usd_per_solved_task=2)
+        summary.update(legacy, usd_per_solved_task=2, wall_s_per_solved_task=10)
+        result["runs"][0] = legacy
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "bench3_agent_eval.json").write_text(json.dumps(result))
+            report_path = root / "bench3_agent_eval.json"
+            report_path.write_text(json.dumps(result))
             md = generate_report.build_report(root, root, root / "out.md")
+            # A versioned summary cannot override an unversioned contributing row.
+            del result["runs"][1]["attempt_usage_rule"]
+            report_path.write_text(json.dumps(result))
+            mixed_md = generate_report.build_report(root, root, root / "out.md")
+        self.assertIn("| Safe | n/a | n/a | n/a |", mixed_md)
         retry_table = md.split("### Cost and Time Including Retries", 1)[1].split("\n\n", 2)[1]
         self.assertIn("| Passthrough | n/a | n/a | n/a |", retry_table)
         self.assertIn("| Safe | $1.0000 | n/a | $0.0000 |", retry_table)
-        self.assertNotIn("$2.0000", md)
+        self.assertIn("Observed final-attempt USD", md)
+        self.assertIn("$2.0000", md)
+        self.assertNotIn("$2.00000000", md)
+        self.assertIn("| Passthrough | default | 1 | n/a | 10.000 |", md)
 
     def test_cache_policy_conflicts_rejected_before_execution(self):
         self.assertEqual(runner.main(["--cache-ttl", "5m"]), 2)

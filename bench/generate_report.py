@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import bill_breakdown
-from benchmark_controls import priced
+from run_agent_eval import attempt_cost as _attempt_cost
 
 BUCKET_ORDER = [
     "10kb-25kb",
@@ -213,13 +213,6 @@ def _audit_problem(part_b: Dict[str, Any]) -> Optional[str]:
     if not setup.get("comparable"):
         return "its arms started with different cache warmth"
     return None
-
-
-def _attempt_cost(s: Dict[str, Any]) -> Optional[float]:
-    """Cost of every recorded attempt, including discarded transport retries."""
-    if s.get("attempt_usage_complete") is not True:
-        return None
-    return safe_float(s.get("total_attempt_actual_billed_usd"), None)
 
 
 def _attempt_wall(s: Dict[str, Any]) -> Optional[float]:
@@ -680,12 +673,12 @@ def build_report(
     b3_modes = [m for m in ("passthrough", "safe", "balanced", "aggressive") if m in b3_summary and isinstance(b3_summary[m], dict)]
     b3_modes.extend(m for m, v in b3_summary.items() if m not in MODES and isinstance(v, dict))
     b3_summary = {m: dict(b3_summary[m]) for m in b3_modes}
-    for mode, summary in b3_summary.items():
-        if "attempt_usage_complete" not in summary:
-            rows = [r for r in bench3.get("runs", []) if isinstance(r, dict) and r.get("mode") == mode]
-            summary["attempt_usage_complete"] = (
-                bool(rows) and len(rows) == summary.get("tasks_total") and all(map(priced, rows))
-            )
+    runs = bench3.get("runs", []) if b3_summary else []
+    if runs:
+        for mode, summary in b3_summary.items():
+            rows = [r for r in runs if isinstance(r, dict) and r.get("mode") == mode]
+            if len(rows) != summary.get("tasks_total") or any(_attempt_cost(r) is None for r in rows):
+                summary["attempt_usage_complete"] = False
     b3_cost_prov = _resolve_cost_provenance(bench3, b3_summary, b3_modes) if isinstance(bench3, dict) else "unpriced_or_free_tier"
     b3_is_proxy_priced = b3_cost_prov == "proxy_priced"
 
@@ -972,7 +965,7 @@ def build_report(
                 meta_notes.append(f"**Planned Pass@1:** `{pp:.1f}%`")
         lines.extend(["> " + " · ".join(meta_notes), ""])
 
-        cost_col_hdr = "Usage-priced USD" if b3_is_proxy_priced else "Billing Status"
+        cost_col_hdr = "Observed final-attempt USD" if b3_is_proxy_priced else "Billing Status"
         lines.extend([
             "### Per-Mode Summary",
             "",
@@ -1037,7 +1030,8 @@ def build_report(
             lines.extend([
                 "",
                 "Retries are discarded transport attempts. Extra agent turns are ordinary requests and are already in the cost. "
-                "All-attempt USD requires priced usage for every model request. "
+                "All-attempt USD requires a record of coverage under the rule that checks every inference request. "
+                "Observed final-attempt USD summarizes the priced usage recorded for evaluated jobs. "
                 "Summed task wall covers setup, agent, verification, cleanup and backoff for each task. "
                 "Tasks can overlap, so it is not elapsed suite time.",
                 "",
