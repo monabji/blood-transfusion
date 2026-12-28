@@ -997,6 +997,17 @@ priv fn drain_store_channel_on_db_error(ch: std.sync.Channel<StoreCommand>) {
     }
 }
 
+/// Makes the first commit of this process now. SQLite creates its write-ahead log on that commit and waits for the
+/// disk, about 70 ms here. Without this, the first request of every session would wait for it.
+priv fn warm_write_log() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql.exec("INSERT INTO file_snapshots(session_id, file_path, content_hash, turn_seen, content) VALUES('', '', 'warm-up', 0, '')", [])?
+            let _ = sql.exec("DELETE FROM file_snapshots WHERE session_id = '' AND content_hash = 'warm-up'", [])?
+        }
+    }?
+}
+
 /// Background single-writer SQLite store actor handling telemetry, prefix blocks, snapshots,
 /// and FIFO batched read-through queries. Sets `store_healthy` false if the DB fails to open.
 pub fn run_store_worker(
@@ -1009,6 +1020,7 @@ pub fn run_store_worker(
     let opened_ok: bool = try {
         provide { sql.sqlite.Open(db_path, .{}) } {
             init_telemetry_schema()?
+            warm_write_log()?
             store_healthy.store(true, .Release)
             while true {
                 let cmd_opt: Option<StoreCommand> = try {
