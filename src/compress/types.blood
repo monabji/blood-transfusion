@@ -48,6 +48,8 @@ pub struct FileSnapshotRef {
 
 /// Immutable query context extracted from the current request for Pass 4 (`slicer`).
 pub struct CompressContext {
+    /// Opt in on first evaluation only. Replay the stored outcome on later turns.
+    pub preserve_repair_targets: bool = false,
     pub latest_user_prompt: str = "",
     pub recent_error_text: str = "",
     pub recent_tool_args: str = "",
