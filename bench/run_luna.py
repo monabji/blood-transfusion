@@ -2,6 +2,7 @@
 import argparse
 import json
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -16,7 +17,7 @@ from pathlib import Path
 import edit_tasks as et
 import run_edit_sessions as edits
 import run_long_session as reviews
-from luna_bridge import bridge
+
 
 MODEL = "gpt-6-luna"
 HOME = Path.home()
@@ -26,12 +27,15 @@ MODULES = "uuid socket random _strptime ftplib zipimport tempfile _collections_a
 
 
 @contextmanager
-def proxy(binary, arm, db, upstream):
-    proc = subprocess.Popen([binary, "--port", "0", "--mode", arm, "--db", db, "--no-hud", "--allow-http",
-                             "--upstream", upstream], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+def proxy(binary, arm, db, upstream=None):
+    route = ["--openai-upstream", "https://chatgpt.com/backend-api/codex"] if upstream is None else ["--allow-http", "--upstream", upstream]
+    proc = subprocess.Popen([binary, "--port", "0", "--mode", arm, "--db", db, "--no-hud", *route], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     try:
         port = re.search(r"127.0.0.1:(\d+)", proc.stderr.readline())[1]
-        threading.Thread(target=lambda: proc.stderr.read(), daemon=True).start()
+        def drain():
+            for _ in proc.stderr:
+                pass
+        threading.Thread(target=drain, daemon=True).start()
         yield port
     finally:
         proc.send_signal(signal.SIGINT)
@@ -39,13 +43,18 @@ def proxy(binary, arm, db, upstream):
 
 
 def command(cache, name, work, state, port, sid, prompt):
+    codex = HOME / ".local/share/mise/installs/codex/latest/bin/codex"
+    if not codex.exists():
+        codex = Path(shutil.which("codex") or "/usr/bin/codex").resolve()
     cmd = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", HOME,
            "--unshare-pid", "--die-with-parent", "--chdir", work]
     for path in (HOME / ".local/share/mise", HOME / ".local/share/uv", cache / "venv" / name):
         if path.exists():
             cmd += ["--ro-bind", path, path]
+    if codex.is_relative_to(HOME) and not codex.is_relative_to(HOME / ".local/share/mise"):
+        cmd += ["--ro-bind", codex, codex]
     cmd += ["--bind", state, HOME / ".codex", "--ro-bind", HOME / ".codex/auth.json", HOME / ".codex/auth.json",
-            "--bind", work, work, HOME / ".local/share/mise/installs/codex/latest/bin/codex", "exec",
+            "--bind", work, work, codex, "exec",
             "--sandbox", "workspace-write" if name != "review" else "read-only", "--web-search", "disabled",
             *([] if sid else ["--no-subagents"]), "--ignore-user-config", "--skip-git-repo-check", "-m", MODEL, "--effort", "medium",
             "-c", 'model_provider="tf"', "-c", f'model_providers.tf={{name="Transfusion",base_url="http://127.0.0.1:{port}/v1",'
@@ -66,7 +75,7 @@ def totals(rows):
     return [sum(r[k] for r in rows) for k in ("api_input", "api_cache_read", "api_cache_write", "api_output")]
 
 
-def session(args, name, number, arm, upstream, plan):
+def session(args, name, number, arm, plan):
     cache = args.cache
     with tempfile.TemporaryDirectory(dir=cache / "run") as tmp:
         root = Path(tmp)
@@ -85,7 +94,7 @@ def session(args, name, number, arm, upstream, plan):
             edits.prepare(cache, name, plan[name], tasks, work)
         turns, sid, cursor = [], None, 0
         previous = [0] * 4
-        with proxy(args.binary, arm, db, upstream) as port:
+        with proxy(args.binary, arm, db) as port:
             for i, task in enumerate(tasks):
                 prompt = task[0] if name == "review" else edits.prompt(cache, name, task)
                 start = time.monotonic()
@@ -145,7 +154,10 @@ def main():
     parser.add_argument("--concurrency", type=int, default=2)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    if min(args.tasks, args.rounds, args.concurrency) < 1:
+        parser.error("tasks, rounds and concurrency must be positive")
     args.binary = args.binary.resolve()
+    args.cache = args.cache.resolve()
     (args.cache / "run").mkdir(parents=True, exist_ok=True)
     plan = json.loads(Path(__file__).with_name("edit_tasks.json").read_text())
     done = set()
@@ -158,11 +170,11 @@ def main():
 
     def run(name, n, arm):
         if (name, n, arm) not in done:
-            row = session(args, name, n, arm, upstream, plan)
+            row = session(args, name, n, arm, plan)
             with lock, args.out.open("a") as handle:
                 handle.write(json.dumps(row) + "\n")
 
-    with bridge() as upstream, ThreadPoolExecutor(args.concurrency) as pool:
+    with ThreadPoolExecutor(args.concurrency) as pool:
         jobs = [pool.submit(run, name, n, arm) for n in range(args.rounds) for j, name in enumerate(args.repos.split(","))
                 for arm in (["passthrough", "balanced"] if (n+j)%2 == 0 else ["balanced", "passthrough"])]
         for job in jobs:
