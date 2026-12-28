@@ -164,15 +164,22 @@ class AgentLatencyTests(unittest.TestCase):
         self.assertIsNone(report["summary"]["balanced"]["stream_median_ttft_ms"])
 
 class PairedComparisonTests(unittest.TestCase):
+    def baseline(self):
+        return dict(driver="claude", model="test", task_id="one", cost_provenance="proxy_priced",
+                    transport_error=False, fail_open_count=0, tap_ok_count=2, turns=2, attempts=1,
+                    attempt_usage_rule=runner.ATTEMPT_USAGE_RULE, attempt_usage_complete=True,
+                    actual_billed_usd=1.5, total_attempt_actual_billed_usd=2,
+                    total_attempt_wall_s=10, mode="a", passed=True)
+
     def test_failed_tasks_stay_in_cost_and_missing_pairs_are_rejected(self):
         from compare_agent_runs import paired
 
-        base = dict(driver="claude", model="test", task_id="one", cost_provenance="proxy_priced",
-                    transport_error=False, fail_open_count=0, tap_ok_count=2, turns=2,
-                    total_attempt_actual_billed_usd=2, total_attempt_wall_s=10, mode="a", passed=True)
+        base = self.baseline()
         variant = dict(base, mode="b", passed=False, total_attempt_actual_billed_usd=1)
         result = paired([base, variant], "a", "b", 1)
         self.assertEqual(result["cost_change_pct"], -50)
+        self.assertEqual(result["cost_change_bootstrap_95_pct"], [-50, -50])
+        self.assertEqual(result["cheaper_tasks"], 1)
         self.assertEqual(result["lost"], ["one"])
         self.assertFalse(result["matched_cache_ttl"])
         self.assertIsNone(result["variant_metrics"]["usd_per_solved_task"])
@@ -180,7 +187,42 @@ class PairedComparisonTests(unittest.TestCase):
         self.assertEqual(result["baseline_metrics"]["usd_per_solved_task"], 2)
         matched = paired([dict(r, cache_ttl="5m") for r in (base, variant)], "a", "b", 1)
         self.assertTrue(matched["matched_cache_ttl"])
-        for invalid in [dict(variant, task_id="two"), dict(variant, tap_ok_count=1),
+        for invalid in [dict(variant, task_id="two"), dict(variant, fail_open_count=1),
                         dict(variant, transport_error=True), dict(variant, model="other")]:
             with self.assertRaises(ValueError):
                 paired([base, invalid], "a", "b", 1)
+
+    def test_legacy_artifact_preserves_observed_cost_wall_and_correctness(self):
+        from compare_agent_runs import paired
+
+        legacy = self.baseline()
+        del legacy["attempt_usage_rule"]
+        variant = dict(legacy, mode="b", actual_billed_usd=1, total_attempt_wall_s=12, passed=False)
+        result = paired([legacy, variant], "a", "b", 1)
+        for key in ("cost_change_pct", "cost_change_bootstrap_95_pct", "cheaper_tasks"):
+            self.assertIsNone(result[key])
+        for arm, observed in (("baseline_metrics", 1.5), ("variant_metrics", 1)):
+            self.assertIsNone(result[arm]["total_attempt_actual_billed_usd"])
+            self.assertIsNone(result[arm]["usd_per_solved_task"])
+            self.assertEqual(result[arm]["observed_final_attempt_usd"], observed)
+        self.assertEqual(result["baseline_metrics"]["wall_s_per_solved_task"], 10)
+        self.assertEqual(result["wall_change_pct"], 20)
+        self.assertEqual(result["lost"], ["one"])
+
+    def test_mixed_coverage_hides_only_incomplete_arm_cost_and_paired_cost_metrics(self):
+        from compare_agent_runs import paired
+
+        base = self.baseline()
+        second = dict(base, task_id="two")
+        variant = dict(base, mode="b")
+        for coverage in (dict(attempt_usage_rule="unknown"), dict(attempt_usage_complete=False),
+                         dict(total_attempt_actual_billed_usd=None)):
+            incomplete = dict(second, mode="b", **coverage)
+            result = paired([base, second, variant, incomplete], "a", "b", 2)
+            self.assertEqual(result["baseline_metrics"]["total_attempt_actual_billed_usd"], 4)
+            self.assertEqual(result["baseline_metrics"]["usd_per_solved_task"], 2)
+            self.assertIsNone(result["variant_metrics"]["total_attempt_actual_billed_usd"])
+            self.assertIsNone(result["variant_metrics"]["usd_per_solved_task"])
+            self.assertIsNone(result["cost_change_pct"])
+            self.assertIsNone(result["cost_change_bootstrap_95_pct"])
+            self.assertIsNone(result["cheaper_tasks"])
