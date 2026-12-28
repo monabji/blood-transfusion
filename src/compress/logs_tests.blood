@@ -403,3 +403,30 @@ test "logs compacts all-passing node spec output and leaves check-mark output of
     let j_out = compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: jest })
     assert j_out.comp_text == "[transfusion: 4 passing/progress lines omitted]\nFAIL src/b.test.ts\n✖ rejects bad sig\nTests: 1 failed, 2 passed, 4 total\n"
 }
+
+test "logs collapses CMake and Ninja compile progress while keeping diagnostics and the object they belong to" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("-- Configuring done (0.4s)\n")
+    let i: u64 = 1u64
+    while i <= 200u64 {
+        b.push_str("[$i/202] Building CXX object src/CMakeFiles/engine.dir/module_$i.cpp.o\n")
+        if i == 120u64 {
+            b.push_str("/repo/src/module_120.cpp:7:9: warning: unused variable 'x' [-Wunused-variable]\n    7 |     int x = 0;\n      |         ^\n")
+        }
+        i += 1u64
+    }
+    let tail = "FAILED: src/CMakeFiles/engine.dir/bad.cpp.o\n/usr/bin/c++ -c /repo/src/bad.cpp -o bad.cpp.o\n/repo/src/bad.cpp:3:12: error: 'y' was not declared in this scope\n    3 |     return y;\n      |            ^\n[202/202] Linking CXX executable engine\nninja: build stopped: subcommand failed.\n"
+    b.push_str(tail)
+    let raw = std.text.from_utf8_lossy(b.view_of())
+    let inp = CompressInput { tool_name: "Bash", meta_known: true, content: raw.clone() }
+    let out = compact_logs(inp)
+    let want = "-- Configuring done (0.4s)\n[transfusion: 119 passing/progress lines omitted]\n[120/202] Building CXX object src/CMakeFiles/engine.dir/module_120.cpp.o\n/repo/src/module_120.cpp:7:9: warning: unused variable 'x' [-Wunused-variable]\n    7 |     int x = 0;\n      |         ^\n[transfusion: 79 passing/progress lines omitted]\n[200/202] Building CXX object src/CMakeFiles/engine.dir/module_200.cpp.o\n$tail"
+    assert out.comp_text == want
+    assert out == compact_logs(inp)
+    assert !compact_logs(CompressInput { tool_name: "Read", meta_known: true, content: raw.clone() }).changed
+    assert !compact_logs(CompressInput { tool_name: "Bash", meta_known: true, has_explicit_range: true, content: raw }).changed
+
+    // Verbose commands, trailing text and look-alikes are not progress lines.
+    let odd = "[1/9] Building CXX object a.o failed: disk full\n[2/9] Building CXX object b.o failed: disk full\n[3/9] /usr/bin/c++ -c c.cpp -o c.o\n[4/9] /usr/bin/c++ -c d.cpp -o d.o\n[x/9] Building CXX object e.o\n[y/9] Building CXX object f.o\n"
+    assert !compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: odd }).changed
+}

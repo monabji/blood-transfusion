@@ -11,6 +11,7 @@ priv enum LogKind {
     GoTest,
     JsBuildLint,
     Git,
+    NativeBuild,
 }
 
 priv struct AnsiCleanResult {
@@ -319,6 +320,35 @@ priv fn is_js_signal(tr: [u8]) -> bool {
     }
 }
 
+/// CMake/Ninja object-compile progress: `[ 12%] Building CXX object a.o` or `[3/40] Building C object a.o`.
+/// Only this exact shape matches; verbose commands, link steps and anything after the path are kept.
+priv fn is_native_compile_line(tr: [u8]) -> bool {
+    if tr.len < 24u64 || tr[0] != 91u8 { // '['
+        return false
+    }
+    let close: u64 = std.bytes.find_byte(tr, 0u64, tr.len, 93u8) // ']'
+    if close < 3u64 || close >= tr.len || !match_exact_at(tr, close, b"] Building ") {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < close {
+        let c: u8 = tr[i]
+        if !((c >= 48u8 && c <= 57u8) || c == 32u8 || c == 47u8 || c == 37u8) { // digits, ' ', '/', '%'
+            return false
+        }
+        i += 1u64
+    }
+    let lang: u64 = close + 11u64
+    let lang_end: u64 = std.bytes.find_byte(tr, lang, tr.len, 32u8)
+    if lang_end == lang || !match_exact_at(tr, lang_end, b" object ") {
+        return false
+    }
+    let path: u64 = lang_end + 8u64
+    path < tr.len
+        && std.bytes.find_byte(tr, path, tr.len, 32u8) >= tr.len
+        && (bytes_ends_with(tr, b".o") || bytes_ends_with(tr, b".obj"))
+}
+
 priv fn detect_log_kind(bytes: [u8], spans: [LineSpan]) -> (LogKind, bool, bool, bool) {
     let pytest_hits: u64 = 0u64
     let py_unittest_hits: u64 = 0u64
@@ -329,6 +359,7 @@ priv fn detect_log_kind(bytes: [u8], spans: [LineSpan]) -> (LogKind, bool, bool,
     let go_hits: u64 = 0u64
     let js_hits: u64 = 0u64
     let git_hits: u64 = 0u64
+    let native_hits: u64 = 0u64
     let has_tp_frames: bool = false
     let has_dup_warn: bool = false
     let has_consec_dup: bool = false
@@ -452,6 +483,9 @@ priv fn detect_log_kind(bytes: [u8], spans: [LineSpan]) -> (LogKind, bool, bool,
         {
             git_hits += 1u64
         }
+        if native_hits < 2u64 && is_native_compile_line(tr) {
+            native_hits += 1u64
+        }
     }
 
     let kind = if pytest_hits >= 2u64 {
@@ -470,6 +504,8 @@ priv fn detect_log_kind(bytes: [u8], spans: [LineSpan]) -> (LogKind, bool, bool,
         LogKind.JsBuildLint
     } else if git_hits >= 2u64 {
         LogKind.Git
+    } else if native_hits >= 2u64 {
+        LogKind.NativeBuild
     } else {
         LogKind.GenericCli
     }
@@ -591,8 +627,17 @@ priv fn should_collapse_passing_or_progress(
             }
             is_git_progress_line(trimmed)
         },
+        .NativeBuild => is_native_compile_line(trimmed),
         .GenericCli => false,
     }
+}
+
+priv fn next_is_native_compile(work: [u8], spans: [LineSpan], i: u64) -> bool {
+    if i + 1u64 >= spans.len {
+        return false
+    }
+    let (ns, ne) = trim_ascii_bounds(work, spans[i + 1u64].start, spans[i + 1u64].content_end)
+    is_native_compile_line(work[ns..ne])
 }
 
 priv fn flush_omitted_pass(mut out: std.bytes.Bytes, mut count: u64) {
@@ -849,7 +894,10 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
         }
 
         // 1. Passing/progress line collapsing
-        if should_collapse_passing_or_progress(kind, tr, in_pytest_fail, false) {
+        // A native build's last compile line before other output stays, naming the object it belongs to.
+        if should_collapse_passing_or_progress(kind, tr, in_pytest_fail, false)
+            && (kind != LogKind.NativeBuild || next_is_native_compile(work, spans.view_of(), i))
+        {
             flush_consec_dup(work, mut out, last_span, mut last_count, mut has_last)
             flush_tp_frames(work, mut out, mut tp_buf)
             omitted_pass += 1u64
