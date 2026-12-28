@@ -214,6 +214,8 @@ pub struct PrefixProcessResult {
     pub fail_open: bool = false,
     /// The store did not answer or could not save, so new text was sent whole. Older text was still replayed.
     pub store_missed: bool = false,
+    /// Time spent waiting for the store to read or save blocks.
+    pub store_wait_ns: u64 = 0,
 }
 
 priv struct ToolCallMeta {
@@ -3559,6 +3561,7 @@ priv fn resolve_scanned_request(
             let now_ns = std.perf.now_ns()
             let rem_ns: u64 = if deadline_ns > now_ns { deadline_ns - now_ns } else { 0u64 }
             let outcomes_opt = lookup_blocks_read_through(ch, move lookup_keys, rem_ns)
+            res.store_wait_ns += std.perf.now_ns() - now_ns
             // Without an answer, whatever is missing here goes out whole this once and the next turn asks again.
             let outcomes: Vec<BlockLookupOutcome> = match move outcomes_opt {
                 .Some(got) => got,
@@ -3970,7 +3973,9 @@ priv fn resolve_scanned_request(
                     content: sn.content.clone(),
                 })
             }
+            let save_start: u64 = std.perf.now_ns()
             let saved: Option<Vec<CompressedBlockRow>> = if store_ch_opt is .Some(ch) { save_blocks(ch, rows, snaps) } else { Option.None }
+            res.store_wait_ns += std.perf.now_ns() - save_start
             if move saved is .Some(winners) {
                 let at: u64 = 0u64
                 for row in move winners {

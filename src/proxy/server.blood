@@ -507,6 +507,7 @@ pub fn handle_client_connection(
                 let meta_model: str = ""
                 let meta_stream: bool = false
                 let meta_fail_open: bool = false
+                let store_wait_ns: u64 = 0u64
                 let orig_est_tokens: u64 = req_len / 4u64
                 let sent_est_tokens: u64 = orig_est_tokens
                 let derived_session_id: str = req_session_id.clone()
@@ -536,6 +537,7 @@ pub fn handle_client_connection(
                     meta_model = pres.model
                     meta_stream = pres.stream
                     meta_fail_open = pres.fail_open
+                    store_wait_ns = pres.store_wait_ns
                     if pres.session_id.len() > 0 {
                         derived_session_id = pres.session_id
                     }
@@ -632,6 +634,8 @@ pub fn handle_client_connection(
                                 saved_tools_bytes: pass_savings.tools,
                                 saved_system_bytes: pass_savings.system,
                                 inspections: move inspections,
+                                prep_us: parse_prep_ns / 1000u64,
+                                store_wait_us: store_wait_ns / 1000u64,
                             }
                             publish_completed_request(move event, store_ch, db_enabled, cfg.quiet, live_metrics_opt, hud_dirty_opt)
                         }
@@ -878,6 +882,8 @@ pub fn handle_client_connection(
                         saved_tools_bytes: pass_savings.tools,
                         saved_system_bytes: pass_savings.system,
                         inspections: move inspections,
+                        prep_us: parse_prep_ns / 1000u64,
+                        store_wait_us: store_wait_ns / 1000u64,
                     }
                     publish_completed_request(move event, store_ch, db_enabled, cfg.quiet, live_metrics_opt, hud_dirty_opt)
                 }
