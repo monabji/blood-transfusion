@@ -358,3 +358,24 @@ test "local tool limits require a fresh Claude print job" {
     assert parse_cli_args(["run", "--local-tools", "claude", "-p", "--resume=x"]) is .Err(_)
     assert parse_cli_args(["run", "--local-tools", "claude", "-p", "--tools", "Read"]) is .Err(_)
 }
+
+test "full tool jobs retain child flags and reject incompatible sessions" {
+    let .Ok(.Run(a)) = parse_cli_args(["run", "--context-file=f.py", "--stable-prompt", "--", "claude", "-p", "--mcp-config", "project.json", "--", "task"]) else { assert false; return }
+    assert a.context_file == "f.py" && a.cmd.len() == 7
+    assert a.cmd[2] == "--exclude-dynamic-system-prompt-sections" && a.cmd[3] == "--mcp-config" && a.cmd[6] == "task"
+    let .Ok(.Run(b)) = parse_cli_args(["run", "--context-file", "f.py", "codex", "exec", "task"]) else { assert false; return }
+    assert b.cmd.len() == 3 && b.cmd[2] == "task"
+    assert parse_cli_args(["run", "--context-file=x", "codex", "exec", "resume"]) is .Err(_)
+    assert parse_cli_args(["run", "--stable-prompt", "codex", "exec"]) is .Err(_)
+    assert parse_cli_args(["run", "--local-tools", "--stable-prompt", "claude", "-p"]) is .Err(_)
+}
+
+test "source excerpt preserves code, marks the tail and skips unsafe data" {
+    assert source_excerpt(".env", "sample") == ""
+    assert source_excerpt("src.py", "a\x00b") == ""
+    assert source_excerpt("src.py", "  x\r\ny").contains("  x\r\ny")
+    let body = std.bytes.Bytes.with_capacity(500)
+    for _ in 0..82 { body.push_bytes("  x\n") }
+    let excerpt = source_excerpt("src.py", body.view_of())
+    assert excerpt.contains("lines 1-80") && excerpt.contains("[lines 81-82 omitted by transfusion]")
+}

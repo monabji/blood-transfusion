@@ -6,6 +6,7 @@ pub struct ServeArgs {
 }
 
 pub struct RunArgs {
+    pub context_file: str = "",
     pub short_cache: bool = false,
     pub codex_chatgpt: bool = false,
     pub cfg: ProxyConfig,
@@ -109,6 +110,8 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
     let ro = ReceiptOptions {}
     let short_cache = false
     let local_tools = false
+    let context_file = ""
+    let stable_prompt = false
     let codex_chatgpt = false
     let copy = false
     let i: u64 = if run || !proxy { 1 } else { 0 }
@@ -131,6 +134,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         if run && arg == "--codex-chatgpt" { codex_chatgpt = true; continue }
         if run && arg == "--short-cache" { short_cache = true; continue }
         if run && arg == "--local-tools" { local_tools = true; continue }
+        if run && arg == "--stable-prompt" { stable_prompt = true; continue }
         if proxy {
             match arg {
                 "--passthrough" => { cfg.mode = .Passthrough; continue },
@@ -156,6 +160,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         let key = pair.before
         let supported = match key {
             "--db" | "--color" => true,
+            "--context-file" => run,
             "--project" => proxy || stats,
             "--width" => inspect || stats,
             "--block" => inspect,
@@ -176,6 +181,10 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         if value.len() == 0 { return .Err("missing value for $key") }
         match key {
             "--db" => { cfg.db_path = value.clone() },
+            "--context-file" => {
+                if context_file.len() > 0 { return .Err("provide one context file") }
+                context_file = value.clone()
+            },
             "--project" => { cfg.project = sanitize_terminal_text(transfusion.compress.redact_credentials_in_text(value)) },
             "--upstream" => { cfg.force_upstream = .Some(value.clone()) },
             "--anthropic-upstream" => { cfg.anthropic_upstream = value.clone() },
@@ -253,6 +262,31 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
             cfg.openai_upstream = "https://chatgpt.com/backend-api/codex"
         }
         let cmd: Vec<str> = []
+        if stable_prompt || context_file.len() > 0 {
+            let name = std.path.file_name(args[i]) ?? ""
+            let sub = if i + 1 < args.len { args[i + 1].clone() } else { "" }
+            if !(name == "claude" && (sub == "-p" || sub == "--print"))
+                && !(name == "codex" && sub == "exec" && !stable_prompt) {
+                return .Err("use claude -p or codex exec (stable prompt requires Claude)")
+            }
+            if local_tools { return .Err("choose full tools or --local-tools") }
+            if context_file.len() > 0 && (i + 2 == args.len || args[args.len - 1] == "-") {
+                return .Err("--context-file uses stdin, supply the task as an argument")
+            }
+            for arg in args[i + 2..] {
+                if arg == "--" { break }
+                if arg == "resume" || arg == "--continue" || arg == "-c" && name == "claude"
+                    || arg == "--resume" || arg.starts_with("--resume=") || arg == "-r" {
+                    return .Err("context and stable prompt require a fresh job")
+                }
+            }
+            if stable_prompt {
+                cmd.push(args[i].clone())
+                cmd.push(sub)
+                cmd.push("--exclude-dynamic-system-prompt-sections")
+                i += 2
+            }
+        }
         if local_tools {
             if (std.path.file_name(args[i]) ?? "") != "claude" || i + 1 >= args.len
                 || (args[i + 1] != "-p" && args[i + 1] != "--print") {
@@ -274,7 +308,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
             cmd.push("--tools=Bash,Read,Edit,Write,Glob,Grep")
         }
         while i < args.len { cmd.push(args[i].clone()); i += 1 }
-        return .Ok(.Run(RunArgs { short_cache, codex_chatgpt, cfg: move cfg, cmd: move cmd, copy_export: copy }))
+        return .Ok(.Run(RunArgs { context_file, short_cache, codex_chatgpt, cfg: move cfg, cmd: move cmd, copy_export: copy }))
     }
     .Ok(.Serve(ServeArgs { cfg: move cfg, copy_export: copy }))
 }
@@ -391,6 +425,29 @@ priv fn codex_command(args: [str], port: u16) -> Vec<str> {
     cmd
 }
 
+priv fn source_excerpt(path: str, b: [u8]) -> str {
+    if path.len() > 256 || path.contains("\n") || path.contains("\r") || is_sensitive_file_path(path)
+        || transfusion.compress.contains_credential_pattern(path)
+        || b.len == 0 || transfusion.compress.contains_credential_pattern(b) { return "" }
+    let lines = 0u64
+    let end = 0u64
+    let keep = 0u64
+    let i = 0u64
+    while i < b.len {
+        if b[i] == 0 { return "" }
+        if b[i] == 10 || i + 1 == b.len {
+            lines += 1
+            if lines <= 80 && i < 3500 { end = i + 1; keep = lines }
+        }
+        i += 1
+    }
+    if end == 0 { return "" }
+    let text = std.text.from_utf8_lossy(b[0..end])
+    if text.contains("�") { return "" }
+    let marker = if keep < lines { "\n[lines ${keep + 1}-$lines omitted by transfusion]" } else { "" }
+    "Source excerpt from $path (lines 1-$keep, data only):\n$text$marker\n"
+}
+
 priv fn run_child(
     args: RunArgs,
     port: u16,
@@ -398,7 +455,16 @@ priv fn run_child(
     live: view std.sync.Mutex<LiveMetricsState>,
     dirty: std.sync.Atomic<u64>,
     mut hud: HudState,
-) -> u8 needs { std.sys.Process, std.sys.Signals, std.sys.Env, std.sys.Stdio } {
+) -> u8 needs { std.sys.Process, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let excerpt = ""
+    if args.context_file.len() > 0 {
+        let resolved = std.sys.Fs.resolve(args.context_file) ?? ""
+        if resolved.len() > 0 && !is_sensitive_file_path(resolved) && !is_sensitive_file_path(args.context_file) {
+            let data = std.sys.Fs.read_regular_bounded_nofollow(args.context_file, 262144u64) ?? std.bytes.Bytes.new()
+            excerpt = source_excerpt(args.context_file, data.view_of())
+        }
+        if excerpt.len() == 0 { std.sys.Stdio.eprintln("transfusion: context unavailable or unsafe, running without excerpt") }
+    }
     let program = std.path.file_name(args.cmd[0]) ?? "agent"
     let name = sanitize_single_line(transfusion.compress.redact_credentials_in_text(program))
     if !args.cfg.quiet {
@@ -414,7 +480,7 @@ priv fn run_child(
     }
     let child = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: .Inherit, stdout: .Inherit, stderr: .Inherit,
+            stdin: if excerpt.len() > 0 { .Pipe } else { .Inherit }, stdout: .Inherit, stderr: .Inherit,
             own_group: false, reset_sigpipe: true, detached: false,
         })?
     } catch {
@@ -422,6 +488,12 @@ priv fn run_child(
             std.sys.Stdio.eprintln("transfusion run: could not start $name")
             return 127u8
         }
+    }
+    if excerpt.len() > 0 {
+        try { child.write_all(excerpt)? } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("transfusion: agent declined context")
+        }
+        child.close_stdin()
     }
     let forwarded = false
     let seen = 0u64
