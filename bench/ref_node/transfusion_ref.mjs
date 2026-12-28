@@ -742,7 +742,8 @@ function matchSecretPrefixAt(buf, pos) {
   }
   if (matchExactAt(buf, pos, B_SK)) {
     const end = credTokenSpanEnd(buf, pos + 3);
-    if (end - (pos + 3) >= 20) return end;
+    // Real keys mix in digits. CSS names such as `sk-toggleable__label-content` do not.
+    if (end - (pos + 3) >= 20 && /[0-9]/.test(buf.toString("latin1", pos, end))) return end;
   }
   if (matchExactAt(buf, pos, B_XOXB) || matchExactAt(buf, pos, B_XOXP)) {
     const end = credTokenSpanEnd(buf, pos + 5);
@@ -755,6 +756,27 @@ function matchSecretPrefixAt(buf, pos) {
   return -1;
 }
 
+const BEARER_PROSE = new Set(["", "token", "tokens", "auth", "authentication", "authorization", "scheme"]);
+
+/** Base64 of printable `user:password` text, the only form a Basic credential takes. */
+function isBasicCredential(token) {
+  const body = token.replace(/[=.]+$/, "");
+  if (!/^[A-Za-z0-9+/_-]*$/.test(body)) return false;
+  const bytes = Buffer.from(body, "base64").subarray(0, Math.floor((body.length * 6) / 8));
+  return bytes.includes(58) && bytes.every((b) => b >= 32 && b !== 127);
+}
+
+/** `password=None`, `password=password`, `password=self.password` and `password=f(password)` hide nothing. */
+function isCodeReference(key, value) {
+  if (["None", "None)", "None):", "undefined"].includes(value)) return true;
+  const m = value.match(/^(?![0-9.])[A-Za-z0-9_.]+/);
+  if (!m) return false;
+  const rest = value[m[0].length];
+  if (rest !== undefined && !")([".includes(rest)) return false;
+  if (rest !== undefined && rest !== ")" && !m[0].includes(".")) return value.includes(key);
+  return /^(?:self|this)\./i.test(value) || m[0].split(".").at(-1).toLowerCase() === key.toLowerCase();
+}
+
 function matchSecretHeaderOrKvAt(buf, pos) {
   if (!isWordBoundaryBefore(buf, pos)) return false;
   if (matchCiAt(buf, pos, B_BEARER) || matchCiAt(buf, pos, B_BASIC)) {
@@ -762,9 +784,9 @@ function matchSecretHeaderOrKvAt(buf, pos) {
     while (vstart < buf.length && (buf[vstart] === 32 || buf[vstart] === 9)) vstart++;
     const vend = credTokenSpanEnd(buf, vstart);
     const token = buf.subarray(vstart, vend);
-    // "Basic statistics module" is prose. A real Basic token practically always mixes case, digits or symbols.
-    const prose = !matchCiAt(buf, pos, B_BEARER) && /^[A-Za-z][a-z]*\.*$/.test(token.toString("latin1"));
-    if (isNonPlaceholderSecret(token) && !prose) return true;
+    const text = token.toString("latin1");
+    const real = matchCiAt(buf, pos, B_BEARER) ? !BEARER_PROSE.has(text.replace(/\.+$/, "")) : /[0-9]/.test(text) || isBasicCredential(text);
+    if (isNonPlaceholderSecret(token) && real) return true;
   }
   for (const hk of [B_X_API_KEY, B_AUTH]) {
     if (matchCiAt(buf, pos, hk)) {
@@ -772,7 +794,7 @@ function matchSecretHeaderOrKvAt(buf, pos) {
       while (p < buf.length && buf[p] === 92) p++;
       if (p < buf.length && (buf[p] === 34 || buf[p] === 39)) p++;
       while (p < buf.length && (buf[p] === 32 || buf[p] === 9)) p++;
-      if (p < buf.length && buf[p] === 58) {
+      if (p < buf.length && buf[p] === 58 && buf[p + 1] !== 58) {
         let vstart = p + 1;
         while (vstart < buf.length && (buf[vstart] === 32 || buf[vstart] === 9)) vstart++;
         while (vstart < buf.length && buf[vstart] === 92) vstart++;
@@ -794,7 +816,9 @@ function matchSecretHeaderOrKvAt(buf, pos) {
       let vstart = pos + kv.length;
       if (vstart < buf.length && (buf[vstart] === 34 || buf[vstart] === 39)) vstart++;
       const vend = credKvValueEnd(buf, vstart);
-      if (isNonPlaceholderSecret(buf.subarray(vstart, vend))) return true;
+      const value = buf.subarray(vstart, vend);
+      const quoted = vstart > pos + kv.length;
+      if (isNonPlaceholderSecret(value) && (quoted || !isCodeReference(kv.toString("latin1", 0, kv.length - 1), value.toString("latin1")))) return true;
     }
   }
   return false;
@@ -2519,6 +2543,13 @@ function detectSliceLang(filePath, buf) {
 const RELEVANT_SCORE = 35;
 /** Leading / trailing code lines that are always kept verbatim. */
 const HEADER_KEEP_LINES = 35;
+/** Longest function or class header that is still recognised. */
+const MAX_HEADER_LINES = 1024;
+/** Header lines that a dropped definition keeps. Leading docs do not count. */
+const DROPPED_HEAD_LINES = 12;
+/** A block this long that covers half the file is searched for definitions even if it is no known container. */
+const MIN_WRAPPER_LINES = 200;
+const MAX_MARKER_LABELS = 256;
 const TAIL_KEEP_LINES = 15;
 /** Symbols starting inside the header window are kept whole up to this many lines. */
 const HEADER_SYMBOL_MAX_LINES = 60;
@@ -2730,6 +2761,33 @@ function isDocOrAttrLine(lang, s) {
   );
 }
 
+/**
+ * Offset just past the quote closing the literal opened at `open` on this line, or 0 when none does. It is
+ * past the end of `code` when a trailing backslash continues the literal on the next line.
+ */
+function quotedEnd(code, open) {
+  let i = open + 1;
+  while (i < code.length) {
+    if (code[i] === 92) {
+      i += 2;
+      continue;
+    }
+    if (code[i] === code[open]) return i + 1;
+    i++;
+  }
+  return i > code.length ? i : 0;
+}
+
+function countIndent(code) {
+  let ind = 0;
+  for (const c of code) {
+    if (c === 32) ind++;
+    else if (c === 9) ind += 4;
+    else break;
+  }
+  return ind;
+}
+
 function scanBraceSymbols(lang, buf, spans, firstCodeIdx, codeEndIdx, stripGutter) {
   const codeCount = codeEndIdx - firstCodeIdx;
   const infos = new Array(codeCount);
@@ -2743,6 +2801,7 @@ function scanBraceSymbols(lang, buf, spans, firstCodeIdx, codeEndIdx, stripGutte
   let inTemplateStr = false;
   let templateDepth = 0;
   let inGoRawStr = false;
+  let inDqStr = false;
   const tmplStack = [];
   let depth = 0;
 
@@ -2846,6 +2905,19 @@ function scanBraceSymbols(lang, buf, spans, firstCodeIdx, codeEndIdx, stripGutte
         j++;
         continue;
       }
+      // Rust and Blood string literals span lines. Others do after a trailing backslash.
+      if (inDqStr) {
+        if (code[j] === 92) {
+          j += 2;
+          continue;
+        }
+        if (code[j] === 34) {
+          inDqStr = false;
+          prevByte = 34;
+        }
+        j++;
+        continue;
+      }
       if (inGoRawStr) {
         if (code[j] === 96) {
           inGoRawStr = false;
@@ -2867,7 +2939,7 @@ function scanBraceSymbols(lang, buf, spans, firstCodeIdx, codeEndIdx, stripGutte
         j += 2;
         continue;
       }
-      if (hasTemplate && c === 47 && (isTsRegexPrev(prevByte) || isTsRegexKeywordBefore(code, j))) {
+      if (hasTemplate && c === 47 && (j === 0 || code[j - 1] !== 60) && (isTsRegexPrev(prevByte) || isTsRegexKeywordBefore(code, j))) {
         let rj = j + 1;
         let inCls = false;
         let closedRe = false;
@@ -2951,19 +3023,18 @@ function scanBraceSymbols(lang, buf, spans, firstCodeIdx, codeEndIdx, stripGutte
         continue;
       }
       if (c === 34) {
-        j++;
-        while (j < code.length) {
-          if (code[j] === 92) {
-            j += 2;
-            continue;
-          }
-          if (code[j] === 34) {
-            j++;
-            break;
-          }
-          j++;
-        }
+        const end = quotedEnd(code, j);
         prevByte = 34;
+        if (end > 0 && end <= code.length) {
+          j = end;
+        } else if (nestedBc || end > code.length) {
+          inDqStr = true;
+          j = code.length;
+        } else if (hasTemplate) {
+          j++; // A lone quote in JSX text, not a string.
+        } else {
+          j = code.length;
+        }
         continue;
       }
       if (c === 39) {
@@ -2989,18 +3060,7 @@ function scanBraceSymbols(lang, buf, spans, firstCodeIdx, codeEndIdx, stripGutte
           if (!closed) j++;
           continue;
         } else {
-          j++;
-          while (j < code.length) {
-            if (code[j] === 92) {
-              j += 2;
-              continue;
-            }
-            if (code[j] === 39) {
-              j++;
-              break;
-            }
-            j++;
-          }
+          j = quotedEnd(code, j) || (hasTemplate ? j + 1 : code.length);
           prevByte = 39;
           continue;
         }
@@ -3027,7 +3087,7 @@ function scanBraceSymbols(lang, buf, spans, firstCodeIdx, codeEndIdx, stripGutte
     infos[i] = { depthBefore, depthAfter: depth, firstOpenDepth, hasOpenBrace, hasSemiBeforeBrace };
   }
 
-  if (depth !== 0 || inBlockComment || inRawStr || inCppRawStr || inTemplateStr || templateDepth !== 0 || inGoRawStr) {
+  if (depth !== 0 || inBlockComment || inRawStr || inCppRawStr || inTemplateStr || templateDepth !== 0 || inGoRawStr || inDqStr) {
     return [[], false];
   }
 
@@ -3036,7 +3096,7 @@ function scanBraceSymbols(lang, buf, spans, firstCodeIdx, codeEndIdx, stripGutte
     return m ? [m[1], m[0].length] : ["", 0];
   };
 
-  const parseDecl = (trStr, insideClass) => {
+  const parseDecl = (trStr, insideClass, afterType) => {
     if (lang === SliceLang.Rust || lang === SliceLang.Blood) {
       let cur = trStr;
       for (let n = 0; n < 6; n++) {
@@ -3112,6 +3172,18 @@ function scanBraceSymbols(lang, buf, spans, firstCodeIdx, codeEndIdx, stripGutte
         const afterAr = cur.slice(arIdx + 2).trimStart();
         if (!afterAr || afterAr[0] === "{") return ["fn", vm[1], false];
       }
+      // Arrow function whose parameters wrap: const NAME: TYPE = (
+      const wm = cur.match(/^(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*).*? = \s*(?:async\s+)?(\(.*)$/);
+      if (wm && "(,".includes(wm[2].at(-1))) return ["arrow", wm[1], false];
+      // `exports.name = function (...) {` or `Type.prototype.name = (...) => {`
+      const eq = cur.indexOf(" = ");
+      if (eq !== -1) {
+        const value = cur.slice(eq + 3).trim().replace(/^async\s+/, "");
+        const target = cur.slice(0, eq).match(/(^|.)([A-Za-z_][A-Za-z0-9_]*)$/);
+        if ((value.startsWith("function") || (value.startsWith("(") && value.includes("=> {"))) && target && (!target[1] || target[1] === ".")) {
+          return ["fn", target[2], false];
+        }
+      }
       // test("...") / it("...") / describe("...") blocks (the caller requires an opening '{')
       if (!insideClass) return parseTsJsTestDecl(cur);
       let mc = cur;
@@ -3155,9 +3227,10 @@ function scanBraceSymbols(lang, buf, spans, firstCodeIdx, codeEndIdx, stripGutte
         if (name) return ["struct", name, false];
       }
       const lp = trStr.indexOf("(");
-      if (lp > 0 && trStr.indexOf(")", lp) !== -1 && !trStr.startsWith("#") && !trStr.startsWith("typedef ")) {
+      const wraps = "(,".includes(trStr.at(-1)) && !trStr.slice(0, lp).includes("=");
+      if (lp > 0 && (trStr.indexOf(")", lp) !== -1 || wraps) && !trStr.startsWith("#") && !trStr.startsWith("typedef ")) {
         const m = trStr.slice(0, lp).match(/([A-Za-z0-9_]+) *$/);
-        if (m && m.index > 0 && !CONTROL_KEYWORDS.has(m[1])) return ["fn", m[1], false];
+        if (m && (m.index > 0 || afterType) && !CONTROL_KEYWORDS.has(m[1])) return ["fn", m[1], false];
       }
     }
     return null;
@@ -3199,58 +3272,82 @@ function scanBraceSymbols(lang, buf, spans, firstCodeIdx, codeEndIdx, stripGutte
   const containerEndStack = [];
   const containerIsClassStack = [];
   const containerNameStack = [];
+  const containerDepthStack = [];
 
+  const isWrapper = (lines) => lines >= MIN_WRAPPER_LINES && lines * 2 >= codeCount;
+  const lineText = (rel) => trimAsciiSlice(buf.subarray(codeOffs[rel], spans[firstCodeIdx + rel].contentEnd)).toString("utf8");
+  /** True when the line above holds only a C return type, as in `static int` above `name(args)`. */
+  const followsReturnType = (rel) => {
+    if (lang !== SliceLang.CCpp || rel <= 0) return false;
+    const above = lineText(rel - 1);
+    return /^[A-Za-z_$][A-Za-z0-9_$ \t*&:<>]*$/.test(above) && !above.endsWith(":") && above !== "else" && above !== "do";
+  };
   for (let li = 0; li < codeCount; ) {
     const absLi = firstCodeIdx + li;
     while (containerEndStack.length > 0 && absLi > containerEndStack[containerEndStack.length - 1]) {
       containerEndStack.pop();
       containerIsClassStack.pop();
       containerNameStack.pop();
+      containerDepthStack.pop();
     }
     const info = infos[li];
     const inContainer = containerEndStack.length > 0;
-    if (info.depthBefore === 0 || (inContainer && info.depthBefore === 1)) {
+    if (info.depthBefore === 0 || (inContainer && info.depthBefore === containerDepthStack.at(-1) + 1)) {
       const trStr = trimAsciiSlice(buf.subarray(codeOffs[li], spans[absLi].contentEnd)).toString("utf8");
       if (trStr && !isDocOrAttr(trStr)) {
         const insideClass = containerIsClassStack.length > 0 && containerIsClassStack[containerIsClassStack.length - 1];
         const curContainer = containerNameStack.length > 0 ? containerNameStack[containerNameStack.length - 1] : "";
-        const decl = parseDecl(trStr, insideClass);
+        const decl = parseDecl(trStr, insideClass, followsReturnType(li));
         if (decl) {
           const [kindLabel, name, isContainer] = decl;
           let sigEndRel = li;
           let foundOpen = false;
           let openDepth = info.depthBefore;
           let aborted = false;
-          const maxLook = kindLabel === "type" ? 2 : 8;
+          const maxLook = kindLabel === "type" ? 2 : MAX_HEADER_LINES;
           const lookLim = Math.min(li + maxLook, codeCount);
-          let goPdepth = 0;
+          // Braces inside an open parameter list are types or defaults, not the body. Test blocks are the
+          // exception: their body sits inside the call's own parentheses.
+          const inCall = kindLabel === "test" || kindLabel === "describe";
+          const declIndent = countIndent(buf.subarray(codeOffs[li], spans[absLi].contentEnd));
+          let pdepth = 0;
+          let fallback = -1;
           for (let look = li; look < lookLim; look++) {
             const liInfo = infos[look];
-            const lTr = trimAsciiSlice(buf.subarray(codeOffs[look], spans[firstCodeIdx + look].contentEnd)).toString("utf8");
-            if (look > li && liInfo.depthBefore === info.depthBefore && looksLikeDeclStart(lTr)) {
+            const lCode = buf.subarray(codeOffs[look], spans[firstCodeIdx + look].contentEnd);
+            const lTr = trimAsciiSlice(lCode).toString("utf8");
+            if (look > li && liInfo.depthBefore === info.depthBefore && (pdepth <= 0 || countIndent(lCode) <= declIndent) && looksLikeDeclStart(lTr)) {
               aborted = true;
               break;
+            }
+            for (const ch of lTr) {
+              if (ch === "(") pdepth++;
+              else if (ch === ")") pdepth--;
             }
             if (liInfo.hasOpenBrace) {
-              sigEndRel = look;
-              openDepth = liInfo.firstOpenDepth;
-              foundOpen = true;
-              break;
-            }
-            if (liInfo.hasSemiBeforeBrace) {
-              aborted = true;
-              break;
-            }
-            if (lang === SliceLang.Go && kindLabel === "func") {
-              for (let gp = 0; gp < lTr.length; gp++) {
-                if (lTr[gp] === "(") goPdepth++;
-                else if (lTr[gp] === ")") goPdepth--;
-              }
-              if (goPdepth <= 0) {
+              if (kindLabel === "arrow" && pdepth <= 0 && !lTr.includes("=>")) {
                 aborted = true;
                 break;
               }
+              if (inCall || pdepth <= 0) {
+                sigEndRel = look;
+                openDepth = look === li ? liInfo.firstOpenDepth : info.depthBefore;
+                foundOpen = true;
+                break;
+              }
+              if (fallback === -1) fallback = look;
             }
+            if (pdepth <= 0 && (liInfo.hasSemiBeforeBrace || (lang === SliceLang.Go && kindLabel === "func"))) {
+              aborted = true;
+              break;
+            }
+          }
+          if (!foundOpen && kindLabel !== "arrow" && fallback !== -1) {
+            // Parentheses never balanced, so take the first brace after the name.
+            sigEndRel = fallback;
+            openDepth = infos[fallback].firstOpenDepth;
+            foundOpen = true;
+            aborted = false;
           }
           if (foundOpen && !aborted) {
             let bodyEndRel = sigEndRel;
@@ -3258,30 +3355,42 @@ function scanBraceSymbols(lang, buf, spans, firstCodeIdx, codeEndIdx, stripGutte
               bodyEndRel = scan;
               if (infos[scan].depthAfter <= openDepth) break;
             }
-            let sigStartAbs = attachLeadingDocs(absLi);
+            let sigStartAbs = attachLeadingDocs(kindLabel === "fn" && followsReturnType(li) ? absLi - 1 : absLi);
+            const nests = isContainer || isWrapper(bodyEndRel - li + 1);
             if (sigStartAbs < firstCodeIdx) sigStartAbs = firstCodeIdx;
             const sigEndAbs = firstCodeIdx + sigEndRel;
             const bodyEndAbs = firstCodeIdx + bodyEndRel;
             symbols.push({
               name,
-              kindLabel,
+              kindLabel: kindLabel === "arrow" ? "fn" : kindLabel,
               containerName: curContainer,
               sigStart: sigStartAbs,
+              decl: absLi,
               sigEnd: sigEndAbs,
               bodyStart: sigEndAbs,
               bodyEnd: bodyEndAbs,
-              isContainer,
+              isContainer: nests,
               score: 0,
             });
-            if (isContainer && bodyEndRel > sigEndRel) {
+            if (nests && bodyEndRel > sigEndRel) {
               containerEndStack.push(bodyEndAbs);
               containerIsClassStack.push(kindLabel === "class");
               containerNameStack.push(name);
+              containerDepthStack.push(openDepth);
               li = sigEndRel + 1;
               continue;
             }
             li = bodyEndRel + 1;
             continue;
+          }
+        } else if (info.depthAfter > info.depthBefore && (codeCount - li) * 2 >= codeCount) {
+          let endRel = li;
+          while (endRel + 1 < codeCount && infos[endRel].depthAfter > info.depthBefore) endRel++;
+          if (isWrapper(endRel - li + 1)) {
+            containerEndStack.push(firstCodeIdx + endRel);
+            containerIsClassStack.push(false);
+            containerNameStack.push("");
+            containerDepthStack.push(info.depthAfter - 1);
           }
         }
       }
@@ -3356,36 +3465,44 @@ function scanPythonSymbols(buf, spans, firstCodeIdx, codeEndIdx, stripGutter) {
   if (inTriple) return [[], false];
 
   const symbols = [];
-  let curClassName = "";
-  let curClassIndent = 0;
-  let inClass = false;
+  // Enclosing classes, outermost first. Function bodies are skipped, so any `def` reached is a member of the
+  // innermost class or sits at module level, possibly under `if` or `try`.
+  const classes = [];
   for (let li = 0; li < codeCount; ) {
     if (inTripleState[li] || isBlank[li]) {
       li++;
       continue;
     }
     const ind = indents[li];
-    if (inClass && ind <= curClassIndent) {
-      inClass = false;
-      curClassName = "";
-    }
+    while (classes.length > 0 && ind <= classes.at(-1).indent) classes.pop();
     const trStr = trimAsciiSlice(buf.subarray(offs[li], spans[firstCodeIdx + li].contentEnd)).toString("utf8");
     let m;
     let decl = null;
     if ((m = trStr.match(/^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)/))) decl = ["def", m[1], false];
     else if ((m = trStr.match(/^class\s+([A-Za-z_][A-Za-z0-9_]*)/))) decl = ["class", m[1], true];
 
-    if (decl && (ind === 0 || (inClass && ind <= 4))) {
+    if (decl) {
       const [kindLabel, name, isContainer] = decl;
       let sigEndRel = li;
       let foundColon = false;
       let hasInline = false;
       let pdepth = 0;
-      for (let scanSig = li; scanSig < Math.min(li + 6, codeCount); scanSig++) {
+      let triple = 0;
+      for (let scanSig = li; scanSig < Math.min(li + MAX_HEADER_LINES, codeCount); scanSig++) {
         const sTr = trimAsciiSlice(buf.subarray(offs[scanSig], spans[firstCodeIdx + scanSig].contentEnd));
         let inQ = 0;
         for (let ci = 0; ci < sTr.length; ci++) {
           const ch = sTr[ci];
+          const tripled = ci + 2 < sTr.length && sTr[ci + 1] === ch && sTr[ci + 2] === ch;
+          if (triple) {
+            if (ch === triple && tripled) {
+              triple = 0;
+              ci += 2;
+            } else if (ch === 92) {
+              ci++;
+            }
+            continue;
+          }
           if (inQ) {
             if (ch === 92) {
               ci++;
@@ -3396,6 +3513,11 @@ function scanPythonSymbols(buf, spans, firstCodeIdx, codeEndIdx, stripGutter) {
           }
           if (ch === 35) break;
           if (ch === 34 || ch === 39) {
+            if (tripled) {
+              triple = ch;
+              ci += 2;
+              continue;
+            }
             inQ = ch;
             continue;
           }
@@ -3438,8 +3560,9 @@ function scanPythonSymbols(buf, spans, firstCodeIdx, codeEndIdx, stripGutter) {
       symbols.push({
         name,
         kindLabel,
-        containerName: inClass && !isContainer ? curClassName : "",
+        containerName: classes.length > 0 && !isContainer ? classes.at(-1).name : "",
         sigStart: sigStartAbs,
+        decl: firstCodeIdx + li,
         sigEnd: firstCodeIdx + sigEndRel,
         bodyStart: firstCodeIdx + sigEndRel,
         bodyEnd: firstCodeIdx + bodyEndRel,
@@ -3447,9 +3570,7 @@ function scanPythonSymbols(buf, spans, firstCodeIdx, codeEndIdx, stripGutter) {
         score: 0,
       });
       if (isContainer && !hasInline) {
-        inClass = true;
-        curClassName = name;
-        curClassIndent = ind;
+        classes.push({ name, indent: ind });
         li = sigEndRel + 1;
         continue;
       }
@@ -3579,6 +3700,19 @@ function promoteLocalCallees(symbols, buf, spans, hdrKeepEnd) {
 }
 
 const BALANCED_MIN_SLICE_SAVINGS = 16384;
+const NEAR_TIER_MIN_SLICE_SAVINGS = 4096;
+/** Models with a higher price for long prompts, as in src/metrics/pricing.blood. */
+const LONG_PROMPT_TIERS = new Map([["claude-haiku-5-5", 100_000], ...(
+  "gpt-6.3-astra gpt-6.2-astra gpt-6-astra gpt-6.2-sol gpt-6.1-sol gpt-6-sol gpt-6.1-terra gpt-6-luna " +
+  "gpt-5.6-sol gpt-5.6 gpt-5.6-terra gpt-5.6-luna gpt-5.5 gpt-5.4 gpt-5.5-pro gpt-5.4-pro"
+).split(" ").map((model) => [model, 272_000])]);
+
+/** Smaller cuts count while a session is on its way to its model's long-prompt price. */
+function sliceFloor(bodyBytes, model) {
+  const tier = LONG_PROMPT_TIERS.get(String(model ?? "").replace(/-(?:\d{8}|\d{4}-\d\d-\d\d)$/, "")) ?? 0;
+  const tokens = Math.floor((bodyBytes * 2) / 7);
+  return tokens >= tier / 2 && tokens < tier ? NEAR_TIER_MIN_SLICE_SAVINGS : BALANCED_MIN_SLICE_SAVINGS;
+}
 
 function promptQuotesSymbol(prompt, symbols) {
   for (const [, span] of prompt.matchAll(/`([^`]*)`/g)) {
@@ -3677,7 +3811,7 @@ export function sliceCodeQueryAwareOpt(inp, ctx) {
     if (!dropped[di]) continue;
     const sym = nonContainer[di];
     const lastOmit = lang === SliceLang.Python ? sym.bodyEnd + 1 : sym.bodyEnd;
-    for (let oi = sym.sigEnd + 1; oi < lastOmit; oi++) keep[oi] = 0;
+    for (let oi = Math.min(sym.sigEnd + 1, sym.decl + DROPPED_HEAD_LINES); oi < lastOmit; oi++) keep[oi] = 0;
   }
   // Leading wrapper lines precede the header window; trailing metadata follows the tail window.
   keep.fill(1, 0, hdrKeepEnd);
@@ -3758,20 +3892,22 @@ export function sliceCodeQueryAwareOpt(inp, ctx) {
       omittedCode += runEnd - ei;
       omissionMarkers++;
       while (symCursor < ncLen && nonContainer[symCursor].bodyEnd < ei) symCursor++;
+      // Every hidden definition is listed with its own lines, so one ranged read can fetch exactly it.
       const labels = [];
       let totalLabels = 0;
+      let lastOwner = "";
+      const whole = symCursor + 1 < ncLen && nonContainer[symCursor + 1].sigStart <= lastIdx;
       for (let scI = symCursor; scI < ncLen; scI++) {
         const sym = nonContainer[scI];
         if (sym.sigStart > lastIdx) break;
-        if (sym.bodyEnd >= ei) {
-          const lbl = sym.containerName
-            ? `${sym.kindLabel} ${sym.containerName}${sepStr}${sym.name}`
-            : `${sym.kindLabel} ${sym.name}`;
-          if (!labels.includes(lbl)) {
-            totalLabels++;
-            if (labels.length < 5) labels.push(lbl);
-          }
-        }
+        if (sym.bodyEnd < ei) continue;
+        totalLabels++;
+        if (labels.length >= MAX_MARKER_LABELS) continue;
+        // The kind and class are written once per stretch of siblings.
+        const owner = `${sym.kindLabel} ${sym.containerName ? sym.containerName + sepStr : ""}`;
+        const lbl = owner === lastOwner ? sym.name : owner + sym.name;
+        lastOwner = owner;
+        labels.push(whole ? `${lbl} ${lineNums[sym.sigStart]}-${lineNums[sym.bodyEnd]}` : lbl);
       }
       let marker = `${commentPfx} ... [lines ${lineNums[ei]}-${lineNums[lastIdx]} omitted by transfusion`;
       if (labels.length > 0) {
@@ -3786,7 +3922,7 @@ export function sliceCodeQueryAwareOpt(inp, ctx) {
   const prevOut = Buffer.concat(parts);
   const footerPrefix = prevOut.length > 0 && prevOut[prevOut.length - 1] !== 10 ? "\n" : "";
   const footer = Buffer.from(
-    `${footerPrefix}${commentPfx} [transfusion: kept ${keptCode}/${codeCount} lines; request omitted line ranges with offset/limit for verbatim code]`,
+    `${footerPrefix}${commentPfx} [transfusion: kept ${keptCode}/${codeCount} lines. To see hidden code, read only its lines with offset and limit]`,
     "utf8",
   );
   const outBuf = Buffer.concat([prevOut, footer]);
@@ -4067,7 +4203,7 @@ export function runCompressionPipeline(mode, inp, prevSnap, ctx) {
   if (mode === "balanced" || mode === "aggressive") {
     const so = accept(sliceCodeQueryAwareOpt(inp, ctx));
     if (so && (mode === "aggressive"
-      || Buffer.byteLength(inp.content) - Buffer.byteLength(so.compText) >= BALANCED_MIN_SLICE_SAVINGS)) return so;
+      || Buffer.byteLength(inp.content) - Buffer.byteLength(so.compText) >= (ctx?.minSliceSavings ?? BALANCED_MIN_SLICE_SAVINGS))) return so;
   }
   return unchanged();
 }
@@ -4831,7 +4967,7 @@ function rewriteRequest(route, origStr, mode, store, clientSessionId) {
       mode,
       { ...t, content: t.contentBuf },
       prevSnap,
-      ctx,
+      { ...ctx, minSliceSavings: sliceFloor(result.origBytes - result.replayedStrippedBytes, body.model) },
     );
     if (outcome.changed && containsCredentialPattern(outcome.compText)) continue;
     updateTranscriptBase(outcome.passName);

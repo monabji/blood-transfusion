@@ -18,6 +18,15 @@ PROVIDERS = {
     "openai.responses": "openai_responses",
 }
 BALANCED_MIN_SLICE_SAVINGS = 16_384
+NEAR_TIER_MIN_SLICE_SAVINGS = 4_096
+# Models with a higher price for long prompts, as in src/metrics/pricing.blood.
+LONG_PROMPT_TIERS = {"claude-haiku-5-5": 100_000} | dict.fromkeys(
+    "gpt-6.3-astra gpt-6.2-astra gpt-6-astra gpt-6.2-sol gpt-6.1-sol gpt-6-sol gpt-6.1-terra gpt-6-luna "
+    "gpt-5.6-sol gpt-5.6 gpt-5.6-terra gpt-5.6-luna gpt-5.5 gpt-5.4 gpt-5.5-pro gpt-5.4-pro".split(), 272_000)
+MAX_HEADER_LINES = 1024
+DROPPED_HEAD_LINES = 12
+MIN_WRAPPER_LINES = 200
+MAX_MARKER_LABELS = 256
 PASSES = ("logs", "dedup", "junk", "slicer", "tools", "system")
 READ = set("read read_file view_file readfile viewfile file_read open_file cat".split())
 READ_LIKE = READ | set(
@@ -83,15 +92,56 @@ def is_shell_range_command(cmd):
 SECRET = re.compile(
     r"-----BEGIN [^\n]{0,80}PRIVATE KEY-----|(?<![a-zA-Z0-9_])(?:"
     r"(?:sk-(?:ant|proj|live|test|oai|secret)-|gh[posu]_|github_pat_|glpat-|nvapi-)[\w./+=-]{6,}|"
-    r"sk-[\w./+=-]{20,}|xox[bp]-[\w./+=-]{8,}|(?:AKIA|ASIA)[\w./+=-]{16,}|"
-    # "Basic statistics module" is prose. After a bare scheme a plain word is not a token.
-    r"[bB][aA][sS][iI][cC] [ \t]*(?![A-Za-z][a-z]*\.*(?![\w./+=-]))[\w./+=-]{6,}|"
-    r"(?i:bearer [ \t]*[\w./+=-]{6,}|"
+    r"sk-(?=[\w./+=-]*\d)[\w./+=-]{20,}|xox[bp]-[\w./+=-]{8,}|(?:AKIA|ASIA)[\w./+=-]{16,}|"
+    r"(?i:basic [ \t]*(?P<basic>[\w./+=-]{6,})|bearer [ \t]*(?P<bearer>[\w./+=-]{6,})|"
     r"authorization\\*[\"']?[ \t]*:[ \t]*\\*[\"']?basic [ \t]*[\w./+=-]{6,}|"
-    r"(?:(?:x-api-key|authorization)\\*[\"']?[ \t]*:[ \t]*\\*|(?:api[_-]?key|secret|password|passwd|access_token|refresh_token|client_secret|aws_secret_access_key)=)"
-    r"[\"']?(?!<?redacted>?\b)[^ \t\r\n\"'\\,;}\]]{6,}))",
+    r"(?:(?:x-api-key|authorization)\\*[\"']?[ \t]*:(?!:)[ \t]*\\*|(?P<key>api[_-]?key|secret|password|passwd|access_token|refresh_token|client_secret|aws_secret_access_key)=)"
+    r"(?P<quote>[\"']?)(?!<?redacted>?\b)(?P<value>[^ \t\r\n\"'\\,;}\]]{6,})))",
     re.ASCII,
 )
+BEARER_PROSE = {"", "token", "tokens", "auth", "authentication", "authorization", "scheme"}
+B64 = {c: i for i, c in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")} | {"-": 62, "_": 63}
+
+
+def basic_credential(token):
+    """Base64 of printable `user:password` text, the only form a Basic credential takes."""
+    bits = "".join(f"{B64[c]:06b}" if c in B64 else "x" for c in token.rstrip("=."))
+    if "x" in bits:
+        return False
+    text = [int(bits[i : i + 8], 2) for i in range(0, len(bits) - 7, 8)]
+    return ord(":") in text and all(b >= 32 and b != 127 for b in text)
+
+
+def code_reference(key, value):
+    """`password=None`, `password=password`, `password=self.password` and `password=f(password)` hide nothing."""
+    if value in ("None", "None)", "None):", "undefined"):
+        return True
+    name = re.match(r"(?![0-9.])[\w.]+", value, re.ASCII)
+    rest = value[name.end() :] if name else ""
+    if not name or (rest and rest[0] not in ")(["):
+        return False
+    if rest and rest[0] != ")" and "." not in name[0]:
+        return key in value
+    return value.lower().startswith(("self.", "this.")) or name[0].split(".")[-1].lower() == key.lower()
+
+
+def secret(s):
+    at = 0
+    while m := SECRET.search(s, at):
+        if m["basic"]:
+            real = re.search("[0-9]", m["basic"]) or basic_credential(m["basic"])
+        elif m["bearer"]:
+            real = m["bearer"].rstrip(".") not in BEARER_PROSE
+        elif m["key"]:
+            real = m["quote"] or not code_reference(m["key"], m["value"])
+        else:
+            real = True
+        if real:
+            return True
+        at = m.start() + 1
+    return False
+
+
 GUTTER = re.compile(r"^ *([0-9]{1,10})(?:→|\t|[|:](?: |(?=\r?\n?$)))")
 ANSI = re.compile(
     r"\x1b(?:\[[^@-~]*(?:[@-~]|$)|\].*?(?:\a|\x1b\\|\Z)|[(-+].?|.?)", re.S
@@ -1004,7 +1054,7 @@ CONTROL = set(
 )
 
 
-def declaration(t, lang, parent):
+def declaration(t, lang, parent, typed=False):
     if lang == "rs":
         t = re.sub(
             r'^(?:(?:pub(?:\([^)]*\))?|priv|async|unsafe|const|default|extern "[^"]*")\s+){1,6}',
@@ -1027,6 +1077,12 @@ def declaration(t, lang, parent):
             return m.groups()
         if m := re.match(r"(?:const|let|var)\s+(\w+).*=>\s*(?:\{|$)", t):
             return "fn", m[1]
+        if m := re.match(r"(?:const|let|var)\s+(\w+).*? = \s*(?:async\s+)?(\(.*)", t):
+            if m[2][-1] in "(,":
+                return "arrow", m[1]
+        if m := re.match(r"((?:(?! = ).)*?)([A-Za-z_$]\w*) = \s*(?:async\s+)?(?:function|\(.*=> \{)", t):
+            if not m[1] or m[1].endswith("."):
+                return "fn", m[2]
         if not parent and (m := re.match(r"""(test|it|describe)\(\s*(["'])((?:\\.|(?!\2)[^\\])*)\2""", t)):
             title = re.sub(r"\\.", " ", m[3])
             label = re.sub("[^A-Za-z0-9]+", "_", title).strip("_")[:40].rstrip("_")
@@ -1044,10 +1100,10 @@ def declaration(t, lang, parent):
             return m.groups()
         if (
             "(" in t
-            and ")" in t
+            and (")" in t[t.index("(") :] or (t[-1] in ",(" and "=" not in t.split("(")[0]))
             and not t.startswith(("#", "typedef "))
             and (m := re.search(r"(\w+)\s*$", t.split("(")[0]))
-            and m.start() > 0
+            and (m.start() > 0 or typed)
             and m[1] not in CONTROL
         ):
             return "fn", m[1]
@@ -1061,7 +1117,7 @@ JS_PREFIX = re.compile(
 JS_REGEX = re.compile(r"/(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\[])+/[a-zA-Z]*")
 RAW_RS = re.compile(r'(?:[bc]?r)(#*)"')
 RAW_CPP = re.compile(r'(?:u8|u|U|L)?R"([^()\s\\]{0,16})\(')
-QUOTED = re.compile(r""""(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)""")
+CLOSED = re.compile(r""""(?:\\.|[^"\\])*(?:"|\\$)|'(?:\\.|[^'\\])*(?:'|\\$)""")
 RUST_CHAR = re.compile(r"'(?:\\.[^']{0,8}|[^\\'])'")
 
 
@@ -1076,6 +1132,12 @@ def brace_lines(code, lang):
         d = depth[-1]
         i = 0
         while i < len(row):
+            if closing == "string":
+                m = re.compile(r'(?:\\.|[^"\\])*("|\\$)?').match(row, i)
+                i = m.end()
+                if m[1] == '"':
+                    closing = ""
+                continue
             if closing:
                 stop = row.find(closing, i)
                 if stop < 0:
@@ -1104,7 +1166,7 @@ def brace_lines(code, lang):
                 closing = "*/"
                 i += 2
                 continue
-            if lang == "ts" and c == "/":
+            if lang == "ts" and c == "/" and row[i - 1 : i] != "<":
                 before = row[:i].rstrip()
                 if (
                     not before
@@ -1130,9 +1192,15 @@ def brace_lines(code, lang):
             elif c == "\x60" and lang == "go":
                 closing = c
             elif c in ("'", '"'):
-                pattern = RUST_CHAR if lang == "rs" and c == "'" else QUOTED
-                m = pattern.match(row, i)
-                i = m.end() if m else i + 1
+                if lang in ("rs", "cpp") and c == "'":
+                    m = RUST_CHAR.match(row, i)
+                    i = m.end() if m else i + 1
+                    continue
+                m = CLOSED.match(row, i)
+                if c == '"' and (m[0][-1] == "\\" if m else lang == "rs"):
+                    closing = "string"
+                    break
+                i = m.end() if m else i + 1 if lang == "ts" else len(row)
                 continue
             elif c == "{":
                 d += 1
@@ -1151,52 +1219,94 @@ def brace_lines(code, lang):
     return depth, masked
 
 
+def indentation(line):
+    head = line[: len(line) - len(line.lstrip(" \t"))]
+    return len(head) + 3 * head.count("\t")
+
+
+CONTAINERS = ("class", "describe", "namespace", "impl", "mod", "trait", "interface")
+STARTS = {
+    "rs": r"pub |pub\(|priv |async |unsafe |const |extern |static |type |use |fn |struct |enum |impl |trait |mod |test \"",
+    "ts": r"export |declare |abstract |import |module\.exports|describe\(|it\(|test\(|function |async function |class |interface |type |const |let |var ",
+    "go": r"func |type |var |const |import |package ",
+}
+
+
 def brace_symbols(code, lang):
     scanned = brace_lines(code, lang)
     if not scanned:
         return []
     depth, masked = scanned
+    total = len(code)
+
+    def wrapper(lines):
+        return lines >= MIN_WRAPPER_LINES and lines * 2 >= total
+
+    def typed(i):
+        """The line above holds only a C return type."""
+        above = code[i - 1].strip() if i else ""
+        return bool(lang == "cpp" and re.fullmatch(r"(?!(?:else|do)$)[A-Za-z_$][\w$ \t*&:<>]*(?<!:)", above, re.ASCII))
+
+    def starts(line):
+        return re.match(STARTS[lang], line) if lang in STARTS else False
+
     result = []
-    parent = ""
-    until = -1
-    inside_class = False
+    parents = []  # (name, last line, depth, is a class)
     i = 0
-    while i < len(code):
-        if i > until:
-            parent = ""
-            inside_class = False
+    while i < total:
+        while parents and i > parents[-1][1]:
+            parents.pop()
         start = i
         i += 1
-        if depth[start] and not (parent and depth[start] == 1):
+        if depth[start] and not (parents and depth[start] == parents[-1][2] + 1):
             continue
-        decl = declaration(code[start].strip(), lang, inside_class)
+        parent = parents[-1][0] if parents else ""
+        text = code[start].strip()
+        comment = text.startswith(("//", "/*", "* ", "*/", "#[", "@")) or text == "*"
+        decl = None if comment else declaration(text, lang, bool(parents) and parents[-1][3], typed(start))
         if not decl:
+            if depth[start + 1] > depth[start]:
+                end = start
+                while end + 1 < total and depth[end + 1] > depth[start]:
+                    end += 1
+                if wrapper(end - start + 1):
+                    parents.append(("", end, depth[start + 1] - 1, False))
             continue
         kind, name = decl
-        for j in range(start, min(start + (2 if kind == "type" else 8), len(code))):
-            if j > start and declaration(code[j].strip(), lang, inside_class):
+        pending = 0
+        found = fallback = None
+        for j in range(start, min(start + (2 if kind == "type" else MAX_HEADER_LINES), total)):
+            text = code[j].strip()
+            if j > start and depth[j] == depth[start] and (pending <= 0 or indentation(code[j]) <= indentation(code[start])) and starts(text):
                 break
+            pending += text.count("(") - text.count(")")
             if "{" in masked[j]:
-                end = j
-                while end + 1 < len(code) and depth[end + 1] > depth[j]:
-                    end += 1
-                container = kind in (
-                    "class",
-                    "describe",
-                    "namespace",
-                    "impl",
-                    "mod",
-                    "trait",
-                    "interface",
-                )
-                result.append((start, j, end, kind, name, parent, container))
-                if container:
-                    parent, until = name, end
-                    inside_class = kind == "class"
-                i = (j if container else end) + 1
+                if kind == "arrow" and pending <= 0 and "=>" not in text:
+                    break
+                if kind in ("test", "describe") or pending <= 0:
+                    found = j
+                    break
+                if fallback is None:
+                    fallback = j
+            if pending <= 0 and (masked[j].startswith(";") or (lang == "go" and kind == "func")):
                 break
-            if ";" in masked[j]:
-                break
+        if found is None and kind != "arrow":
+            found = fallback
+        if found is None:
+            continue
+        j = end = found
+        while end + 1 < total and depth[end + 1] > depth[start]:
+            end += 1
+        if kind == "arrow":
+            kind = "fn"
+        nests = kind in CONTAINERS or wrapper(end - start + 1)
+        top = start - 1 if kind == "fn" and typed(start) else start
+        result.append((top, start, j, end, kind, name, parent, nests))
+        if nests and end > j:
+            parents.append((name, end, depth[start], kind == "class"))
+            i = j + 1
+        else:
+            i = end + 1
     return result
 
 
@@ -1220,26 +1330,32 @@ def python_symbols(code):
         len(x) - len(x.lstrip()) + 3 * x[: len(x) - len(x.lstrip())].count("\t")
         for x in code
     ]
-    parent = ""
+    parents = []  # Enclosing classes, outermost first.
     i = 0
     while i < len(code):
         start = i
         i += 1
         if not masked[start].strip() or masked[start].lstrip().startswith("#"):
             continue
-        if not indent[start]:
-            parent = ""
-        elif not parent or indent[start] > 4:
-            continue
+        while parents and indent[start] <= parents[-1][1]:
+            parents.pop()
         m = re.match(r"(?:async )?(def|class)\s+(\w+)", masked[start].strip())
         if not m:
             continue
         kind, name = m.groups()
-        for j in range(start, min(start + 6, len(code))):
-            if not (colon := re.search(r":\s*([^#]*)", masked[j].rsplit(")", 1)[-1])):
+        pending = 0
+        for j in range(start, min(start + MAX_HEADER_LINES, len(code))):
+            suite = None
+            text = re.sub(r"""\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'""", "", masked[j]).split("#")[0]
+            for at, c in enumerate(text):
+                pending += (c in "([{") - (c in ")]}")
+                if c == ":" and pending <= 0:
+                    suite = text[at + 1 :].strip()
+                    break
+            if suite is None:
                 continue
             end = j
-            if not colon[1].strip():
+            if not suite:
                 for k in range(j + 1, len(code)):
                     if masked[k].lstrip().startswith("#"):
                         continue
@@ -1247,9 +1363,12 @@ def python_symbols(code):
                         break
                     if code[k].strip():
                         end = k
-            result.append((start, j, end, kind, name, parent, kind == "class"))
-            if kind == "class":
-                parent = name
+            container = kind == "class"
+            parent = parents[-1][0] if parents and not container else ""
+            result.append((start, start, j, end, kind, name, parent, container))
+            if container and not suite:
+                parents.append((name, indent[start]))
+                i = j + 1
             else:
                 i = end + 1
             break
@@ -1309,10 +1428,10 @@ def slice_code(s, path, context):
     terms, constants, refs = query(False)
     focused = any("_" in t for t in terms - constants) and any(
         not container and "_" in name and name.lower() in terms
-        for _, _, _, _, name, _, container in symbols
+        for *_, name, _, container in symbols
     )
     if not focused:
-        names = {name for _, _, _, _, name, _, container in symbols if not container and len(name) >= 3}
+        names = {name for *_, name, _, container in symbols if not container and len(name) >= 3}
         focused = any(
             re.search(r"([A-Za-z0-9_]*)(?:\(\))?$", span)[1] in names
             for span in re.findall(r"`([^`]*)`", context[0])
@@ -1339,13 +1458,13 @@ def slice_code(s, path, context):
     relevant = set()
     calls = set()
     functions = []
-    for a, j, k, kind, name, parent, container in symbols:
+    for a, decl, j, k, kind, name, parent, container in symbols:
         if container:
             continue
         while a and doc(code[a - 1]):
             a -= 1
         i = len(blocks)
-        blocks.append((a, j, k, kind, name, parent))
+        blocks.append((a, j, k, kind, name, parent, decl))
         if k - a < 6 or k <= j or (a < 35 and k - a < 60):
             kept.add(i)
         if kind in ("fn", "function", "func", "def", "method"):
@@ -1365,7 +1484,7 @@ def slice_code(s, path, context):
         kept.update(relevant)
         # Only direct references from the original relevant set, in declaration order.
         promoted = 0
-        for i, (_, _, _, kind, name, _) in enumerate(blocks):
+        for i, (_, _, _, kind, name, *_) in enumerate(blocks):
             if i not in kept and kind != "test" and len(name) >= 3 and callee(name) in calls:
                 kept.add(i)
                 promoted += 1
@@ -1373,26 +1492,26 @@ def slice_code(s, path, context):
                     break
     else:
         kept.update(functions[:2] + functions[-1:])
-        for i, (a, _, k, kind, _, _) in enumerate(blocks):
+        for i, (a, _, k, kind, *_) in enumerate(blocks):
             if kind in ("struct", "enum", "type", "interface") and k - a < 25:
                 kept.add(i)
 
     tail = count - 15
     drop = bytearray(count)
-    for i, (_, j, k, *_) in enumerate(blocks):
+    for i, (_, j, k, *_, decl) in enumerate(blocks):
         if i not in kept:
-            left, right = max(35, j + 1), min(tail, k + int(py))
+            left, right = max(35, min(j + 1, decl + DROPPED_HEAD_LINES)), min(tail, k + int(py))
             drop[left:right] = b"\1" * max(0, right - left)
 
     i = 0
     while i < len(blocks):
-        a, j, k, _, _, parent = blocks[i]
+        a, j, k, _, _, parent, _ = blocks[i]
         if i in kept or a < 35 or k >= tail:
             i += 1
             continue
         stop = i + 1
         while stop < len(blocks) and stop not in kept:
-            start, _, last, _, _, owner = blocks[stop]
+            start, _, last, _, _, owner, _ = blocks[stop]
             if last >= tail or owner != parent or any(
                 line.strip() and not doc(line) for line in code[k + 1 : start]
             ):
@@ -1417,15 +1536,20 @@ def slice_code(s, path, context):
         while block_index < len(blocks) and blocks[block_index][2] < left:
             block_index += 1
         index = block_index
+        whole = index + 1 < len(blocks) and blocks[index + 1][0] < right
+        last_owner = ""
         while index < len(blocks) and blocks[index][0] < right:
-            _, _, _, kind, name, parent = blocks[index]
+            a, _, k, kind, name, parent, _ = blocks[index]
             index += 1
-            label = kind + " " + (parent + sep if parent else "") + name
-            if label not in labels:
-                if len(labels) < 5:
-                    labels.append(label)
-                else:
-                    extra += 1
+            if k < left:
+                continue
+            if len(labels) == MAX_MARKER_LABELS:
+                extra += 1
+                continue
+            owner = kind + " " + (parent + sep if parent else "")
+            label = name if owner == last_owner else owner + name
+            last_owner = owner
+            labels.append(f"{label} {numbers[a]}-{numbers[k]}" if whole else label)
         if extra:
             labels.append(f"+{extra} more")
         out.append(
@@ -1437,7 +1561,7 @@ def slice_code(s, path, context):
     result = "".join(out)
     if not result.endswith("\n"):
         result += "\n"
-    result += f"{'#' if py else '//'} [transfusion: kept {count - omitted}/{count} lines; request omitted line ranges with offset/limit for verbatim code]"
+    result += f"{'#' if py else '//'} [transfusion: kept {count - omitted}/{count} lines. To see hidden code, read only its lines with offset and limit]"
     if omitted >= 30 and size(result) * 100 < size(s) * 80:
         return result
 
@@ -1601,7 +1725,14 @@ def scan(body, route):
     )
 
 
-def pipeline(s, name, path, turn, prev, context, mode, restricted):
+def slice_floor(body_bytes, model):
+    """Smaller cuts count while a session is on its way to its model's long-prompt price."""
+    name = re.sub(r"-(?:\d{8}|\d{4}-\d\d-\d\d)$", "", model if isinstance(model, str) else "")
+    tier = LONG_PROMPT_TIERS.get(name, 0)
+    return NEAR_TIER_MIN_SLICE_SAVINGS if tier // 2 <= body_bytes * 2 // 7 < tier else BALANCED_MIN_SLICE_SAVINGS
+
+
+def pipeline(s, name, path, turn, prev, context, mode, restricted, floor=BALANCED_MIN_SLICE_SAVINGS):
     def candidates():
         if prev and s == prev[0]:
             yield "dedup", dedup(s, path, turn, prev)
@@ -1611,7 +1742,7 @@ def pipeline(s, name, path, turn, prev, context, mode, restricted):
         yield "logs", logs(s, name)
         if not restricted and mode in ("balanced", "aggressive"):
             sliced = slice_code(s, path, context)
-            if sliced and (mode == "aggressive" or size(s) - size(sliced) >= BALANCED_MIN_SLICE_SAVINGS):
+            if sliced and (mode == "aggressive" or size(s) - size(sliced) >= floor):
                 yield "slicer", sliced
 
     for tag, result in candidates():
@@ -1749,13 +1880,14 @@ class Replay:
                     if tag:
                         replayed += size(s) - size(result)
                 else:
-                    if SECRET.search(s):
+                    if secret(s):
                         continue
                     prev = bound[:3] if bound and bases.get(path) is bound else None
                     tag, result = pipeline(
-                        s, name, path, turn, prev, context, mode, restricted
+                        s, name, path, turn, prev, context, mode, restricted,
+                        slice_floor(size(text) - replayed, body.get("model")),
                     )
-                    if tag and SECRET.search(result):
+                    if tag and secret(result):
                         continue
                     if tag:
                         credits[tag] += size(s) - size(result)
@@ -1801,14 +1933,14 @@ class Replay:
                     known = True
                 else:
                     known = False
-                    if value is not tools and SECRET.search(literal):
+                    if value is not tools and secret(literal):
                         return
                     result = wire(minify(value)) if value is tools else minify_addition(value)
                     if not result or size(result) >= size(literal):
                         return
                     # Blood recomputes credential-bearing tools[] on every turn.
                     # Inline additions instead stay verbatim when screened.
-                    if not SECRET.search(result):
+                    if not secret(result):
                         memo[key] = result
                     elif value is not tools:
                         return

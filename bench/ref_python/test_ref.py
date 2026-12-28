@@ -162,9 +162,9 @@ class PassTests(unittest.TestCase):
                 self.assertIn(src.split("\n\n")[i + int(lang in ("blood", "go"))], out)
             self.assertIsNone(ref.slice_code(src[:500], path, ()))
             self.assertIsNone(ref.slice_code(src, path + ".md", ()))
-            _, sent, credit, _ = run_actions([("Read", {"path": path}, src)] * 2)
+            _, sent, credit, _ = run_actions([("Read", {"path": path}, src)] * 2, mode="aggressive")
             self.assertNotIn("dedup", credit)
-            self.assertIn("offset/limit", sent)
+            self.assertIn("offset and limit", sent)
 
     def test_lexical_guards(self):
         for lang, line in (
@@ -198,8 +198,8 @@ class PassTests(unittest.TestCase):
         for i in (2, 8, 16, 29):
             self.assertIn(function(i), out)
         self.assertNotIn(function(20), out)
-        self.assertIn("lines 37-96 omitted by transfusion: function helper3, function helper4", out)
-        self.assertIn(", +6 more]", out)
+        self.assertIn("lines 37-96 omitted by transfusion: function helper3 37-48, helper4 49-60, helper5", out)
+        self.assertIn("helper19 229-240, helper20 241-252,", out)
 
     def test_test_title_labels(self):
         tests = [
@@ -207,8 +207,8 @@ class PassTests(unittest.TestCase):
             for i in range(30)
         ]
         src = 'describe("core rules", () => {\n' + "".join(tests) + "});\n"
-        out = ref.slice_code(src, "sample.ts", ())
-        self.assertIn("test core_rules.handles_value_4", out)
+        out = ref.slice_code(src, "sample.ts", ("", "", ""))
+        self.assertIn("test core_rules.handles_value_4 ", out)
         self.assertIn(tests[-1], out)
         self.assertIsNone(ref.slice_code(src, "sample.ts", ("core_rules",)))
 
@@ -480,7 +480,7 @@ class ReplayTests(unittest.TestCase):
                         results[-1],
                         row["body"]["messages"][-1]["content"][0]["content"],
                     )
-                if mode == "balanced":
+                if mode == "aggressive":  # Balanced leaves a file this small whole.
                     expected = {
                         2: "slicer",
                         3: "logs",
