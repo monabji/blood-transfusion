@@ -18,6 +18,11 @@ priv fn accept_opt(orig_len: u64, move out_opt: Option<CompressOutcome>) -> Opti
 /// - `Passthrough`: returns input untouched.
 /// - `Safe`: Passes 1 (logs), 2 (dedup/diff), and 3 (junk guard).
 /// - `Balanced` / `Aggressive`: Passes 1–4 (adds query-aware code slicer; Pass 5 runs on `tools[]`).
+/// Balanced slices source only when it removes at least this much. In matched live coding runs each sliced
+/// task made about one extra request, which costs more than the 4K tokens a smaller cut can save. Aggressive
+/// has no floor.
+pub const BALANCED_MIN_SLICE_SAVINGS: u64 = 16_384u64
+
 pub fn run_compression_pipeline(
     mode: CompressionMode,
     inp: CompressInput,
@@ -63,7 +68,9 @@ pub fn run_compression_pipeline(
     // 4. Pass 4 (query-aware line-number-preserving code slicer — Balanced / Aggressive only).
     if mode == CompressionMode.Balanced || mode == CompressionMode.Aggressive {
         if accept_opt(orig_len, slice_code_query_aware_opt(inp, ctx)) is .Some(slice_out) {
-            return slice_out
+            if mode == CompressionMode.Aggressive || orig_len - slice_out.comp_text.len() >= BALANCED_MIN_SLICE_SAVINGS {
+                return slice_out
+            }
         }
     }
 

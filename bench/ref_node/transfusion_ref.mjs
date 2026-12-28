@@ -3578,6 +3578,16 @@ function promoteLocalCallees(symbols, buf, spans, hdrKeepEnd) {
   }
 }
 
+const BALANCED_MIN_SLICE_SAVINGS = 16384;
+
+function promptQuotesSymbol(prompt, symbols) {
+  for (const [, span] of prompt.matchAll(/`([^`]*)`/g)) {
+    const name = span.match(/([A-Za-z0-9_]*)(?:\(\))?$/)[1];
+    if (name.length >= 3 && symbols.some((sym) => !sym.isContainer && sym.name === name)) return true;
+  }
+  return false;
+}
+
 export function sliceCodeQueryAwareOpt(inp, ctx) {
   if (inp.hasExplicitRange || inp.isError || inp.isMultiPart) return null;
   const buf = Buffer.isBuffer(inp.content) ? inp.content : Buffer.from(inp.content, "utf8");
@@ -3616,6 +3626,9 @@ export function sliceCodeQueryAwareOpt(inp, ctx) {
   let q = buildQueryInfo(ctx, inp.filePath || "");
   if (q.terms.some(t => t.includes("_") && !q.constants.has(t)) && symbols.some(sym =>
     !sym.isContainer && sym.name.includes("_") && q.termSet.has(asciiLowerStr(sym.name)))) {
+    q = buildQueryInfo(ctx, inp.filePath || "", true);
+  }
+  if (!q.focused && promptQuotesSymbol(ctx?.latestUserPrompt || "", symbols)) {
     q = buildQueryInfo(ctx, inp.filePath || "", true);
   }
   let anyRelevant = false;
@@ -4053,7 +4066,8 @@ export function runCompressionPipeline(mode, inp, prevSnap, ctx) {
   if (lo) return lo;
   if (mode === "balanced" || mode === "aggressive") {
     const so = accept(sliceCodeQueryAwareOpt(inp, ctx));
-    if (so) return so;
+    if (so && (mode === "aggressive"
+      || Buffer.byteLength(inp.content) - Buffer.byteLength(so.compText) >= BALANCED_MIN_SLICE_SAVINGS)) return so;
   }
   return unchanged();
 }

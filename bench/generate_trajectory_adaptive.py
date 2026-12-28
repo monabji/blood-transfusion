@@ -84,7 +84,7 @@ def main():
     parser.add_argument("--out", type=Path, default=FIXTURE)
     parser.add_argument("--min-bytes", type=int, default=0, help="grow the files until the last body reaches this size")
     args = parser.parse_args()
-    functions = 14  # the slicer leaves code of 250 lines or fewer alone
+    functions = 30  # large enough for a Balanced slice to clear its savings floor
     rows = trajectory(functions)
     while len(rows[-1].encode()) < args.min_bytes:
         functions += 1

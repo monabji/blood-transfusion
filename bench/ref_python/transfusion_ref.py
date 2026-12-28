@@ -17,6 +17,7 @@ PROVIDERS = {
     "openai.chat_completions": "openai_chat",
     "openai.responses": "openai_responses",
 }
+BALANCED_MIN_SLICE_SAVINGS = 16_384
 PASSES = ("logs", "dedup", "junk", "slicer", "tools", "system")
 READ = set("read read_file view_file readfile viewfile file_read open_file cat".split())
 READ_LIKE = READ | set(
@@ -1310,6 +1311,12 @@ def slice_code(s, path, context):
         not container and "_" in name and name.lower() in terms
         for _, _, _, _, name, _, container in symbols
     )
+    if not focused:
+        names = {name for _, _, _, _, name, _, container in symbols if not container and len(name) >= 3}
+        focused = any(
+            re.search(r"([A-Za-z0-9_]*)(?:\(\))?$", span)[1] in names
+            for span in re.findall(r"`([^`]*)`", context[0])
+        )
     if focused:
         terms, constants, refs = query(True)
 
@@ -1603,7 +1610,9 @@ def pipeline(s, name, path, turn, prev, context, mode, restricted):
             yield "dedup", dedup(s, path, turn, prev)
         yield "logs", logs(s, name)
         if not restricted and mode in ("balanced", "aggressive"):
-            yield "slicer", slice_code(s, path, context)
+            sliced = slice_code(s, path, context)
+            if sliced and (mode == "aggressive" or size(s) - size(sliced) >= BALANCED_MIN_SLICE_SAVINGS):
+                yield "slicer", sliced
 
     for tag, result in candidates():
         if result and result.strip() and size(result) < size(s):

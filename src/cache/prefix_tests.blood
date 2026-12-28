@@ -513,7 +513,7 @@ priv fn make_p3_rust_file(variant: u64) -> str {
     b.push_str("    $ln→use std::collections::HashMap;\n")
     ln += 1u64
     let f: u64 = 1u64
-    while f <= 13u64 {
+    while f <= 40u64 {
         let name: str = if f == 4u64 { "parse_headers" } else if f == 10u64 { "validate_sig" } else { "helper_$f" }
         b.push_str("    $ln→pub fn $name<'a>(s: &'a str) -> usize {\n")
         ln += 1u64

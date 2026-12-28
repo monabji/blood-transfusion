@@ -1,7 +1,7 @@
 namespace transfusion.compress
 
 test "pipeline respects mode gating, pass priority, edit-safety, and explicit ranges" {
-    let rust = make_rust_file(true, false)
+    let rust = make_rust_file_sized(40u64, true, false)
     let read_inp = CompressInput {
         tool_name: "Read",
         file_path: "src/parser.rs",
@@ -150,7 +150,7 @@ test "opt-in repair targets retain exact code while lookups and unrelated reads 
         tool_name: "Read",
         file_path: "/work/src/parser.rs",
         meta_known: true,
-        content: make_rust_file(true, false),
+        content: make_rust_file_sized(40u64, true, false),
     }
     let prompt = "Fix `validate_sig` in `src/parser.rs`"
     let normal = CompressContext { latest_user_prompt: prompt.clone() }
@@ -176,4 +176,30 @@ test "opt-in repair targets retain exact code while lookups and unrelated reads 
     assert !named_repair_target("Fix `parser.rs", inp.file_path)
     assert !named_repair_target("Fixture `parser.rs`", inp.file_path)
     assert named_repair_target("  FIX `parser.rs`", inp.file_path)
+}
+
+test "prose after the word basic is not a credential while real Basic tokens still are" {
+    for prose in [
+        "Basic statistics module.", "unlike the basic reader, we prefer", "basic Windows code",
+        "the basic picture is:", "# create basic member (possibly isolate value)",
+    ] {
+        assert !contains_credential_pattern(prose)
+    }
+    for secret in [
+        "Basic dXNlcjpwYXNz", "basic dXNlcjpwYXNzd29yZA==", "curl -H 'Basic abc123def'", "basic admin/pass",
+        "Authorization: Basic statistics", "\"authorization\": \"basic lettersonly\"", "Bearer lettersonly",
+    ] {
+        assert contains_credential_pattern(secret)
+    }
+}
+
+test "Balanced leaves source whole unless the cut clears its savings floor and Aggressive always slices" {
+    let ctx = CompressContext { latest_user_prompt: "Fix validate_sig" }
+    let small = CompressInput { tool_name: "Read", file_path: "src/parser.rs", meta_known: true, content: make_rust_file(true, false) }
+    let large = CompressInput { tool_name: "Read", file_path: "src/parser.rs", meta_known: true, content: make_rust_file_sized(40u64, true, false) }
+    let whole = run_compression_pipeline(CompressionMode.Balanced, small, Option.None, ctx)
+    assert !whole.changed && whole.comp_text == small.content
+    assert run_compression_pipeline(CompressionMode.Aggressive, small, Option.None, ctx).pass_name == "slicer"
+    let cut = run_compression_pipeline(CompressionMode.Balanced, large, Option.None, ctx)
+    assert cut.pass_name == "slicer" && large.content.len() - cut.comp_text.len() >= BALANCED_MIN_SLICE_SAVINGS
 }

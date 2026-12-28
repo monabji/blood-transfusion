@@ -2160,6 +2160,29 @@ priv fn named_repair_target(prompt: str, path: [u8]) -> bool {
     false
 }
 
+/// True if a backtick span in `prompt`, such as `save` or `Pickler.save()`, ends in the exact name of a function.
+priv fn prompt_quotes_symbol(prompt: str, symbols: [SymbolBlock]) -> bool {
+    let text: [u8] = prompt
+    let pos: u64 = 0u64
+    while pos < text.len {
+        let open = std.bytes.find_byte(text, pos, text.len, 96u8)
+        if open == text.len { break }
+        let end = std.bytes.find_byte(text, open + 1u64, text.len, 96u8)
+        if end == text.len { break }
+        let stop = if end >= open + 3u64 && text[end - 2u64] == 40u8 && text[end - 1u64] == 41u8 { end - 2u64 } else { end }
+        let start = stop
+        while start > open + 1u64 && is_ident_byte(text[start - 1u64]) { start -= 1u64 }
+        if stop - start >= 3u64 {
+            for sym in symbols {
+                let name: [u8] = sym.name
+                if !sym.is_container && name == text[start..stop] { return true }
+            }
+        }
+        pos = end + 1u64
+    }
+    false
+}
+
 priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> Option<CompressOutcome> {
     if inp.has_explicit_range || inp.is_error || inp.is_multi_part {
         return .None
@@ -2237,6 +2260,10 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
                 break
             }
         }
+    }
+    // Backticks around a definition's exact name are just as precise when it has no underscore.
+    if !q.focused && prompt_quotes_symbol(ctx.latest_user_prompt, symbols.view_of()) {
+        q = collect_query(ctx, inp.file_path, true)
     }
     let hit_stamp: Vec<u64> = Vec.with_capacity<u64>(q.terms.len())
     let hsi: u64 = 0u64

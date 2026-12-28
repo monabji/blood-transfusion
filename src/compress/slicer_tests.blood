@@ -1,11 +1,15 @@
 namespace transfusion.compress
 
 priv fn make_rust_file(with_gutter: bool, with_reminder: bool) -> str {
+    make_rust_file_sized(14u64, with_gutter, with_reminder)
+}
+
+priv fn make_rust_file_sized(functions: u64, with_gutter: bool, with_reminder: bool) -> str {
     let raw_lines: Vec<str> = []
     raw_lines.push("use std::collections::HashMap;")
     raw_lines.push("pub struct Parser<'a> { pub buf: &'a str }")
     let f: u64 = 1u64
-    while f <= 14u64 {
+    while f <= functions {
         let name: str = if f == 9u64 { "validate_sig" } else if f == 4u64 { "parse_headers" } else { "helper_fn_$f" }
         raw_lines.push("/// Doc comment for $name")
         raw_lines.push("pub fn $name<'a>(input: &'a str) -> usize {")
@@ -1190,4 +1194,29 @@ test "exact compound names narrow sibling matches only for known definitions" {
     assert focused.comp_text.contains("pub fn parse_headers")
     assert !focused.comp_text.contains("pub fn helper_fn_7")
     assert !slice_code_query_aware(inp, CompressContext { latest_user_prompt: "fix helper_missing" }).changed
+}
+
+test "a backticked function name without underscores focuses the slice like a snake_case one" {
+    let src = std.bytes.Bytes.new()
+    let f: u64 = 0u64
+    while f < 30u64 {
+        let name: str = if f == 15u64 { "save" } else { "helper$f" }
+        src.push_str("def $name(value):\n")
+        let k: u64 = 0u64
+        while k < 12u64 {
+            src.push_str("    value = answer(inside, number, statements, value) + $k\n")
+            k += 1u64
+        }
+        src.push_str("    return value\n\n")
+        f += 1u64
+    }
+    let inp = CompressInput { tool_name: "Read", file_path: "p.py", meta_known: true, content: std.text.from_utf8_lossy(src.view_of()) }
+    let words = "Then answer: how many statements are inside the number"
+    let quoted = slice_code_query_aware(inp, CompressContext { latest_user_prompt: "$words `save`?" })
+    let called = slice_code_query_aware(inp, CompressContext { latest_user_prompt: "$words `Pickler.save()`?" })
+    assert quoted.changed && quoted.comp_text == called.comp_text
+    assert quoted.comp_text.contains("def save(value):\n    value = answer(inside, number, statements, value) + 0\n")
+    // Unquoted, the ordinary words match every body and nothing can be dropped.
+    assert !slice_code_query_aware(inp, CompressContext { latest_user_prompt: "$words save?" }).changed
+    assert !slice_code_query_aware(inp, CompressContext { latest_user_prompt: "$words `missing`?" }).changed
 }
