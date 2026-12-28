@@ -41,6 +41,20 @@ class LiveClaudeTest(unittest.TestCase):
         with patch.dict(audit.os.environ, {"ENABLE_TOOL_SEARCH": "false", "ANTHROPIC_BASE_URL": "x"}):
             self.assertFalse({"ENABLE_TOOL_SEARCH", "ANTHROPIC_BASE_URL"} & set(audit.clean_env()))
 
+    def test_matched_policy_is_applied_only_at_existing_breakpoints(self):
+        for ttl in ("5m", "1h"):
+            env = audit.clean_env(ttl)
+            self.assertEqual(env["CLAUDE_CODE_PROMPT_CACHE_TTL"], ttl)
+            self.assertEqual(env["CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"], ttl)
+            tool = dict(cache_control=dict(type="ephemeral"), input_schema=dict(cache_control={}))
+            text = dict(cache_control=dict(type="ephemeral"))
+            body = dict(tools=[tool], messages=[dict(content=[text]), dict(content="hello")])
+            audit.set_breakpoint_ttl(body, ttl)
+            self.assertEqual(tool["cache_control"]["ttl"], ttl)
+            self.assertEqual(text["cache_control"]["ttl"], ttl)
+            self.assertEqual(tool["input_schema"]["cache_control"], {})
+            self.assertNotIn("cache_control", body)
+
     def test_background_usage_comes_from_cumulative_totals(self):
         raw, totals = stream((50_000, 10), background=1300)
         requests, said, _ = audit.parse_stream(raw)
@@ -50,6 +64,8 @@ class LiveClaudeTest(unittest.TestCase):
         full, usd = audit.with_background(again, said2, said)
         self.assertEqual(len(full), 1)
         self.assertAlmostEqual(usd, 0.01)
+        with self.assertRaisesRegex(RuntimeError, "lifetime"):
+            audit.with_background(again, dict(said2, write=said2["write"] + 1), said)
         with self.assertRaises(RuntimeError):  # totals that are not cumulative must not pass
             audit.with_background(again, said, said)
 
@@ -62,7 +78,8 @@ class LiveClaudeTest(unittest.TestCase):
     def test_run_primes_all_arms_first_and_prices_direct_with_the_tier(self):
         calls, state = [], {}
 
-        def fake_turn(binary, arm, workspace, db, sid, first, prompt, tools=None):
+        def fake_turn(binary, arm, workspace, db, sid, first, prompt, tools=None, cache_ttl="default"):
+            self.assertEqual(cache_ttl, "1h")
             calls.append((arm, workspace.name.startswith("prime-"), first))
             raw, state[sid] = stream((99_000, 1500), before=state.get(sid, (0, 0, 0, 0, 0.0)))
             return audit.parse_stream(raw)
@@ -74,7 +91,7 @@ class LiveClaudeTest(unittest.TestCase):
                                 "api_cache_write": 1500, "api_output": 7}
 
         with tempfile.TemporaryDirectory() as tmp:
-            argv = ["audit", "--driver", "claude", "--include-aggressive", "--results-dir", tmp]
+            argv = ["audit", "--driver", "claude", "--cache-ttl", "1h", "--include-aggressive", "--results-dir", tmp]
             with patch.object(audit, "claude_turn", fake_turn), \
                     patch.object(audit, "read_turn", fake_read), \
                     patch.object(audit, "prefix_checks", lambda *a: {}), \

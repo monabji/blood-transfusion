@@ -31,6 +31,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bench"))  # also imported as bench.run_cache_audit
 
+from benchmark_controls import add_cache_ttl, claude_env
 import bill_breakdown as bill  # noqa: E402
 
 TRAJECTORY = ROOT / "bench/fixtures/trajectory_15turn_anthropic.jsonl"
@@ -280,7 +281,20 @@ def prompt_for(workspace, row, salt):
     return f"Workspace {salt}. Read only the specified local project files. {instruction} {question} Reply in one sentence."
 
 
-def live_mode(binary, driver, mode, rows, base, root):
+def set_breakpoint_ttl(body, ttl):
+    """Only touch explicit API breakpoints, never user data or a tool schema."""
+    blocks = [body, *body.get("tools", [])]
+    if isinstance(body.get("system"), list):
+        blocks.extend(body["system"])
+    for message in body["messages"]:
+        if isinstance(message["content"], list):
+            blocks.extend(message["content"])
+    for block in blocks:
+        if isinstance(block, dict) and isinstance(block.get("cache_control"), dict):
+            block["cache_control"]["ttl"] = ttl
+
+
+def live_mode(binary, driver, mode, rows, base, root, cache_ttl="default"):
     workspace = root / mode
     shutil.copytree(base, workspace)
     salt = uuid.uuid4().hex
@@ -303,6 +317,8 @@ def live_mode(binary, driver, mode, rows, base, root):
                 body["tools"][0]["description"] = (
                     salt + "\n" + body["tools"][0]["description"]
                 )
+                if cache_ttl != "default":
+                    set_breakpoint_ttl(body, cache_ttl)
                 job["body"] = body
             else:
                 job["prompt"] = prompt_for(workspace, row, salt)
@@ -329,13 +345,13 @@ def live_mode(binary, driver, mode, rows, base, root):
     return results
 
 
-def clean_env():
+def clean_env(cache_ttl="default"):
     """The user's normal shell: drop variables a parent agent session injected."""
     drop = ("CLAUDE", "ANTHROPIC", "TRANSFUSION", "AI_AGENT")
-    return {
+    return claude_env({
         k: v for k, v in os.environ.items()
         if not k.startswith(drop) and k != "ENABLE_TOOL_SEARCH"
-    }
+    }, cache_ttl)
 
 
 def parse_stream(raw):
@@ -395,10 +411,10 @@ def claude_command(binary, arm, db, sid, first, prompt, tools=None):
     return cmd
 
 
-def claude_turn(binary, arm, workspace, db, sid, first, prompt, tools=None):
+def claude_turn(binary, arm, workspace, db, sid, first, prompt, tools=None, cache_ttl="default"):
     proc = subprocess.run(
         claude_command(binary, arm, db, sid, first, prompt, tools), cwd=workspace,
-        env=clean_env(), stdin=subprocess.DEVNULL, capture_output=True, check=False)
+        env=clean_env(cache_ttl), stdin=subprocess.DEVNULL, capture_output=True, check=False)
     if proc.returncode:
         raise RuntimeError(f"{arm}: exit {proc.returncode}. Agent output suppressed for privacy.")
     return parse_stream(proc.stdout)
@@ -409,23 +425,25 @@ def with_background(requests, reported, before):
     turn = {k: reported[k] - before.get(k, 0) for k in reported}
     extra = {k: turn[k] - sum(q[k] for q in requests) for k in ("input", "read", "output")}
     extra["write_5m"] = 0
-    extra["write_1h"] = turn["write"] - sum(q["write_5m"] + q["write_1h"] for q in requests)
+    extra["write_1h"] = 0
+    if turn["write"] != sum(q["write_5m"] + q["write_1h"] for q in requests):
+        raise RuntimeError("Unreconciled cache writes have no observable lifetime")
     if min(extra.values()) < 0:
         raise RuntimeError("Claude Code totals are below its streamed usage")
     return requests + [extra] if any(extra.values()) else requests, turn["cost_usd"]
 
 
-def prime(binary, arm, root):
+def prime(binary, arm, root, cache_ttl="default"):
     workspace = root / ("prime-" + arm)
     workspace.mkdir()
     db = root / f"prime-{arm}.db"
     try:
-        claude_turn(binary, arm, workspace, db, str(uuid.uuid4()), True, "Reply with ok.")
+        claude_turn(binary, arm, workspace, db, str(uuid.uuid4()), True, "Reply with ok.", cache_ttl=cache_ttl)
     finally:
         audit_db(db)
 
 
-def live_claude(binary, arm, rows, base, root):
+def live_claude(binary, arm, rows, base, root, cache_ttl="default"):
     """One scripted session. Returns turn rows for the CSV and per-request usage."""
     workspace, db = root / arm, root / (arm + ".db")
     shutil.copytree(base, workspace)
@@ -437,7 +455,8 @@ def live_claude(binary, arm, rows, base, root):
             number = row["turn"]
             started = time.monotonic()
             streamed, reported, _ = claude_turn(
-                binary, arm, workspace, db, sid, number == 1, prompt_for(workspace, row, salt))
+                binary, arm, workspace, db, sid, number == 1, prompt_for(workspace, row, salt),
+                cache_ttl=cache_ttl)
             wall_ms = round((time.monotonic() - started) * 1000)
             requests, said = with_background(streamed, reported, before)
             before = reported
@@ -484,6 +503,7 @@ def total(turns, key):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    add_cache_ttl(p)
     p.add_argument("--binary", type=Path, default=ROOT / "transfusion")
     p.add_argument("--trajectory", type=Path, default=TRAJECTORY)
     p.add_argument("--results-dir", type=Path, default=ROOT / "bench/results")
@@ -494,6 +514,8 @@ def main():
     args = p.parse_args()
     if not args.skip_live and not args.driver:
         p.error("select --skip-live or an explicit --driver")
+    if args.cache_ttl != "default" and (args.skip_live or args.driver == "opencode-nvidia"):
+        p.error("--cache-ttl requires a live Claude or anthropic-http driver")
     binary = args.binary.resolve()
     live_modes = () if args.skip_live else MODES if args.include_aggressive else MODES[:3]
     turns, usage = [], {}
@@ -505,6 +527,7 @@ def main():
             "part_b": {
                 "skipped": args.skip_live,
                 "driver": args.driver,
+                "cache_ttl": args.cache_ttl,
                 "skipped_live_modes": [m for m in MODES if m not in live_modes],
             },
         }
@@ -521,12 +544,12 @@ def main():
             if args.driver == "claude":
                 live_modes = (DIRECT, *live_modes)
                 for arm in live_modes:
-                    prime(binary, arm, root)
+                    prime(binary, arm, root, args.cache_ttl)
             for mode in live_modes:
                 if args.driver == "claude":
-                    captured, usage[mode] = live_claude(binary, mode, rows, base, root)
+                    captured, usage[mode] = live_claude(binary, mode, rows, base, root, args.cache_ttl)
                 else:
-                    captured = live_mode(binary, args.driver, mode, rows, base, root)
+                    captured = live_mode(binary, args.driver, mode, rows, base, root, args.cache_ttl)
                 turns.extend(captured)
                 report["part_b"][mode] = {
                     "turns": captured,
@@ -546,7 +569,7 @@ def main():
     )
     if usage:
         (args.results_dir / "bench2_cache_requests.json").write_text(json.dumps(
-            {"model": CLAUDE, "source": "Claude Code stream-json usage", "arms": usage},
+            {"model": CLAUDE, "cache_ttl": args.cache_ttl, "source": "Claude Code stream-json usage", "arms": usage},
             indent=1) + "\n")
         if not report["part_b"]["setup"]["comparable"]:
             print("WARNING: arms started with different cache warmth, do not compare their costs",
