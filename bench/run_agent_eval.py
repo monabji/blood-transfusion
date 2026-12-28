@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import csv
 import json
 import os
@@ -707,6 +708,50 @@ def _cleanup_db(db_path: Path) -> None:
             pass
 
 
+def request_trace(db_path: Path) -> List[Dict[str, Any]]:
+    """Per-request usage and what each new tool result lost. No prompt, code or answer text."""
+    if not db_path.exists():
+        return []
+    with contextlib.closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        out = []
+        for r in conn.execute(
+            """SELECT id, status, api_input, api_cache_read, api_cache_write, api_output, ttft_ms, total_ms,
+                      proxy_us, cost_usd, new_stripped_bytes, saved_slicer_bytes
+               FROM requests WHERE route != 'anthropic.count_tokens' AND route != 'passthrough' ORDER BY ts, rowid"""
+        ).fetchall():
+            row = dict(r)
+            row["cuts"] = [
+                dict(c, file_path=Path(c["file_path"]).name)
+                for c in conn.execute(
+                    "SELECT file_path, pass_name, orig_bytes, comp_bytes FROM request_inspections "
+                    "WHERE request_id = ? AND comp_bytes < orig_bytes ORDER BY block_idx", (row.pop("id"),))
+            ]
+            out.append(row)
+        return out
+
+
+def tool_trace(stdout_text: str) -> List[Dict[str, Any]]:
+    """Order, name, file and range of every Claude Code tool call. Commands and contents are left out."""
+    calls = []
+    for line in stdout_text.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "assistant":
+            continue
+        for block in (event.get("message") or {}).get("content") or []:
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                args = block.get("input") or {}
+                call = {"tool": block.get("name")}
+                if args.get("file_path"):
+                    call["file"] = Path(str(args["file_path"])).name
+                call.update({k: args[k] for k in ("offset", "limit") if k in args})
+                calls.append(call)
+    return calls
+
+
 def run_single(
     task: TaskSpec,
     mode: str,
@@ -715,7 +760,10 @@ def run_single(
     transfusion_bin: str,
     timeout_s: int,
     cache_ttl: str = "default",
+    repair_bin: str = "",
 ) -> Dict[str, Any]:
+    # `-repair` runs the benchmark-only build that keeps the file a Fix prompt names whole.
+    binary = repair_bin if mode.endswith("-repair") else transfusion_bin
     usage_complete = True
     max_attempts = 3  # 1 initial + up to 2 transient-transport retries
     last_record: Dict[str, Any] = {}
@@ -746,7 +794,8 @@ def run_single(
                 capture_output=True,
             )
 
-            cmd = _build_agent_cmd(str(Path(transfusion_bin).resolve()), driver, model, mode, db_path, task.prompt)
+            cmd = _build_agent_cmd(
+                str(Path(binary).resolve()), driver, model, mode.removesuffix("-repair"), db_path, task.prompt)
             t0 = time.monotonic()
             timed_out = False
             stdout_text = ""
@@ -810,6 +859,8 @@ def run_single(
                 "wall_time_s": wall_time_s,
                 "edit_calls": edit_calls,
                 "failed_edit_calls": failed_edit_calls,
+                "request_trace": request_trace(db_path),
+                "tool_trace": tool_trace(stdout_text),
                 "total_attempt_api_input": total_attempt_api_input,
                 "total_attempt_api_cache_read": total_attempt_api_cache_read,
                 "total_attempt_api_output": total_attempt_api_output,
@@ -1184,6 +1235,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--timeout", type=int, default=120)
     p.add_argument("--resume", action="store_true")
     p.add_argument("--transfusion-bin", default="./transfusion")
+    p.add_argument("--repair-bin", default="", help="Benchmark-only build used by modes ending in -repair.")
     p.add_argument("--jsonl", default="bench/results/eval_runs.jsonl")
     p.add_argument("--out-json", default="bench/results/bench3_agent_eval.json")
     p.add_argument("--out-csv", default="bench/results/bench3_agent_eval.csv")
@@ -1202,6 +1254,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     if not modes:
         print("Error: --modes must specify at least one mode", file=sys.stderr)
+        return 2
+    if any(m.endswith("-repair") for m in modes) and not args.repair_bin:
+        print("-repair modes need --repair-bin", file=sys.stderr)
         return 2
     if args.concurrency < 1:
         print("Error: --concurrency must be >= 1", file=sys.stderr)
@@ -1259,6 +1314,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             transfusion_bin=args.transfusion_bin,
             timeout_s=args.timeout,
             cache_ttl=args.cache_ttl,
+            repair_bin=args.repair_bin,
         )
         with lock:
             with jsonl_path.open("a", encoding="utf-8") as fh:
