@@ -4,7 +4,8 @@ Turns 1-10 each ask Claude Code to read one whole module and count something in 
 Turns 11-14 go back to modules already read and ask about functions no earlier prompt named, so an
 arm that sliced them away has to fetch them again. Answers are computed from the syntax tree. This is
 a read-heavy review workload, chosen to grow the prompt. It makes no edits. Costs use list rates with
-the long-prompt tier. Only numbers are stored, never prompts, code or answers.
+the long-prompt tier, from the usage the API reported for each request in the proxy's database, which must match
+Claude Code's own token totals. Only numbers are stored, never prompts, code or answers.
 """
 
 import argparse
@@ -21,6 +22,7 @@ from pathlib import Path
 
 import bill_breakdown as bill
 import run_cache_audit as audit
+import run_edit_sessions as live
 from benchmark_controls import add_cache_ttl
 
 MODULES = ("shutil statistics pickle traceback dataclasses platform ssl configparser threading optparse").split()
@@ -70,30 +72,34 @@ def answer(raw):
     return ""
 
 
-def session(binary, arm, number, root, ttl, sources, turns):
+def session(binary, arm, number, root, ttl, model, sources, turns):
     work, db = root / f"{arm}{number}", root / f"{arm}{number}.db"
     work.mkdir()
     for name, text in sources.items():
         (work / f"{name}.py").write_text(text, encoding="utf-8")
-    rates, tier = bill.load_rates(audit.CLAUDE), bill.load_tier(audit.CLAUDE)
+    rates = bill.load_rates(model) if model == audit.CLAUDE else None
     sid, before, cursor, out, error = str(uuid.uuid4()), {}, 0, [], None
     try:
         for i, (prompt, expected) in enumerate(turns, 1):
             captured = []
             parse = lambda raw: captured.append(raw) or audit.parse_stream(raw)  # noqa: E731
             start = time.monotonic()
-            streamed, reported, tools = turn(binary, arm, work, db, sid, i == 1, prompt, ttl, parse)
+            streamed, reported, tools = turn(binary, arm, work, db, sid, i == 1, prompt, ttl, model, parse)
             seconds = round(time.monotonic() - start, 3)
-            requests, _ = audit.with_background(streamed, reported, before)
+            billed, _ = audit.with_background(streamed, reported, before)
             before = reported
-            cursor, record = audit.read_turn(db, cursor, "claude", arm, i)
+            cursor, rows = live.rows_after(db, cursor)
+            requests = [split(r, ttl) for r in rows]
+            if any(sum(q[k] for q in requests) != sum(q[k] for q in billed) for k in ("input", "read", "output")):
+                raise RuntimeError("the proxy and Claude Code disagree about this turn's tokens")
             out.append(dict(
                 turn=i, correct=answer(captured[0]) == str(expected), seconds=seconds, requests=requests,
-                usd=sum(bill.request_cost(q, rates, tier) for q in requests),
-                usd_without_tier=sum(bill.request_cost(q, rates) for q in requests),
+                usd=sum(r["cost_usd"] for r in rows),
+                # Only Haiku has a long-prompt price.
+                usd_without_tier=sum(bill.request_cost(q, rates) if rates else r["cost_usd"] for q, r in zip(requests, rows)),
                 max_prompt=max(bill.prompt_tokens(q) for q in requests), tools=dict(tools),
-                **{k: record[k] for k in ("ttft_ms", "proxy_us", "fail_open", "http_errors", "tap_ok",
-                                          "saved_slicer_bytes", "saved_dedup_bytes")}))
+                http_errors=sum(not 200 <= r["status"] < 300 for r in rows), tap_ok=min(r["tap_ok"] for r in rows),
+                **{k: sum(r[k] for r in rows) for k in ("ttft_ms", "proxy_us", "fail_open", "saved_slicer_bytes", "saved_dedup_bytes")}))
             print(arm, number, i, out[-1]["correct"], out[-1]["max_prompt"], round(out[-1]["usd"], 5), seconds, flush=True)
     except RuntimeError as exc:
         error = str(exc)
@@ -102,13 +108,25 @@ def session(binary, arm, number, root, ttl, sources, turns):
     return dict(arm=arm, session=number, error=error, turns=out)
 
 
-def turn(binary, arm, work, db, sid, first, prompt, ttl, parse):
+def split(row, ttl):
+    """One request in the shape bill_breakdown prices. The proxy keeps one figure for cache writes of both lifetimes."""
+    writes = (row["api_cache_write"], 0) if ttl == "5m" else (0, row["api_cache_write"])
+    return dict(input=row["api_input"], read=row["api_cache_read"], write_5m=writes[0], write_1h=writes[1], output=row["api_output"],
+                req_bytes=row["req_bytes"], prep_us=row["prep_us"], store_wait_us=row["store_wait_us"])
+
+
+def turn(binary, arm, work, db, sid, first, prompt, ttl, model, parse):
     proc = audit.subprocess.run(
-        audit.claude_command(binary, arm, db, sid, first, prompt), cwd=work, env=audit.clean_env(ttl),
+        [model if part == audit.CLAUDE else part for part in audit.claude_command(binary, arm, db, sid, first, prompt)], cwd=work, env=audit.clean_env(ttl),
         stdin=audit.subprocess.DEVNULL, capture_output=True, check=False, timeout=400)
     if proc.returncode:
         raise RuntimeError(f"exit {proc.returncode}. Agent output suppressed for privacy.")
     return parse(proc.stdout)
+
+
+def percentile(values, q):
+    ordered = sorted(values)
+    return ordered[max(0, -(-len(ordered) * q // 100) - 1)] if ordered else None
 
 
 def summarize(runs, planned):
@@ -124,6 +142,7 @@ def summarize(runs, planned):
             usd_without_tier=round(sum(t["usd_without_tier"] for t in turns), 6),
             session_usd=[round(sum(t["usd"] for t in r["turns"]), 6) for r in sessions],
             seconds=round(sum(t["seconds"] for t in turns), 1),
+            prep_us={q: percentile([r["prep_us"] for r in requests], q) for q in (50, 95, 99, 100)},
             requests=len(requests), requests_over_100k=sum(bill.prompt_tokens(q) > 100_000 for q in requests),
             tokens={k: sum(q[k] for q in requests) for k in ("input", "read", "write_5m", "write_1h", "output")},
             final_prompt=[r["turns"][-1]["max_prompt"] for r in sessions if r["turns"]],
@@ -137,6 +156,7 @@ def main():
     add_cache_ttl(parser)
     parser.add_argument("--binary", type=Path, default=Path("transfusion"))
     parser.add_argument("--arms", default="passthrough,balanced")
+    parser.add_argument("--model", default=audit.CLAUDE)
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--turns", type=int, default=0, help="Stop early, for a smoke test")
     parser.add_argument("--concurrency", type=int, default=4)
@@ -147,10 +167,10 @@ def main():
     arms = args.arms.split(",")
     with tempfile.TemporaryDirectory(prefix="tf-long-") as tmp, ThreadPoolExecutor(args.concurrency) as pool:
         root = Path(tmp).resolve()
-        jobs = [pool.submit(session, args.binary.resolve(), arm, i, root, args.cache_ttl, sources, turns)
+        jobs = [pool.submit(session, args.binary.resolve(), arm, i, root, args.cache_ttl, args.model, sources, turns)
                 for i in range(args.rounds) for arm in (arms if i % 2 == 0 else arms[::-1])]
         runs = [j.result() for j in jobs]
-    report = dict(model=audit.CLAUDE, cache_ttl=args.cache_ttl, python=platform.python_version(),
+    report = dict(model=args.model, cache_ttl=args.cache_ttl, python=platform.python_version(),
                   source_sha256={m: hashlib.sha256(s.encode()).hexdigest() for m, s in sources.items()},
                   planned_turns=len(turns), summary=summarize(runs, len(turns)), runs=runs)
     args.out.write_text(json.dumps(report, indent=1) + "\n")
