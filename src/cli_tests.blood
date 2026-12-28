@@ -349,3 +349,12 @@ test "Codex ChatGPT mode pins the destination and passes child arguments without
     assert parse_cli_args(["run", "--codex-chatgpt", "--upstream", "https://example.org", "--", "codex"]) is .Err(_)
     assert parse_cli_args(["run", "--codex-chatgpt", "--", "claude"]) is .Err(_)
 }
+
+test "local tool limits require a fresh Claude print job" {
+    let .Ok(.Run(b)) = parse_cli_args(["run", "--local-tools", "--", "/bin/claude", "-p", "--", "task"]) else { assert false; return }
+    assert b.cmd.len() == 7 && b.cmd[2] == "--strict-mcp-config" && b.cmd[3] == "--disable-slash-commands"
+    assert b.cmd[4] == "--tools=Bash,Read,Edit,Write,Glob,Grep" && b.cmd[6] == "task"
+    assert parse_cli_args(["run", "--local-tools", "codex", "exec"]) is .Err(_)
+    assert parse_cli_args(["run", "--local-tools", "claude", "-p", "--resume=x"]) is .Err(_)
+    assert parse_cli_args(["run", "--local-tools", "claude", "-p", "--tools", "Read"]) is .Err(_)
+}

@@ -108,6 +108,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
     let so = StatsOptions { width: 0 }
     let ro = ReceiptOptions {}
     let short_cache = false
+    let local_tools = false
     let codex_chatgpt = false
     let copy = false
     let i: u64 = if run || !proxy { 1 } else { 0 }
@@ -129,6 +130,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         if (proxy || receipt) && arg == "--copy" { copy = true; continue }
         if run && arg == "--codex-chatgpt" { codex_chatgpt = true; continue }
         if run && arg == "--short-cache" { short_cache = true; continue }
+        if run && arg == "--local-tools" { local_tools = true; continue }
         if proxy {
             match arg {
                 "--passthrough" => { cfg.mode = .Passthrough; continue },
@@ -251,6 +253,26 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
             cfg.openai_upstream = "https://chatgpt.com/backend-api/codex"
         }
         let cmd: Vec<str> = []
+        if local_tools {
+            if (std.path.file_name(args[i]) ?? "") != "claude" || i + 1 >= args.len
+                || (args[i + 1] != "-p" && args[i + 1] != "--print") {
+                return .Err("--local-tools requires claude -p")
+            }
+            for option in args[i..] {
+                if option == "--" { break }
+                let key = (std.text.split_once(option, "=") ?? std.text.Pair { before: option.clone(), after: "" }).before
+                if key == "--tools" || key == "--mcp-config" || key == "--resume" || key == "-r"
+                    || key == "--continue" || key == "-c" {
+                    return .Err("--local-tools requires a new job without custom tools")
+                }
+            }
+            cmd.push(args[i].clone())
+            cmd.push(args[i + 1].clone())
+            i += 2
+            cmd.push("--strict-mcp-config")
+            cmd.push("--disable-slash-commands")
+            cmd.push("--tools=Bash,Read,Edit,Write,Glob,Grep")
+        }
         while i < args.len { cmd.push(args[i].clone()); i += 1 }
         return .Ok(.Run(RunArgs { short_cache, codex_chatgpt, cfg: move cfg, cmd: move cmd, copy_export: copy }))
     }
