@@ -1,0 +1,38 @@
+
+=== Parity Mode: safe ===
+Engine     Payloads  FailOpen   Determ  DetMis        OrigB        SentB    StrippedB
+--------------------------------------------------------------------------------------
+blood           500         0     True       0    134236832     48059444     86177388
+python          500         0     True       0    134236832     48059444     86177388
+node            500         0     True       0    134236832     48059444     86177388
+[OK]   stripped_bytes delta python vs blood: 0.00% (<= ±5.00%)
+[OK]   stripped_bytes delta node vs blood: 0.00% (<= ±5.00%)
+[OK]   All 500 payload SHA-256 hashes match across blood, python, node.
+[OK]   All 500 payload pass sets match across blood, python, node.
+[OK]   Bypass byte counts verified (passthrough=25).
+
+=== Parity Mode: balanced ===
+Engine     Payloads  FailOpen   Determ  DetMis        OrigB        SentB    StrippedB
+--------------------------------------------------------------------------------------
+blood           500         0     True       0    134236832     24420014    109816818
+python          500         0     True       0    134236832     24420014    109816818
+node            500         0     True       0    134236832     24420014    109816818
+[OK]   stripped_bytes delta python vs blood: 0.00% (<= ±5.00%)
+[OK]   stripped_bytes delta node vs blood: 0.00% (<= ±5.00%)
+[OK]   All 500 payload SHA-256 hashes match across blood, python, node.
+[OK]   All 500 payload pass sets match across blood, python, node.
+[OK]   Bypass byte counts verified (passthrough=25).
+
+=== Parity Mode: aggressive ===
+Engine     Payloads  FailOpen   Determ  DetMis        OrigB        SentB    StrippedB
+--------------------------------------------------------------------------------------
+blood           500         0     True       0    134236832     23710514    110526318
+python          500         0     True       0    134236832     23710514    110526318
+node            500         0     True       0    134236832     23710514    110526318
+[OK]   stripped_bytes delta python vs blood: 0.00% (<= ±5.00%)
+[OK]   stripped_bytes delta node vs blood: 0.00% (<= ±5.00%)
+[OK]   All 500 payload SHA-256 hashes match across blood, python, node.
+[OK]   All 500 payload pass sets match across blood, python, node.
+[OK]   Bypass byte counts verified (passthrough=25).
+
+PARITY CHECK PASSED

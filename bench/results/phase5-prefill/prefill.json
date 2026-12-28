@@ -1,0 +1,1662 @@
+{
+  "source": "0f8ea30ef10475c4fed67c72f6fb845d99542232",
+  "model": "claude-haiku-5-5",
+  "runs": [
+    {
+      "round": 0,
+      "task": "sizing",
+      "mode": "passthrough",
+      "passed": true,
+      "seconds": 7.58,
+      "usage": [
+        {
+          "input": 2,
+          "read": 8821,
+          "write_5m": 0,
+          "write_1h": 20796,
+          "output": 315
+        },
+        {
+          "input": 2,
+          "read": 29617,
+          "write_5m": 0,
+          "write_1h": 33355,
+          "output": 205
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.011474980000000001,
+        "input": 4,
+        "read": 38438,
+        "write": 54151,
+        "output": 520
+      },
+      "streams": [
+        {
+          "req_bytes": 83384,
+          "api_input": 2,
+          "api_cache_read": 8821,
+          "api_cache_write": 20796,
+          "api_output": 315,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 380,
+          "ttft_ms": 1860,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 163259,
+          "api_input": 2,
+          "api_cache_read": 29617,
+          "api_cache_write": 33355,
+          "api_output": 205,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 620,
+          "ttft_ms": 1864,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 3
+    },
+    {
+      "round": 0,
+      "task": "sizing",
+      "mode": "balanced",
+      "passed": true,
+      "seconds": 8.287,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29617,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 359
+        },
+        {
+          "input": 2,
+          "read": 29617,
+          "write_5m": 0,
+          "write_1h": 18013,
+          "output": 330
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.00453984,
+        "input": 4,
+        "read": 59234,
+        "write": 18013,
+        "output": 689
+      },
+      "streams": [
+        {
+          "req_bytes": 83384,
+          "api_input": 2,
+          "api_cache_read": 29617,
+          "api_cache_write": 0,
+          "api_output": 359,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 402,
+          "ttft_ms": 1618,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 163347,
+          "api_input": 2,
+          "api_cache_read": 29617,
+          "api_cache_write": 18013,
+          "api_output": 330,
+          "new_stripped_bytes": 34661,
+          "saved_slicer_bytes": 34661,
+          "proxy_us": 892,
+          "ttft_ms": 2861,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 3
+    },
+    {
+      "round": 0,
+      "task": "recognizers",
+      "mode": "balanced",
+      "passed": true,
+      "seconds": 9.385,
+      "usage": [
+        {
+          "input": 2,
+          "read": 11964,
+          "write_5m": 0,
+          "write_1h": 17580,
+          "output": 373
+        },
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 14648,
+          "output": 432
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.00726358,
+        "input": 4,
+        "read": 41508,
+        "write": 32228,
+        "output": 805
+      },
+      "streams": [
+        {
+          "req_bytes": 83382,
+          "api_input": 2,
+          "api_cache_read": 11964,
+          "api_cache_write": 17580,
+          "api_output": 373,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 434,
+          "ttft_ms": 2086,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 183590,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 14648,
+          "api_output": 432,
+          "new_stripped_bytes": 61369,
+          "saved_slicer_bytes": 61369,
+          "proxy_us": 1290,
+          "ttft_ms": 3453,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 3
+    },
+    {
+      "round": 0,
+      "task": "recognizers",
+      "mode": "passthrough",
+      "passed": true,
+      "seconds": 11.901,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 286
+        },
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 366,
+          "output": 208
+        },
+        {
+          "input": 2,
+          "read": 29910,
+          "write_5m": 0,
+          "write_1h": 41750,
+          "output": 770
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.009945780000000001,
+        "input": 6,
+        "read": 88998,
+        "write": 42116,
+        "output": 1264
+      },
+      "streams": [
+        {
+          "req_bytes": 83382,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 0,
+          "api_output": 286,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 430,
+          "ttft_ms": 1508,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 85460,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 366,
+          "api_output": 208,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 247,
+          "ttft_ms": 980,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 184103,
+          "api_input": 2,
+          "api_cache_read": 29910,
+          "api_cache_write": 41750,
+          "api_output": 770,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 479,
+          "ttft_ms": 5221,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 4
+    },
+    {
+      "round": 0,
+      "task": "boundaries",
+      "mode": "passthrough",
+      "passed": true,
+      "seconds": 7.286,
+      "usage": [
+        {
+          "input": 2,
+          "read": 11964,
+          "write_5m": 0,
+          "write_1h": 17580,
+          "output": 309
+        },
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 37946,
+          "output": 199
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.011774680000000001,
+        "input": 4,
+        "read": 41508,
+        "write": 55526,
+        "output": 508
+      },
+      "streams": [
+        {
+          "req_bytes": 83374,
+          "api_input": 2,
+          "api_cache_read": 11964,
+          "api_cache_write": 17580,
+          "api_output": 309,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 556,
+          "ttft_ms": 1570,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 174464,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 37946,
+          "api_output": 199,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 378,
+          "ttft_ms": 1876,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 3
+    },
+    {
+      "round": 0,
+      "task": "boundaries",
+      "mode": "balanced",
+      "passed": true,
+      "seconds": 7.99,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 328
+        },
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 7425,
+          "output": 330
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.00240528,
+        "input": 4,
+        "read": 59088,
+        "write": 7425,
+        "output": 658
+      },
+      "streams": [
+        {
+          "req_bytes": 83374,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 0,
+          "api_output": 328,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 386,
+          "ttft_ms": 1710,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 174516,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 7425,
+          "api_output": 330,
+          "new_stripped_bytes": 69862,
+          "saved_slicer_bytes": 69862,
+          "proxy_us": 838,
+          "ttft_ms": 2505,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 3
+    },
+    {
+      "round": 1,
+      "task": "sizing",
+      "mode": "balanced",
+      "passed": true,
+      "seconds": 7.889,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29617,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 337
+        },
+        {
+          "input": 2,
+          "read": 29617,
+          "write_5m": 0,
+          "write_1h": 17991,
+          "output": 333
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.00452594,
+        "input": 4,
+        "read": 59234,
+        "write": 17991,
+        "output": 670
+      },
+      "streams": [
+        {
+          "req_bytes": 83384,
+          "api_input": 2,
+          "api_cache_read": 29617,
+          "api_cache_write": 0,
+          "api_output": 337,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 456,
+          "ttft_ms": 1620,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 163347,
+          "api_input": 2,
+          "api_cache_read": 29617,
+          "api_cache_write": 17991,
+          "api_output": 333,
+          "new_stripped_bytes": 34661,
+          "saved_slicer_bytes": 34661,
+          "proxy_us": 908,
+          "ttft_ms": 2418,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 3
+    },
+    {
+      "round": 1,
+      "task": "sizing",
+      "mode": "passthrough",
+      "passed": true,
+      "seconds": 8.287,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29617,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 320
+        },
+        {
+          "input": 2,
+          "read": 29617,
+          "write_5m": 0,
+          "write_1h": 33360,
+          "output": 269
+        },
+        {
+          "input": 2,
+          "read": 62977,
+          "write_5m": 0,
+          "write_1h": 294,
+          "output": 22
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.00825901,
+        "input": 6,
+        "read": 122211,
+        "write": 33654,
+        "output": 611
+      },
+      "streams": [
+        {
+          "req_bytes": 83384,
+          "api_input": 2,
+          "api_cache_read": 29617,
+          "api_cache_write": 0,
+          "api_output": 320,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 385,
+          "ttft_ms": 1362,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 163231,
+          "api_input": 2,
+          "api_cache_read": 29617,
+          "api_cache_write": 33360,
+          "api_output": 269,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 725,
+          "ttft_ms": 1788,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 164998,
+          "api_input": 2,
+          "api_cache_read": 62977,
+          "api_cache_write": 294,
+          "api_output": 22,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 233,
+          "ttft_ms": 959,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 4
+    },
+    {
+      "round": 1,
+      "task": "recognizers",
+      "mode": "passthrough",
+      "passed": true,
+      "seconds": 7.487,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 313
+        },
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 41855,
+          "output": 197
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.009217280000000001,
+        "input": 4,
+        "read": 59088,
+        "write": 41855,
+        "output": 510
+      },
+      "streams": [
+        {
+          "req_bytes": 83382,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 0,
+          "api_output": 313,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 378,
+          "ttft_ms": 1661,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 183386,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 41855,
+          "api_output": 197,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 400,
+          "ttft_ms": 2107,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 3
+    },
+    {
+      "round": 1,
+      "task": "recognizers",
+      "mode": "balanced",
+      "passed": true,
+      "seconds": 9.491,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 337
+        },
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 14612,
+          "output": 694
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.00402918,
+        "input": 4,
+        "read": 59088,
+        "write": 14612,
+        "output": 1031
+      },
+      "streams": [
+        {
+          "req_bytes": 83382,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 0,
+          "api_output": 337,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 426,
+          "ttft_ms": 1395,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 183410,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 14612,
+          "api_output": 694,
+          "new_stripped_bytes": 61369,
+          "saved_slicer_bytes": 61369,
+          "proxy_us": 1010,
+          "ttft_ms": 4228,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 3
+    },
+    {
+      "round": 1,
+      "task": "boundaries",
+      "mode": "balanced",
+      "passed": true,
+      "seconds": 7.388,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 313
+        },
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 7410,
+          "output": 218
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.00233878,
+        "input": 4,
+        "read": 59088,
+        "write": 7410,
+        "output": 531
+      },
+      "streams": [
+        {
+          "req_bytes": 83374,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 0,
+          "api_output": 313,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 465,
+          "ttft_ms": 1620,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 174480,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 7410,
+          "api_output": 218,
+          "new_stripped_bytes": 69862,
+          "saved_slicer_bytes": 69862,
+          "proxy_us": 1076,
+          "ttft_ms": 1993,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 3
+    },
+    {
+      "round": 1,
+      "task": "boundaries",
+      "mode": "passthrough",
+      "passed": true,
+      "seconds": 9.289,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 247
+        },
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 326,
+          "output": 207
+        },
+        {
+          "input": 2,
+          "read": 29870,
+          "write_5m": 0,
+          "write_1h": 37844,
+          "output": 274
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.00888818,
+        "input": 6,
+        "read": 88958,
+        "write": 38170,
+        "output": 728
+      },
+      "streams": [
+        {
+          "req_bytes": 83374,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 0,
+          "api_output": 247,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 408,
+          "ttft_ms": 1772,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 85336,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 326,
+          "api_output": 207,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 233,
+          "ttft_ms": 973,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 175061,
+          "api_input": 2,
+          "api_cache_read": 29870,
+          "api_cache_write": 37844,
+          "api_output": 274,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 676,
+          "ttft_ms": 2385,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 4
+    },
+    {
+      "round": 2,
+      "task": "sizing",
+      "mode": "passthrough",
+      "passed": true,
+      "seconds": 7.287,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29617,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 349
+        },
+        {
+          "input": 2,
+          "read": 29617,
+          "write_5m": 0,
+          "write_1h": 33389,
+          "output": 187
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.007538540000000001,
+        "input": 4,
+        "read": 59234,
+        "write": 33389,
+        "output": 536
+      },
+      "streams": [
+        {
+          "req_bytes": 83384,
+          "api_input": 2,
+          "api_cache_read": 29617,
+          "api_cache_write": 0,
+          "api_output": 349,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 397,
+          "ttft_ms": 1612,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 163391,
+          "api_input": 2,
+          "api_cache_read": 29617,
+          "api_cache_write": 33389,
+          "api_output": 187,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 360,
+          "ttft_ms": 1787,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 3
+    },
+    {
+      "round": 2,
+      "task": "sizing",
+      "mode": "balanced",
+      "passed": true,
+      "seconds": 8.882,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29617,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 315
+        },
+        {
+          "input": 2,
+          "read": 29617,
+          "write_5m": 0,
+          "write_1h": 17969,
+          "output": 377
+        },
+        {
+          "input": 2,
+          "read": 47586,
+          "write_5m": 0,
+          "write_1h": 402,
+          "output": 22
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.0051,
+        "input": 6,
+        "read": 106820,
+        "write": 18371,
+        "output": 714
+      },
+      "streams": [
+        {
+          "req_bytes": 83384,
+          "api_input": 2,
+          "api_cache_read": 29617,
+          "api_cache_write": 0,
+          "api_output": 315,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 426,
+          "ttft_ms": 1374,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 163271,
+          "api_input": 2,
+          "api_cache_read": 29617,
+          "api_cache_write": 17969,
+          "api_output": 377,
+          "new_stripped_bytes": 34661,
+          "saved_slicer_bytes": 34661,
+          "proxy_us": 946,
+          "ttft_ms": 2357,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 165539,
+          "api_input": 2,
+          "api_cache_read": 47586,
+          "api_cache_write": 402,
+          "api_output": 22,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 370,
+          "ttft_ms": 945,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 4
+    },
+    {
+      "round": 2,
+      "task": "recognizers",
+      "mode": "balanced",
+      "passed": true,
+      "seconds": 7.987,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 341
+        },
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 14616,
+          "output": 258
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.0038139800000000002,
+        "input": 4,
+        "read": 59088,
+        "write": 14616,
+        "output": 599
+      },
+      "streams": [
+        {
+          "req_bytes": 83382,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 0,
+          "api_output": 341,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 683,
+          "ttft_ms": 2100,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 183434,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 14616,
+          "api_output": 258,
+          "new_stripped_bytes": 61369,
+          "saved_slicer_bytes": 61369,
+          "proxy_us": 1411,
+          "ttft_ms": 2141,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 3
+    },
+    {
+      "round": 2,
+      "task": "recognizers",
+      "mode": "passthrough",
+      "passed": true,
+      "seconds": 10.078,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 337
+        },
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 41879,
+          "output": 752
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.00951158,
+        "input": 4,
+        "read": 59088,
+        "write": 41879,
+        "output": 1089
+      },
+      "streams": [
+        {
+          "req_bytes": 83382,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 0,
+          "api_output": 337,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 387,
+          "ttft_ms": 1687,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 183474,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 41879,
+          "api_output": 752,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 429,
+          "ttft_ms": 4589,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 3
+    },
+    {
+      "round": 2,
+      "task": "boundaries",
+      "mode": "passthrough",
+      "passed": true,
+      "seconds": 9.089,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 265
+        },
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 344,
+          "output": 207
+        },
+        {
+          "input": 2,
+          "read": 29888,
+          "write_5m": 0,
+          "write_1h": 37844,
+          "output": 203
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.00886546,
+        "input": 6,
+        "read": 88976,
+        "write": 38188,
+        "output": 675
+      },
+      "streams": [
+        {
+          "req_bytes": 83374,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 0,
+          "api_output": 265,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 626,
+          "ttft_ms": 1697,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 85368,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 344,
+          "api_output": 207,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 279,
+          "ttft_ms": 1107,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 175093,
+          "api_input": 2,
+          "api_cache_read": 29888,
+          "api_cache_write": 37844,
+          "api_output": 203,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 515,
+          "ttft_ms": 1969,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 4
+    },
+    {
+      "round": 2,
+      "task": "boundaries",
+      "mode": "balanced",
+      "passed": true,
+      "seconds": 7.279,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 297
+        },
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 7394,
+          "output": 199
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.00231808,
+        "input": 4,
+        "read": 59088,
+        "write": 7394,
+        "output": 496
+      },
+      "streams": [
+        {
+          "req_bytes": 83374,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 0,
+          "api_output": 297,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 687,
+          "ttft_ms": 1761,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 174396,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 7394,
+          "api_output": 199,
+          "new_stripped_bytes": 69862,
+          "saved_slicer_bytes": 69862,
+          "proxy_us": 820,
+          "ttft_ms": 1725,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 3
+    },
+    {
+      "round": 3,
+      "task": "sizing",
+      "mode": "balanced",
+      "passed": true,
+      "seconds": 8.582,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29617,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 314
+        },
+        {
+          "input": 2,
+          "read": 29617,
+          "write_5m": 0,
+          "write_1h": 17968,
+          "output": 297
+        },
+        {
+          "input": 2,
+          "read": 47585,
+          "write_5m": 0,
+          "write_1h": 322,
+          "output": 22
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.005043290000000001,
+        "input": 6,
+        "read": 106819,
+        "write": 18290,
+        "output": 633
+      },
+      "streams": [
+        {
+          "req_bytes": 83384,
+          "api_input": 2,
+          "api_cache_read": 29617,
+          "api_cache_write": 0,
+          "api_output": 314,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 365,
+          "ttft_ms": 1463,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 163247,
+          "api_input": 2,
+          "api_cache_read": 29617,
+          "api_cache_write": 17968,
+          "api_output": 297,
+          "new_stripped_bytes": 34661,
+          "saved_slicer_bytes": 34661,
+          "proxy_us": 964,
+          "ttft_ms": 1913,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 165142,
+          "api_input": 2,
+          "api_cache_read": 47585,
+          "api_cache_write": 322,
+          "api_output": 22,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 348,
+          "ttft_ms": 1018,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 4
+    },
+    {
+      "round": 3,
+      "task": "sizing",
+      "mode": "passthrough",
+      "passed": true,
+      "seconds": 7.282,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29617,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 332
+        },
+        {
+          "input": 2,
+          "read": 29617,
+          "write_5m": 0,
+          "write_1h": 33372,
+          "output": 193
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.007529640000000001,
+        "input": 4,
+        "read": 59234,
+        "write": 33372,
+        "output": 525
+      },
+      "streams": [
+        {
+          "req_bytes": 83384,
+          "api_input": 2,
+          "api_cache_read": 29617,
+          "api_cache_write": 0,
+          "api_output": 332,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 470,
+          "ttft_ms": 1596,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 163299,
+          "api_input": 2,
+          "api_cache_read": 29617,
+          "api_cache_write": 33372,
+          "api_output": 193,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 634,
+          "ttft_ms": 1797,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 3
+    },
+    {
+      "round": 3,
+      "task": "recognizers",
+      "mode": "passthrough",
+      "passed": true,
+      "seconds": 8.986,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 258
+        },
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 338,
+          "output": 208
+        },
+        {
+          "input": 2,
+          "read": 29882,
+          "write_5m": 0,
+          "write_1h": 41750,
+          "output": 337
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.009709400000000002,
+        "input": 6,
+        "read": 88970,
+        "write": 42088,
+        "output": 803
+      },
+      "streams": [
+        {
+          "req_bytes": 83382,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 0,
+          "api_output": 258,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 373,
+          "ttft_ms": 1484,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 85332,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 338,
+          "api_output": 208,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 259,
+          "ttft_ms": 794,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 183975,
+          "api_input": 2,
+          "api_cache_read": 29882,
+          "api_cache_write": 41750,
+          "api_output": 337,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 363,
+          "ttft_ms": 2602,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 4
+    },
+    {
+      "round": 3,
+      "task": "recognizers",
+      "mode": "balanced",
+      "passed": true,
+      "seconds": 10.189,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 325
+        },
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 14600,
+          "output": 826
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.00408678,
+        "input": 4,
+        "read": 59088,
+        "write": 14600,
+        "output": 1151
+      },
+      "streams": [
+        {
+          "req_bytes": 83382,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 0,
+          "api_output": 325,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 650,
+          "ttft_ms": 1445,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 183350,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 14600,
+          "api_output": 826,
+          "new_stripped_bytes": 61369,
+          "saved_slicer_bytes": 61369,
+          "proxy_us": 1224,
+          "ttft_ms": 4912,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 3
+    },
+    {
+      "round": 3,
+      "task": "boundaries",
+      "mode": "balanced",
+      "passed": true,
+      "seconds": 7.383,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 334
+        },
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 7431,
+          "output": 246
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.00236748,
+        "input": 4,
+        "read": 59088,
+        "write": 7431,
+        "output": 580
+      },
+      "streams": [
+        {
+          "req_bytes": 83374,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 0,
+          "api_output": 334,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 696,
+          "ttft_ms": 1685,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 174488,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 7431,
+          "api_output": 246,
+          "new_stripped_bytes": 69862,
+          "saved_slicer_bytes": 69862,
+          "proxy_us": 1367,
+          "ttft_ms": 1961,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 3
+    },
+    {
+      "round": 3,
+      "task": "boundaries",
+      "mode": "passthrough",
+      "passed": true,
+      "seconds": 8.781,
+      "usage": [
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 0,
+          "output": 235
+        },
+        {
+          "input": 2,
+          "read": 29544,
+          "write_5m": 0,
+          "write_1h": 314,
+          "output": 207
+        },
+        {
+          "input": 2,
+          "read": 29858,
+          "write_5m": 0,
+          "write_1h": 37844,
+          "output": 199
+        }
+      ],
+      "totals": {
+        "cost_usd": 0.008842160000000002,
+        "input": 6,
+        "read": 88946,
+        "write": 38158,
+        "output": 641
+      },
+      "streams": [
+        {
+          "req_bytes": 83374,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 0,
+          "api_output": 235,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 320,
+          "ttft_ms": 1567,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 85256,
+          "api_input": 2,
+          "api_cache_read": 29544,
+          "api_cache_write": 314,
+          "api_output": 207,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 250,
+          "ttft_ms": 969,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        },
+        {
+          "req_bytes": 174981,
+          "api_input": 2,
+          "api_cache_read": 29858,
+          "api_cache_write": 37844,
+          "api_output": 199,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "proxy_us": 341,
+          "ttft_ms": 2139,
+          "status": 200,
+          "fail_open": 0,
+          "tap_ok": 1
+        }
+      ],
+      "reads": 3,
+      "calls": 4
+    }
+  ]
+}

@@ -156,6 +156,7 @@ To win over Hacker News, X, and power users paying $100–$200/mo, TRANSFUSION m
 
 ### Exit Criteria
 - [x] Reproducible benchmark report checked into `bench/RESULTS.md` with raw JSON/CSV data (`bench/results/`) and 4 SVG charts (`bench/charts/`).
+- [x] [Paired source audits and streaming checks](bench/PHASE5-PREFILL.md) measured 64.6% fewer new input tokens on large requests with all 12 answers correct per arm. Median time to first output increased. The separate 24-task coding comparison matched baseline success with 22.3% lower cost at normal effort.
 - [ ] **Phase 5 remains open.** The [short-job follow-up](bench/PHASE5-FOLLOWUP.md) measured 27.6% lower usage-priced cost for aggressive with a five-minute cache. The timing, accuracy confidence and full-corpus latency gates remain open.
 - [ ] *Unfulfilled headline targets in the original runs:*
   - **Cost (25–45% lower): missed in every mode.** The live session has no valid result (see Part C). Agent eval: +0.7%, +0.8%, -3.6%.

@@ -1,0 +1,12 @@
+bench-spike (200KB payload, n=500): p50=23us p95=23us p99=27us
+bench-phase2 (200KB 10-block warm LRU, n=500/500): p50=5us p95=6us p99=7us
+bench-phase3-logs (n=200/200): p50=74us p95=76us p99=78us
+bench-phase3-dedup (n=200/200): p50=77us p95=80us p99=83us
+bench-phase3-junk (n=200/200): p50=100us p95=105us p99=106us
+bench-phase3-slicer (n=200/200): p50=120us p95=123us p99=127us
+bench-phase3-tools (n=200/200): p50=416us p95=420us p99=425us
+bench-phase3-e2e (n=200/200): p50=3us p95=3us p99=4us
+bench-phase3-slicer-4500fn (n=50/50): p50=555us p95=564us p99=722us
+bench-phase3-cold-safe (n=50/50): p50=215us p95=219us p99=242us
+bench-phase3-cold-bal (n=50/50): p50=277us p95=281us p99=293us
+bench-stream-tap-1000-deltas (n=100/100): p50=12us p95=13us p99=22us

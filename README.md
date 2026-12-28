@@ -63,6 +63,10 @@ export ENABLE_TOOL_SEARCH=true   # keeps MCP tools deferred on Claude Code befor
 
 ## Phase 5 follow-up
 
+In [12 large source audits](bench/PHASE5-PREFILL.md), balanced mode used **64.6% fewer new input tokens** on the large requests and cost **57.1% less** across complete jobs at reported API rates. Both modes answered all 12 correctly. The trial repeated three questions and startup cache warmth differed. Median time to first output on large requests rose from 2.04 to 2.39 seconds.
+
+On 24 coding tasks, balanced mode with `--short-cache` cost 22.3% less, passed the same 23 tasks and took 16.7% longer. The speed target remains open.
+
 In a [24-task Claude Code comparison](bench/PHASE5-FOLLOWUP.md), aggressive mode with `--short-cache` cost **27.6% less** at API rates and passed **23/24** tasks versus **22/24** in passthrough. Median streaming TTFT rose from 1,233 to 1,474 ms and total task time rose 17.1%. A separate five-minute passthrough control cost almost as little. The shorter cache lifetime accounts for much of the observed difference. The pilot lost one task, so accuracy parity remains unproven.
 
 ## Earlier Phase 5 benchmarks
