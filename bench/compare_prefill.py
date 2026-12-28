@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 from statistics import median
 
+from benchmark_controls import cache_label, per_solved
 from run_prefill import CASES
 
 
@@ -25,6 +26,8 @@ def prefill(row):
 
 
 def summarize(runs, rounds):
+    if len({cache_label(r) for r in runs}) > 1:
+        raise ValueError("Prefill arms must request the same cache lifetime")
     summary = {}
     for mode in ("passthrough", "balanced"):
         rows = [r for r in runs if r["mode"] == mode]
@@ -35,7 +38,7 @@ def summarize(runs, rounds):
         streams = [s for r in rows for s in r["streams"]]
         local = sorted(s["proxy_us"] for s in streams)
         summary[mode] = dict(
-            jobs=len(rows), passed=sum(r["passed"] for r in rows),
+            cache_ttl=cache_label(rows[0]), jobs=len(rows), passed=sum(r["passed"] for r in rows),
             calls=sum(r["calls"] for r in rows), streams=len(streams),
             cost_usd=round(sum(r["totals"]["cost_usd"] for r in rows), 8),
             seconds=round(sum(r["seconds"] for r in rows), 3),
@@ -46,6 +49,8 @@ def summarize(runs, rounds):
             all_median_ttft_ms=median(s["ttft_ms"] for s in streams),
             all_p95_us=local[math.ceil(len(local) * .95) - 1],
         )
+        item = summary[mode]
+        item.update(per_solved(item["passed"], item["cost_usd"], item["seconds"]))
     return summary
 
 

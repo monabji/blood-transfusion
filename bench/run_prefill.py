@@ -9,6 +9,7 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
+from benchmark_controls import add_cache_ttl
 from run_cache_audit import CLAUDE, audit_db, claude_command, clean_env, parse_stream
 
 REV = "0f8ea30ef10475c4fed67c72f6fb845d99542232"
@@ -48,7 +49,7 @@ def correct(raw, expected):
     return False
 
 
-def run(binary, mode, work, db, task):
+def run(binary, mode, work, db, task, cache_ttl="default"):
     files, question, expected = CASES[task]
     names = [Path(file).name + ".blood" for file in files]
     for name, file in zip(names, files):
@@ -59,7 +60,7 @@ def run(binary, mode, work, db, task):
     cmd = claude_command(binary, mode, db, str(uuid.uuid4()), True, prompt)
     cmd.insert(cmd.index("claude") + 1, "--no-session-persistence")
     start = time.monotonic()
-    proc = subprocess.run(cmd, cwd=work, env=clean_env(), stdin=subprocess.DEVNULL,
+    proc = subprocess.run(cmd, cwd=work, env=clean_env(cache_ttl), stdin=subprocess.DEVNULL,
                           capture_output=True, timeout=180)
     elapsed = round(time.monotonic() - start, 3)
     if proc.returncode:
@@ -72,12 +73,13 @@ def run(binary, mode, work, db, task):
             "SELECT req_bytes,api_input,api_cache_read,api_cache_write,api_output,"
             "new_stripped_bytes,saved_slicer_bytes,proxy_us,ttft_ms,status,fail_open,tap_ok "
             "FROM requests WHERE stream=1 ORDER BY rowid")]
-    return dict(task=task, mode=mode, passed=correct(proc.stdout, expected), seconds=elapsed,
+    return dict(task=task, mode=mode, cache_ttl=cache_ttl, passed=correct(proc.stdout, expected), seconds=elapsed,
                 usage=usage, totals=totals, streams=rows, reads=tools["Read"], calls=sum(tools.values()))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    add_cache_ttl(parser)
     parser.add_argument("--binary", type=Path, default=Path("transfusion"))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=2)
@@ -93,7 +95,7 @@ def main():
                 if (i + j) % 2:
                     modes.reverse()
                 for mode in modes:
-                    row = run(args.binary.resolve(), mode, work, root / f"{len(runs)}.db", task)
+                    row = run(args.binary.resolve(), mode, work, root / f"{len(runs)}.db", task, args.cache_ttl)
                     runs.append(dict(round=i, **row))
                     args.out.write_text(json.dumps(dict(source=REV, model=CLAUDE, runs=runs), indent=2)+"\n")
                     print(task, mode, row["passed"], row["seconds"], row["totals"]["cost_usd"],
