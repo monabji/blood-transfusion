@@ -26,18 +26,20 @@ def job(binary, model, task_id, quick, profile):
             cmd += ["--mode=safe"]
             if profile == "local":
                 cmd.append("--local-tools")
-            if profile in ("full", "compact"):
+            if profile in ("full", "compact", "lean"):
                 assert task.primary_source in task.prompt
                 cmd += ["--context-file", task.primary_source]
                 if model != MODELS["luna"]:
                     cmd.append("--stable-prompt")
+                if profile == "lean":
+                    cmd += ["--no-title", "--compact-reply"]
         else:
             cmd += ["--passthrough"]
         env = claude_env(os.environ.copy(), "5m")
         if model == MODELS["luna"]:
             cmd += ["--codex-chatgpt", "--", "codex", "exec", "--sandbox", "workspace-write",
                     "--web-search", "disabled", "--no-subagents",
-                    *([] if profile in ("full", "compact") else ["--ignore-user-config"]),
+                    *([] if profile in ("full", "compact", "lean") else ["--ignore-user-config"]),
                     "--skip-git-repo-check", "-m", model, "--effort", "medium", "--json"]
         else:
             cmd += ["--", "claude", "-p", "--model", model, "--permission-mode", "acceptEdits",
@@ -75,7 +77,7 @@ if __name__ == "__main__":
     parser.add_argument("model", choices=MODELS)
     parser.add_argument("output", type=Path)
     parser.add_argument("--rounds", type=int, default=1)
-    parser.add_argument("--profile", choices=["brief", "local", "safe", "full", "compact"], default="brief")
+    parser.add_argument("--profile", choices=["brief", "local", "safe", "full", "compact", "lean"], default="brief")
     parser.add_argument("--extended", action="store_true")
     parser.add_argument("--start-pair", type=int, default=1, help="1-based index, retains original order")
     parser.add_argument("--end-pair", type=int, help="inclusive last pair for budgeted runs")
@@ -86,6 +88,8 @@ if __name__ == "__main__":
         parser.error("end pair outside task range")
     if not 1 <= args.start_pair <= len(TASKS):
         parser.error("start pair outside task range")
+    if args.profile == "lean" and (args.model == "luna" or os.getenv("CLAUDE_CODE_DISABLE_TERMINAL_TITLE")):
+        parser.error("lean compares Claude print jobs with automatic titles initially unset")
     if args.model == "luna" and args.profile == "local":
         parser.error("Local tools requires Claude")
     with args.output.open("x") as f:
