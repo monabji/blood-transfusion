@@ -461,7 +461,7 @@ priv const MAX_TEMPLATE_DEPTH: u64 = 64u64
 priv const RELEVANT_SCORE: u64 = 35u64
 /// Leading / trailing code lines that are always kept verbatim.
 /// Longest function or class header that is still recognised.
-priv const MAX_HEADER_LINES: u64 = 256u64
+priv const MAX_HEADER_LINES: u64 = 1_024u64
 /// Header lines that a dropped definition keeps. Leading docs do not count.
 priv const DROPPED_HEAD_LINES: u64 = 12u64
 /// A block that is not itself a known container is searched for definitions when it is at least this long and
@@ -1695,11 +1695,21 @@ priv fn count_indent(code: [u8]) -> u64 {
 
 /// Scans a Python def/class header line for its closing `:` at paren depth 0 outside strings/comments.
 /// Returns `(found_colon, has_inline_suite)`.
-priv fn python_header_colon_info(line: [u8], mut pdepth: i64) -> (bool, bool) {
+/// `triple` is the quote byte of a triple-quoted string left open by an earlier header line, or 0.
+priv fn python_header_colon_info(line: [u8], mut pdepth: i64, mut triple: u8) -> (bool, bool) {
     let i: u64 = 0u64
     let in_q: u8 = 0u8
     while i < line.len {
         let c: u8 = line[i]
+        if triple != 0u8 {
+            if c == triple && i + 2u64 < line.len && line[i + 1u64] == c && line[i + 2u64] == c {
+                triple = 0u8
+                i += 3u64
+            } else {
+                i += if c == 92u8 { 2u64 } else { 1u64 }
+            }
+            continue
+        }
         if in_q != 0u8 {
             if c == 92u8 {
                 i += 2u64
@@ -1715,6 +1725,11 @@ priv fn python_header_colon_info(line: [u8], mut pdepth: i64) -> (bool, bool) {
             return (false, false)
         }
         if c == 34u8 || c == 39u8 {
+            if i + 2u64 < line.len && line[i + 1u64] == c && line[i + 2u64] == c {
+                triple = c
+                i += 3u64
+                continue
+            }
             in_q = c
             i += 1u64
             continue
@@ -1848,11 +1863,12 @@ priv fn scan_python_symbols(
             let has_inline_suite: bool = false
             let found_colon: bool = false
             let pdepth: i64 = 0i64
+            let triple: u8 = 0u8
             let scan_sig: u64 = li
             let sig_lim: u64 = if li + MAX_HEADER_LINES < code_count { li + MAX_HEADER_LINES } else { code_count }
             while scan_sig < sig_lim {
                 let s_tr = trim_ascii_slice(bytes[code_starts[first_code_idx + scan_sig]..spans[first_code_idx + scan_sig].content_end])
-                let (fc, inl) = python_header_colon_info(s_tr, mut pdepth)
+                let (fc, inl) = python_header_colon_info(s_tr, mut pdepth, mut triple)
                 sig_end_rel = scan_sig
                 if fc {
                     found_colon = true
