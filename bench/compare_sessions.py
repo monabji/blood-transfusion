@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import statistics
 import sys
@@ -33,26 +34,29 @@ def prompt(r: dict) -> int:
     return r["api_input"] + r["api_cache_read"] + r["api_cache_write"]
 
 
-def change(pairs: list[tuple[float, float]], rounds: int = 20_000) -> dict:
+def change(pairs: list[tuple[float, float]], rounds: int = 20_000) -> dict | None:
     """Change in the summed total with a 95% interval from resampling whole session pairs."""
+    if not pairs or any(a <= 0 for a, _ in pairs):
+        return None  # A resample can have a zero denominator (e.g. no explicit cache writes).
     rng, total = random.Random(1), lambda ps: sum(b for _, b in ps) / sum(a for a, _ in ps) - 1
     spread = sorted(total(rng.choices(pairs, k=len(pairs))) for _ in range(rounds))
     return dict(change=round(total(pairs), 4), low=round(spread[int(rounds * .025)], 4), high=round(spread[int(rounds * .975)], 4))
 
 
-def percentile(values: list[int], share: float) -> int:
-    return sorted(values)[min(len(values) - 1, int(len(values) * share))] if values else 0
+def percentile(values: list[int], share: float) -> int | None:
+    return sorted(values)[math.ceil(len(values) * share) - 1] if values else None
 
 
 def describe(rows: list[dict]) -> dict:
     reqs, turns = [r for row in rows for r in requests(row)], [t for row in rows for t in row["turns"]]
-    delays, tools = [r["prep_us"] for r in reqs if r.get("prep_us")], Counter()
+    delays, tools = [r["prep_us"] for r in reqs if r.get("prep_us") is not None], Counter()
     for turn in turns:
         tools.update(turn["tools"])
     return dict(
         sessions=len(rows), turns=len(turns), right=sum(bool(t.get("solved", t.get("correct"))) for t in turns),
         usd=round(sum(map(usd, rows)), 4), requests=len(reqs), over_100k=sum(prompt(r) > 100_000 for r in reqs),
         seconds=round(sum(t["seconds"] for t in turns)), output=sum(r["api_output"] for r in reqs),
+        input=sum(r["api_input"] for r in reqs), http_errors=sum(r.get("status", 200) != 200 for r in reqs),
         cache_write=sum(r["api_cache_write"] for r in reqs), cache_read=sum(r["api_cache_read"] for r in reqs),
         peak_prompt=round(statistics.mean(max(map(prompt, requests(row))) for row in rows)),
         delay_us={f"p{int(s * 100)}": percentile(delays, s) for s in (.5, .95, .99)},
@@ -63,16 +67,29 @@ def describe(rows: list[dict]) -> dict:
 def compare(rows: list[dict], base: str = "passthrough") -> dict:
     arms: dict[str, dict] = {}
     for row in rows:
-        arms.setdefault(row["arm"], {})[row["key"]] = row
+        bucket = arms.setdefault(row["arm"], {})
+        if row["key"] in bucket:
+            raise ValueError(f"duplicate {row['arm']} session {row['key']}")
+        bucket[row["key"]] = row
     out = {}
     for arm, theirs in arms.items():
         if arm == base:
             continue
-        keys = sorted(set(theirs) & set(arms[base]))
+        keys = sorted(set(theirs) & set(arms.get(base, {})))
+        if not keys:
+            continue
         pairs = [(arms[base][k], theirs[k]) for k in keys]
-        measures = dict(cost=usd, seconds=lambda r: sum(t["seconds"] for t in r["turns"]), output=lambda r: sum(q["api_output"] for q in requests(r)),
+        for a, b in pairs:
+            if any(a.get(k) != b.get(k) for k in ("model", "commit", "cache_ttl")) or not a["turns"] or (
+                [t.get("fix") for t in a["turns"]] != [t.get("fix") for t in b["turns"]]
+            ):
+                raise ValueError(f"mismatched sessions {a['key']}")
+            if any(t.get("tokens_match") is False for row in (a, b) for t in row["turns"]):
+                raise ValueError(f"usage mismatch {a['key']}")
+        measures = dict(cost=usd, input=lambda r: sum(q["api_input"] for q in requests(r)),
+                        cache_read=lambda r: sum(q["api_cache_read"] for q in requests(r)), seconds=lambda r: sum(t["seconds"] for t in r["turns"]), output=lambda r: sum(q["api_output"] for q in requests(r)),
                         cache_write=lambda r: sum(q["api_cache_write"] for q in requests(r)))
-        out[arm] = dict(pairs=len(pairs), base=describe([a for a, _ in pairs]), arm=describe([b for _, b in pairs]),
+        out[arm] = dict(pairs=len(pairs), unpaired=len(set(theirs) ^ set(arms[base])), base=describe([a for a, _ in pairs]), arm=describe([b for _, b in pairs]),
                         changes={name: change([(f(a), f(b)) for a, b in pairs]) for name, f in measures.items()},
                         per_pair=[dict(key=list(k), usd=[round(usd(a), 4), round(usd(b), 4)]) for k, (a, b) in zip(keys, pairs)])
     return out
