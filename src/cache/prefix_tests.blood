@@ -2566,3 +2566,51 @@ priv fn near_tier_body(model: str, pad: u64, code: str, more: str) -> str {
     b.push_str("]}")
     b.to_str() ?? ""
 }
+
+test "Codex exec only slices a complete literal cat and keeps the timing header and historical prefix" {
+    let file = w4b_json_str(make_p3_rust_file(0u64))
+    let cmd = "const r = await tools.exec_command({cmd:\"cat src/main.rs\",workdir:\"/tmp/repo\",max_output_tokens:20000}); text(r.output);"
+    assert codex_cat_path(cmd)? == "src/main.rs"
+    let header = w4b_json_str("Script completed\nWall time 0.0 seconds\nOutput:\n")
+    for input in [cmd.clone(), "const r=await tools.exec_command({cmd:'sed -n 1,5p src/main.rs'});text(r.output);",
+                  "const r=await tools.exec_command({cmd:'cat src/main.rs | head'});text(r.output);",
+                  "const r=await tools.exec_command({cmd:'cat src/main.rs'});text(r.output.slice(8));"] {
+        let js = w4b_json_str(input)
+        let items = "{\"role\":\"user\",\"content\":\"inspect parse_headers\"},{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"input\":$js,\"call_id\":\"c\"},{\"type\":\"custom_tool_call_output\",\"call_id\":\"c\",\"output\":[{\"type\":\"input_text\",\"text\":$header},{\"type\":\"input_text\",\"text\":$file}]}"
+        let body = "{\"model\":\"gpt-6-luna\",\"input\":[$items]}"
+        let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+        let result = process_request_prefix_mode(.OpenAiResponses, body, "", "", .Balanced, mu, Option.None)
+        assert !result.fail_open
+        if input == cmd {
+            assert result.blocks_modified == 1u64
+            let .Some(bytes) = move result.rewritten else { assert false; return }
+            let text = std.text.from_utf8_lossy(bytes.view_of())
+            assert text.contains(header) && text.contains("parse_headers") && text.contains("omitted by transfusion")
+            let later = "{\"model\":\"gpt-6-luna\",\"input\":[$items,{\"role\":\"user\",\"content\":\"inspect validate_sig\"}]}"
+            let replay = process_request_prefix_mode(.OpenAiResponses, later, "", "", .Balanced, mu, Option.None)
+            let .Some(next) = move replay.rewritten else { assert false; return }
+            assert starts_with_bytes(next.view_of(), bytes.view_of()[0..bytes.len() - 2u64])
+        } else {
+            assert result.blocks_seen == 0u64 && result.rewritten is .None
+        }
+        let _ = std.sync.Mutex.into_inner(move mu)
+    }
+}
+
+test "Codex partial, mixed, sensitive and already truncated output stays verbatim" {
+    let file = make_p3_rust_file(0u64)
+    for (path, prefix, extra) in [
+        ("src/main.rs", "Warning: truncated output (original token count: 16000)\n", ""),
+        ("src/main.rs", "", ",{\"type\":\"input_image\",\"image_url\":\"x\"}"),
+        (".ssh/main.rs", "", ""),
+    ] {
+        let js = w4b_json_str("const r=await tools.exec_command({cmd:'cat $path'});text(r.output);")
+        let data = w4b_json_str("$prefix$file")
+        let header = w4b_json_str("Script completed\nWall time 0.0 seconds\nOutput:\n")
+        let body = "{\"model\":\"m\",\"input\":[{\"role\":\"user\",\"content\":\"go\"},{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"input\":$js,\"call_id\":\"c\"},{\"type\":\"custom_tool_call_output\",\"call_id\":\"c\",\"output\":[{\"type\":\"input_text\",\"text\":$header},{\"type\":\"input_text\",\"text\":$data}$extra]}]}"
+        let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+        let result = process_request_prefix_mode(.OpenAiResponses, body, "", "", .Balanced, mu, Option.None)
+        assert !result.fail_open && result.rewritten is .None
+        let _ = std.sync.Mutex.into_inner(move mu)
+    }
+}

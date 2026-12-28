@@ -219,6 +219,7 @@ pub struct PrefixProcessResult {
 }
 
 priv struct ToolCallMeta {
+    codex_cat: bool = false,
     name: str = "",
     file_path: str = "",
     meta_known: bool = false,
@@ -887,7 +888,9 @@ priv fn scan_tool_result_array_content(
         elem_spans_e.push(ee)
         elem_is_obj.push(ek is .Object)
     }
-    let is_multi_part: bool = elem_spans_s.len() != 1u64
+    if meta.codex_cat && elem_spans_s.len() != 2u64 { return true }
+    let codex_header = false
+    let is_multi_part: bool = elem_spans_s.len() != 1u64 && !meta.codex_cat
     let elem_idx: u64 = 0u64
     while elem_idx < elem_spans_s.len() {
         if elem_is_obj[elem_idx] {
@@ -920,6 +923,15 @@ priv fn scan_tool_result_array_content(
                         save_previous_decode(mut ctx_meta, targets, mut target_scratch)
                         let ls = skip_json_ws(el_raw, ep.offset())
                         let decoded = ep.read_str_bytes(mut target_scratch)?
+                        if meta.codex_cat {
+                            if elem_idx == 0u64 {
+                                if decoded.len > 128u64 { return true }
+                                let text = std.text.from_utf8_lossy(decoded)
+                                codex_header = text.starts_with("Script completed\nWall time ") && text.ends_with(" seconds\nOutput:\n")
+                            } else if !codex_header || starts_with_bytes(decoded, b"Warning: truncated output") {
+                                return true
+                            }
+                        }
                         let hash = sha256_hex(decoded)
                         let orig_b = decoded.len
                         let le = ep.offset()
@@ -942,6 +954,10 @@ priv fn scan_tool_result_array_content(
                 type_count == 1u64
                 && text_count == 1u64
                 && (el_type == "text" || el_type == "input_text" || el_type == "output_text")
+            if meta.codex_cat {
+                if !is_text_el || el_type != "input_text" { return true }
+                if elem_idx == 0u64 { elem_idx += 1u64; continue }
+            }
             if is_text_el && is_valid_quoted_span(body, t_start, t_end) {
                 targets.push(ToolResultTarget {
                     tool_use_id: tool_use_id.clone(),
@@ -1583,6 +1599,67 @@ priv fn scan_openai_chat_message(
     true
 }
 
+/// Recognize only a single literal file dump whose stdout is returned verbatim.
+/// Never evaluate JavaScript or infer a filename from a range, pipeline or interpolation.
+priv fn codex_cat_path(input: str) -> str fails { std.NotFound } {
+    let raw: [u8] = input
+    if raw.len > 2048u64 { return "" }
+    let buf = std.bytes.Bytes.new()
+    let quote: u8 = 0u8
+    let i: u64 = 0u64
+    while i < raw.len {
+        let c = raw[i]
+        i += 1u64
+        if c == 92u8 || c == 96u8 { return "" }
+        if quote == 0u8 {
+            if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { continue }
+            if c == 34u8 || c == 39u8 { quote = c; buf.push_byte(34u8); continue }
+        } else if c == quote {
+            quote = 0u8
+            buf.push_byte(34u8)
+            continue
+        }
+        buf.push_byte(c)
+    }
+    let compact = std.text.from_utf8_lossy(buf.view_of())
+    let pair = std.text.split_once(compact, "=awaittools.exec_command({cmd:\"cat ")?
+    let decl = std.text.split_once(pair.before, "const")?
+    let id: [u8] = decl.after
+    if decl.before.len() != 0u64 || id.len == 0u64 || id.len > 32u64 { return "" }
+    for ch in id {
+        if !(ch >= 97u8 && ch <= 122u8) && !(ch >= 65u8 && ch <= 90u8) && ch != 95u8 { return "" }
+    }
+    let file = std.text.split_once(pair.after, "\"")?
+    if !codex_literal_path(file.before) { return "" }
+    let rest = file.after.clone()
+    if rest.starts_with(",workdir:\"") {
+        let dir = std.text.split_once(rest, ",workdir:\"")?
+        let end = std.text.split_once(dir.after, "\"")?
+        if !codex_literal_path(end.before) || is_sensitive_file_path(end.before) { return "" }
+        rest = end.after.clone()
+    }
+    if rest.starts_with(",max_output_tokens:") {
+        let lim = std.text.split_once(rest, ",max_output_tokens:")?
+        let end = std.text.split_once(lim.after, "}")?
+        let digits: [u8] = end.before
+        for ch in digits { if ch < 48u8 || ch > 57u8 { return "" } }
+        rest = "}${end.after}"
+    }
+    let tail = "});text(${decl.after}.output)"
+    if rest != tail && rest != "$tail;" { return "" }
+    file.before.clone()
+}
+
+priv fn codex_literal_path(path: str) -> bool {
+    if path.len() == 0u64 || path.starts_with("-") { return false }
+    let bytes: [u8] = path
+    for c in bytes {
+        if !(c >= 97u8 && c <= 122u8) && !(c >= 65u8 && c <= 90u8) && !(c >= 48u8 && c <= 57u8)
+            && c != 46u8 && c != 47u8 && c != 95u8 && c != 45u8 { return false }
+    }
+    true
+}
+
 /// Consumes one Responses `input[]` item at `p` (a parser over the whole `body`) in a single pass.
 priv fn scan_openai_responses_item(
     body: [u8],
@@ -1601,6 +1678,9 @@ priv fn scan_openai_responses_item(
     let role: str = ""
     let role_count: u64 = 0u64
     let name: str = ""
+    let custom_input: str = ""
+    let input_count: u64 = 0u64
+    let name_count: u64 = 0u64
     let call_id: str = ""
     let call_id_count: u64 = 0u64
     let output_count: u64 = 0u64
@@ -1635,7 +1715,11 @@ priv fn scan_openai_responses_item(
             } else {
                 p.skip_value()?
             }
+        } else if std.json.key_eq(k, "input") {
+            input_count += 1u64
+            if p.peek_kind()? is .Str { custom_input = p.read_str()? } else { p.skip_value()? }
         } else if std.json.key_eq(k, "name") {
+            name_count += 1u64
             if p.peek_kind()? is .Str {
                 name = p.read_str()?
             } else {
@@ -1700,7 +1784,18 @@ priv fn scan_openai_responses_item(
     if type_count > 1u64 || role_count > 1u64 || call_id_count > 1u64 || output_count > 1u64 || content_count > 1u64 {
         return false
     }
-    let turn_index: u64 = group.next(item_type == "function_call_output")
+    let custom = item_type == "custom_tool_call_output"
+    let turn_index: u64 = group.next(item_type == "function_call_output" || custom)
+    if item_type == "custom_tool_call" {
+        ctx_meta.last_assistant_end = p.offset()
+        if call_id.len() > 0u64 {
+            let path = if name == "exec" && input_count == 1u64 && name_count == 1u64 && !has_args {
+                codex_cat_path(custom_input) ?? ""
+            } else { "" }
+            tool_calls.insert(call_id, ToolCallMeta { name, file_path: path.clone(), meta_known: true, codex_cat: path.len() > 0u64 })
+        }
+        return true
+    }
     if role == "assistant" || item_type == "function_call" {
         ctx_meta.last_assistant_end = p.offset()
     }
@@ -1713,8 +1808,9 @@ priv fn scan_openai_responses_item(
         tool_calls.insert(call_id, move meta)
         return true
     }
-    if item_type == "function_call_output" && call_id_count == 1u64 && call_id.len() > 0u64 && output_count == 1u64 {
+    if (custom || item_type == "function_call_output") && call_id_count == 1u64 && call_id.len() > 0u64 && output_count == 1u64 {
         let meta: ToolCallMeta = tool_calls.lookup(call_id)
+        if custom != meta.codex_cat || (custom && !o_is_arr) { return true }
         if o_is_str {
             let abs_start = o_local_start
             let abs_end = o_local_end
