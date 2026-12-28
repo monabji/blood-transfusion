@@ -404,7 +404,7 @@ priv fn run_child(
     let forwarded = false
     let seen = 0u64
     while true {
-        let status = try { child.wait_within(100_000_000u64)? } catch {
+        let status = try { child.wait_within(10_000_000u64)? } catch {
             std.sys.IoError { .. } => {
                 child.abort()
                 std.sys.Stdio.eprintln("transfusion run: child wait failed")

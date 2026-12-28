@@ -1224,6 +1224,8 @@ priv fn serve_connections(
         }
 
         let events: Vec<std.sys.PollEvent> = []
+        // Embedded runs stop via an atomic flag, without a signal fd to wake the listener.
+        let poll_ns: u64 = if cfg.watch_signals { 100_000_000u64 } else { 10_000_000u64 }
         let last_draw = start
         let last_seen = 0u64
         bound_port_out.store(bound_port.to_u64(), .Release)
@@ -1235,7 +1237,7 @@ priv fn serve_connections(
             }
             events.clear()
             let _ = try {
-                std.sys.Poll.wait(mut poller, mut events, Option.Some(100_000_000u64))?
+                std.sys.Poll.wait(mut poller, mut events, Option.Some(poll_ns))?
             } catch {
                 std.sys.IoError { .. } => 0u64
             }
