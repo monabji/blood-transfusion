@@ -9,6 +9,7 @@ pub struct RunArgs {
     pub context_file: str = "",
     pub context_start: u64 = 1,
     pub short_cache: bool = false,
+    pub no_title: bool = false,
     pub codex_chatgpt: bool = false,
     pub cfg: ProxyConfig,
     pub cmd: Vec<str>,
@@ -110,6 +111,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
     let so = StatsOptions { width: 0 }
     let ro = ReceiptOptions {}
     let short_cache = false
+    let no_title = false
     let local_tools = false
     let context_file = ""
     let context_start = 0u64
@@ -135,6 +137,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         if arg == "--no-color" { cfg.color_choice = .Never; continue }
         if (proxy || receipt) && arg == "--copy" { copy = true; continue }
         if run && arg == "--codex-chatgpt" { codex_chatgpt = true; continue }
+        if run && arg == "--no-title" { no_title = true; continue }
         if run && arg == "--short-cache" { short_cache = true; continue }
         if run && arg == "--local-tools" { local_tools = true; continue }
         if run && arg == "--compact-reply" { compact_reply = true; continue }
@@ -273,6 +276,10 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         let cmd: Vec<str> = []
         if context_start != 0 && context_file.len() == 0 { return .Err("--context-start requires --context-file") }
         if context_start == 0 { context_start = 1 }
+        if no_title && ((std.path.file_name(args[i]) ?? "") != "claude" || i + 1 >= args.len
+            || (args[i + 1] != "-p" && args[i + 1] != "--print")) {
+            return .Err("--no-title requires claude -p")
+        }
         if compact_reply || stable_prompt || context_file.len() > 0 {
             let name = std.path.file_name(args[i]) ?? ""
             let sub = if i + 1 < args.len { args[i + 1].clone() } else { "" }
@@ -335,7 +342,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
             } else { cmd.push(args[i].clone()) }
             i += 1
         }
-        return .Ok(.Run(RunArgs { context_file, context_start, short_cache, codex_chatgpt, cfg: move cfg, cmd: move cmd, copy_export: copy }))
+        return .Ok(.Run(RunArgs { context_file, context_start, short_cache, no_title, codex_chatgpt, cfg: move cfg, cmd: move cmd, copy_export: copy }))
     }
     .Ok(.Serve(ServeArgs { cfg: move cfg, copy_export: copy }))
 }
@@ -420,18 +427,19 @@ pub fn build_export_line(vars: [(str, str)], port: u16, cfg: ProxyConfig) -> str
 }
 
 pub fn build_child_env(vars: [(str, str)], port: u16, cfg: ProxyConfig) -> Vec<str> {
-    child_env_with_cache(vars, port, cfg, false)
+    child_env_with_cache(vars, port, cfg, false, false)
 }
 
 // Select the lifetime in the client before turn one. The proxy never rewrites cache breakpoints.
-priv fn child_env_with_cache(vars: [(str, str)], port: u16, cfg: ProxyConfig, short_cache: bool) -> Vec<str> {
-    let entries: Vec<str> = Vec.with_capacity(vars.len + 5)
+priv fn child_env_with_cache(vars: [(str, str)], port: u16, cfg: ProxyConfig, short_cache: bool, no_title: bool) -> Vec<str> {
+    let entries: Vec<str> = Vec.with_capacity(vars.len + 6)
     for pair in vars {
         let (key, value) = pair
         if key.len() == 0 || key.contains("=") || key.contains("\x00") || value.contains("\x00")
             || key == "ANTHROPIC_BASE_URL" || key == "OPENAI_BASE_URL" || key == "TRANSFUSION_PROXY_URL" {
             continue
         }
+        if no_title && key == "CLAUDE_CODE_DISABLE_TERMINAL_TITLE" { continue }
         if short_cache && key == "CLAUDE_CODE_PROMPT_CACHE_TTL" { continue }
         entries.push("$key=$value")
     }
@@ -439,6 +447,7 @@ priv fn child_env_with_cache(vars: [(str, str)], port: u16, cfg: ProxyConfig, sh
     entries.push("OPENAI_BASE_URL=http://127.0.0.1:$port")
     entries.push("TRANSFUSION_PROXY_URL=http://127.0.0.1:$port")
     if needs_tool_search_default(vars, cfg) { entries.push("ENABLE_TOOL_SEARCH=true") }
+    if no_title { entries.push("CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1") }
     if short_cache { entries.push("CLAUDE_CODE_PROMPT_CACHE_TTL=5m") }
     entries
 }
@@ -503,11 +512,7 @@ priv fn run_child(
     let child_args = if args.codex_chatgpt { codex_command(args.cmd.view_of(), port) } else { args.cmd.clone() }
     let cmd = std.sys.argv_command(child_args)
     let vars = std.sys.Env.vars()
-    cmd.env = if args.short_cache {
-        .Some(child_env_with_cache(vars.view_of(), port, args.cfg, true))
-    } else {
-        .Some(build_child_env(vars.view_of(), port, args.cfg))
-    }
+    cmd.env = .Some(child_env_with_cache(vars.view_of(), port, args.cfg, args.short_cache, args.no_title))
     let child = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions {
             stdin: if excerpt.len() > 0 { .Pipe } else { .Inherit }, stdout: .Inherit, stderr: .Inherit,

@@ -326,7 +326,7 @@ test "Short cache applies only to the wrapped conversation and only on explicit 
     let .Ok(.Run(b)) = parse_cli_args(["run", "claude", "--short-cache"]) else { assert false; return }
     assert !b.short_cache && b.cmd[1] == "--short-cache"
     let vars: Vec<(str, str)> = [("CLAUDE_CODE_PROMPT_CACHE_TTL", "1h"), ("CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL", "1h")]
-    let env = child_env_with_cache(vars.view_of(), 4321, a.cfg, a.short_cache)
+    let env = child_env_with_cache(vars.view_of(), 4321, a.cfg, a.short_cache, a.no_title)
     assert env.len() == 6 && env[5] == "CLAUDE_CODE_PROMPT_CACHE_TTL=5m"
     assert env[0] == "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=1h"
     assert build_child_env(vars.view_of(), 4321, b.cfg)[0] == "CLAUDE_CODE_PROMPT_CACHE_TTL=1h"
@@ -412,4 +412,16 @@ test "fresh OpenCode jobs allow excerpts and concise reporting, never resume" {
         assert parse_cli_args(["run", "--context-file=x", "opencode", "run", option.clone(), "task"]) is .Err(_)
     }
     assert parse_cli_args(["run", "--stable-prompt", "opencode", "run", "task"]) is .Err(_)
+}
+
+test "title suppression belongs to the print child only and preserves tools" {
+    let .Ok(.Run(a)) = parse_cli_args(["run", "--no-title", "--", "/bin/claude", "--print", "--mcp-config", "m.json", "--", "task"]) else { assert false; return }
+    assert a.no_title && a.cmd.len() == 6 && a.cmd[2] == "--mcp-config"
+    let vars: Vec<(str, str)> = [("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "0"), ("ENABLE_TOOL_SEARCH", "auto")]
+    let env = child_env_with_cache(vars.view_of(), 4321, a.cfg, false, true)
+    assert env.len() == 5 && env[0] == "ENABLE_TOOL_SEARCH=auto" && env[4] == "CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1"
+    assert build_child_env(vars.view_of(), 4321, a.cfg)[0] == "CLAUDE_CODE_DISABLE_TERMINAL_TITLE=0"
+    assert parse_cli_args(["run", "--no-title", "claude"]) is .Err(_)
+    assert parse_cli_args(["run", "--no-title", "codex", "exec", "task"]) is .Err(_)
+    assert parse_cli_args(["--no-title"]) is .Err(_)
 }

@@ -463,6 +463,7 @@ Proxy options
   --compact                 Single-line status for small terminals
   --no-hud                  Plain request logs instead of the live terminal display
   --codex-chatgpt           Run Codex via its ChatGPT login and the local Responses proxy.
+  --no-title                Claude -p only. Skip automatic title requests and terminal status updates.
   --short-cache             Run only. Request a 5m Claude Code cache for short, continuous jobs.
   --compact-reply          Request concise reporting for fresh claude -p, codex exec or opencode run jobs ending in -- TASK.
   --stable-prompt           Fresh claude -p jobs. Move dynamic system sections into user context.
