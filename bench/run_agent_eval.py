@@ -33,6 +33,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from bench.benchmark_controls import add_cache_ttl, cache_label, claude_env, per_solved, priced
 from bench.tasks.catalog import TASKS, TaskSpec, get_task, inject_hidden_tests, materialize_task
 
 DEFAULT_MODELS = {
@@ -422,6 +423,7 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
 
     metrics = {
         "turns": len(rows),
+        "usage_complete": all(r["tap_ok"] and (r["cost_usd"] or 0) > 0 for r in rows),
         "api_input": api_input,
         "api_cache_read": api_cache_read,
         "api_cache_write": api_cache_write,
@@ -717,7 +719,9 @@ def run_single(
     model: str,
     transfusion_bin: str,
     timeout_s: int,
+    cache_ttl: str = "default",
 ) -> Dict[str, Any]:
+    usage_complete = True
     max_attempts = 3  # 1 initial + up to 2 transient-transport retries
     last_record: Dict[str, Any] = {}
     attempts_used = 0
@@ -755,7 +759,8 @@ def run_single(
             rc = -1
             try:
                 rc, stdout_text, stderr_text, timed_out = _run_with_process_group(
-                    cmd, cwd=workspace, timeout_s=timeout_s
+                    cmd, cwd=workspace, timeout_s=timeout_s,
+                    env=claude_env(os.environ.copy(), cache_ttl) if driver == "claude" else None
                 )
             except OSError as exc:
                 rc = -2
@@ -763,6 +768,7 @@ def run_single(
             wall_time_s = round(time.monotonic() - t0, 3)
 
             metrics, saw_transient_http = extract_db_telemetry(db_path)
+            usage_complete &= metrics.get("usage_complete", False)
             total_attempt_api_input += int(metrics.get("api_input", 0))
             total_attempt_api_cache_write += int(metrics.get("api_cache_write", 0))
             total_attempt_api_cache_read += int(metrics.get("api_cache_read", 0))
@@ -817,6 +823,7 @@ def run_single(
             }
             last_record = record
         except Exception as exc:
+            usage_complete = False
             reason = f"runner_exception:{type(exc).__name__}"
             last_record = {
                 "ts": int(time.time()),
@@ -851,6 +858,8 @@ def run_single(
             _cleanup_db(db_path)
             shutil.rmtree(tmp_root, ignore_errors=True)
 
+        last_record["attempt_usage_complete"] = usage_complete
+        last_record["cache_ttl"] = cache_label(last_record) if cache_ttl == "default" else cache_ttl
         # Includes workspace setup, verification, cleanup and transport backoff.
         last_record["total_attempt_wall_s"] = round(time.monotonic() - task_start, 3)
         last_record["total_attempt_api_cache_write"] = total_attempt_api_cache_write
@@ -945,6 +954,17 @@ def _dedupe_latest(
         prev = latest.get(key)
         if prev is not None and not prev.get("transport_error", False) and rec.get("transport_error", False):
             continue
+        if prev is not None and prev.get("transport_error"):
+            # A resumed job adds new attempts to the previous exhausted retry budget.
+            rec = dict(rec)
+            rec["attempt_usage_complete"] = priced(prev) and priced(rec)
+            for field in ("attempts", "total_attempt_api_input", "total_attempt_api_cache_read",
+                          "total_attempt_api_cache_write", "total_attempt_api_output",
+                          "total_attempt_actual_billed_usd", "total_attempt_wall_s"):
+                if field in prev and field in rec:
+                    rec[field] += prev[field]
+                else:
+                    rec.pop(field, None)
         latest[key] = rec
     return sorted(
         latest.values(),
@@ -1099,6 +1119,12 @@ def aggregate_results(
             "fail_open_count": sum(int(r.get("fail_open_count", 0)) for r in rows),
             "tap_ok_rate_pct": round((tap_ok / total_turns) * 100.0, 2) if total_turns else 0.0,
         }
+        labels = {cache_label(r) for r in all_mode_rows}
+        if len(labels) > 1:
+            raise ValueError(f"{mode}: mixed cache lifetimes")
+        item["cache_ttl"] = next(iter(labels), None)
+        item.update(per_solved(passed, total_attempt_usd if all(map(priced, all_mode_rows)) else None,
+                               item["total_attempt_wall_s"]))
         summary_by_mode[mode] = item
         csv_rows.append(item)
 
@@ -1145,6 +1171,7 @@ def _write_reports(out_json: Path, out_csv: Path, report: Dict[str, Any], csv_ro
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Run TRANSFUSION A/B coding-agent eval suite.")
+    add_cache_ttl(p)
     p.add_argument("--driver", choices=("opencode-nvidia", "claude"), default="opencode-nvidia")
     p.add_argument("--model", default=None, help="Override model ID for selected driver.")
     p.add_argument("--modes", default="passthrough,safe,balanced")
@@ -1163,6 +1190,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     model = args.model or DEFAULT_MODELS[args.driver]
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
+    if args.cache_ttl != "default" and args.driver != "claude":
+        print("--cache-ttl requires the claude driver", file=sys.stderr)
+        return 2
+    if args.cache_ttl == "1h" and any(cache_label(dict(mode=m)) == "5m" for m in modes):
+        print("--cache-ttl 1h conflicts with -5m modes", file=sys.stderr)
+        return 2
     if not modes:
         print("Error: --modes must specify at least one mode", file=sys.stderr)
         return 2
@@ -1186,6 +1219,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         if truncated:
             print(f"Repaired {jsonl_path}: truncated {truncated} trailing partial bytes")
     existing_records = _load_jsonl(jsonl_path) if args.resume else []
+    for rec in existing_records:
+        expected = cache_label(dict(mode=rec["mode"])) if args.cache_ttl == "default" else args.cache_ttl
+        if cache_label(rec) != expected:
+            print("Cache lifetime differs from resume file. Use a separate JSONL.", file=sys.stderr)
+            return 2
     completed: Set[Tuple[str, str, str, str]] = set()
     if args.resume:
         for rec in _dedupe_latest(existing_records, default_driver=args.driver, default_model=model):
@@ -1216,6 +1254,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             model=model,
             transfusion_bin=args.transfusion_bin,
             timeout_s=args.timeout,
+            cache_ttl=args.cache_ttl,
         )
         with lock:
             with jsonl_path.open("a", encoding="utf-8") as fh:

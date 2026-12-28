@@ -675,8 +675,7 @@ def build_report(
 
     b3_summary = bench3.get("summary", {}) if isinstance(bench3, dict) and isinstance(bench3.get("summary"), dict) else {}
     b3_modes = [m for m in ("passthrough", "safe", "balanced", "aggressive") if m in b3_summary and isinstance(b3_summary[m], dict)]
-    if not b3_modes:
-        b3_modes = [m for m, v in b3_summary.items() if isinstance(v, dict)]
+    b3_modes.extend(m for m, v in b3_summary.items() if m not in MODES and isinstance(v, dict))
     b3_cost_prov = _resolve_cost_provenance(bench3, b3_summary, b3_modes) if isinstance(bench3, dict) else "unpriced_or_free_tier"
     b3_is_proxy_priced = b3_cost_prov == "proxy_priced"
 
@@ -982,6 +981,26 @@ def build_report(
                 f"{cost_cell} | ${safe_float(s.get('equiv_sonnet4_usd'), 0.0):.4f} | ${safe_float(s.get('equiv_gpt41_usd'), 0.0):.4f} |"
             )
         lines.append("")
+
+        if any("wall_s_per_solved_task" in b3_summary[m] for m in b3_modes):
+            lines.extend([
+                "### Cost and Time per Solved Task", "",
+                "Each numerator includes failed jobs and retries. Only solved tasks count in the denominator. "
+                "An unspecified cache lifetime or unequal starting warmth prevents isolating compression savings.",
+                "",
+                "| Mode | Requested cache lifetime | Solved | USD / solved | Wall seconds / solved |",
+                "| :--- | :--- | ---: | ---: | ---: |",
+            ])
+            for m in b3_modes:
+                s = b3_summary[m]
+                usd = safe_float(s.get("usd_per_solved_task"), None)
+                seconds = safe_float(s.get("wall_s_per_solved_task"), None)
+                lines.append(
+                    f"| {md_cell(MODE_LABELS.get(m, m))} | {md_cell(s.get('cache_ttl') or 'default')} | "
+                    f"{fmt_int(s.get('tasks_passed'))} | {'n/a' if usd is None else f'${usd:.8f}'} | "
+                    f"{'n/a' if seconds is None else f'{seconds:.3f}'} |"
+                )
+            lines.append("")
 
         if b3_is_proxy_priced:
             lines.extend([
