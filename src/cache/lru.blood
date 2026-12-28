@@ -165,7 +165,7 @@ priv fn BlockLru.evict_tail(mut lru: BlockLru) -> bool {
     true
 }
 
-/// Removes `key` from the LRU if present (used to roll back an entry whose persistence enqueue failed).
+/// Removes `key` if present. The server never needs it: only blocks that were saved are inserted.
 pub fn BlockLru.remove(mut lru: BlockLru, key: str) -> bool {
     let .Some(idx) = lru.index.get_cloned_str(key) else {
         return false

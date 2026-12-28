@@ -2,7 +2,9 @@ namespace transfusion
 
 pub const MAX_PERSIST_BLOCK_BYTES: u64 = 4_194_304 // 4 MiB
 pub const MAX_SNAPSHOT_BYTES: u64 = 1_048_576 // 1 MiB
-priv const DB_READ_THROUGH_TIMEOUT_NS: u64 = 5_000_000u64 // 5 ms total request deadline
+/// Total time one request waits for stored blocks. Only a cache miss waits at all, and giving up costs the
+/// provider's prompt cache, which is far more expensive than this.
+priv const DB_READ_THROUGH_TIMEOUT_NS: u64 = 50_000_000u64
 priv const TOOLS_POLICY_KEY: str = "__session_tools_policy__"
 priv const TOOLS_MIN_MEMO_KEY: str = "__session_tools_min_v1__"
 priv const SYS_POLICY_KEY: str = "__session_sys_policy__"
@@ -89,6 +91,8 @@ pub struct ScannedRequest {
     pub latest_user_spans: Vec<(u64, u64)> = [],
     pub recent_error_spans: Vec<(u64, u64)> = [],
     pub recent_tool_arg_spans: Vec<(u64, u64)> = [],
+    /// Byte offset just past the latest assistant message. Results before it were in an earlier request.
+    pub last_assistant_end: u64 = 0,
     priv decoded: Vec<DecodedTarget> = [],
     pub last_decoded_tidx: Option<u64> = Option.None,
     pub last_decoded_span_start: u64 = 0,
@@ -208,6 +212,8 @@ pub struct PrefixProcessResult {
     pub cache_misses: u64 = 0,
     pub blocks_modified: u64 = 0,
     pub fail_open: bool = false,
+    /// The store did not answer or could not save, so new text was sent whole. Older text was still replayed.
+    pub store_missed: bool = false,
 }
 
 priv struct ToolCallMeta {
@@ -2089,6 +2095,7 @@ priv fn finish_scan(route: RouteKind, client_session_id: str, mut st: ScanState)
         stream: st.top.stream,
         tools_span_start: st.top.tools_span_start,
         tools_span_end: st.top.tools_span_end,
+        last_assistant_end: st.ctx.last_assistant_end,
         targets: std.mem.replace(mut st.targets, []),
     }
     // Top-level spans are fresh only when this request pins the session policy.
@@ -2661,7 +2668,7 @@ priv fn resolve_miss_block(
 
 /// Runs the full prefix-stability pipeline using a caller-supplied compression callback.
 /// - Enforces explicit-range escape hatch and sensitive-path bypass before lookup/compression.
-/// - Issues at most ONE batched `GetBlocks` read-through per request with a single 5 ms deadline.
+/// - Issues at most ONE batched `GetBlocks` read-through per request with a single `DB_READ_THROUGH_TIMEOUT_NS` deadline.
 /// - Fails open cleanly on DB `Unavailable` or `PutBlock` queue saturation (rolling back LRU).
 /// - Persists `unchanged = 1` with empty `comp_text` so raw tool outputs never hit disk in plaintext.
 priv fn process_request_prefix_with(
@@ -3168,7 +3175,8 @@ priv fn hydrate_db_block_entry(row: CompressedBlockRow, fallback_orig_bytes: u64
 /// - `StorePolicy.Unavailable`: fails open immediately (zero compression, zero `tools[]` minification).
 /// - `StorePolicy.MemoryOnly` (`--no-db`): never evicts a pinned block or policy. Once one does not fit, every
 ///   later miss stays raw while retained entries keep replaying.
-/// - `StorePolicy.Persistent`: atomic request-wide `PutBatch` publication with full LRU rollback on queue full.
+/// - `StorePolicy.Persistent`: new blocks are committed to SQLite before they are sent. If that fails they are sent
+///   whole, with `fail_open` set, and stay whole.
 /// Pass 2 bases are strictly transcript-local and bound into cache keys (`:b<hash8>`) so cross-conversation
 /// disclosure is structurally impossible. `AnthropicCountTokens` is strictly read-only; under `MemoryOnly` it
 /// plans admission against the remaining capacity so it counts exactly what inference would send.
@@ -3475,6 +3483,7 @@ priv fn resolve_scanned_request(
     let blocks_evicted: bool = false
     let stage_blocks: bool = !is_readonly_route || memory_only
     let misses_stay_raw: bool = false
+    let store_missed: bool = false
     let should_read_blocks_db: bool = cache_mu.with { mut st =>
         let li: u64 = 0u64
         while li < n_targets {
@@ -3550,22 +3559,22 @@ priv fn resolve_scanned_request(
             let now_ns = std.perf.now_ns()
             let rem_ns: u64 = if deadline_ns > now_ns { deadline_ns - now_ns } else { 0u64 }
             let outcomes_opt = lookup_blocks_read_through(ch, move lookup_keys, rem_ns)
-            let .Some(outcomes) = move outcomes_opt else {
-                res.fail_open = true
-                return res
+            // Without an answer, whatever is missing here goes out whole this once and the next turn asks again.
+            let outcomes: Vec<BlockLookupOutcome> = match move outcomes_opt {
+                .Some(got) => got,
+                .None => [],
             }
+            for o in outcomes.view_of() { if o is .Unavailable { store_missed = true } }
+            if outcomes.is_empty() { store_missed = true }
+            if store_missed { misses_stay_raw = true }
             let mlen: u64 = miss_indices.len()
             let oi: u64 = 0u64
-            while oi < mlen {
+            while oi < mlen && !outcomes.is_empty() {
                 let idx = miss_indices[oi]
                 let t = scan.targets[idx]
                 let out_item = outcomes[oi].clone()
                 match move out_item {
-                    .Unavailable => {
-                        res.fail_open = true
-                        return res
-                    },
-                    .Absent => (),
+                    .Unavailable | .Absent => (),
                     .Found(row) => {
                         let hydrated = hydrate_db_block_entry(row, t.orig_bytes, t.content_hash)
                         let (winning, handle) = cache_mu.with { mut st =>
@@ -3579,15 +3588,11 @@ priv fn resolve_scanned_request(
                 oi += 1u64
             }
             let po: u64 = 0u64
-            while po < policy_miss.len() {
+            while po < policy_miss.len() && !outcomes.is_empty() {
                 let slot = policy_miss[po]
                 let pol_item = outcomes[mlen + po].clone()
                 match move pol_item {
-                    .Unavailable => {
-                        res.fail_open = true
-                        return res
-                    },
-                    .Absent => (),
+                    .Unavailable | .Absent => (),
                     .Found(row) => {
                         let hydrated = hydrate_db_block_entry(row, 0u64, policies[slot].content_hash)
                         let (winning, _) = cache_mu.with { mut st =>
@@ -3602,14 +3607,20 @@ priv fn resolve_scanned_request(
     }
 
     let has_any_confirmed_miss: bool = false
+    let has_any_hit: bool = n_settled > 0u64
     let hc: u64 = 0u64
     while hc < n_targets {
-        if !bypassed[hc] && (cached_entries[hc] is .None) && (db_resolved[hc] is .None) {
-            has_any_confirmed_miss = true
-            break
+        if !bypassed[hc] {
+            if (cached_entries[hc] is .None) && (db_resolved[hc] is .None) { has_any_confirmed_miss = true }
+            else { has_any_hit = true }
         }
         hc += 1u64
     }
+    // A stored policy or result means this session went through a store before. Whatever it sent compressed has a
+    // row, so an older result without one was sent whole: its save failed, a read timed out, or a screen skipped it.
+    // Responses can list the outputs of parallel calls between those calls, so age is unknown there.
+    let session_known: bool = store_policy == StorePolicy.Persistent && route != RouteKind.OpenAiResponses
+        && (has_any_hit || (policies[POLICY_TOOLS].entry is .Some(_)) || (policies[POLICY_SYSTEM].entry is .Some(_)))
     // Repair preservation is replay-only. Queue admission can precede a failed
     // commit, and the local LRU cannot settle a policy race between SQLite users.
     // Pinning a new policy would require durable, cross-process agreement before
@@ -3745,7 +3756,7 @@ priv fn resolve_scanned_request(
                 res.cache_misses += 1u64
                 // A --no-db miss at capacity may already have been sent raw: never compress it.
                 if misses_stay_raw {
-                    fresh[i - n_settled].kind = SettledKind.SealedRaw
+                    if memory_only { fresh[i - n_settled].kind = SettledKind.SealedRaw }
                     i += 1u64
                     continue
                 }
@@ -3838,7 +3849,12 @@ priv fn resolve_scanned_request(
                     content: move orig_text,
                     content_hash: t.content_hash.clone(),
                 }
-                let out = transfusion.compress.run_compression_pipeline(mode, comp_inp, snap_ref_opt, comp_ctx)
+                let sent_whole: bool = session_known && t.span_end <= scan.last_assistant_end
+                let out = if sent_whole {
+                    transfusion.compress.unchanged_outcome(comp_inp.content)
+                } else {
+                    transfusion.compress.run_compression_pipeline(mode, comp_inp, snap_ref_opt, comp_ctx)
+                }
 
                 // Credential screening AFTER compression too (fail-open, never persist).
                 if out.changed && transfusion.compress.contains_credential_pattern(out.comp_text) {
@@ -3924,12 +3940,56 @@ priv fn resolve_scanned_request(
         i += 1u64
     }
 
-    // Step 4: ATOMIC request-wide publish (read-only count_tokens only plans it, and only in MemoryOnly mode).
+    // Step 4: save new blocks, then publish them to the shared cache (read-only count_tokens only plans it, and only
+    // in MemoryOnly mode). SQLite commits before anything compressed is sent, and its row is the one that counts.
     if stage_blocks && (staged_blocks.len() > 0u64 || staged_snaps.len() > 0u64) {
-        let (publish_failed, winners, handles): (bool, Vec<(u64, BlockCacheEntry)>, Vec<Option<BlockHandle>>) = cache_mu.with { mut st =>
-            let inserted_keys: Vec<str> = []
+        let stored: Vec<BlockCacheEntry> = []
+        let save_failed: bool = false
+        if store_policy == StorePolicy.Persistent {
+            let rows: Vec<CompressedBlockRow> = Vec.with_capacity<CompressedBlockRow>(staged_blocks.len())
+            for sb in staged_blocks.view_of() {
+                rows.push(CompressedBlockRow {
+                    session_id: session_id.clone(),
+                    tool_use_id: sb.tool_use_id.clone(),
+                    content_hash: sb.content_hash.clone(),
+                    pass_ver: sb.entry.pass_ver,
+                    orig_bytes: sb.entry.orig_bytes.to_i64(),
+                    comp_bytes: sb.entry.comp_bytes.to_i64(),
+                    comp_text: sb.entry.comp_text.clone(),
+                    pass_name: sb.entry.pass_name.clone(),
+                    unchanged: if sb.entry.unchanged { 1 } else { 0 },
+                })
+            }
+            let snaps: Vec<FileSnapshotRow> = Vec.with_capacity<FileSnapshotRow>(staged_snaps.len())
+            for sn in staged_snaps.view_of() {
+                snaps.push(FileSnapshotRow {
+                    session_id: sn.session_id.clone(),
+                    file_path: sn.file_path.clone(),
+                    content_hash: sn.content_hash.clone(),
+                    turn_seen: sn.turn_seen,
+                    content: sn.content.clone(),
+                })
+            }
+            let saved: Option<Vec<CompressedBlockRow>> = if store_ch_opt is .Some(ch) { save_blocks(ch, rows, snaps) } else { Option.None }
+            if move saved is .Some(winners) {
+                let at: u64 = 0u64
+                for row in move winners {
+                    stored.push(hydrate_db_block_entry(row, staged_blocks[at].entry.orig_bytes, staged_blocks[at].content_hash))
+                    at += 1u64
+                }
+            } else {
+                // Not saved, so send these whole and keep them whole. Everything saved earlier still replays.
+                save_failed = true
+                for sb in staged_blocks.view_of() {
+                    let raw_name: str = if sb.policy_slot == Option.Some(POLICY_TOOLS) { "tools_raw" }
+                        else if sb.policy_slot is .Some(_) { NEW_SESSION_SYS_POLICY }
+                        else { "unsaved" }
+                    stored.push(BlockCacheEntry { pass_ver: sb.entry.pass_ver, orig_bytes: sb.entry.orig_bytes, comp_bytes: sb.entry.orig_bytes, pass_name: raw_name })
+                }
+            }
+        }
+        let (winners, handles): (Vec<(u64, BlockCacheEntry)>, Vec<Option<BlockHandle>>) = cache_mu.with { mut st =>
             let entry_handles: Vec<Option<BlockHandle>> = []
-            let batch_blocks: Vec<CompressedBlockRow> = []
             let conflicts: Vec<(u64, BlockCacheEntry)> = []
             let plan = st.blocks.admission_plan()
             let bi: u64 = 0u64
@@ -3944,87 +4004,23 @@ priv fn resolve_scanned_request(
                     // Declined for capacity: an unchanged, unnamed winner reverts this block or policy to raw.
                     st.blocks.pin_if_fits(sb.key, sb.entry.clone()) ?? (BlockCacheEntry {}, false)
                 } else {
-                    st.blocks.put_if_absent(sb.key.clone(), sb.entry.clone())
+                    let (kept, fresh_entry) = st.blocks.put_if_absent(sb.key.clone(), stored[bi].clone())
+                    (kept, fresh_entry && stored[bi] == sb.entry)
                 }
-                if inserted {
-                    inserted_keys.push(sb.key.clone())
-                    if store_policy == StorePolicy.Persistent {
-                        batch_blocks.push(CompressedBlockRow {
-                            session_id: session_id.clone(),
-                            tool_use_id: sb.tool_use_id.clone(),
-                            content_hash: sb.content_hash.clone(),
-                            pass_ver: win.pass_ver,
-                            orig_bytes: win.orig_bytes.to_i64(),
-                            comp_bytes: win.comp_bytes.to_i64(),
-                            comp_text: move win.comp_text,
-                            pass_name: move win.pass_name,
-                            unchanged: if win.unchanged { 1 } else { 0 },
-                        })
-                    }
-                } else {
-                    conflicts.push((bi, win))
-                }
+                if !inserted { conflicts.push((bi, win)) }
                 entry_handles.push(if is_readonly_route { Option.None } else { st.blocks.handle(sb.key) })
                 bi += 1u64
             }
 
-            let batch_snaps: Vec<FileSnapshotRow> = []
-            if store_policy == StorePolicy.Persistent {
-                let si: u64 = 0u64
-                while si < staged_snaps.len() {
-                    let sn = staged_snaps[si]
-                    batch_snaps.push(FileSnapshotRow {
-                        session_id: sn.session_id.clone(),
-                        file_path: sn.file_path.clone(),
-                        content_hash: sn.content_hash.clone(),
-                        turn_seen: sn.turn_seen,
-                        content: sn.content.clone(),
-                    })
-                    si += 1u64
-                }
-                if batch_blocks.len() > 0u64 || batch_snaps.len() > 0u64 {
-                    if store_ch_opt is .Some(ch) {
-                        let sent_ok = send_store_command_nonblocking(
-                            ch,
-                            StoreCommand.PutBatch { blocks: move batch_blocks, snapshots: move batch_snaps },
-                        )
-                        if !sent_ok {
-                            // Full rollback: remove every block inserted by THIS request; leave snapshots untouched.
-                            let rk: u64 = 0u64
-                            while rk < inserted_keys.len() {
-                                let _ = st.blocks.remove(inserted_keys[rk])
-                                rk += 1u64
-                            }
-                            return (true, [], [])
-                        }
-                    } else {
-                        let rk: u64 = 0u64
-                        while rk < inserted_keys.len() {
-                            let _ = st.blocks.remove(inserted_keys[rk])
-                            rk += 1u64
-                        }
-                        return (true, [], [])
-                    }
+            // Snapshots only ever describe text whose blocks were saved (or MemoryOnly mode).
+            if !save_failed {
+                for sn in staged_snaps.view_of() {
+                    let _ = st.snapshots.put_latest(make_snapshot_cache_key(sn.session_id, sn.file_path), sn.clone())
                 }
             }
-
-            // Update SnapshotLru ONLY after PutBatch succeeded (or in MemoryOnly mode).
-            let su: u64 = 0u64
-            while su < staged_snaps.len() {
-                let sn = staged_snaps[su]
-                let skey = make_snapshot_cache_key(sn.session_id, sn.file_path)
-                let _ = st.snapshots.put_latest(skey, sn.clone())
-                su += 1u64
-            }
-            (false, conflicts, entry_handles)
+            (conflicts, entry_handles)
         }
-        if publish_failed {
-            res.replayed_stripped_bytes = 0u64
-            res.fail_open = true
-            res.rewritten = Option.None
-            res.sent_bytes = body.len
-            return res
-        }
+        if save_failed { store_missed = true }
         // Conflicts arrive in staging order. Reconcile both the wire edit and
         // its inspection outside the lock, including unchanged -> changed races.
         let wi = 0u64
@@ -4205,6 +4201,11 @@ priv fn resolve_scanned_request(
     if !is_readonly_route {
         let sent: [u8] = if res.rewritten is .Some(nb) { nb.view_of() } else { body }
         extend_settled(mut settled, scan.targets, bases, move live_by_path, fresh, placed, sent)
+    }
+    // Reported like any other fail-open. What was saved earlier has still been replayed above.
+    if store_missed {
+        res.store_missed = true
+        res.fail_open = true
     }
     res
 }

@@ -39,7 +39,10 @@ pub fn main() -> u8 {
             for path_view in std.text.lines_views(list).view_of() {
                 let path = std.text.from_utf8_lossy(path_view)
                 let text_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(path)?) } catch { _ => Option.None }
-                let .Some(text) = text_opt else { continue }
+                let .Some(text) = text_opt else {
+                    std.sys.Stdio.eprintln("not readable as text: $path")
+                    continue
+                }
                 let content = numbered(text)
                 let whole: u64 = content.len()
                 let hash = transfusion.sha256_hex(content)

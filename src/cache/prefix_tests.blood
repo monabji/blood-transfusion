@@ -1,6 +1,6 @@
 namespace transfusion
 
-// Functional tests assert replay semantics, not the 5 ms production deadline (covered by the stalled-store test).
+// Functional tests assert replay semantics, not the 50 ms production deadline (covered by the stalled-store test).
 priv const FUNCTIONAL_DB_TIMEOUT_NS: u64 = 500_000_000u64
 priv const STORE_READY_TIMEOUT_NS: u64 = 10_000_000_000u64
 
@@ -329,7 +329,7 @@ test "mid-session pass_ver upgrade keeps historical turns byte-identical across 
 
 test "review regressions: timeout/full-queue fail-open, collisions, trailing JSON, dup keys, range aliases, snapshots" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        // 1. Stalled store with 50 missed blocks fails open in ONE ~5ms deadline (never 250ms!)
+        // 1. Stalled store with 50 missed blocks fails open in ONE 50 ms deadline (never one per block)
         let stalled_state = PrefixCacheState.new(1u64, 1_000_000u64)
         stalled_state.blocks_db_may_have_more = true
         let stalled_mu = std.sync.Mutex.new(move stalled_state)
@@ -356,7 +356,7 @@ test "review regressions: timeout/full-queue fail-open, collisions, trailing JSO
         let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
         assert ps.fail_open
         assert ps.rewritten is .None
-        assert elapsed_ms < 50u64 // single 5ms deadline, not 50*5ms = 250ms!
+        assert elapsed_ms < 1000u64 // one deadline, not 50 of them
         std.sync.Channel.close_drain(move stalled_ch) { move c => release_store_command(move c) }
         let _ = std.sync.Mutex.into_inner(move stalled_mu)
 
@@ -977,7 +977,7 @@ test "Phase 3 restart replays compressed blocks and stalled GetBlocks DB fails o
         let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
         assert p_stall.fail_open
         assert p_stall.rewritten is .None
-        assert elapsed_ms < 50u64
+        assert elapsed_ms < 1000u64
         std.sync.Channel.close_drain(move stalled_ch) { move c => release_store_command(move c) }
         let _ = std.sync.Mutex.into_inner(move stalled_mu)
     }
@@ -1316,7 +1316,9 @@ test "Phase 3 StorePolicy.Unavailable fails open, MemoryOnly blocks post-evictio
     assert prb.fail_open
     assert prb.rewritten is .None
     let rb_inner = std.sync.Mutex.into_inner(move rb_mu)
-    assert rb_inner.blocks.len() == 0u64
+    // Everything this request introduced is pinned whole, so the next turn repeats the same bytes.
+    assert rb_inner.blocks.len() > 0u64
+    for n in rb_inner.blocks.nodes.view_of() { assert n.entry.unchanged }
     assert rb_inner.snapshots.len() == 0u64
     std.sync.Channel.close_drain(move rb_ch) { move c => release_store_command(move c) }
 }
@@ -2073,7 +2075,8 @@ test "AnthropicCountTokens applies prompt passes consistently without pinning, a
     let full = process_request_prefix_mode(.AnthropicMessages, body, "", "", .Aggressive, full_mu, Option.Some(ch))
     assert full.fail_open && (full.rewritten is .None) && full.pass_savings.total() == 0u64
     let inner = std.sync.Mutex.into_inner(move full_mu)
-    assert inner.blocks.len() == 0u64 && inner.snapshots.len() == 0u64
+    assert inner.snapshots.len() == 0u64
+    for n in inner.blocks.nodes.view_of() { assert n.entry.unchanged }
     std.sync.Channel.close_drain(move ch) { move c => release_store_command(move c) }
 }
 
@@ -2394,5 +2397,140 @@ test "legacy repair policy replays a full memo across restart and fails open if 
         provide { sql.sqlite.Open(db, .{}) } {
             assert lookup_compressed_block(sid, target.block_key, target.content_hash)? is .None
         }
+    }
+}
+
+/// A session of `turns` test runs, each with its own long output.
+priv fn save_first_body(turns: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"run the tests\"}")
+    let log = make_p3_pytest_log()
+    let t: u64 = 0u64
+    while t < turns {
+        b.push_str(",{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"sf$t\",\"name\":\"Bash\",\"input\":{\"command\":\"pytest\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"sf$t\",\"content\":")
+        std.json.push_str(mut b, "run $t\n$log")
+        b.push_str("}]}")
+        t += 1u64
+    }
+    b.push_str("]}")
+    b.to_str() ?? ""
+}
+
+priv fn save_first_send(turns: u64, mu: view std.sync.Mutex<PrefixCacheState>, ch: view std.sync.Channel<StoreCommand>) -> (str, PrefixProcessResult) {
+    let body = save_first_body(turns)
+    let p = process_request_prefix_mode(.AnthropicMessages, body, "", "", .Safe, mu, Option.Some(ch))
+    let sent: str = match p.rewritten { .Some(nb) => std.text.from_utf8_lossy(nb.view_of()), .None => body }
+    (sent, p)
+}
+
+/// True when `next` repeats every message of `prev` byte for byte.
+priv fn save_first_extends(prev: str, next: str) -> bool {
+    next.starts_with(prev[0..prev.len - 2u64])
+}
+
+test "new text is sent compressed only once saved, and a failed save never changes what was sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-save-first-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("s.sqlite")?
+        let healthy = std.sync.Atomic.new<bool>(true)
+        let sent: Vec<str> = []
+        // Nobody drains this one, so nothing sent to it is ever saved.
+        let stuck: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
+        let life: u64 = 0u64
+        while life < 2u64 {
+            let st = PrefixCacheState.new(64u64, 4_194_304u64)
+            st.blocks_db_may_have_more = life > 0u64
+            let mu = std.sync.Mutex.new(move st)
+            let ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
+            scope {
+                let worker = fork { run_store_worker(db_path, true, healthy, ch) }
+                assert await_store_ready(ch)
+                if life == 0u64 {
+                    let (a, pa) = save_first_send(1u64, mu, ch)
+                    assert !pa.fail_open && pa.blocks_modified == 1u64
+                    // The save gets no answer: the new output goes out whole, the older one is still replayed.
+                    let (b, pb) = save_first_send(2u64, mu, stuck)
+                    assert pb.fail_open && pb.store_missed && pb.blocks_modified == 1u64
+                    assert save_first_extends(a, b)
+                    let (c, pc) = save_first_send(3u64, mu, ch)
+                    assert !pc.fail_open && pc.blocks_modified == 2u64
+                    assert save_first_extends(b, c)
+                    sent.push(c)
+                } else {
+                    // After a restart nothing records the second output, so it must have been sent whole.
+                    let (d, pd) = save_first_send(4u64, mu, ch)
+                    assert !pd.fail_open && pd.blocks_modified == 3u64
+                    assert save_first_extends(sent[0], d)
+                }
+                std.sync.Channel.close(ch)
+                let _ = std.tasks.Task.join_ok(move worker)
+            }
+            std.sync.Channel.close_drain(move ch) { move c => release_store_command(move c) }
+            let _ = std.sync.Mutex.into_inner(move mu)
+            life += 1u64
+        }
+        std.sync.Channel.close_drain(move stuck) { move c => release_store_command(move c) }
+    }
+}
+
+test "a stalled read replays what is known and leaves the rest whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-stalled-read-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("s.sqlite")?
+        let healthy = std.sync.Atomic.new<bool>(true)
+        let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+        let ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
+        let stuck: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
+        scope {
+            let worker = fork { run_store_worker(db_path, true, healthy, ch) }
+            assert await_store_ready(ch)
+            let (a, _) = save_first_send(1u64, mu, ch)
+            mu.with { mut st => st.blocks_db_may_have_more = true }
+            let (b, pb) = save_first_send(2u64, mu, stuck)
+            assert pb.fail_open && pb.blocks_modified == 1u64
+            assert save_first_extends(a, b)
+            let (c, pc) = save_first_send(3u64, mu, ch)
+            assert !pc.fail_open && save_first_extends(b, c)
+            std.sync.Channel.close(ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.close_drain(move ch) { move c => release_store_command(move c) }
+        std.sync.Channel.close_drain(move stuck) { move c => release_store_command(move c) }
+        let _ = std.sync.Mutex.into_inner(move mu)
+    }
+}
+
+test "a batch its sender gave up on is not saved, and an existing row wins over a new one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-batch-claim-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("s.sqlite")?
+        let healthy = std.sync.Atomic.new<bool>(true)
+        let row = CompressedBlockRow {
+            session_id: "s", tool_use_id: "t", content_hash: "h", pass_ver: 1, orig_bytes: 9, comp_bytes: 5,
+            comp_text: "first", pass_name: "p", unchanged: 0,
+        }
+        let ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(8)
+        scope {
+            // Queued before the writer starts, and given up on after BATCH_WAIT_NS.
+            assert save_blocks(ch, [row.clone()], []) is .None
+            let worker = fork { run_store_worker(db_path, true, healthy, ch) }
+            assert await_store_ready(ch)
+            let keys: Vec<BlockLookupKey> = [BlockLookupKey { session_id: "s", tool_use_id: "t", content_hash: "h" }]
+            let .Some(found) = lookup_blocks_read_through(ch, move keys, STORE_READY_TIMEOUT_NS) else { assert false; return }
+            assert found[0] is .Absent
+            let .Some(one) = save_blocks(ch, [row.clone()], []) else { assert false; return }
+            assert one[0].comp_text == "first"
+            let other = row.clone()
+            other.comp_text = "other"
+            let .Some(two) = save_blocks(ch, [move other], []) else { assert false; return }
+            assert two[0].comp_text == "first"
+            assert healthy.load(.Acquire)
+            std.sync.Channel.close(ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.close_drain(move ch) { move c => release_store_command(move c) }
     }
 }

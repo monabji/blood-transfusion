@@ -864,9 +864,13 @@ pub linear enum StoreCommand {
     Telemetry(TelemetryEvent),
     PutBlock(CompressedBlockRow),
     PutSnapshot(FileSnapshotRow),
+    /// Saves one request's new blocks in a single transaction, then answers with the stored row of each block
+    /// in order. An empty answer means nothing was saved.
     PutBatch {
         blocks: Vec<CompressedBlockRow>,
         snapshots: Vec<FileSnapshotRow>,
+        claim: std.sync.Shared<std.sync.Atomic<u32>>,
+        reply: std.sync.Sink<Vec<CompressedBlockRow>>,
     },
     GetBlocks {
         keys: Vec<BlockLookupKey>,
@@ -883,10 +887,58 @@ pub linear enum StoreCommand {
     },
 }
 
+priv const BATCH_OPEN: u32 = 0u32
+priv const BATCH_COMMITTING: u32 = 1u32
+priv const BATCH_ABANDONED: u32 = 2u32
+/// How long a request waits for its new blocks to be saved before it sends them whole.
+priv const BATCH_WAIT_NS: u64 = 50_000_000u64
+/// Extra wait once the commit itself has started and can no longer be withdrawn.
+priv const BATCH_COMMIT_WAIT_NS: u64 = 1_000_000_000u64
+
+/// Moves an open batch to `state`. Only the first of the writer and the sender succeeds.
+priv fn BatchClaim.take(c: std.sync.Atomic<u32>, state: u32) -> bool {
+    let (_, won) = c.compare_exchange(BATCH_OPEN, state, .AcqRel, .Acquire)
+    won
+}
+
+/// Saves new blocks and waits until SQLite has committed them. Returns the stored row of each block, or `None`
+/// when they are certain not to be saved, or when a started commit has not finished in time.
+priv fn save_blocks(
+    ch: std.sync.Channel<StoreCommand>,
+    move blocks: Vec<CompressedBlockRow>,
+    move snapshots: Vec<FileSnapshotRow>,
+) -> Option<Vec<CompressedBlockRow>> {
+    let want: u64 = blocks.len()
+    let claim = std.sync.Shared.new_atomic<u32>(BATCH_OPEN)
+    let reply_ch: std.sync.Channel<Vec<CompressedBlockRow>> = std.sync.Channel.new<Vec<CompressedBlockRow>>(1)
+    let sent = send_store_command_nonblocking(
+        ch, StoreCommand.PutBatch { blocks, snapshots, claim: claim.share(), reply: reply_ch.sink() },
+    )
+    let rows: Vec<CompressedBlockRow> = []
+    if sent && want > 0u64 {
+        match reply_ch.recv_timeout(BATCH_WAIT_NS) {
+            .Ok(got) => { rows = got },
+            .Err(_) => {
+                if !std.sync.Shared.with(claim, |c| BatchClaim.take(c, BATCH_ABANDONED)) {
+                    if reply_ch.recv_timeout(BATCH_COMMIT_WAIT_NS) is .Ok(got) { rows = got }
+                }
+            },
+        }
+    }
+    std.sync.Shared.release_atomic(move claim)
+    std.sync.Channel.release(move reply_ch)
+    if sent && rows.len() == want { .Some(rows) } else { .None }
+}
+
 /// Safely disposes a `StoreCommand`, waking any waiting read-through caller with an empty/None reply.
 pub fn release_store_command(move cmd: StoreCommand) {
     match move cmd {
-        .Telemetry(_) | .PutBlock(_) | .PutSnapshot(_) | .PutBatch { blocks: _, snapshots: _ } => (),
+        .Telemetry(_) | .PutBlock(_) | .PutSnapshot(_) => (),
+        .PutBatch { blocks: _, snapshots: _, claim, reply } => {
+            std.sync.Shared.release_atomic(move claim)
+            let _ = reply.try_send([])
+            std.sync.Sink.release(move reply)
+        },
         .GetBlocks { keys: _, reply } => {
             let empty: Vec<BlockLookupOutcome> = []
             let _ = reply.try_send(move empty)
@@ -977,9 +1029,8 @@ pub fn run_store_worker(
                             true
                         } catch {
                             e => {
-                                store_healthy.store(false, .Release)
                                 if !quiet {
-                                    std.sys.Stdio.eprintln("[transfusion] block write failed (store disabled): $e")
+                                    std.sys.Stdio.eprintln("[transfusion] block write failed: $e")
                                 }
                                 false
                             }
@@ -992,42 +1043,50 @@ pub fn run_store_worker(
                             true
                         } catch {
                             e => {
-                                store_healthy.store(false, .Release)
                                 if !quiet {
-                                    std.sys.Stdio.eprintln("[transfusion] snapshot write failed (store disabled): $e")
+                                    std.sys.Stdio.eprintln("[transfusion] snapshot write failed: $e")
                                 }
                                 false
                             }
                         }
                         if !ok { continue }
                     },
-                    .PutBatch { blocks, snapshots } => {
-                        let ok: bool = try {
+                    .PutBatch { blocks, snapshots, claim, reply } => {
+                        let winners: Vec<CompressedBlockRow> = Vec.with_capacity<CompressedBlockRow>(blocks.len())
+                        let abandoned: bool = false
+                        try {
                             sql.tx_write { mut tx =>
                                 provide { sql.InTx(tx.id()) } {
-                                    let bi: u64 = 0u64
-                                    while bi < blocks.len() {
-                                        let _ = insert_compressed_block(blocks[bi])?
-                                        bi += 1u64
+                                    for row in blocks.view_of() {
+                                        if insert_compressed_block(row)? {
+                                            winners.push(row.clone())
+                                        } else {
+                                            // An earlier writer, possibly another process, already fixed this block.
+                                            winners.push(lookup_compressed_block(row.session_id, row.tool_use_id, row.content_hash)? ?? row.clone())
+                                        }
                                     }
-                                    let si: u64 = 0u64
-                                    while si < snapshots.len() {
-                                        let _ = insert_file_snapshot(snapshots[si])?
-                                        si += 1u64
+                                    for row in snapshots.view_of() {
+                                        let _ = insert_file_snapshot(row)?
+                                    }
+                                    // Past this point the sender must wait for the result. A sender that gave up
+                                    // first has sent the text whole, so the compressed row must not be saved.
+                                    if !std.sync.Shared.with(claim, |c| BatchClaim.take(c, BATCH_COMMITTING)) {
+                                        abandoned = true
+                                        fail sql.Error.Transaction
                                     }
                                 }
                             }?
-                            true
                         } catch {
                             e => {
-                                store_healthy.store(false, .Release)
-                                if !quiet {
-                                    std.sys.Stdio.eprintln("[transfusion] batch write failed (store disabled): $e")
+                                winners.clear()
+                                if !quiet && !abandoned {
+                                    std.sys.Stdio.eprintln("[transfusion] batch write failed, sending new text uncompressed: $e")
                                 }
-                                false
                             }
                         }
-                        if !ok { continue }
+                        std.sync.Shared.release_atomic(move claim)
+                        let _ = reply.try_send(move winners)
+                        std.sync.Sink.release(move reply)
                     },
                     .GetBlocks { keys, reply } => {
                         let outcomes: Vec<BlockLookupOutcome> = Vec.with_capacity<BlockLookupOutcome>(keys.len())

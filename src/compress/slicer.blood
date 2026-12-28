@@ -481,6 +481,7 @@ priv const MAX_PROMOTED_CALLEES: u64 = 8u64
 priv const CALLEE_SCORE: u64 = 40u64
 priv const MAX_TEST_LABEL_LEN: u64 = 40u64
 
+@derive(Copy)
 priv struct BraceLexState {
     in_block_comment: bool = false,
     block_comment_depth: u64 = 0,
@@ -1825,8 +1826,8 @@ priv fn scan_python_symbols(
         }
         let ind = indents[li]
         while class_indents.len() > 0u64 && ind <= class_indents[class_indents.len() - 1u64] {
-            let _ = try { class_indents.pop()? } catch { std.NotFound {} => 0u64 }
-            let _ = try { class_names.pop()? } catch { std.NotFound {} => "" }
+            class_indents.truncate(class_indents.len() - 1u64)
+            class_names.truncate(class_names.len() - 1u64)
         }
         let tr = trim_ascii_slice(bytes[code_starts[first_code_idx + li]..spans[first_code_idx + li].content_end])
         let decl_opt: Option<(str, str, bool)> = if strip_keyword_prefix(tr, b"def ") is .Some(rest) {
