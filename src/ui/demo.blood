@@ -1,0 +1,164 @@
+namespace transfusion
+
+// Invented traffic for `transfusion demo`. The app labels it as demo data on every screen, and it
+// never touches the telemetry database. Blocks go through the real compression pipeline.
+
+/// Repeatable pseudo-random stream (xorshift), so demos and tests always show the same thing.
+@derive(Copy)
+pub struct DemoRng { state: u64 }
+
+pub fn DemoRng.new(seed: u64) -> DemoRng { DemoRng { state: seed | 1 } }
+
+pub fn DemoRng.below(mut r: DemoRng, n: u64) -> u64 {
+    let x = r.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    r.state = x
+    (x >> 8) % n
+}
+
+priv fn demo_model(ix: u64) -> str {
+    match ix { 0 | 1 | 2 => "claude-sonnet-5-6", 3 | 4 => "claude-haiku-5-5", _ => "claude-opus-5-6" }
+}
+
+/// One request `turn` steps into a session: a mostly cached prompt that grows as the agent works.
+pub fn demo_update(mut r: DemoRng, turn: u64, ts_ms: i64, mode: str) -> LiveRequestUpdate {
+    let model = demo_model(r.below(6))
+    let read = 14_000 + turn * 1_900 + r.below(4_000)
+    let write = 500 + r.below(3_200)
+    let input = 20 + r.below(400)
+    let output = 90 + r.below(1_400)
+    let fresh = if r.below(5) < 3 { 2_000 + r.below(26_000) } else { 0 }
+    let replayed = turn * 1_200 + r.below(3_000)
+    let logs = fresh * (35 + r.below(30)) / 100
+    let dedup = (fresh - logs) * (40 + r.below(40)) / 100
+    let junk = (fresh - logs - dedup) / 3
+    let usage = UsageTokens { input, cache_read: read, cache_write: write, output }
+    let sent = read + write + input
+    LiveRequestUpdate {
+        ts_ms,
+        session_id: "demo-${turn / 24}",
+        provider: "anthropic",
+        route: "anthropic.messages",
+        method: "POST",
+        path: "/v1/messages",
+        status: 200u16,
+        model: model.clone(),
+        mode: mode.clone(),
+        orig_est_tokens: sent + (fresh + replayed) / 4,
+        sent_est_tokens: sent,
+        new_stripped_bytes: fresh,
+        replayed_stripped_bytes: replayed,
+        api_input: input,
+        api_cache_read: read,
+        api_cache_write: write,
+        api_output: output,
+        proxy_us: 180 + r.below(320),
+        ttft_ms: 420 + r.below(700),
+        total_ms: 1_800 + r.below(9_000),
+        cost_usd: compute_cost_usd(.AnthropicMessages, 200u16, model, usage),
+        saved_usd: compute_saved_usd(.AnthropicMessages, 200u16, model, usage, fresh, replayed),
+        pass_savings: PassSavingsBytes { logs, dedup, junk, slicer: fresh - logs - dedup - junk },
+    }
+}
+
+priv fn demo_row(u: LiveRequestUpdate, id: str, project: str) -> RequestRow {
+    RequestRow {
+        id: id.clone(), ts: u.ts_ms, session_id: u.session_id.clone(), provider: u.provider.clone(),
+        route: u.route.clone(), method: u.method.clone(), path: u.path.clone(), status: 200,
+        model: u.model.clone(), stream: 1, req_bytes: (u.sent_est_tokens * 4).to_i64(), resp_bytes: 9_000, sse_events: 40,
+        orig_est_tokens: u.orig_est_tokens.to_i64(), sent_est_tokens: u.sent_est_tokens.to_i64(),
+        api_input: u.api_input.to_i64(), api_cache_read: u.api_cache_read.to_i64(),
+        api_cache_write: u.api_cache_write.to_i64(), api_output: u.api_output.to_i64(),
+        proxy_us: u.proxy_us.to_i64(), ttft_ms: u.ttft_ms.to_i64(), total_ms: u.total_ms.to_i64(),
+        cost_usd: u.cost_usd, saved_usd: u.saved_usd, tap_ok: 1, fail_open: 0,
+        project: project.clone(), mode: u.mode.clone(),
+        new_stripped_bytes: u.new_stripped_bytes.to_i64(), replayed_stripped_bytes: u.replayed_stripped_bytes.to_i64(),
+        saved_logs_bytes: u.pass_savings.logs.to_i64(), saved_dedup_bytes: u.pass_savings.dedup.to_i64(),
+        saved_junk_bytes: u.pass_savings.junk.to_i64(), saved_slicer_bytes: u.pass_savings.slicer.to_i64(),
+    }
+}
+
+/// A request that just happened, for the live part of the demo.
+pub fn demo_live_row(mut r: DemoRng, n: u64, now_ms: i64, mode: str) -> RequestRow {
+    let u = demo_update(mut r, 6 + n % 24, now_ms, mode)
+    u.total_ms = 0
+    u.session_id = "demo-live"
+    demo_row(u, "live$n", "checkout-api")
+}
+
+/// Ninety days of history ending at `now_ms`, with quiet weekends.
+pub fn demo_rows(now_ms: i64) -> Vec<RequestRow> {
+    let r = DemoRng.new(0x5eed_b100d)
+    let out: Vec<RequestRow> = []
+    let projects: [str; 3] = ["checkout-api", "design-system", "infra"]
+    for day in 0..90 {
+        let weekday = (now_ms / 86_400_000 - day.to_i64() + 4) % 7
+        let busy = if weekday == 0 || weekday == 6 { 2 + r.below(4) } else { 12 + r.below(26) }
+        for n in 0..busy {
+            let gap = day * 86_400_000 + (busy - n) * 420_000 + r.below(300_000)
+            let u = demo_update(mut r, n, now_ms - gap.to_i64(), "balanced")
+            // Open on a request with something to compare.
+            while day == 0 && n + 1 == busy && u.new_stripped_bytes == 0 {
+                u = demo_update(mut r, n, u.ts_ms, "balanced")
+            }
+            let id = "d${day}x$n"
+            u.session_id = "demo-$day-${n / 14}"
+            out.push(demo_row(u, id, projects[r.below(3)]))
+        }
+    }
+    out
+}
+
+priv fn demo_test_log() -> str {
+    let b = std.bytes.Bytes.with_capacity(12_000)
+    b.push_str("============================= test session starts ==============================\nplatform linux -- Python 3.14.8, pytest-9.0.2\nrootdir: /work/checkout-api\ncollected 128 items\n\n")
+    for i in 0..126 {
+        b.push_str("tests/test_cart.py::test_line_total[")
+        b.push_u64(i)
+        b.push_str("] PASSED")
+        b.push_str(std.text.repeat(" ", 24))
+        b.push_str("[")
+        b.push_u64((i + 1) * 100 / 128)
+        b.push_str("%]\n")
+    }
+    b.push_str("tests/test_cart.py::test_discount_rounding FAILED                        [ 99%]\ntests/test_cart.py::test_empty_cart PASSED                               [100%]\n\n=================================== FAILURES ===================================\n____________________________ test_discount_rounding ____________________________\n\n    def test_discount_rounding():\n        cart = Cart([Line(\"sku-1\", 3, 19.99)])\n>       assert cart.total(discount=0.15) == 50.97\nE       assert 50.974500000000006 == 50.97\n\ntests/test_cart.py:88: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_cart.py::test_discount_rounding - assert 50.974500000000006 == 50.97\n======================== 1 failed, 127 passed in 2.41s =========================\n")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn demo_lockfile() -> str {
+    let b = std.bytes.Bytes.with_capacity(40_000)
+    b.push_str("{\n  \"name\": \"checkout-web\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n")
+    for i in 0..140 {
+        b.push_str("    \"node_modules/pkg-$i\": {\n      \"version\": \"${i % 9}.${i % 13}.0\",\n      \"resolved\": \"https://registry.npmjs.org/pkg-$i/-/pkg-$i-${i % 9}.${i % 13}.0.tgz\",\n      \"integrity\": \"sha512-demo$i\"\n    },\n")
+    }
+    b.push_str("    \"\": { \"name\": \"checkout-web\" }\n  }\n}\n")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn demo_block(ix: i64, tool: str, path: str, move content: str) -> InspectionRow {
+    let out = transfusion.compress.run_compression_pipeline(
+        .Safe,
+        transfusion.compress.CompressInput {
+            tool_use_id: "toolu_demo$ix", tool_name: tool.clone(), file_path: path.clone(), meta_known: true, content: content.clone(),
+        },
+        Option.None,
+        transfusion.compress.CompressContext {},
+    )
+    let before = content.len().to_i64()
+    let after = out.comp_text.len().to_i64()
+    InspectionRow {
+        id: ix, request_id: "demo", ts: 0, session_id: "demo", block_idx: ix, tool_use_id: "toolu_demo$ix",
+        tool_name: tool.clone(), file_path: path.clone(), pass_name: if tool == "Bash" { "logs" } else { "junk" },
+        orig_bytes: before, comp_bytes: after, orig_est_tokens: before / 4, comp_est_tokens: after / 4,
+        orig_text: move content, comp_text: out.comp_text.clone(), truncated: 0,
+    }
+}
+
+pub fn demo_blocks() -> Vec<InspectionRow> {
+    [
+        demo_block(0, "Bash", "", demo_test_log()),
+        demo_block(1, "Read", "package-lock.json", demo_lockfile()),
+    ]
+}

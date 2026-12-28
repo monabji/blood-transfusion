@@ -1,0 +1,71 @@
+namespace transfusion
+
+test "switch settings survive a round trip and ignore junk" {
+    let c = SwitchConf { on: true, mode: "balanced", port: 7801, skip: ["codex"], args: ["--db=/tmp/a b=c.sqlite", "--allow-http"] }
+    let back = switch_conf_parse(switch_conf_text(c))
+    assert back.on && back.mode == "balanced" && back.port == 7801
+    assert back.skip == ["codex"] && back.args == ["--db=/tmp/a b=c.sqlite", "--allow-http"]
+    let odd = switch_conf_parse("mode=passthrough\nport=99999\nwhat\non=yes")
+    assert !odd.on && odd.mode == "safe" && odd.port == DEFAULT_PORT
+}
+
+test "switch links every agent and puts its file back" {
+    let files: [str; 3] = [
+        "{\n  \"hooks\": {},\n  \"env\": {\n    \"FOO\": \"1\"\n  }\n}\n",
+        "model = \"gpt-6\"\n\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n",
+        "{\n  \"mcp\": {\"servers\": []}\n}\n",
+    ]
+    for i in 0..LINK_AGENTS {
+        assert link_state_of(i, files[i], 7777) == .Off
+        let .Some(on) = link_edit(i, files[i], 7777, true) else { assert false; return }
+        assert link_state_of(i, on, 7777) == .On && on.contains("http://127.0.0.1:7777")
+        // Another port is another program's address.
+        assert link_state_of(i, on, 7778) == .Custom
+        assert link_edit(i, on, 7777, false) == Option.Some(files[i].clone())
+    }
+}
+
+test "switch leaves custom and unreadable configs alone" {
+    assert link_state_of(0, "{\"env\":{\"ANTHROPIC_BASE_URL\":\"https://gateway.example\"}}", 7777) == .Custom
+    assert link_state_of(1, "model_provider = \"azure\"\n", 7777) == .Custom
+    assert link_state_of(1, "openai_base_url = \"https://gateway.example\"\n", 7777) == .Custom
+    assert link_state_of(2, "{\"provider\":{\"openai\":{\"options\":{\"baseURL\":\"https://x\"}}}}", 7777) == .Custom
+    assert link_state_of(0, "{ // comment\n}", 7777) == .Unreadable
+    assert link_edit(0, "{ // comment\n}", 7777, true) is .None
+    assert link_state_of(0, "", 7777) == .Off
+}
+
+test "switch service file quotes paths and names custom homes apart" {
+    let u = unit_text("/home/a b/50%/$$x/transfusion", "/home/a b")
+    assert u.contains("ExecStart=\"/home/a b/50%%/$$$$x/transfusion\" service \"/home/a b\"\n")
+    assert service_id("/h/.transfusion", "/h/.transfusion") == "transfusion"
+    assert service_id("/tmp/x", "/h/.transfusion").starts_with("transfusion-")
+}
+
+test "CLI parses the switch commands" {
+    let .Ok(.SwitchOn(a)) = parse_cli_args(["on", "--mode", "balanced", "--port=7800", "--upstream", "http://127.0.0.1:1", "--allow-http"]) else { assert false; return }
+    assert a.mode == Option.Some("balanced") && a.port == Option.Some(7800u16)
+    assert a.args == ["--upstream=http://127.0.0.1:1", "--allow-http"]
+    assert parse_cli_args(["on", "--mode", "passthrough"]) is .Err(_)
+    assert parse_cli_args(["on", "--nope"]) is .Err(_)
+    assert parse_cli_args(["off"]) is .Ok(.SwitchOff(false))
+    assert parse_cli_args(["off", "--now"]) is .Ok(.SwitchOff(true))
+    assert parse_cli_args(["mode", "aggressive"]) is .Ok(.SwitchMode(_))
+    assert parse_cli_args(["mode", "loud"]) is .Err(_)
+    assert parse_cli_args(["status"]) is .Ok(.SwitchStatus)
+    assert parse_cli_args(["demo"]) is .Ok(.Demo)
+    let .Ok(.Serve(p)) = parse_cli_args(["proxy", "--port", "7900"]) else { assert false; return }
+    assert p.cfg.port == 7900
+}
+
+test "Codex with a ChatGPT login is routed to the ChatGPT backend" {
+    let raw = "POST /v1/responses HTTP/1.1\r\nHost: x\r\nchatgpt-account-id: a\r\nContent-Length: 2\r\n\r\n{}"
+    let scan_pos: u64 = 0
+    let head_end = http.scan_head(raw, mut scan_pos)?
+    let head = http.parse_head(raw, head_end)?
+    let chat = copy_forward_headers(raw, head.headers)
+    assert build_upstream_request(ProxyConfig {}, head, raw, chat.clone(), Provider.OpenAi, []).url == "https://chatgpt.com/backend-api/codex/responses"
+    assert build_upstream_request(ProxyConfig {}, head, raw, http.ClientHeaders.new(), Provider.OpenAi, []).url == "https://api.openai.com/v1/responses"
+    let forced = ProxyConfig { openai_upstream: "https://gateway.example" }
+    assert build_upstream_request(forced, head, raw, move chat, Provider.OpenAi, []).url == "https://gateway.example/v1/responses"
+}

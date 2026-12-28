@@ -1,0 +1,52 @@
+namespace transfusion
+
+test "Turning a JSON setting on and off restores the file byte for byte" {
+    let path: [str; 2] = ["env", "ANTHROPIC_BASE_URL"]
+    let files: [str; 6] = [
+        "{\n  \"theme\": \"dark\",\n  \"hooks\": {\"a\": [1, \"}\", {}]}\n}\n",
+        "{\"theme\":\"a\\\"{b\"}",
+        "{\n  \"env\": {\n    \"FOO\": \"1\"\n  },\n  \"n\": 1.50e3\n}",
+        "{\n\t\"model\": \"opus\",\n\t\"env\": {\"FOO\":\"1\",\"BAR\":\"2\"}\n}\n",
+        "{}",
+        "{\n}\n",
+    ]
+    for f in files {
+        let .Some(on) = json_set(f, path, "http://127.0.0.1:7777") else { assert false; return }
+        assert json_is_object(on)
+        assert json_get(on, path) == Option.Some("\"http://127.0.0.1:7777\"")
+        assert json_set(on, path, "http://127.0.0.1:7777") == Option.Some(on.clone())
+        let off = json_unset(on, path)
+        assert json_is_object(off)
+        if json_skip(f, 1) + 1 < f.len() && f.byte(json_skip(f, 1)) != 125u8 { assert off == f }
+        assert json_get(off, path) is .None
+    }
+}
+
+test "JSON removal handles a setting anywhere in its object" {
+    let path: [str; 2] = ["env", "X"]
+    assert json_unset("{\"env\":{\"A\":\"1\",\"X\":\"2\"}}", path) == "{\"env\":{\"A\":\"1\"}}"
+    assert json_unset("{\"env\":{\"A\":\"1\",\"X\":\"2\",\"B\":\"3\"}}", path) == "{\"env\":{\"A\":\"1\",\"B\":\"3\"}}"
+    assert json_unset("{\"a\":1,\"env\":{\"X\":\"2\"}}", path) == "{\"a\":1}"
+    assert json_unset("{\"a\":1}", path) == "{\"a\":1}"
+}
+
+test "JSON edits build missing parents and refuse files they can't read" {
+    let path: [str; 4] = ["provider", "openai", "options", "baseURL"]
+    let .Some(on) = json_set("{\"a\": true}", path, "u") else { assert false; return }
+    assert json_is_object(on) && json_get(on, path) == Option.Some("\"u\"")
+    assert json_unset(on, path) == "{\"a\": true}"
+    for bad in ["", "[]", "{\"a\": 1,}", "{ // note\n}", "{\"provider\": 3}", "{\"a\": 1} x"] {
+        assert json_set(bad, path, "u") is .None
+    }
+}
+
+test "TOML edits stay in the top level and leave the user's own value alone" {
+    let f = "# mine\nmodel = \"gpt-6\"\n\n[projects.\"/x\"]\nopenai_base_url = \"nested\"\n"
+    assert toml_get(f, "openai_base_url") is .None
+    assert toml_get(f, "model") == Option.Some("gpt-6")
+    let on = toml_set(f, "openai_base_url", "u")
+    assert toml_get(on, "openai_base_url") == Option.Some("u")
+    assert toml_unset(on, "openai_base_url", "u") == f
+    assert toml_unset(on, "openai_base_url", "other") == on
+    assert toml_unset(f, "openai_base_url", "nested") == f
+}

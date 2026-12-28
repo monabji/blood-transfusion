@@ -1,0 +1,274 @@
+namespace transfusion
+
+// The control panel: owns the terminal, turns the switch, and follows the telemetry the background
+// proxy writes. It carries no traffic itself, so closing it changes nothing. State changes live in
+// `state.blood`, drawing in `views.blood`.
+
+priv const UI_FRAME_NS: u64 = 66_000_000
+priv const UI_IDLE_NS: u64 = 250_000_000
+
+/// Whether this terminal can show the app.
+pub fn ui_should_open() -> bool needs { std.sys.Stdio, std.sys.Env } {
+    if (std.sys.Env.var_non_empty("TERM") ?? "dumb") == "dumb" { return false }
+    std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+}
+
+/// Reads `key=value` preferences. Unknown keys and values are ignored.
+pub fn ui_apply_prefs(mut s: UiState, text: str) {
+    for line in text.lines() {
+        let pair = std.text.split_once(line, "=") ?? std.text.Pair { before: "", after: "" }
+        let value = pair.after.trim()
+        match pair.before.trim() {
+            "theme" => { for i in 0..UI_SKIN_COUNT { if ui_skin_name(i) == value { s.skin_ix = i; s.saved_skin = i } } },
+            "motion" => { s.motion = value != "off" },
+            _ => (),
+        }
+    }
+}
+
+pub fn ui_prefs_text(s: UiState) -> str {
+    "theme=${ui_skin_name(s.saved_skin)}\nmotion=${if s.motion { "on" } else { "off" }}\n"
+}
+
+priv fn ui_save_prefs(s: UiState, home: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.write_atomic(std.path.join(home, "ui.conf"), ui_prefs_text(s))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Every stored request, kept in memory so an update only reads what is new.
+priv struct UiHistory {
+    db_path: str,
+    all: Vec<RequestRow> = [],
+    stamp: i64 = -1,
+}
+
+/// Changes whenever the database or its write-ahead log does.
+priv fn db_stamp(path: str) -> i64 needs { std.sys.Fs } {
+    let one = try { let st = std.sys.Fs.stat(path)?; st.modified.ns ^ st.len.to_i64() } catch { std.sys.IoError { .. } => 0i64 }
+    let two = try { let st = std.sys.Fs.stat("$path-wal")?; st.modified.ns ^ (st.len.to_i64() << 1) } catch { std.sys.IoError { .. } => 0i64 }
+    one ^ (two << 1)
+}
+
+/// Pulls in new requests. Returns whether the rows changed.
+priv fn UiHistory.refresh(mut h: UiHistory, mut s: UiState) -> bool needs { std.sys.Fs } {
+    let stamp = db_stamp(h.db_path)
+    if stamp == h.stamp { return false }
+    // Requests are stored when they finish but dated when they start, so re-read a recent stretch.
+    let since = if h.stamp == -1 { REPORT_MIN_SAFE_TS_MS } else { s.now_ms - 3_600_000 }
+    match read_requests_since_ro(h.db_path, since) {
+        .Ok(fresh) => {
+            h.all.retain { r => r.ts < since }
+            for r in fresh.view_of() { h.all.push(r.clone()) }
+            h.stamp = stamp
+            true
+        },
+        .Err(_) => { if h.stamp == -1 { h.stamp = 0; s.warn("Couldn't read the request history.") }; false },
+    }
+}
+
+priv fn ui_read_switch(mut s: UiState, home: str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let c = switch_load(home)
+    let links: Vec<LinkState> = []
+    for i in 0..LINK_AGENTS { links.push(link_state(i, c.port)) }
+    let up = c.on && proxy_status(c.port) is .Some(_)
+    s.set_switch(c, up, move links)
+}
+
+priv fn ui_turn(mut s: UiState, home: str, on: bool) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.os.Libc,
+} {
+    let c = switch_load(home)
+    if on { switch_use_db(home, mut c) }
+    let done = if on { switch_on(home, mut c) } else { switch_off(home, mut c, false) }
+    s.busy = false
+    s.now_ns = std.perf.now_ns()
+    ui_read_switch(mut s, home)
+    match done {
+        .Ok(_) => s.say(if on {
+            "On. New sessions are filtered. An open Claude Code session may join too, which refills its cache once."
+        } else {
+            "Off. New sessions go straight to the provider."
+        }),
+        .Err(msg) => { s.problem = msg },
+    }
+}
+
+/// Opens the full-screen control panel. `demo` shows labelled sample data and changes nothing.
+pub fn run_ui(demo: bool) -> u8 needs {
+    std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+} {
+    let signals = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("transfusion: cannot watch SIGINT and SIGTERM")
+            return 1u8
+        }
+    }
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let home = state_dir()
+    let s = UiState.new(std.perf.now_ns())
+    s.now_ms = std.time.wall_ns() / 1_000_000
+    s.demo = demo
+    let history = UiHistory { db_path: default_db_path() }
+    if demo {
+        history.all = demo_rows(s.now_ms)
+        let warm = DemoRng.new(29)
+        for i in 0..14 { history.all.push(demo_live_row(mut warm, 1_000 + i, s.now_ms - (118 - i.to_i64() * 8) * 1000, "balanced")) }
+        s.set_switch(SwitchConf { on: true, mode: "balanced" }, true, [LinkState.On, LinkState.On, LinkState.Off])
+        s.skipped[2] = true
+    } else {
+        ui_apply_prefs(mut s, std.sys.Fs.read_text(std.path.join(home, "ui.conf")) ?? "")
+        ui_read_switch(mut s, home)
+        let _ = history.refresh(mut s)
+        if !s.on { s.switched_ns = 0 }
+    }
+    s.set_rows(history.all.view_of())
+
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let config = tui.RunConfig { title: "Blood Transfusion", tick_ms: 66 }
+    let rt = tui.Runtime.new<UiMsg>(100u16, 32u16, .Dark, terminal.caps_from_env(), config)
+    let host = tui.open_host(config)
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        std.sys.Stdio.eprintln("transfusion: this terminal doesn't support the app. See transfusion --help for commands.")
+        return 1u8
+    }
+    let size = host.size()
+    if size.ws_col > 0 && size.ws_row > 0 {
+        rt.resize(size.ws_col, size.ws_row)
+        rt.note_host_size(size)
+    }
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let events: Vec<terminal.Event> = []
+    let applied_skin = UI_SKIN_COUNT
+    let applied_depth = rt.caps.color
+    let demo_rng = DemoRng.new(s.now_ns)
+    let demo_count = 0u64
+    let next_demo = 0u64
+    let next_check = s.now_ns + 1_500_000_000
+    let next_rows = 0u64
+    let turn: Option<bool> = Option.None
+    let running = true
+    while running && host.is_tty() {
+        s.now_ns = std.perf.now_ns()
+        s.now_ms = std.time.wall_ns() / 1_000_000
+        let sig = std.sys.Signals.try_recv(signals) ?? Option.None
+        if sig is .Some(_) { break }
+
+        if demo {
+            if s.on && s.now_ns >= next_demo {
+                next_demo = s.now_ns + (1_200 + demo_rng.below(4_600)) * 1_000_000
+                history.all.push(demo_live_row(mut demo_rng, demo_count, s.now_ms, ui_mode_name(s.mode_ix)))
+                demo_count += 1
+                s.set_rows(history.all.view_of())
+            }
+        } else {
+            if s.now_ns >= next_rows {
+                next_rows = s.now_ns + 500_000_000
+                if history.refresh(mut s) { s.set_rows(history.all.view_of()) }
+            }
+            // Catches `transfusion off` in another terminal, or a proxy that died. Waits for queued
+            // changes, because reading the old settings first would undo them.
+            if s.now_ns >= next_check && s.effects.len() == 0 {
+                ui_read_switch(mut s, home)
+                next_check = s.now_ns + 2_000_000_000
+            }
+        }
+
+        // Handling one effect may queue another, so the length is read each time.
+        let at = 0u64
+        while running && at < s.effects.len() {
+            let effect = s.effects[at]
+            at += 1
+            match effect {
+                .Quit => { running = false },
+                .Switch(on) => { if demo {
+                    s.on = on
+                    s.up = on
+                    s.switched_ns = s.now_ns
+                    for i in 0..LINK_AGENTS { s.links[i] = if on && !s.skipped[i] { LinkState.On } else { LinkState.Off } }
+                } else { turn = .Some(on) } },
+                .SaveMode => {
+                    if !demo {
+                        let c = switch_load(home)
+                        c.mode = ui_mode_name(s.mode_ix)
+                        if !switch_save(home, c) { s.warn("Couldn't save the mode.") }
+                    }
+                },
+                .SetAgent(ix) => {
+                    if demo { s.links[ix] = if s.skipped[ix] { LinkState.Off } else { LinkState.On } } else {
+                        let c = switch_load(home)
+                        if !switch_agent(home, mut c, ix, !s.skipped[ix]) { s.warn("Couldn't edit the ${link_name(ix)} config file.") }
+                        ui_read_switch(mut s, home)
+                    }
+                },
+                .LoadRows => s.set_rows(history.all.view_of()),
+                .LoadBlocks => {
+                    if s.row_sel < s.rows.len() {
+                        let id = s.rows[s.row_sel].id.clone()
+                        s.blocks_for = id.clone()
+                        if demo {
+                            s.blocks = if s.rows[s.row_sel].new_stripped_bytes > 0 { demo_blocks() } else { [] }
+                        } else if read_inspect_target_ro(history.db_path, id) is .Found { blocks, .. } { s.blocks = blocks.clone() }
+                    }
+                },
+                .SavePrefs => { if !demo && !ui_save_prefs(s, home) { s.warn("Couldn't save your preferences.") } },
+                .CopyReceipt => {
+                    if demo {
+                        s.warn("Demo cards can't be copied.")
+                    } else if s.receipt.requests == 0 {
+                        s.warn("There is nothing on your card yet.")
+                    } else if copy_to_clipboard(render_receipt_markdown(s.receipt)) is .Some(_) {
+                        s.say("Donor card copied as Markdown")
+                    } else {
+                        s.warn("No clipboard tool found. Install wl-copy, xclip or xsel.")
+                    }
+                },
+            }
+        }
+        s.effects.clear()
+        if !running { break }
+
+        if applied_skin != s.skin_ix || applied_depth != rt.caps.color {
+            applied_skin = s.skin_ix
+            applied_depth = rt.caps.color
+            rt.set_theme(ui_theme(ui_skin(s.skin_ix), rt.caps.color))
+        }
+        let frame = ui_art_frame(s, rt.cols, rt.rows)
+        let _ = rt.render_with_canvas(s.now_ns, { mut v => ui_draw(mut s, mut v) }, { d, l, mut g => ui_paint(d, l, mut g, frame) })
+        if !rt.flush(mut host) { break }
+
+        // Turning the switch takes a moment, so the frame that says so goes out first.
+        if turn is .Some(on) {
+            turn = .None
+            ui_turn(mut s, home, on)
+            next_check = s.now_ns + 2_000_000_000
+            continue
+        }
+
+        let turning = s.switched_ns > 0 && s.now_ns.saturating_sub(s.switched_ns) < 1_200_000_000
+        let lively = (s.screen is .Home && s.on) || (s.screen is .Vitals && s.on)
+        let moving = s.motion && s.focused && s.overlay is .None && (turning || lively)
+        rt.compact_rx()
+        let ready = rt.poll_host(mut host, wake, rt.keys.wait_deadline(s.now_ns + if moving { UI_FRAME_NS } else { UI_IDLE_NS }), mut scratch)
+        if ready < 0 { break }
+        events.clear()
+        rt.step_bytes(b"", std.perf.now_ns(), mut events)
+        host.sync_input_deadline(rt.keys.deadline)
+        for ev in events.view_of() {
+            match rt.route_event(ev) {
+                .Some(ix) => { if rt.msg_at(ix) is .Some(msg) { ui_update(mut s, msg) } },
+                .None => ui_event(mut s, ev, rt.rx.view_of()),
+            }
+            // Later events in the batch must hit what the earlier ones changed. Paint without encoding:
+            // an encoded frame that is never flushed would leave its changes missing on screen.
+            if events.len() > 1 { rt.paint_with_canvas(s.now_ns, { mut v => ui_draw(mut s, mut v) }, { _, _, mut _g => () }) }
+        }
+    }
+    let _ = terminal.Host.close(move host)
+    0u8
+}

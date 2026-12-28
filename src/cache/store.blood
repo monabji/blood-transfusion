@@ -859,6 +859,7 @@ pub fn default_db_path() -> str needs { std.sys.Env } {
             return p
         }
     }
+    if std.sys.Env.var_non_empty("TRANSFUSION_HOME") is .Some(dir) { return std.path.join(dir, "transfusion.sqlite") }
     if std.sys.Env.var("HOME") is .Some(home) {
         if home.len() > 0 {
             return "$home/.transfusion/transfusion.sqlite"

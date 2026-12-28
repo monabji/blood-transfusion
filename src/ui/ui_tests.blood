@@ -1,0 +1,178 @@
+namespace transfusion
+
+// The app, driven without a terminal: real layout and real event routing over demo data.
+
+priv fn ui_test_state() -> UiState {
+    let s = UiState.new(1_000_000_000)
+    s.demo = true
+    s.motion = false
+    s.now_ns = 9_000_000_000
+    s.now_ms = 1_798_416_000_000
+    s.set_switch(SwitchConf { on: true, mode: "balanced" }, true, [LinkState.On, LinkState.On, LinkState.Custom])
+    s.set_rows(demo_rows(s.now_ms))
+    s.blocks = demo_blocks()
+    s.effects.clear()
+    s
+}
+
+priv fn ui_test_draw(mut a: tui.TestApp<UiMsg>, mut s: UiState) -> str {
+    a.draw { mut v => ui_draw(mut s, mut v) }
+    a.text()
+}
+
+priv fn ui_test_key(mut s: UiState, code: u32, mods: u8 = 0) {
+    ui_event(mut s, terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }, b"")
+}
+
+priv fn ui_test_size(w: u16, h: u16) {
+    let a = tui.TestApp.new<UiMsg>(w, h)
+    let want: [str; 4] = ["Transfusion is on", "Cache hit", "sonnet", "Saved per day"]
+    for i in 0..4 {
+        let s = ui_test_state()
+        s.screen = ui_screen_at(i)
+        let text = ui_test_draw(mut a, mut s)
+        assert text.contains(want[i]) && text.contains("DEMO")
+        // The footer is the first thing an overfull row squeezes.
+        assert text.contains("ctrl+p commands")
+        assert !text.contains("♥")
+        if i == 0 {
+            for name in ["safe", "balanced", "aggressive", "Claude Code", "Codex", "OpenCode", "all time"] { assert text.contains(name) }
+        }
+    }
+    let s = ui_test_state()
+    s.overlay = .Help
+    assert ui_test_draw(mut a, mut s).contains("Quit. Filtering keeps running")
+    s.overlay = .Receipt
+    let card = ui_test_draw(mut a, mut s)
+    assert card.contains("SAMPLE CARD") && card.contains("Demo numbers")
+    s.overlay = .None
+    s.open_block(0)
+    s.screen = .Requests
+    assert ui_test_draw(mut a, mut s).contains("Before")
+}
+
+test "UI fits the smallest window" { ui_test_size(60, 18) }
+
+test "UI fits a standard window" { ui_test_size(80, 24) }
+
+test "UI fits medium windows" { ui_test_size(100, 30); ui_test_size(116, 34) }
+
+test "UI fits large windows" { ui_test_size(140, 40); ui_test_size(220, 60) }
+
+test "UI asks for more room when the window is too small" {
+    let a = tui.TestApp.new<UiMsg>(50, 12)
+    let s = ui_test_state()
+    assert ui_test_draw(mut a, mut s).contains("at least 60 by 18")
+}
+
+test "UI space turns the switch, once, and shows the change" {
+    let s = ui_test_state()
+    s.demo = false
+    ui_test_key(mut s, ' ')
+    assert s.busy && s.effects.len() == 1
+    assert s.effects[0] is .Switch(false)
+    // A second press while it works must not queue the opposite change.
+    ui_test_key(mut s, ' ')
+    assert s.effects.len() == 1
+    let a = tui.TestApp.new<UiMsg>(100, 30)
+    assert ui_test_draw(mut a, mut s).contains("Turning off")
+}
+
+test "UI Home arrows reach modes and agents" {
+    let s = ui_test_state()
+    ui_test_key(mut s, terminal.KEY_DOWN)
+    ui_test_key(mut s, terminal.KEY_ENTER)
+    assert s.mode_ix == 0 && s.effects.len() == 1
+    assert s.effects[0] is .SaveMode
+    for _i in 0..3 { ui_test_key(mut s, terminal.KEY_DOWN) }
+    ui_test_key(mut s, ' ')
+    assert s.skipped[0] && s.effects.len() == 2
+    // OpenCode has its own address here, so it only explains itself.
+    ui_test_key(mut s, terminal.KEY_UP)
+    for _i in 0..3 { ui_test_key(mut s, terminal.KEY_DOWN) }
+    ui_test_key(mut s, ' ')
+    assert !s.skipped[2] && s.effects.len() == 2 && s.toast.contains("left alone")
+}
+
+test "UI says when the proxy stopped answering" {
+    let a = tui.TestApp.new<UiMsg>(100, 30)
+    let s = ui_test_state()
+    s.up = false
+    let text = ui_test_draw(mut a, mut s)
+    assert text.contains("not answering") && text.contains("Turn it off and on again")
+}
+
+test "UI keys move between screens and open a comparison" {
+    let s = ui_test_state()
+    ui_test_key(mut s, terminal.KEY_RIGHT)
+    assert s.screen is .Vitals
+    ui_test_key(mut s, '3')
+    assert s.screen is .Requests
+    ui_test_key(mut s, terminal.KEY_ENTER)
+    assert s.detail
+    ui_test_key(mut s, terminal.KEY_ESCAPE)
+    assert !s.detail
+    assert s.screen is .Requests
+}
+
+test "UI tabs and the switch respond to clicks" {
+    let a = tui.TestApp.new<UiMsg>(120, 40)
+    let s = ui_test_state()
+    let _ = ui_test_draw(mut a, mut s)
+    let tab = false
+    for c in 0..120 {
+        if a.click(c.to_u16(), 1) is .Some(ix) {
+            if a.rt.msg_at(ix) is .Some(msg) { if msg is .Go(to) { if to is .Charts { tab = true } } }
+        }
+    }
+    assert tab
+    let flips = 0u64
+    for r in 0..40 {
+        if a.click(26, r.to_u16()) is .Some(ix) { if a.rt.msg_at(ix) is .Some(msg) { if msg is .Toggle { flips += 1 } } }
+    }
+    assert flips >= 3
+}
+
+test "UI palette filters commands and runs the chosen one" {
+    let s = ui_test_state()
+    ui_test_key(mut s, 'p', terminal.MOD_CTRL)
+    assert s.overlay is .Palette
+    for i in 0..6 { ui_test_key(mut s, "charts".byte(i).to_u32()) }
+    assert s.hits.len() > 0
+    ui_test_key(mut s, terminal.KEY_ENTER)
+    assert s.screen is .Charts
+    assert s.overlay is .None
+}
+
+test "UI themes preview, cancel and save" {
+    let s = ui_test_state()
+    ui_test_key(mut s, 't')
+    ui_test_key(mut s, terminal.KEY_DOWN)
+    assert s.skin_ix == 1
+    ui_test_key(mut s, terminal.KEY_ESCAPE)
+    assert s.skin_ix == 0
+    ui_test_key(mut s, 't')
+    ui_test_key(mut s, terminal.KEY_DOWN)
+    ui_test_key(mut s, terminal.KEY_ENTER)
+    let next = ui_test_state()
+    next.motion = true
+    ui_apply_prefs(mut next, ui_prefs_text(s))
+    assert next.skin_ix == 1 && !next.motion
+    ui_apply_prefs(mut next, "theme=nope\n=\nrubbish")
+    assert next.skin_ix == 1
+}
+
+test "UI comparison keeps the lines after a long filtered run in view" {
+    let before = std.text.Builder.new()
+    for i in 0..400 { before.push_str("test_$i PASSED\n") }
+    before.push_str("FAILED boom")
+    let rows = ui_diff_rows(before.finish(), "[transfusion: 400 lines omitted]\nFAILED boom")
+    assert rows.len() < 16
+    let last = rows[rows.len() - 1].clone()
+    assert last.before_no == 401 && last.after_no == 2 && last.after == "FAILED boom" && !last.changed
+}
+
+test "UI comparison hides credentials" {
+    let rows = ui_diff_rows("Authorization: Bearer sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789", "ok")
+    for r in rows.view_of() { assert !r.before.contains("abcdefghijklmnop") }
+}

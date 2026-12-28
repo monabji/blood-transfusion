@@ -1,0 +1,469 @@
+namespace transfusion
+
+// Animated terminal art. Every painter is a pure function of its inputs and the frame time, so
+// tests can draw any moment and the app can stop the clock when motion is turned off.
+
+priv const ART_PI: f64 = 3.141592653589793
+
+pub const ART_LOGO_WIDTH: u64 = 72
+pub const ART_LOGO_ROWS: u64 = 5
+pub const ART_DRIP_ROWS: u64 = 3
+pub const ART_BAG_WIDTH: u64 = 24
+
+priv const LOGO_TRANSFUSION: [str; 5] = [
+    "██████ █████▄ ▄████▄ ██▄ ██ ▄█████ ██████ ██  ██ ▄█████ ██ ▄████▄ ██▄ ██",
+    "  ██   ██  ██ ██  ██ ███▄██ ██     ██     ██  ██ ██     ██ ██  ██ ███▄██",
+    "  ██   █████▀ ██████ ██▀███ ▀████▄ █████  ██  ██ ▀████▄ ██ ██  ██ ██▀███",
+    "  ██   ██ ▀█▄ ██  ██ ██ ▀██     ██ ██     ██  ██     ██ ██ ██  ██ ██ ▀██",
+    "  ██   ██  ██ ██  ██ ██  ██ █████▀ ██     ▀████▀ █████▀ ██ ▀████▀ ██  ██",
+]
+
+priv const LOGO_BLOOD: [str; 5] = [
+    "█████▄ ██     ▄████▄ ▄████▄ █████▄",
+    "██  ██ ██     ██  ██ ██  ██ ██  ██",
+    "█████▄ ██     ██  ██ ██  ██ ██  ██",
+    "██  ██ ██     ██  ██ ██  ██ ██  ██",
+    "█████▀ ██████ ▀████▀ ▀████▀ █████▀",
+]
+
+/// Which logo fits a given space.
+@derive(std.Eq, std.Show, Copy)
+pub enum LogoSize { Stacked, Line, Small, Text }
+
+/// Everything the painters need for one frame. Built from app state before rendering.
+pub struct ArtFrame {
+    pub skin: UiSkin,
+    /// Seconds since the app opened, frozen when motion is off.
+    pub t: f64 = 0.0,
+    /// How full the logo and the switch are, `0..1`: 1 when filtering is on, 0 when it is off.
+    pub fill: f64 = 1.0,
+    pub logo: LogoSize = .Stacked,
+    /// Money in large digits, such as `$12.40`.
+    pub hero: str = "",
+    /// IV bag level, `0..1`, and whether requests are moving through it.
+    pub bag_level: f64 = 0.0,
+    pub bag_live: bool = false,
+    pub bag_value: str = "",
+    pub bag_type: str = "",
+    /// Ages in seconds and heights of recent request beats.
+    pub beats: Vec<ArtBeat> = [],
+    pub bars: Vec<ArtBar> = [],
+    pub bar_sel: u64 = 0,
+}
+
+@derive(Copy)
+pub struct ArtBeat { pub age: f64, pub height: f64 }
+
+pub struct ArtBar { pub value: f64, pub label: str }
+
+priv fn art_style(fg: tui.Color, bg: tui.Color) -> terminal.Style { tui.to_term_style(fg, bg, 0u16) }
+
+priv fn art_bold(fg: tui.Color, bg: tui.Color) -> terminal.Style { tui.to_term_style(fg, bg, ui.tokens.ATTR_BOLD) }
+
+priv fn art_put(mut g: terminal.Grid, x: u64, y: u64, code: u32, style: terminal.Style) {
+    if std.text.Char.check(code) is .Some(ch) { terminal.put_char(mut g, x, y, ch, style) }
+}
+
+priv fn art_unit(v: f64) -> f64 {
+    if v > 0.0 { if v < 1.0 { v } else { 1.0 } } else { 0.0 }
+}
+
+priv fn art_fract(v: f64) -> f64 { v - std.f64.floor(v) }
+
+priv fn art_mix(a: tui.Color, b: tui.Color, k: f64) -> tui.Color {
+    a.tint(b, (art_unit(k) * 255.0).to_u8())
+}
+
+/// Stable pseudo-random value in `0..1` for index `i`.
+priv fn art_noise(i: u64) -> f64 {
+    art_fract(std.f64.sin(i.to_f64() * 12.9898 + 4.1414) * 43758.5453)
+}
+
+// ---------------------------------------------------------------------------
+// Logo
+// ---------------------------------------------------------------------------
+
+/// Colour of one logo pixel: empty glass above the fluid line, lit blood below it.
+priv fn logo_pixel(f: ArtFrame, x: f64, y: f64, height: f64) -> tui.Color {
+    let wave = 0.55 * std.f64.sin(x * 0.32 + f.t * 3.1) + 0.35 * std.f64.sin(x * 0.13 - f.t * 2.2)
+    let settle = art_unit((1.0 - f.fill) * 6.0)
+    let line = (1.0 - f.fill) * (height + 2.0) - 1.5 + wave * settle
+    if y < line { return art_mix(f.skin.line, f.skin.faint, 0.45) }
+    let depth = y / height
+    let base = if depth < 0.45 {
+        art_mix(f.skin.accent_hi, f.skin.accent, 0.35 + depth * 1.45)
+    } else {
+        art_mix(f.skin.accent, f.skin.accent_lo, (depth - 0.45) * 1.05)
+    }
+    // A highlight crosses the letters every few seconds, like light on wet glass.
+    let sweep = art_fract(f.t / 7.0) * 150.0 - 30.0
+    let gap = std.f64.abs(x + y * 1.6 - sweep)
+    if gap < 7.0 { art_mix(base, f.skin.accent_hi, (1.0 - gap / 7.0) * 0.55) } else { base }
+}
+
+priv fn paint_logo_word(mut g: terminal.Grid, f: ArtFrame, rows: [str], x0: u64, y0: u64, py: f64, height: f64) {
+    let bg = f.skin.bg
+    for r in 0..rows.len {
+        let col = 0u64
+        for ch in rows[r].chars() {
+            if ch != 32u32 {
+                let x = col.to_f64()
+                let top = logo_pixel(f, x, py + (r * 2).to_f64(), height)
+                let low = logo_pixel(f, x, py + (r * 2 + 1).to_f64(), height)
+                if ch == 0x2580u32 {
+                    art_put(mut g, x0 + col, y0 + r, 0x2580, art_style(top, bg))
+                } else if ch == 0x2584u32 {
+                    art_put(mut g, x0 + col, y0 + r, 0x2584, art_style(low, bg))
+                } else {
+                    art_put(mut g, x0 + col, y0 + r, 0x2580, art_style(top, low))
+                }
+            }
+            col += 1
+        }
+    }
+}
+
+/// Columns under solid letter feet where a drip can form.
+priv const DRIP_COLUMNS: [u64; 9] = [3, 12, 18, 25, 36, 45, 50, 61, 71]
+
+priv fn paint_drips(mut g: terminal.Grid, f: ArtFrame, x0: u64, y0: u64, rows: u64) {
+    if f.fill < 1.0 || rows == 0 { return }
+    let bg = f.skin.bg
+    let pixels = rows * 2
+    let blood = art_mix(f.skin.accent, f.skin.accent_lo, 0.45)
+    for i in 0..DRIP_COLUMNS.len {
+        let period = 4.2 + art_noise(i) * 5.0
+        let p = art_fract(f.t / period + art_noise(i + 31))
+        let longest = 1.4 + art_noise(i + 7) * 1.8
+        let hang = if p < 0.62 { longest * art_unit(p / 0.55) } else { longest * art_unit(1.0 - (p - 0.62) * 5.0) }
+        let fall = if p >= 0.62 { (p - 0.62) / 0.38 } else { -1.0 }
+        let drop_y = longest + fall * fall * (pixels.to_f64() + 2.0)
+        for r in 0..rows {
+            let top = (r * 2).to_f64()
+            let a = top < hang || (fall >= 0.0 && std.f64.abs(top - drop_y) < 0.8)
+            let b = top + 1.0 < hang || (fall >= 0.0 && std.f64.abs(top + 1.0 - drop_y) < 0.8)
+            let col = x0 + DRIP_COLUMNS[i]
+            let ink = art_mix(blood, f.skin.accent_lo, top / pixels.to_f64())
+            if a && b {
+                art_put(mut g, col, y0 + r, 0x2588, art_style(ink, bg))
+            } else if a {
+                art_put(mut g, col, y0 + r, 0x2580, art_style(ink, bg))
+            } else if b {
+                art_put(mut g, col, y0 + r, 0x2584, art_style(ink, bg))
+            }
+        }
+    }
+}
+
+/// Rows the logo canvas needs, including room for drips.
+pub fn logo_canvas_rows(size: LogoSize) -> u64 {
+    match size {
+        .Stacked => ART_LOGO_ROWS * 2 + 1 + ART_DRIP_ROWS,
+        .Line => ART_LOGO_ROWS + 2 + ART_DRIP_ROWS,
+        .Small => ART_LOGO_ROWS + 1,
+        .Text => 1,
+    }
+}
+
+pub fn paint_logo(area: ui.tokens.Area, mut g: terminal.Grid, f: ArtFrame) {
+    let w = area.w.to_u64()
+    let y = area.y.to_u64()
+    if f.logo == .Text || w < ART_LOGO_WIDTH {
+        let x = area.x.to_u64() + w.saturating_sub(17) / 2
+        let ink = art_mix(f.skin.muted, f.skin.accent, f.fill)
+        let _ = terminal.put_str(mut g, x, y, "blood transfusion", art_bold(ink, f.skin.bg))
+        return
+    }
+    let x = area.x.to_u64() + (w - ART_LOGO_WIDTH) / 2
+    if f.logo == .Stacked {
+        paint_logo_word(mut g, f, LOGO_BLOOD, x + (ART_LOGO_WIDTH - 34) / 2, y, 0.0, 22.0)
+        paint_logo_word(mut g, f, LOGO_TRANSFUSION, x, y + ART_LOGO_ROWS + 1, 12.0, 22.0)
+        paint_drips(mut g, f, x, y + ART_LOGO_ROWS * 2 + 1, ART_DRIP_ROWS)
+    } else if f.logo == .Small {
+        paint_logo_word(mut g, f, LOGO_TRANSFUSION, x, y, 0.0, 10.0)
+        paint_drips(mut g, f, x, y + ART_LOGO_ROWS, 1)
+    } else {
+        let _ = terminal.put_str(mut g, x, y, "B  L  O  O  D", art_bold(f.skin.muted, f.skin.bg))
+        paint_logo_word(mut g, f, LOGO_TRANSFUSION, x, y + 2, 0.0, 10.0)
+        paint_drips(mut g, f, x, y + 2 + ART_LOGO_ROWS, ART_DRIP_ROWS)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IV bag
+// ---------------------------------------------------------------------------
+
+priv fn bag_center(mut g: terminal.Grid, x: u64, y: u64, w: u64, s: str, st: terminal.Style) {
+    let len = std.text.str_width(s)
+    let _ = terminal.put_str_clipped(mut g, x + w.saturating_sub(len) / 2, y, w, s, st)
+}
+
+pub fn paint_bag(area: ui.tokens.Area, mut g: terminal.Grid, f: ArtFrame) {
+    let h = area.h.to_u64()
+    if area.w.to_u64() < ART_BAG_WIDTH || h < 14 { return }
+    let s = f.skin
+    let bg = s.bg
+    let x = area.x.to_u64() + (area.w.to_u64() - ART_BAG_WIDTH) / 2
+    let y = area.y.to_u64()
+    let glass = art_style(s.faint, bg)
+    let _ = terminal.put_str(mut g, x + 10, y, "╭──╮", glass)
+    let _ = terminal.put_str(mut g, x, y + 1, "╭─────────┴──┴─────────╮", glass)
+    let body = h - 9
+    let inner = ART_BAG_WIDTH - 2
+    let surface = (1.0 - art_unit(f.bag_level)) * (body.to_f64() - 0.6)
+    let fluid_top = if f.bag_live { s.accent } else { art_mix(s.accent, s.panel, 0.45) }
+    let fluid_low = if f.bag_live { s.accent_lo } else { art_mix(s.accent_lo, s.panel, 0.45) }
+    for r in 0..body {
+        let _ = terminal.put_str(mut g, x, y + 2 + r, "│", glass)
+        let _ = terminal.put_str(mut g, x + ART_BAG_WIDTH - 1, y + 2 + r, "│", glass)
+        if f.bag_level <= 0.0 { continue }
+        let ink = art_mix(fluid_top, fluid_low, r.to_f64() / body.to_f64())
+        for c in 0..inner {
+            let cx = c.to_f64()
+            let line = surface + 0.28 * std.f64.sin(cx * 0.55 + f.t * 2.4) + 0.18 * std.f64.sin(cx * 0.21 - f.t * 1.7)
+            let wet = r.to_f64() + 1.0 - line
+            if wet >= 1.0 {
+                art_put(mut g, x + 1 + c, y + 2 + r, 32, art_style(s.text, ink))
+            } else if wet > 0.0 {
+                terminal.put_eighth_v(mut g, x + 1 + c, y + 2 + r, (wet * 8.0).to_u8(), art_style(art_mix(ink, s.accent_hi, 0.18), bg))
+            }
+        }
+    }
+    // Bubbles rise from the outlet while requests move.
+    if f.bag_live {
+        for i in 0..5 {
+            let p = art_fract(f.t / (3.0 + art_noise(i) * 3.0) + art_noise(i + 9))
+            let by = body.to_f64() - 1.0 - p * (body.to_f64() - 1.0)
+            if by > surface + 1.0 {
+                let bx = 2 + (art_noise(i + 20) * (inner - 4).to_f64()).to_u64()
+                let ink = art_mix(fluid_top, fluid_low, by / body.to_f64())
+                art_put(mut g, x + 1 + bx, y + 2 + by.to_u64(), 0xb0, art_style(art_mix(ink, s.accent_hi, 0.6), ink))
+            }
+        }
+    }
+    // The label is the reading. Real blood bags carry one too.
+    let label_h = 5u64
+    if body >= label_h + 2 {
+        let ly = y + 2 + (body - label_h) / 2
+        let paper = if s.light { s.bg } else { s.text }
+        let pen = if s.light { s.text } else { s.bg }
+        terminal.fill_rect(mut g, terminal.rect(x + 3, ly, 18, label_h), std.text.Char(32u32), art_style(pen, paper))
+        bag_center(mut g, x + 3, ly, 18, "CACHE HIT", art_style(art_mix(pen, paper, 0.3), paper))
+        bag_center(mut g, x + 3, ly + 2, 18, f.bag_value, art_bold(s.accent_lo, paper))
+        bag_center(mut g, x + 3, ly + 4, 18, f.bag_type, art_style(art_mix(pen, paper, 0.3), paper))
+    }
+    let base = y + 2 + body
+    let _ = terminal.put_str(mut g, x, base, "╰─────────┬──┬─────────╯", glass)
+    let _ = terminal.put_str(mut g, x + 9, base + 1, "╭┴──┴╮", glass)
+    let _ = terminal.put_str(mut g, x + 9, base + 2, "│    │", glass)
+    let _ = terminal.put_str(mut g, x + 9, base + 3, "│    │", glass)
+    let _ = terminal.put_str(mut g, x + 9, base + 4, "╰─┬┬─╯", glass)
+    let _ = terminal.put_str(mut g, x + 11, base + 5, "││", glass)
+    let _ = terminal.put_str(mut g, x + 11, base + 6, "││", glass)
+    if f.bag_level > 0.0 {
+        let pool = art_style(fluid_low, bg)
+        for c in 0..4 { terminal.put_eighth_v(mut g, x + 10 + c, base + 3, 4, pool) }
+        if f.bag_live {
+            let p = art_fract(f.t / 0.8)
+            let half = (p * p * 4.0).to_u64()
+            if half < 3 {
+                let ch: u32 = if half % 2 == 0 { 0x2580 } else { 0x2584 }
+                art_put(mut g, x + 12, base + 2 + half / 2, ch, art_style(s.accent, bg))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ECG
+// ---------------------------------------------------------------------------
+
+priv const ECG_SHAPE: [f64; 12] = [0.0, 0.10, 0.16, 0.0, -0.14, 1.0, -0.38, 0.0, 0.10, 0.22, 0.14, 0.0]
+pub const ECG_SECONDS: f64 = 120.0
+
+/// Sets the dots between two heights of one dot column, so steep spikes stay connected.
+priv fn ecg_mask(col: u64, row: u64, y0: u64, y1: u64) -> u8 {
+    let lo = std.num.min<u64>(y0, y1)
+    let hi = std.num.max<u64>(y0, y1)
+    let mask = 0u8
+    for i in 0..4 {
+        let y = row * 4 + i
+        if y >= lo && y <= hi { mask = mask | (1u8 << (i * 2 + col).to_u8()) }
+    }
+    mask
+}
+
+pub fn ecg_heights(dots: u64, beats: [ArtBeat]) -> Vec<f64> {
+    let out = Vec.filled<f64>(dots, 0.0)
+    for b in beats {
+        if b.age < 0.0 || b.age >= ECG_SECONDS { continue }
+        let at = dots.to_f64() - 8.0 - b.age / ECG_SECONDS * dots.to_f64()
+        for i in 0..ECG_SHAPE.len {
+            let x = at + i.to_f64() - 5.0
+            if x >= 0.0 && x < dots.to_f64() {
+                let ix = x.to_u64()
+                let v = ECG_SHAPE[i] * b.height
+                if std.f64.abs(v) > std.f64.abs(out[ix]) { out[ix] = v }
+            }
+        }
+    }
+    out
+}
+
+/// Dot row of value `v`, with the resting line 70% of the way down.
+priv fn ecg_dot(rows: f64, v: f64) -> u64 {
+    std.num.clamp<f64>(rows * 0.70 - v * rows * 0.64, 0.0, rows - 1.0).to_u64()
+}
+
+pub fn paint_ecg(area: ui.tokens.Area, mut g: terminal.Grid, f: ArtFrame) {
+    let w = area.w.to_u64()
+    let h = area.h.to_u64()
+    if w < 10 || h < 2 { return }
+    let bg = f.skin.panel
+    let heights = ecg_heights(w * 2, f.beats.view_of())
+    let rows = (h * 4).to_f64()
+    for c in 0..w {
+        let y0 = if c == 0 { ecg_dot(rows, heights[0]) } else { ecg_dot(rows, heights[c * 2 - 1]) }
+        let y1 = ecg_dot(rows, heights[c * 2])
+        let y2 = ecg_dot(rows, heights[c * 2 + 1])
+        let age = 1.0 - c.to_f64() / w.to_f64()
+        let ink = art_mix(f.skin.accent, f.skin.accent_lo, age * 0.85)
+        for r in 0..h {
+            let mask = ecg_mask(0, r, y0, y1) | ecg_mask(1, r, y1, y2)
+            if mask != 0u8 {
+                // Braille is in nearly every font, so only ASCII terminals get the fallback.
+                let dots = if g.glyphs is .Ascii { terminal.ascii_dots_char(mask) } else { terminal.braille_char(mask) }
+                art_put(mut g, area.x.to_u64() + c, area.y.to_u64() + r, dots, art_style(ink, bg))
+            }
+        }
+    }
+    let tip = ecg_dot(rows, heights[w * 2 - 1]) / 4
+    let glow = art_mix(f.skin.accent, f.skin.accent_hi, 0.5 + 0.5 * std.f64.sin(f.t * 5.0))
+    art_put(mut g, area.x.to_u64() + w - 1, area.y.to_u64() + tip, 0x25cf, art_style(glow, bg))
+}
+
+// ---------------------------------------------------------------------------
+// Column chart
+// ---------------------------------------------------------------------------
+
+/// First column of bar `i`. Bars share the full width, so spacing can differ by one cell.
+priv fn chart_x(w: u64, n: u64, i: u64) -> u64 { i * w / n }
+
+/// Bar under column `x` of a chart `w` cells wide, for clicks.
+pub fn chart_bar_at(w: u64, n: u64, x: u64) -> u64 {
+    for i in 0..n { if x < chart_x(w, n, i + 1) { return i } }
+    n.saturating_sub(1)
+}
+
+pub fn paint_chart(area: ui.tokens.Area, mut g: terminal.Grid, f: ArtFrame) {
+    let n = f.bars.len()
+    let w = area.w.to_u64()
+    let h = area.h.to_u64()
+    if n == 0 || h < 3 || w < n { return }
+    let bg = f.skin.panel
+    let step = w / n
+    let plot = h - 1
+    let peak = 0.0
+    for b in f.bars.view_of() { if b.value > peak { peak = b.value } }
+    let label_every = (7 + step - 1) / step
+    for i in 0..n {
+        let left = chart_x(w, n, i)
+        let room = chart_x(w, n, i + 1) - left
+        let bar_w = if room > 1 { std.num.min<u64>(room - 1, 12) } else { 1 }
+        let x = area.x.to_u64() + left
+        let on = i == f.bar_sel
+        let part = if peak > 0.0 { f.bars[i].value / peak } else { 0.0 }
+        let eighths = (part * (plot * 8).to_f64() + 0.5).to_u64()
+        for r in 0..plot {
+            let under = (plot - 1 - r) * 8
+            let n8 = std.num.min<u64>(eighths.saturating_sub(under), 8).to_u8()
+            let up = 1.0 - r.to_f64() / plot.to_f64()
+            let ink = if on { f.skin.accent_hi } else { art_mix(f.skin.accent_lo, f.skin.accent, 0.25 + up * 0.9) }
+            for c in 0..bar_w {
+                if n8 > 0u8 {
+                    terminal.put_eighth_v(mut g, x + c, area.y.to_u64() + r, n8, art_style(ink, bg))
+                } else if r == plot - 1 {
+                    art_put(mut g, x + c, area.y.to_u64() + r, 0x2581, art_style(f.skin.line, bg))
+                }
+            }
+        }
+        if (n - 1 - i) % label_every == 0 && (x + 5 <= area.x.to_u64() + w) {
+            let ink = if on { f.skin.text } else { f.skin.faint }
+            let _ = terminal.put_str(mut g, x, area.y.to_u64() + h - 1, f.bars[i].label, art_style(ink, bg))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Switch and large digits
+// ---------------------------------------------------------------------------
+
+pub const ART_SWITCH_WIDTH: u64 = 14
+
+/// A slide switch that fills with blood as it turns on.
+pub fn paint_switch(area: ui.tokens.Area, mut g: terminal.Grid, f: ArtFrame) {
+    let w = ART_SWITCH_WIDTH
+    if area.w.to_u64() < w || area.h < 3 { return }
+    let s = f.skin
+    let bg = s.raised
+    let ease = f.fill * f.fill * (3.0 - 2.0 * f.fill)
+    let knob = 1 + (ease * 7.0 + 0.5).to_u64()
+    let empty = art_mix(s.line, s.faint, 0.25)
+    for c in 0..w {
+        let on_knob = c >= knob && c < knob + 5
+        let ink = if on_knob { if s.light { s.bg } else { s.text } } else if c < knob && f.fill > 0.0 { art_mix(s.accent_lo, s.accent, 0.35 + c.to_f64() / 9.0) } else { empty }
+        let x = area.x.to_u64() + c
+        let edge = c == 0 || c + 1 == w
+        if !edge {
+            art_put(mut g, x, area.y.to_u64(), 0x2584, art_style(ink, bg))
+            art_put(mut g, x, area.y.to_u64() + 2, 0x2580, art_style(ink, bg))
+        }
+        art_put(mut g, x, area.y.to_u64() + 1, 0x2588, art_style(ink, bg))
+    }
+    let y = area.y.to_u64() + 1
+    if f.fill >= 1.0 {
+        let _ = terminal.put_str(mut g, area.x.to_u64() + 3, y, "ON", art_bold(s.on_accent, art_mix(s.accent_lo, s.accent, 0.7)))
+    } else if f.fill <= 0.0 {
+        let _ = terminal.put_str(mut g, area.x.to_u64() + 8, y, "OFF", art_bold(s.text, empty))
+    }
+}
+
+priv fn big_glyph(c: u32) -> [str; 3] {
+    match c {
+        '0' => ["█▀▀█", "█  █", "█▄▄█"],
+        '1' => ["▄█ ", " █ ", "▄█▄"],
+        '2' => ["█▀▀█", "  ▄▀", "█▄▄▄"],
+        '3' => ["█▀▀█", "  ▀▄", "█▄▄█"],
+        '4' => ["█  █", "█▄▄█", "   █"],
+        '5' => ["█▀▀▀", "▀▀▀▄", "█▄▄█"],
+        '6' => ["█▀▀▀", "█▀▀█", "█▄▄█"],
+        '7' => ["▀▀▀█", "  █ ", " █  "],
+        '8' => ["█▀▀█", "█▀▀█", "█▄▄█"],
+        '9' => ["█▀▀█", "▀▀▀█", "▄▄▄█"],
+        '$' => ["▄█▄▄", "█▄█▄", "▄▄█▄"],
+        '.' => [" ", " ", "▄"],
+        '+' => ["   ", "▀█▀", "   "],
+        _ => ["", "", ""],
+    }
+}
+
+/// Whether every character has a large glyph. Labels such as `unpriced` don't.
+pub fn big_fits(s: str) -> bool {
+    for c in s.chars() { if big_glyph(c)[0].len() == 0 { return false } }
+    s.len() > 0
+}
+
+pub fn paint_hero(area: ui.tokens.Area, mut g: terminal.Grid, f: ArtFrame) {
+    let x = area.x.to_u64()
+    let end = x + area.w.to_u64()
+    for c in f.hero.chars() {
+        let rows = big_glyph(c)
+        let width = std.text.str_width(rows[0])
+        if x + width > end { return }
+        for r in 0..3 {
+            let ink = art_mix(art_mix(f.skin.good, f.skin.text, 0.35), f.skin.good, r.to_f64() / 2.0)
+            let _ = terminal.put_str(mut g, x, area.y.to_u64() + r, rows[r], art_bold(ink, f.skin.panel))
+        }
+        x += width + 1
+    }
+}

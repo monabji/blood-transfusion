@@ -53,6 +53,24 @@ priv fn send_error_response(fd: std.os.Fd, status: u16, message: str) -> bool ne
     }
 }
 
+priv fn mode_code(mode: transfusion.compress.CompressionMode) -> u64 {
+    match mode { .Passthrough => 0, .Safe => 1, .Balanced => 2, .Aggressive => 3 }
+}
+
+priv fn mode_of_code(code: u64) -> transfusion.compress.CompressionMode {
+    match code { 0 => .Passthrough, 2 => .Balanced, 3 => .Aggressive, _ => .Safe }
+}
+
+/// Answers `GET /transfusion/status`, which the switch uses to tell our proxy from another program.
+priv fn send_status_page(fd: std.os.Fd, service: str, mode: u64) -> bool needs { std.sys.Net } {
+    let name = transfusion.compress.compression_mode_name(mode_of_code(mode))
+    let body = "{\"service\":\"$service\",\"version\":\"$TRANSFUSION_VERSION\",\"mode\":\"$name\"}"
+    try {
+        std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
 priv enum ReadReqResult {
     Eof,
     Error { status: u16, msg: str },
@@ -403,6 +421,7 @@ priv fn publish_completed_request(
 /// passive gzip/zstd/identity usage tapping, fail-open forwarding, and non-blocking telemetry emit.
 pub fn handle_client_connection(
     cfg: ProxyConfig,
+    live_mode: std.sync.Atomic<u64>,
     move client_fd: std.os.Fd,
     boot_nonce: u64,
     req_seq: std.sync.Atomic<u64>,
@@ -468,6 +487,11 @@ pub fn handle_client_connection(
                 } else {
                     "/"
                 }
+                if target_path == "/transfusion/status" {
+                    let _ = send_status_page(client_fd, cfg.service_id, live_mode.load(.Acquire))
+                    return
+                }
+                let mode = mode_of_code(live_mode.load(.Acquire))
                 let safe_path = sanitize_target_for_log(target_path)
                 let method_str: str = http.method_name(head.method)
                 let is_http_10: bool = head.minor == 0u8
@@ -475,6 +499,11 @@ pub fn handle_client_connection(
 
                 let fwd_headers = copy_forward_headers(head_bytes.view_of(), head.headers)
                 let req_session_id: str = sanitize_client_session_id(fwd_headers.get("x-claude-code-session-id") ?? "")
+                // Responses over WebSocket can't be filtered. Codex falls back to HTTP on this status.
+                if head.method == http.Method.Get && target_path.starts_with("/v1/responses") && fwd_headers.contains("sec-websocket-key") {
+                    let _ = send_error_response(client_fd, 426, "use HTTP")
+                    return
+                }
                 let route_info = classify_route(head.method, target_path, fwd_headers)
                 let req_enc_str = fwd_headers.get("content-encoding") ?? ""
                 let req_enc = parse_content_encoding(fwd_headers.get("content-encoding"))
@@ -525,7 +554,7 @@ pub fn handle_client_connection(
                         body.view_of(),
                         req_enc_str,
                         req_session_id,
-                        cfg.mode,
+                        mode,
                         store_policy,
                         cache_mu,
                         store_opt,
@@ -624,7 +653,7 @@ pub fn handle_client_connection(
                                 fail_open: meta_fail_open,
                                 trace: trace_opt,
                                 project: cfg.project.clone(),
-                                mode: transfusion.compress.compression_mode_name(cfg.mode),
+                                mode: transfusion.compress.compression_mode_name(mode),
                                 new_stripped_bytes,
                                 replayed_stripped_bytes,
                                 saved_logs_bytes: pass_savings.logs,
@@ -873,7 +902,7 @@ pub fn handle_client_connection(
                         fail_open: meta_fail_open,
                         trace: trace_opt,
                         project: cfg.project.clone(),
-                        mode: transfusion.compress.compression_mode_name(cfg.mode),
+                        mode: transfusion.compress.compression_mode_name(mode),
                         new_stripped_bytes,
                         replayed_stripped_bytes,
                         saved_logs_bytes: pass_savings.logs,
@@ -1141,6 +1170,7 @@ priv fn serve_connections(
         if hud.copied_tool.len() > 0 { std.sys.Stdio.eprintln("[copied via ${hud.copied_tool}]") }
     }
 
+    let live_mode = std.sync.Atomic.new<u64>(mode_code(cfg.mode))
     let boot_nonce: u64 = std.time.wall_ns().to_u64() ^ std.perf.now_ns()
     let req_seq: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
     let store_healthy: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(!cfg.no_db && cfg.db_path.len() > 0)
@@ -1207,6 +1237,7 @@ priv fn serve_connections(
                     let client_fd = std.os.from_raw(raw_fd)
                     handle_client_connection(
                         resolved,
+                        live_mode,
                         move client_fd,
                         boot_nonce,
                         req_seq,
@@ -1228,6 +1259,7 @@ priv fn serve_connections(
         let poll_ns: u64 = if cfg.watch_signals { 100_000_000u64 } else { 10_000_000u64 }
         let last_draw = start
         let last_seen = 0u64
+        let last_control = start
         bound_port_out.store(bound_port.to_u64(), .Release)
         let running: bool = true
         while running {
@@ -1254,6 +1286,16 @@ priv fn serve_connections(
             if sig_opt is .Some(_) {
                 running = false
                 break
+            }
+
+            if cfg.control_path.len() > 0 && std.perf.now_ns() - last_control >= 200_000_000u64 {
+                last_control = std.perf.now_ns()
+                // A missing or half-written file keeps the current mode.
+                let text = std.sys.Fs.read_text(cfg.control_path) ?? ""
+                if text.contains("mode=") {
+                    let next = transfusion.compress.parse_compression_mode(switch_conf_parse(text).mode)
+                    if next is .Some(m) { live_mode.store(mode_code(m), .Release) }
+                }
             }
 
             let changed = pending > 0 && collect_startup_updates(updates, mut pending, mut hud, resolved)

@@ -37,8 +37,24 @@ pub struct ReceiptArgs {
     pub copy: bool,
 }
 
+pub struct SwitchOnArgs {
+    pub mode: Option<str> = Option.None,
+    pub port: Option<u16> = Option.None,
+    /// Other proxy options, kept for the service. Empty keeps what was set before.
+    pub args: Vec<str> = [],
+}
+
 pub enum CliAction {
     Serve(ServeArgs),
+    /// The control panel on sample data.
+    Demo,
+    SwitchOn(SwitchOnArgs),
+    /// `true` also stops the proxy, which cuts off sessions that are still open.
+    SwitchOff(bool),
+    SwitchMode(str),
+    SwitchStatus,
+    /// The background proxy, started by systemd with its state directory.
+    Service(str),
     Run(RunArgs),
     Inspect(InspectArgs),
     Stats(StatsArgs),
@@ -92,18 +108,36 @@ pub fn parse_cli_args_with_env(args: [str]) -> Result<CliAction, str> needs { st
 }
 
 priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<CliAction, str> {
+    let defaults_copy = defaults.clone()
     let cfg = move defaults
     let first = if args.len == 0 { "" } else { args[0].clone() }
     if first == "bench" { return parse_bench_args(args) }
+    if first == "on" { return parse_switch_on(args, defaults_copy) }
+    if first == "off" {
+        if args.len == 1 { return .Ok(.SwitchOff(false)) }
+        if args.len == 2 && args[1] == "--now" { return .Ok(.SwitchOff(true)) }
+        return .Err("off takes no options except --now")
+    }
+    if first == "mode" {
+        if args.len != 2 || !switch_mode_known(args[1]) { return .Err("mode expects safe, balanced or aggressive") }
+        return .Ok(.SwitchMode(args[1].clone()))
+    }
+    if first == "service" {
+        if args.len != 2 { return .Err("service expects its state directory") }
+        return .Ok(.Service(args[1].clone()))
+    }
     let run = first == "run"
     let inspect = first == "inspect"
     let stats = first == "stats"
     let receipt = first == "receipt"
+    let named_proxy = first == "proxy"
     let proxy = !inspect && !stats && !receipt
-    if first == "probe" || first == "bench-spike" || first == "--version" {
+    if first == "probe" || first == "bench-spike" || first == "--version" || first == "demo" || first == "status" {
         if args.len != 1 { return .Err("unexpected argument; see transfusion --help") }
         if first == "probe" { return .Ok(.Probe) }
         if first == "bench-spike" { return .Ok(.BenchSpike) }
+        if first == "demo" { return .Ok(.Demo) }
+        if first == "status" { return .Ok(.SwitchStatus) }
         return .Ok(.Version)
     }
     let target = ""
@@ -119,7 +153,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
     let stable_prompt = false
     let codex_chatgpt = false
     let copy = false
-    let i: u64 = if run || !proxy { 1 } else { 0 }
+    let i: u64 = if run || named_proxy || !proxy { 1 } else { 0 }
     while i < args.len {
         let arg = args[i]
         if run && arg == "--" { i += 1; break }
@@ -271,7 +305,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
             if cfg.force_upstream is .Some(_) || cfg.openai_upstream != DEFAULT_OPENAI_UPSTREAM {
                 return .Err("--codex-chatgpt cannot be combined with an upstream override")
             }
-            cfg.openai_upstream = "https://chatgpt.com/backend-api/codex"
+            cfg.openai_upstream = CHATGPT_CODEX_UPSTREAM
         }
         let cmd: Vec<str> = []
         if context_start != 0 && context_file.len() == 0 { return .Err("--context-start requires --context-file") }
@@ -345,6 +379,32 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         return .Ok(.Run(RunArgs { context_file, context_start, short_cache, no_title, codex_chatgpt, cfg: move cfg, cmd: move cmd, copy_export: copy }))
     }
     .Ok(.Serve(ServeArgs { cfg: move cfg, copy_export: copy }))
+}
+
+/// Checks `on` options with the proxy's own parser, then sets the mode and port apart.
+priv fn parse_switch_on(args: [str], defaults: ProxyConfig) -> Result<CliAction, str> {
+    let rest = args[1..args.len]
+    let .Ok(.Serve(_)) = parse_with_defaults(rest, defaults.clone()) else { return .Err("on takes proxy options such as --mode balanced; see transfusion --help") }
+    let out = SwitchOnArgs {}
+    let i = 0u64
+    while i < rest.len {
+        let arg = rest[i].clone()
+        i += 1
+        // Every option is stored as one `--key=value` line.
+        if !arg.contains("=") && i < rest.len && !rest[i].starts_with("-") { arg = "$arg=${rest[i]}"; i += 1 }
+        let pair = std.text.split_once(arg, "=") ?? std.text.Pair { before: arg.clone(), after: "" }
+        if arg.contains("\n") { return .Err("options can't contain a line break") }
+        if pair.before == "--mode" {
+            if !switch_mode_known(pair.after) { return .Err("--mode expects safe, balanced or aggressive here") }
+            out.mode = .Some(pair.after.clone())
+        } else if pair.before == "--port" {
+            let .Some(n) = cli_integer(pair.after, 1, 65535) else { return .Err("--port expects 1..65535 here") }
+            out.port = .Some(n.to_u16())
+        } else {
+            out.args.push(arg)
+        }
+    }
+    .Ok(.SwitchOn(out))
 }
 
 priv struct ClipboardTool {

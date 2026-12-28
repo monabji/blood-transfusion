@@ -1,0 +1,192 @@
+namespace transfusion
+
+// Surgical edits to agent config files. Pure text in, text out: only the one setting changes, so the
+// rest of the file keeps its order, spacing and comments, and undoing an edit restores the bytes.
+
+priv struct JsonMember {
+    /// Offset just after the previous `{` or `,`.
+    from: u64,
+    value: u64,
+    end: u64,
+    /// Offset after a following comma, or 0 when this is the last member.
+    after_comma: u64,
+}
+
+priv fn json_blank(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }
+
+priv fn json_skip(t: str, at: u64) -> u64 {
+    let i = at
+    while i < t.len() && json_blank(t.byte(i)) { i += 1 }
+    i
+}
+
+/// End of the string literal that opens at `at`.
+priv fn json_string_end(t: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == 92u8 { i += 2; continue }
+        i += 1
+        if c == 34u8 { break }
+    }
+    std.num.min<u64>(i, t.len())
+}
+
+/// End of the value that starts at `at`. The text is known to be valid JSON.
+priv fn json_value_end(t: str, at: u64) -> u64 {
+    if at >= t.len() { return at }
+    let c = t.byte(at)
+    if c == 34u8 { return json_string_end(t, at) }
+    if c == 123u8 || c == 91u8 {
+        let depth = 0u64
+        let i = at
+        while i < t.len() {
+            let b = t.byte(i)
+            if b == 34u8 { i = json_string_end(t, i); continue }
+            if b == 123u8 || b == 91u8 { depth += 1 }
+            i += 1
+            if b == 125u8 || b == 93u8 {
+                depth -= 1
+                if depth == 0 { break }
+            }
+        }
+        return i
+    }
+    let i = at
+    while i < t.len() {
+        let b = t.byte(i)
+        if json_blank(b) || b == 44u8 || b == 125u8 || b == 93u8 { break }
+        i += 1
+    }
+    i
+}
+
+/// Finds `key` in the object that opens at `open`.
+priv fn json_member(t: str, open: u64, key: str) -> Option<JsonMember> {
+    let i = open + 1
+    while i < t.len() {
+        let prev = i
+        i = json_skip(t, i)
+        if i >= t.len() || t.byte(i) != 34u8 { return .None }
+        let name_end = json_string_end(t, i)
+        let hit = t[i + 1..name_end - 1] == key
+        let value = json_skip(t, json_skip(t, name_end) + 1)
+        let end = json_value_end(t, value)
+        let next = json_skip(t, end)
+        let comma = next < t.len() && t.byte(next) == 44u8
+        if hit { return .Some(JsonMember { from: prev, value, end, after_comma: if comma { next + 1 } else { 0 } }) }
+        if !comma { return .None }
+        i = next + 1
+    }
+    .None
+}
+
+/// Whether `t` is one complete JSON object, which is all these edits accept.
+pub fn json_is_object(t: str) -> bool {
+    let at = json_skip(t, 0)
+    if at >= t.len() || t.byte(at) != 123u8 { return false }
+    try {
+        let p = std.json.Pull.new(t)
+        p.skip_value()?
+        p.at_end()
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// The raw JSON value at `path`, quotes included.
+pub fn json_get(t: str, path: [str]) -> Option<str> {
+    let at = json_skip(t, 0)
+    for i in 0..path.len {
+        if at >= t.len() || t.byte(at) != 123u8 { return .None }
+        let .Some(m) = json_member(t, at, path[i]) else { return .None }
+        if i + 1 == path.len { return .Some(t[m.value..m.end].clone()) }
+        at = m.value
+    }
+    .None
+}
+
+priv fn json_splice(t: str, from: u64, to: u64, with: str) -> str { "${t[0..from]}$with${t[to..t.len()]}" }
+
+/// Sets the string at `path`, creating the objects on the way. `None` if something on the path is
+/// not an object, or if the file is not plain JSON.
+pub fn json_set(t: str, path: [str], value: str) -> Option<str> {
+    if path.len == 0 || !json_is_object(t) { return .None }
+    let at = json_skip(t, 0)
+    for i in 0..path.len {
+        if t.byte(at) != 123u8 { return .None }
+        if json_member(t, at, path[i]) is .Some(m) {
+            if i + 1 == path.len { return .Some(json_splice(t, m.value, m.end, "\"$value\"")) }
+            at = m.value
+            continue
+        }
+        // First member of this object, so removing it later leaves the original text.
+        let add = std.text.Builder.new()
+        for k in i..path.len {
+            add.push_str("\n${std.text.repeat("  ", k + 1)}\"${path[k]}\": ")
+            add.push_str(if k + 1 == path.len { "\"$value\"" } else { "{" })
+        }
+        let k = path.len - 1
+        while k > i {
+            add.push_str("\n${std.text.repeat("  ", k)}}")
+            k -= 1
+        }
+        let empty = t.byte(json_skip(t, at + 1)) == 125u8
+        if !empty { add.push_str(",") } else if json_skip(t, at + 1) == at + 1 { add.push_str("\n${std.text.repeat("  ", i)}") }
+        return .Some(json_splice(t, at + 1, at + 1, add.finish()))
+    }
+    .None
+}
+
+/// Removes the member at `path`, then any parent object that leaves empty.
+pub fn json_unset(t: str, path: [str]) -> str {
+    if path.len == 0 { return t.clone() }
+    let at = json_skip(t, 0)
+    for i in 0..path.len {
+        if at >= t.len() || t.byte(at) != 123u8 { return t.clone() }
+        let .Some(m) = json_member(t, at, path[i]) else { return t.clone() }
+        if i + 1 < path.len { at = m.value; continue }
+        let out = if m.after_comma > 0 {
+            json_splice(t, m.from, m.after_comma, "")
+        } else if m.from > at + 1 {
+            json_splice(t, m.from - 1, m.end, "")
+        } else {
+            json_splice(t, m.from, json_skip(t, m.end), "")
+        }
+        if path.len > 1 && json_get(out, path[0..path.len - 1]) == Option.Some("{}") {
+            return json_unset(out, path[0..path.len - 1])
+        }
+        return out
+    }
+    t.clone()
+}
+
+/// The value of a top-level TOML `key`, without its quotes. Tables end the top level.
+pub fn toml_get(t: str, key: str) -> Option<str> {
+    for line in t.lines() {
+        let s = line.trim()
+        if s.starts_with("[") { return .None }
+        let pair = std.text.split_once(s, "=") ?? std.text.Pair { before: "", after: "" }
+        if pair.before.trim() != key { continue }
+        let v = pair.after.trim()
+        if v.len() < 2 || (v.byte(0) != 34u8 && v.byte(0) != 39u8) { return .Some(v.clone()) }
+        let end = 1u64
+        while end < v.len() && v.byte(end) != v.byte(0) { end += 1 }
+        return .Some(v[1..end].clone())
+    }
+    .None
+}
+
+/// Adds `key = "value"` as the first line. The caller has checked that the key is free.
+pub fn toml_set(t: str, key: str, value: str) -> str { "$key = \"$value\"\n$t" }
+
+/// Removes the line `toml_set` added. Anything else with that key is the user's and stays.
+pub fn toml_unset(t: str, key: str, value: str) -> str {
+    let line = "$key = \"$value\"\n"
+    let at = 0u64
+    while at < t.len() {
+        if t[at..t.len()].starts_with("[") { break }
+        if t[at..t.len()].starts_with(line) { return json_splice(t, at, at + line.len(), "") }
+        while at < t.len() && t.byte(at) != 10u8 { at += 1 }
+        at += 1
+    }
+    t.clone()
+}

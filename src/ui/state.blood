@@ -1,0 +1,571 @@
+namespace transfusion
+
+@derive(Copy)
+pub enum UiScreen { Home, Vitals, Requests, Charts }
+
+@derive(Copy)
+pub enum UiOverlay { None, Palette, Help, Receipt, Skins }
+
+/// Every action a click, key or palette entry can trigger.
+@derive(Copy)
+pub enum UiMsg {
+    Go { to: UiScreen },
+    Toggle,
+    PickMode { ix: u64 },
+    ToggleAgent { ix: u64 },
+    PickSkin { ix: u64 },
+    Open { overlay: UiOverlay },
+    Close,
+    Hit { ix: u64 },
+    Row { ix: u64 },
+    Block { ix: u64 },
+    Back,
+    Range { days: u64 },
+    Day { ix: u64 },
+    CopyReceipt,
+    ToggleMotion,
+    Quit,
+}
+
+/// Work the host loop performs after an update. Keeps `ui_update` free of effects.
+@derive(Copy)
+pub enum UiEffect { Quit, Switch { on: bool }, SaveMode, SetAgent { ix: u64 }, CopyReceipt, LoadRows, LoadBlocks, SavePrefs }
+
+/// One line pair of the before and after view. Line number 0 means that side is empty.
+pub struct UiDiffRow {
+    pub before_no: u64 = 0,
+    pub before: str = "",
+    pub after_no: u64 = 0,
+    pub after: str = "",
+    pub changed: bool = false,
+}
+
+pub struct UiState {
+    pub screen: UiScreen = .Home,
+    pub overlay: UiOverlay = .None,
+    /// What the switch says, and whether the proxy answers.
+    pub on: bool = false,
+    pub up: bool = false,
+    /// Set while the host turns the switch. Clicks wait until it is done.
+    pub busy: bool = false,
+    pub problem: str = "",
+    pub switched_ns: u64 = 0,
+    pub mode_ix: u64 = 0,
+    pub port: u16 = DEFAULT_PORT,
+    pub links: Vec<LinkState> = [LinkState.Missing, LinkState.Missing, LinkState.Missing],
+    pub skipped: Vec<bool> = [false, false, false],
+    /// Highlighted Home item: the switch, then modes, then installed agents.
+    pub home_ix: u64 = 0,
+    pub skin_ix: u64 = 0,
+    pub saved_skin: u64 = 0,
+    pub sel: u64 = 0,
+    pub query: tui.TextInputState,
+    pub commands: Vec<tui.CommandSpec>,
+    pub hits: Vec<u64> = [],
+    pub rows: Vec<RequestRow> = [],
+    pub row_sel: u64 = 0,
+    pub blocks: Vec<InspectionRow> = [],
+    pub blocks_for: str = "",
+    pub block_sel: u64 = 0,
+    pub detail: bool = false,
+    pub diff: Vec<UiDiffRow> = [],
+    pub scroll: u64 = 0,
+    pub list_rows: u64 = 10,
+    pub report: StatsReport = StatsReport {},
+    pub range_days: u64 = 30,
+    pub day_sel: u64 = 29,
+    pub receipt: ReceiptSummary = ReceiptSummary {},
+    pub toast: str = "",
+    pub toast_warn: bool = false,
+    pub toast_until: u64 = 0,
+    pub motion: bool = true,
+    pub focused: bool = true,
+    pub demo: bool = false,
+    pub started_ns: u64,
+    pub now_ns: u64,
+    pub now_ms: i64 = 0,
+    pub effects: Vec<UiEffect> = [],
+}
+
+pub const UI_MODES: u64 = 3
+
+pub fn ui_mode_name(ix: u64) -> str { match ix { 1 => "balanced", 2 => "aggressive", _ => "safe" } }
+
+pub fn ui_mode_index(name: str) -> u64 { match name { "balanced" => 1, "aggressive" => 2, _ => 0 } }
+
+pub fn ui_mode_about(ix: u64) -> str {
+    match ix {
+        1 => "Plus long files",
+        2 => "Cuts most, riskier",
+        _ => "Logs, repeats, junk",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+priv const CMD_GO: u32 = 0
+priv const CMD_AGENT: u32 = 10
+priv const CMD_MODE: u32 = 20
+priv const CMD_SKIN: u32 = 30
+priv const CMD_MISC: u32 = 40
+
+priv fn ui_command(id: u32, group: str, title: str, hint: str, shortcut: str) -> tui.CommandSpec {
+    tui.CommandSpec { id, title: title.clone(), hint: hint.clone(), group: group.clone(), shortcut: shortcut.clone() }
+}
+
+pub fn ui_commands() -> Vec<tui.CommandSpec> {
+    let out: Vec<tui.CommandSpec> = []
+    out.push(ui_command(CMD_MISC, "Switch", "Turn Transfusion on or off", "", "o"))
+    for i in 0..UI_MODES { out.push(ui_command(CMD_MODE + i.to_u32(), "Mode", "Use ${ui_mode_name(i)} mode", ui_mode_about(i), "")) }
+    for i in 0..LINK_AGENTS { out.push(ui_command(CMD_AGENT + i.to_u32(), "Agents", "Include or skip ${link_name(i)}", "", "")) }
+    out.push(ui_command(CMD_GO, "Go to", "Home", "", "1"))
+    out.push(ui_command(CMD_GO + 1, "Go to", "Vitals", "today, live", "2"))
+    out.push(ui_command(CMD_GO + 2, "Go to", "Requests", "before and after", "3"))
+    out.push(ui_command(CMD_GO + 3, "Go to", "Charts", "savings over time", "4"))
+    out.push(ui_command(CMD_MISC + 1, "Share", "Show donor card", "your savings receipt", "r"))
+    for i in 0..UI_SKIN_COUNT {
+        out.push(ui_command(CMD_SKIN + i.to_u32(), "Theme", "Theme: ${ui_skin_name(i)}", ui_skin_about(i), if i == 0 { "t" } else { "" }))
+    }
+    out.push(ui_command(CMD_MISC + 2, "App", "Turn motion on or off", "", ""))
+    out.push(ui_command(CMD_MISC + 3, "App", "Keyboard help", "", "?"))
+    out.push(ui_command(CMD_MISC + 4, "App", "Quit", "filtering keeps running", "q"))
+    out
+}
+
+pub fn ui_command_msg(id: u32) -> UiMsg {
+    if id >= CMD_MISC {
+        return match id - CMD_MISC {
+            0 => UiMsg.Toggle,
+            1 => UiMsg.Open { overlay: .Receipt },
+            2 => UiMsg.ToggleMotion,
+            3 => UiMsg.Open { overlay: .Help },
+            _ => UiMsg.Quit,
+        }
+    }
+    if id >= CMD_SKIN { return UiMsg.PickSkin { ix: (id - CMD_SKIN).to_u64() } }
+    if id >= CMD_MODE { return UiMsg.PickMode { ix: (id - CMD_MODE).to_u64() } }
+    if id >= CMD_AGENT { return UiMsg.ToggleAgent { ix: (id - CMD_AGENT).to_u64() } }
+    UiMsg.Go { to: ui_screen_at(id.to_u64()) }
+}
+
+pub fn ui_screen_at(ix: u64) -> UiScreen { match ix { 1 => .Vitals, 2 => .Requests, 3 => .Charts, _ => .Home } }
+
+pub fn ui_screen_index(s: UiScreen) -> u64 { match s { .Home => 0, .Vitals => 1, .Requests => 2, .Charts => 3 } }
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+pub fn UiState.new(now_ns: u64) -> UiState {
+    UiState { commands: ui_commands(), query: tui.TextInputState.single_line(), started_ns: now_ns, now_ns }
+}
+
+pub fn UiState.skin(s: UiState) -> UiSkin { ui_skin(s.skin_ix) }
+
+/// Seconds the animations have been running. Frozen at a settled frame when motion is off.
+pub fn UiState.clock(s: UiState) -> f64 {
+    if !s.motion { return 2.9 }
+    s.now_ns.saturating_sub(s.started_ns).to_f64() / 1_000_000_000.0
+}
+
+/// How far the switch has moved, `0..1`.
+pub fn UiState.power(s: UiState) -> f64 {
+    if s.motion && s.switched_ns > 0 {
+        let p = art_unit(s.now_ns.saturating_sub(s.switched_ns).to_f64() / 1_100_000_000.0)
+        return if s.on { p } else { 1.0 - p }
+    }
+    if s.on { 1.0 } else { 0.0 }
+}
+
+pub fn UiState.say(mut s: UiState, text: str) {
+    s.toast = text.clone()
+    s.toast_warn = false
+    s.toast_until = s.now_ns + 4_000_000_000
+}
+
+pub fn UiState.warn(mut s: UiState, text: str) {
+    s.say(text)
+    s.toast_warn = true
+    s.toast_until = s.now_ns + 6_000_000_000
+}
+
+/// Shows what the switch, its proxy and the agent files really say right now.
+pub fn UiState.set_switch(mut s: UiState, c: SwitchConf, up: bool, move links: Vec<LinkState>) {
+    if s.on != c.on { s.switched_ns = s.now_ns }
+    s.on = c.on
+    s.up = up
+    s.port = c.port
+    s.mode_ix = ui_mode_index(c.mode)
+    s.links = move links
+    for i in 0..LINK_AGENTS { s.skipped[i] = c.skip.contains(link_id(i)) }
+}
+
+/// Installed agents, in display order.
+pub fn UiState.agents(s: UiState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.links.len() { if s.links[i] != .Missing { out.push(i) } }
+    out
+}
+
+/// Names the agents the switch covers, for a sentence.
+pub fn UiState.covered(s: UiState) -> str {
+    let names: Vec<str> = []
+    for i in 0..s.links.len() {
+        let st = s.links[i]
+        if (st == .On || st == .Off) && !s.skipped[i] { names.push(link_name(i)) }
+    }
+    match names.len() {
+        0 => "",
+        1 => names[0].clone(),
+        2 => "${names[0]} and ${names[1]}",
+        _ => "${names[0]}, ${names[1]} and ${names[2]}",
+    }
+}
+
+/// Requests of the last two minutes for the pulse. Rows are newest first.
+pub fn UiState.art_beats(s: UiState) -> Vec<ArtBeat> {
+    let out: Vec<ArtBeat> = []
+    for r in s.rows.view_of() {
+        let age = (s.now_ms - r.ts - r.total_ms).to_f64() / 1000.0
+        if (s.now_ms - r.ts).to_f64() / 1000.0 > ECG_SECONDS + 600.0 { break }
+        if age < ECG_SECONDS { out.push(ArtBeat { age: if age > 0.0 { age } else { 0.0 }, height: ui_beat_height(clamp_pos_u64(r.sent_est_tokens)) }) }
+    }
+    out
+}
+
+/// Bigger prompts make taller spikes, on a log scale so small requests stay visible.
+priv fn ui_beat_height(tokens: u64) -> f64 { art_unit(0.42 + 0.115 * std.f64.ln((tokens.to_f64() + 1000.0) / 1000.0)) }
+
+/// True while a request finished in the last few seconds.
+pub fn UiState.is_flowing(s: UiState) -> bool {
+    if s.rows.len() == 0 { return false }
+    s.now_ms - s.rows[0].ts - s.rows[0].total_ms < 8_000
+}
+
+pub fn UiState.set_rows(mut s: UiState, all: [RequestRow]) {
+    let keep = if s.row_sel > 0 && s.row_sel < s.rows.len() { s.rows[s.row_sel].id.clone() } else { "" }
+    s.report = aggregate_stats(all, s.now_ms, s.range_days, "")
+    s.receipt = build_receipt_summary(all, s.now_ms, ReceiptOptions {})
+    let rows: Vec<RequestRow> = []
+    for r in all { if is_counted_llm_row(r) { rows.push(r.clone()) } }
+    rows.sort_by { a, b => b.ts.cmp(a.ts) }
+    s.rows = move rows
+    // The first row follows new traffic. Any other choice stays on its request.
+    s.row_sel = 0
+    if keep.len() > 0 {
+        for i in 0..s.rows.len() { if s.rows[i].id == keep { s.row_sel = i; break } }
+    }
+    if !s.detail { s.want_blocks() }
+}
+
+pub fn UiState.want_blocks(mut s: UiState) {
+    if s.row_sel >= s.rows.len() { return }
+    if s.rows[s.row_sel].id != s.blocks_for {
+        s.blocks = []
+        s.block_sel = 0
+        s.effects.push(.LoadBlocks)
+    }
+}
+
+pub fn UiState.open_block(mut s: UiState, ix: u64) {
+    if ix >= s.blocks.len() { return }
+    s.block_sel = ix
+    s.diff = ui_diff_rows(s.blocks[ix].orig_text, s.blocks[ix].comp_text)
+    s.scroll = 0
+    s.detail = true
+}
+
+/// Aligns two texts for the before/after view and folds long runs that are unchanged or removed.
+pub fn ui_diff_rows(before: str, after: str) -> Vec<UiDiffRow> {
+    let a = std.text.lines(transfusion.compress.redact_credentials_in_text(before))
+    let b = std.text.lines(transfusion.compress.redact_credentials_in_text(after))
+    let ae = a.len()
+    let be = b.len()
+    while ae > 0 && be > 0 && a[ae - 1] == b[be - 1] { ae -= 1; be -= 1 }
+    let all: Vec<UiDiffRow> = []
+    let i = 0u64
+    let j = 0u64
+    while i < a.len() || j < b.len() {
+        let same = i < a.len() && j < b.len() && a[i] == b[j] && ((i < ae && j < be) || (i >= ae && j >= be))
+        let op: InspectOp = if same { .Same } else { inspect_change(a, b, i, j, ae, be) }
+        let row = UiDiffRow { changed: !same }
+        if !(op is .Add) {
+            row.before_no = i + 1
+            row.before = inspect_clean(a[i])
+            i += 1
+        }
+        if !(op is .Remove) {
+            row.after_no = j + 1
+            row.after = inspect_clean(b[j])
+            j += 1
+        }
+        all.push(move row)
+    }
+    ui_fold_rows(move all)
+}
+
+priv fn ui_fold_rows(move all: Vec<UiDiffRow>) -> Vec<UiDiffRow> {
+    let out: Vec<UiDiffRow> = []
+    let i = 0u64
+    while i < all.len() {
+        let end = i
+        while end < all.len() && !all[end].changed { end += 1 }
+        if end - i > 8 {
+            for k in i..i + 3 { out.push(all[k].clone()) }
+            out.push(UiDiffRow { before: "⋯ ${end - i - 6} unchanged lines", after: "⋯" })
+            for k in end - 3..end { out.push(all[k].clone()) }
+            i = end
+            continue
+        }
+        // A long filtered run would push the lines that were kept off the screen.
+        let cut = i
+        while cut < all.len() && all[cut].changed && all[cut].after_no == 0 { cut += 1 }
+        if cut - i > 12 {
+            for k in i..i + 8 { out.push(all[k].clone()) }
+            out.push(UiDiffRow { before: "⋯ ${cut - i - 9} more lines filtered out", changed: true })
+            out.push(all[cut - 1].clone())
+            i = cut
+        } else {
+            let stop = if end > i { end } else { i + 1 }
+            while i < stop { out.push(all[i].clone()); i += 1 }
+        }
+    }
+    out
+}
+
+/// Daily savings with empty days filled in, oldest first.
+pub fn ui_daily_bars(report: StatsReport, now_ms: i64, days: u64) -> Vec<ArtBar> {
+    let out: Vec<ArtBar> = []
+    let today = utc_day_start_ms(now_ms)
+    for i in 0..days {
+        let label = format_utc_date_ms(today - (days - 1 - i).to_i64() * 86_400_000)
+        let value = 0.0
+        for b in report.daily.view_of() { if b.label == label { value = b.saved_usd } }
+        out.push(ArtBar { value, label: label[5..10].clone() })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Updates
+// ---------------------------------------------------------------------------
+
+priv fn ui_filter(mut s: UiState) {
+    let q = s.query.text()
+    tui.filter_commands(s.commands, q, mut s.hits)
+    s.sel = 0
+}
+
+pub fn ui_update(mut s: UiState, msg: UiMsg) {
+    match msg {
+        .Go(to) => {
+            // A notice belongs to the screen it was raised on.
+            if ui_screen_index(to) != ui_screen_index(s.screen) { s.toast = "" }
+            s.screen = to
+            s.overlay = .None
+            s.detail = false
+        },
+        .Toggle => {
+            s.home_ix = 0
+            if s.busy { return }
+            s.problem = ""
+            if !s.demo { s.busy = true }
+            s.effects.push(.Switch(!s.on))
+        },
+        .PickMode(ix) => {
+            s.home_ix = 1 + ix
+            if ix == s.mode_ix || ix >= UI_MODES { return }
+            s.mode_ix = ix
+            s.effects.push(.SaveMode)
+            s.say(if s.on { "Mode is now ${ui_mode_name(ix)}, from the next request" } else { "Mode is ${ui_mode_name(ix)} for when you turn it on" })
+        },
+        .ToggleAgent(ix) => {
+            if ix >= s.links.len() { return }
+            let name = link_name(ix)
+            match s.links[ix] {
+                .Missing => s.warn("$name isn't installed."),
+                .Custom => s.warn("$name already uses its own address, so it was left alone."),
+                .Unreadable => s.warn("The $name config file can't be edited safely, so it was left alone."),
+                _ => {
+                    s.skipped[ix] = !s.skipped[ix]
+                    s.effects.push(.SetAgent(ix))
+                    s.say(if s.skipped[ix] { "New $name sessions will skip Transfusion" } else { "New $name sessions will be filtered" })
+                },
+            }
+        },
+        .PickSkin(ix) => {
+            s.skin_ix = ix
+            s.saved_skin = ix
+            s.overlay = .None
+            s.effects.push(.SavePrefs)
+        },
+        .Open(overlay) => {
+            s.overlay = overlay
+            match overlay {
+                .Palette => { s.query.clear(); ui_filter(mut s) },
+                .Skins => { s.sel = s.skin_ix; s.saved_skin = s.skin_ix },
+                _ => (),
+            }
+        },
+        .Close => {
+            if s.overlay is .Skins { s.skin_ix = s.saved_skin }
+            s.overlay = .None
+        },
+        .Hit(ix) => {
+            if ix < s.hits.len() {
+                let id = s.commands[s.hits[ix]].id
+                s.overlay = .None
+                let next = ui_command_msg(id)
+                if next is .Toggle | .PickMode(_) | .ToggleAgent(_) { s.screen = .Home; s.detail = false }
+                ui_update(mut s, next)
+            }
+        },
+        .Row(ix) => { if ix < s.rows.len() { s.row_sel = ix; s.want_blocks() } },
+        .Block(ix) => {
+            if s.blocks.len() == 0 {
+                s.warn("Nothing new was filtered in this request. Pick one with a dot to compare.")
+            } else { s.open_block(ix) }
+        },
+        .Back => { s.detail = false },
+        .Range(days) => {
+            s.range_days = days
+            s.day_sel = days - 1
+            s.effects.push(.LoadRows)
+        },
+        .Day(ix) => { if ix < s.range_days { s.day_sel = ix } },
+        .CopyReceipt => s.effects.push(.CopyReceipt),
+        .ToggleMotion => {
+            s.motion = !s.motion
+            s.say(if s.motion { "Motion on" } else { "Motion off" })
+            s.effects.push(.SavePrefs)
+        },
+        .Quit => s.effects.push(.Quit),
+    }
+}
+
+priv fn ui_step(at: u64, count: u64, down: bool) -> u64 {
+    if count == 0 { return 0 }
+    if down { return if at + 1 < count { at + 1 } else { 0 } }
+    if at > 0 { at - 1 } else { count - 1 }
+}
+
+/// What Enter does on the highlighted Home item.
+pub fn ui_home_msg(s: UiState) -> UiMsg {
+    if s.home_ix == 0 { return .Toggle }
+    if s.home_ix <= UI_MODES { return .PickMode(s.home_ix - 1) }
+    let agents = s.agents()
+    let i = s.home_ix - 1 - UI_MODES
+    if i < agents.len() { .ToggleAgent(agents[i]) } else { .Toggle }
+}
+
+priv fn ui_overlay_key(mut s: UiState, code: u32, mods: u8, kind: u8) {
+    if code == terminal.KEY_ESCAPE { ui_update(mut s, .Close); return }
+    let up = code == terminal.KEY_UP
+    let down = code == terminal.KEY_DOWN
+    let enter = code == terminal.KEY_ENTER
+    match s.overlay {
+        .Palette => {
+            if up || down { s.sel = ui_step(s.sel, s.hits.len(), down); return }
+            if enter { ui_update(mut s, .Hit(s.sel)); return }
+            if s.query.handle_key(tui.KeyEvent { code, mods, kind }) is .Changed { ui_filter(mut s) }
+        },
+        .Skins => {
+            if up || down { s.sel = ui_step(s.sel, UI_SKIN_COUNT, down); s.skin_ix = s.sel }
+            if enter { ui_update(mut s, .PickSkin(s.sel)) }
+        },
+        .Receipt => {
+            if code == 'c' { ui_update(mut s, .CopyReceipt) } else if enter || code == 'q' { s.overlay = .None }
+        },
+        _ => { if enter || code == 'q' || code == '?' { s.overlay = .None } },
+    }
+}
+
+/// Moves whatever the current screen scrolls by `n` lines.
+priv fn ui_move(mut s: UiState, n: i64) {
+    match s.screen {
+        .Home => { s.home_ix = ui_step(s.home_ix, 1 + UI_MODES + s.agents().len(), n > 0) },
+        .Requests => {
+            if s.detail {
+                let last = s.diff.len().saturating_sub(s.list_rows)
+                s.scroll = std.num.clamp<i64>(s.scroll.to_i64() + n, 0, last.to_i64()).to_u64()
+            } else if s.rows.len() > 0 {
+                s.row_sel = std.num.clamp<i64>(s.row_sel.to_i64() + n, 0, s.rows.len().to_i64() - 1).to_u64()
+                s.want_blocks()
+            }
+        },
+        .Charts => { s.day_sel = std.num.clamp<i64>(s.day_sel.to_i64() + n, 0, s.range_days.to_i64() - 1).to_u64() },
+        .Vitals => (),
+    }
+}
+
+priv fn ui_screen_key(mut s: UiState, code: u32) {
+    let page = std.num.max<u64>(s.list_rows, 2).to_i64() - 1
+    match code {
+        k if k == terminal.KEY_UP || k == 'k' => ui_move(mut s, -1),
+        k if k == terminal.KEY_DOWN || k == 'j' => ui_move(mut s, 1),
+        k if s.screen is .Home && (k == ' ' || k == terminal.KEY_ENTER) => { let m = ui_home_msg(s); ui_update(mut s, m) },
+        k if k == terminal.KEY_PAGE_UP => ui_move(mut s, -page),
+        k if k == terminal.KEY_PAGE_DOWN || k == ' ' => ui_move(mut s, page),
+        k if k == terminal.KEY_HOME || k == 'g' => ui_move(mut s, -1_000_000_000),
+        k if k == terminal.KEY_END || k == 'G' => ui_move(mut s, 1_000_000_000),
+        k if k == terminal.KEY_ESCAPE => { if s.detail { s.detail = false } else { ui_update(mut s, .Go(.Home)) } },
+        k if k == terminal.KEY_ENTER => { if s.screen is .Requests && !s.detail && s.rows.len() > 0 { ui_update(mut s, .Block(s.block_sel)) } },
+        k if k == terminal.KEY_TAB => {
+            if s.screen is .Requests && s.detail {
+                s.open_block(ui_step(s.block_sel, s.blocks.len(), true))
+            } else if s.screen is .Charts {
+                ui_update(mut s, .Range(if s.range_days == 7 { 30u64 } else if s.range_days == 30 { 90u64 } else { 7u64 }))
+            } else if s.screen is .Home { ui_move(mut s, 1) }
+        },
+        k if k == terminal.KEY_LEFT => ui_update(mut s, .Go(ui_screen_at((ui_screen_index(s.screen) + 3) % 4))),
+        k if k == terminal.KEY_RIGHT => ui_update(mut s, .Go(ui_screen_at((ui_screen_index(s.screen) + 1) % 4))),
+        '1' => ui_update(mut s, .Go(.Home)),
+        '2' => ui_update(mut s, .Go(.Vitals)),
+        '3' => ui_update(mut s, .Go(.Requests)),
+        '4' => ui_update(mut s, .Go(.Charts)),
+        '/' => ui_update(mut s, .Open(.Palette)),
+        '?' => ui_update(mut s, .Open(.Help)),
+        'o' => { ui_update(mut s, .Go(.Home)); ui_update(mut s, .Toggle) },
+        'm' => { ui_update(mut s, .Go(.Home)); ui_update(mut s, .PickMode((s.mode_ix + 1) % UI_MODES)) },
+        't' => ui_update(mut s, .Open(.Skins)),
+        'r' => ui_update(mut s, .Open(.Receipt)),
+        'q' => ui_update(mut s, .Quit),
+        _ => (),
+    }
+}
+
+/// Handles one terminal event that no clicked control consumed.
+pub fn ui_event(mut s: UiState, ev: terminal.Event, rx: [u8]) {
+    match ev {
+        .Key { code, mods, kind, key, .. } => {
+            if kind == terminal.KEY_RELEASE { return }
+            if (mods & terminal.MOD_CTRL) != 0 {
+                let letter = if key != 0 { key } else { code }
+                if letter == 'c' { ui_update(mut s, .Quit); return }
+                if letter == 'p' {
+                    ui_update(mut s, if s.overlay is .Palette { UiMsg.Close } else { UiMsg.Open { overlay: .Palette } })
+                    return
+                }
+            }
+            if !(s.overlay is .None) {
+                ui_overlay_key(mut s, code, mods, kind)
+            } else if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 {
+                ui_screen_key(mut s, code)
+            }
+        },
+        .Mouse { kind, .. } => {
+            let step = if kind == terminal.MOUSE_SCROLL_UP { -3i64 } else if kind == terminal.MOUSE_SCROLL_DOWN { 3i64 } else { 0i64 }
+            if step != 0 && s.overlay is .None && !(s.screen is .Home) { ui_move(mut s, if s.detail { step } else { step / 3 }) }
+        },
+        .Paste { span } => {
+            let end = span.off.to_u64() + span.len.to_u64()
+            if end <= rx.len && s.overlay is .Palette {
+                if s.query.paste(std.text.from_utf8_lossy(rx[span.off.to_u64()..end])) { ui_filter(mut s) }
+            }
+        },
+        .Focus { gained } => { s.focused = gained },
+        _ => (),
+    }
+}
