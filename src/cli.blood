@@ -7,6 +7,7 @@ pub struct ServeArgs {
 
 pub struct RunArgs {
     pub short_cache: bool = false,
+    pub codex_chatgpt: bool = false,
     pub cfg: ProxyConfig,
     pub cmd: Vec<str>,
     pub copy_export: bool = false,
@@ -107,6 +108,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
     let so = StatsOptions { width: 0 }
     let ro = ReceiptOptions {}
     let short_cache = false
+    let codex_chatgpt = false
     let copy = false
     let i: u64 = if run || !proxy { 1 } else { 0 }
     while i < args.len {
@@ -125,6 +127,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         if arg == "-h" || arg == "--help" { return .Ok(.Help) }
         if arg == "--no-color" { cfg.color_choice = .Never; continue }
         if (proxy || receipt) && arg == "--copy" { copy = true; continue }
+        if run && arg == "--codex-chatgpt" { codex_chatgpt = true; continue }
         if run && arg == "--short-cache" { short_cache = true; continue }
         if proxy {
             match arg {
@@ -239,9 +242,17 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
     }
     if run {
         if i == args.len || args[i].len() == 0 { return .Err("run requires a command, e.g. transfusion run -- claude") }
+        if codex_chatgpt {
+            let program = std.path.file_name(args[i]) ?? ""
+            if program != "codex" { return .Err("--codex-chatgpt requires codex as the child command") }
+            if cfg.force_upstream is .Some(_) || cfg.openai_upstream != DEFAULT_OPENAI_UPSTREAM {
+                return .Err("--codex-chatgpt cannot be combined with an upstream override")
+            }
+            cfg.openai_upstream = "https://chatgpt.com/backend-api/codex"
+        }
         let cmd: Vec<str> = []
         while i < args.len { cmd.push(args[i].clone()); i += 1 }
-        return .Ok(.Run(RunArgs { short_cache, cfg: move cfg, cmd: move cmd, copy_export: copy }))
+        return .Ok(.Run(RunArgs { short_cache, codex_chatgpt, cfg: move cfg, cmd: move cmd, copy_export: copy }))
     }
     .Ok(.Serve(ServeArgs { cfg: move cfg, copy_export: copy }))
 }
@@ -349,6 +360,15 @@ priv fn child_env_with_cache(vars: [(str, str)], port: u16, cfg: ProxyConfig, sh
     entries
 }
 
+/// Select an HTTP Responses provider for this invocation only. Codex owns login and token refresh.
+priv fn codex_command(args: [str], port: u16) -> Vec<str> {
+    let provider = "model_providers.transfusion={name=\"Transfusion\",base_url=\"http://127.0.0.1:$port/v1\",wire_api=\"responses\",requires_openai_auth=true,supports_websockets=false}"
+    let cmd: Vec<str> = [args[0].clone(), "-c", "model_provider=\"transfusion\"", "-c", provider]
+    let i: u64 = 1u64
+    while i < args.len { cmd.push(args[i].clone()); i += 1u64 }
+    cmd
+}
+
 priv fn run_child(
     args: RunArgs,
     port: u16,
@@ -362,7 +382,8 @@ priv fn run_child(
     if !args.cfg.quiet {
         std.sys.Stdio.eprintln("[transfusion] proxy http://127.0.0.1:$port (mode=${hud.mode}) -> $name")
     }
-    let cmd = std.sys.argv_command(args.cmd)
+    let child_args = if args.codex_chatgpt { codex_command(args.cmd.view_of(), port) } else { args.cmd.clone() }
+    let cmd = std.sys.argv_command(child_args)
     let vars = std.sys.Env.vars()
     cmd.env = if args.short_cache {
         .Some(child_env_with_cache(vars.view_of(), port, args.cfg, true))

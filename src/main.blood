@@ -462,6 +462,7 @@ Proxy options
   --copy                    Copy the export command for the bound port
   --compact                 Single-line status for small terminals
   --no-hud                  Plain request logs instead of the live terminal display
+  --codex-chatgpt           Run Codex via its ChatGPT login and the local Responses proxy.
   --short-cache             Run only. Request a 5m Claude Code cache for short, continuous jobs.
   --quiet                   Suppress startup, request logs and run summary
 

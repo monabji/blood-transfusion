@@ -185,3 +185,10 @@ test "chunked encoder roundtrips deterministically" {
     dec.finish()?
     assert decoded.to_str()? == "$payload1$payload2"
 }
+
+test "explicit Codex backend preserves queries without sending the API version twice" {
+    let cfg = ProxyConfig { openai_upstream: "https://chatgpt.com/backend-api/codex/" }
+    assert resolve_upstream_url(cfg, "/v1/responses", .OpenAi) == "https://chatgpt.com/backend-api/codex/responses"
+    assert resolve_upstream_url(cfg, "/v1/models?client_version=1", .OpenAi) == "https://chatgpt.com/backend-api/codex/models?client_version=1"
+    assert resolve_upstream_url(cfg, "/v1/messages", .Anthropic) == "https://api.anthropic.com/v1/messages"
+}

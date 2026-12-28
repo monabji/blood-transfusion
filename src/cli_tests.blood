@@ -339,3 +339,13 @@ test "proxy commands reject the unavailable repair-preservation flag" {
     assert run == serve
     assert parse_cli_args(["--mode=balanced"]) is .Ok(.Serve(_))
 }
+
+test "Codex ChatGPT mode pins the destination and passes child arguments without shell expansion" {
+    let .Ok(.Run(a)) = parse_cli_args(["run", "--codex-chatgpt", "--", "/usr/bin/codex", "exec", "two words"]) else { assert false; return }
+    assert a.cfg.openai_upstream == "https://chatgpt.com/backend-api/codex" && a.codex_chatgpt
+    let cmd = codex_command(a.cmd.view_of(), 4321)
+    assert cmd[0] == "/usr/bin/codex" && cmd[4].contains("http://127.0.0.1:4321/v1")
+    assert cmd[5] == "exec" && cmd[6] == "two words"
+    assert parse_cli_args(["run", "--codex-chatgpt", "--upstream", "https://example.org", "--", "codex"]) is .Err(_)
+    assert parse_cli_args(["run", "--codex-chatgpt", "--", "claude"]) is .Err(_)
+}

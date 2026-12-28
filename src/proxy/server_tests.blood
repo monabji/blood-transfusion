@@ -155,7 +155,7 @@ priv fn mock_handle_conn(move fd: std.os.Fd, client_closed: std.sync.Atomic<bool
 
     if path == "/v1/responses" {
         let sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-4.1\",\"usage\":{\"input_tokens\":1000,\"input_tokens_details\":{\"cached_tokens\":600},\"output_tokens\":200}}}\n\n"
-        let head_str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        let head_str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
         let _ = try { std.sys.Net.send(fd, head_str)?; true } catch { std.sys.IoError { .. } => false }
         let w = std.bytes.Bytes.new()
         encode_http_chunk(mut w, sse)

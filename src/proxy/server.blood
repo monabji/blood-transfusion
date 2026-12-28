@@ -652,7 +652,8 @@ pub fn handle_client_connection(
                 let ct_val = up_headers.get("content-type")
                 let is_sse: bool = match ct_val {
                     .Some(ct) => ascii_contains_lower(ct, "text/event-stream"),
-                    .None => false,
+                    // Codex can omit Content-Type on successful Responses streams.
+                    .None => route_info.route == RouteKind.OpenAiResponses && meta_stream && up_status == 200u16,
                 }
                 let is_json: bool = match ct_val {
                     .Some(ct) => ascii_contains_lower(ct, "application/json") || ascii_contains_lower(ct, "+json"),
