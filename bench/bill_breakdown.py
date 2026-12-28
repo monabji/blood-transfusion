@@ -18,6 +18,8 @@ import re
 import sys
 from pathlib import Path
 
+from benchmark_controls import ATTEMPT_USAGE_RULE, attempt_cost
+
 PRICING = Path(__file__).resolve().parents[1] / "src/metrics/pricing.blood"
 MODEL = "claude-haiku-5-5"
 KINDS = ("input", "read", "write", "output")
@@ -196,14 +198,21 @@ def summarize_eval(rows, rates):
         tolerance = 2e-8 * (num(row, "tasks_total") + 1)
         usd = split_cost(tokens, total, rates, tolerance, label)
 
-        attempt_total = num(row, "total_attempt_actual_billed_usd")
-        attempts = {k: num(row, f"total_attempt_api_{c}") for k, c in (
-            ("input", "input"), ("read", "cache_read"), ("output", "output"))}
-        # Older CSVs lack attempt cache writes; evaluated writes are their floor.
-        floor = sum(attempts[k] * rates[k] for k in attempts) / 1e6 + usd["write"]
-        if attempt_total < floor - 2 * tolerance or any(
-                attempts[k] < tokens[k] for k in attempts):
-            raise BreakdownError(f"{label}: all-attempt totals below evaluated usage")
+        attempt_total = None
+        if (row.get("attempt_usage_rule") == ATTEMPT_USAGE_RULE
+                and str(row.get("attempt_usage_complete", "")).strip().lower() == "true"):
+            attempt_total = attempt_cost({
+                **row,
+                "attempt_usage_complete": True,
+                "total_attempt_actual_billed_usd": optional_num(row, "total_attempt_actual_billed_usd"),
+            })
+        if attempt_total is not None:
+            attempts = {k: num(row, f"total_attempt_api_{c}") for k, c in (
+                ("input", "input"), ("read", "cache_read"), ("output", "output"))}
+            floor = sum(attempts[k] * rates[k] for k in attempts) / 1e6 + usd["write"]
+            if attempt_total < floor - 2 * tolerance or any(
+                    attempts[k] < tokens[k] for k in attempts):
+                raise BreakdownError(f"{label}: all-attempt totals below evaluated usage")
         modes[name] = {
             "tokens": tokens, "usd": usd, "total": total,
             "attempt_total": attempt_total,
@@ -279,20 +288,22 @@ def render(turns, evals, rates, tier):
         wall = "n/a" if m["wall_ms"] is None else f"{m['wall_ms'] / 1000:.1f} s"
         out.append(f"| {name} | {m['turns']} | {m['requests']:.0f} | {ttft} | "
                    f"{m['total_ms'] / 1000:.1f} s | {wall} | {m['http_errors']:.0f} |")
-    out += ["", "## Agent eval (final attempt of evaluated tasks)", "",
+    out += ["", "## Agent eval (observed final-attempt cost of evaluated tasks)", "",
             *cost_table(evals, rates), "",
             "| Mode | Passed | Avg turns | Avg wall | Median TTFT | All-attempt USD "
             "| Extra attempt USD | Retries | All-attempt wall | Transport-excluded |",
             "|:--|" + "--:|" * 9]
     for name, m in evals.items():
-        extra = m["attempt_total"] - m["total"]
+        total = m["attempt_total"]
+        attempt_usd = "n/a" if total is None else f"{total:.6f}"
+        extra_usd = "n/a" if total is None else f"{total - m['total']:.6f}"
         retries = "n/a" if m["retries"] is None else f"{m['retries']:.0f}"
         wall = "n/a" if m["attempt_wall_s"] is None else f"{m['attempt_wall_s']:.1f} s"
         out.append(
             f"| {name} | {m['tasks_passed']:.0f}/{m['tasks_evaluated']:.0f} | "
             f"{m['avg_turns']:.2f} | {m['avg_wall_time_s']:.2f} s | "
-            f"{m['median_ttft_ms']:.0f} ms | {m['attempt_total']:.6f} | "
-            f"{extra:.6f} | {retries} | {wall} | {m['transport_excluded']:.0f} |")
+            f"{m['median_ttft_ms']:.0f} ms | {attempt_usd} | "
+            f"{extra_usd} | {retries} | {wall} | {m['transport_excluded']:.0f} |")
     out += ["", "## Caveats", "",
             "- Costs are proxy-priced from API usage at list rates, not taken from an invoice.",
             "- Cache audit costs are recomputed from each request's tokens. Recorded USD is what "
@@ -302,10 +313,10 @@ def render(turns, evals, rates, tier):
             "5m-to-1h price range.",
             "- The eval CSV names no model. The rate check rejects totals that do not fit "
             f"{MODEL} rates, but cannot prove which model ran.",
-            "- All-attempt cost adds discarded transport retries and excluded tasks "
-            "and is not split by category here. $0 extra does not prove zero retries; use "
-            "the Retries column.",
-            "- n/a means the CSV does not record that value (older runner versions), not zero.",
+            "- All-attempt USD includes discarded transport retries and excluded tasks. It requires "
+            "versioned coverage confirming priced usage for every inference request. The Retries "
+            "column counts discarded transport retries independently of cost.",
+            "- n/a indicates missing data or unproven billing coverage.",
             "- Extra agent turns are normal billed requests, not transport retries.",
             "- Avg wall covers the final attempt's agent command only. All-attempt wall sums "
             "every task, including excluded ones, with setup, verification, cleanup, retries "

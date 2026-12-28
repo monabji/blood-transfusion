@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import bill_breakdown
-from run_agent_eval import attempt_cost as _attempt_cost
+from benchmark_controls import attempt_cost as _attempt_cost
 
 BUCKET_ORDER = [
     "10kb-25kb",
@@ -232,17 +232,20 @@ def _cost_time_summary(
     rows: Dict[str, Dict[str, Any]],
     cost: Callable[[Dict[str, Any]], Optional[float]],
     wall: Callable[[Dict[str, Any]], Optional[float]],
+    *,
+    show_wall_without_cost: bool = False,
 ) -> str:
     base_name = _audit_base(rows)
     base = rows.get(base_name, {})
     out = {}
     for m, row in rows.items():
         c, w = cost(row), wall(row)
-        if c is None:
+        if c is None and not show_wall_without_cost:
             continue
         w_str = f"{w:.1f} s" if w is not None else "n/a"
         if m == base_name:
-            out[m] = f"**${c:.4f}** / {w_str}"
+            cost_str = f"${c:.4f}" if c is not None else "n/a"
+            out[m] = f"**{cost_str}** / {w_str}"
         else:
             out[m] = f"**{_change(c, cost(base))}** / {_change(w, wall(base))}"
     return _per_mode(out)
@@ -689,13 +692,10 @@ def build_report(
             for m, e in b3_rows.items()
         }
         lines.append(f"| Agent Pass@1 (single run per task and mode) | {_per_mode(passes)} | Benchmark 3 |")
-        if b3_is_proxy_priced:
-            lines.append(
-                f"| Agent eval cost / summed task wall, all attempts incl. retries (change vs `passthrough`) | "
-                f"{_cost_time_summary(b3_rows, _attempt_cost, _attempt_wall)} | Benchmark 3 |"
-            )
-        else:
-            lines.append("| Agent eval cost | unknown | Benchmark 3 |")
+        lines.append(
+            "| Agent eval cost / summed task wall, all attempts incl. retries (change vs `passthrough`) | "
+            f"{_cost_time_summary(b3_rows, _attempt_cost, _attempt_wall, show_wall_without_cost=True)} | Benchmark 3 |"
+        )
 
     lines.extend([
         "",
@@ -1037,9 +1037,9 @@ def build_report(
                 "",
             ])
 
-        if b3_modes and all(_attempt_cost(b3_summary[m]) is not None for m in b3_modes):
+        if b3_is_proxy_priced:
             lines.extend([
-                "### Cost by Token Type",
+                "### Observed Final-Attempt Cost by Token Type",
                 "",
                 *_eval_bill_table(eval_csv_path),
                 "",

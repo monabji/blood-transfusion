@@ -5,8 +5,7 @@ import json
 import random
 from pathlib import Path
 
-from benchmark_controls import cache_label, per_solved
-from run_agent_eval import attempt_cost
+from benchmark_controls import attempt_cost, cache_label, per_solved
 
 
 def observed_final_attempt_usd(rows):

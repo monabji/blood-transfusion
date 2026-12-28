@@ -33,11 +33,11 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from bench.benchmark_controls import add_cache_ttl, cache_label, claude_env, per_solved, priced
+from bench.benchmark_controls import (
+    ATTEMPT_USAGE_RULE, add_cache_ttl, attempt_cost, cache_label, claude_env, per_solved, priced,
+)
 from bench.tasks.catalog import TASKS, TaskSpec, get_task, inject_hidden_tests, materialize_task
 from bench.tasks.repository import GOLDEN_CSVS
-
-ATTEMPT_USAGE_RULE = "all_inference_requests_priced_v1"
 
 DEFAULT_MODELS = {
     "opencode-nvidia": "nvidia/qwen/qwen4-35b-a3b",
@@ -938,16 +938,6 @@ def _record_key(
         str(rec.get("driver") or default_driver or ""),
         str(rec.get("model") or default_model or ""),
     )
-
-
-def attempt_cost(row: Dict[str, Any]) -> Optional[float]:
-    """Return a total only when the corrected rule verified every attempt."""
-    if (row.get("attempt_usage_rule") != ATTEMPT_USAGE_RULE
-            or row.get("attempt_usage_complete") is not True
-            or row.get("cost_provenance") != "proxy_priced"):
-        return None
-    cost = row.get("total_attempt_actual_billed_usd")
-    return cost if type(cost) in (int, float) and 0 < cost < float("inf") else None
 
 
 def _dedupe_latest(

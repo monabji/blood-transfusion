@@ -3,7 +3,7 @@
 <desc>Comparison of Pass@1, uncached input tokens, failed edit rate, median TTFT, and list-rate equivalent USD across proxy modes.</desc>
 <rect x="0" y="0" width="1120" height="520" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
 <text x="32.0" y="38.0" font-size="20" font-weight="700" fill="#0f172a" text-anchor="start">Benchmark 3 — 24-Task End-to-End Agent A/B Eval (Accuracy, Speed &amp; Cost)</text>
-<text x="32.0" y="60.0" font-size="12" font-weight="400" fill="#475569" text-anchor="start">Proxy-priced usage in USD shown prominently; Sonnet 4 &amp; GPT-4.1 list-rate equiv. in footer.</text>
+<text x="32.0" y="60.0" font-size="12" font-weight="400" fill="#475569" text-anchor="start">Observed final-attempt USD for evaluated tasks; list-rate equivalents in footer.</text>
 <rect x="32" y="82" width="338" height="184" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
 <text x="48.0" y="108.0" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">Pass@1 (%)</text>
 <text x="48.0" y="125.0" font-size="10" font-weight="400" fill="#64748b" text-anchor="start">Higher is better</text>
@@ -77,8 +77,8 @@
 <rect x="140" y="432" width="262.7" height="18" rx="4" fill="#7c3aed"/>
 <text x="458.0" y="445.0" font-size="10" font-weight="600" fill="#0f172a" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">686 ms</text>
 <rect x="570" y="286" width="518" height="180" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
-<text x="586.0" y="312.0" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">Usage cost (proxy-priced USD)</text>
-<text x="586.0" y="329.0" font-size="10" font-weight="400" fill="#64748b" text-anchor="start">Proxy-priced usage in USD · lower is better</text>
+<text x="586.0" y="312.0" font-size="13" font-weight="700" fill="#0f172a" text-anchor="start">Observed final-attempt USD</text>
+<text x="586.0" y="329.0" font-size="10" font-weight="400" fill="#64748b" text-anchor="start">Proxy-priced usage for evaluated tasks</text>
 <text x="586.0" y="367.0" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">Passthrough</text>
 <rect x="678" y="354" width="310.0" height="18" rx="4" fill="#e2e8f0" opacity="0.55"/>
 <rect x="678" y="354" width="260.6" height="18" rx="4" fill="#64748b"/>

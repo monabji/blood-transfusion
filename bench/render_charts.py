@@ -902,7 +902,7 @@ def render_agent_ab_eval(
     )
     lines.append(svg_text(32, 38, f"Benchmark 3 — {task_hdr} End-to-End Agent A/B Eval (Accuracy, Speed & Cost)", size=20, weight="700"))
     sub_cost = (
-        "Proxy-priced usage in USD shown prominently; Sonnet 4 & GPT-4.1 list-rate equiv. in footer."
+        "Observed final-attempt USD for evaluated tasks; list-rate equivalents in footer."
         if is_proxy_priced
         else "Equiv. USD uses published list rates (Sonnet 4) for comparison; billing is unpriced / free-tier (not billed)."
     )
@@ -910,7 +910,9 @@ def render_agent_ab_eval(
 
     # 5 mini bar-chart cards: 3 on top row, 2 on bottom row
     cost_card = (
-        ("Usage cost (proxy-priced USD)", "actual_billed_usd", lambda d: f"${safe_float(d.get('actual_billed_usd'), 0.0):.4f}", None, "Proxy-priced usage in USD · lower is better")
+        ("Observed final-attempt USD", "actual_billed_usd",
+         lambda d: "n/a" if (cost := safe_float(d.get("actual_billed_usd"), None)) is None else f"${cost:.4f}",
+         None, "Proxy-priced usage for evaluated tasks")
         if is_proxy_priced
         else ("Equivalent USD (list-rate equiv.)", "equiv_sonnet4_usd", lambda d: f"${safe_float(d.get('equiv_sonnet4_usd'), 0.0):.3f}", None, "Claude Sonnet 4 list rates · not billed")
     )
