@@ -577,7 +577,8 @@ priv fn match_secret_prefix_at(bytes: [u8], pos: u64) -> Option<u64> {
     }
     if match_exact_at(bytes, pos, b"sk-") {
         let end_i = cred_token_span_end(bytes, pos + 3u64)
-        if end_i - (pos + 3u64) >= 20u64 {
+        // Real keys mix in digits. CSS names such as `sk-toggleable__label-content` do not.
+        if end_i - (pos + 3u64) >= 20u64 && has_digit(bytes[pos..end_i]) {
             return .Some(end_i)
         }
     }
@@ -596,18 +597,67 @@ priv fn match_secret_prefix_at(bytes: [u8], pos: u64) -> Option<u64> {
     .None
 }
 
-/// True for a plain word such as `statistics.` or `Windows`. Prose like "Basic statistics module" is not an
-/// auth scheme, and base64 of `user:password` practically always mixes case, digits or symbols.
-priv fn is_plain_word(val: [u8]) -> bool {
-    let end: u64 = val.len
-    while end > 0u64 && val[end - 1u64] == 46u8 { end -= 1u64 }
+/// True when `tok` is base64 of printable `user:password` text, the only form a Basic credential takes.
+/// Prose such as "Basic OrderByList" and "basic flag_value types" never decodes to that.
+priv fn is_basic_credential(tok: [u8]) -> bool {
+    let n: u64 = tok.len
+    while n > 0u64 && (tok[n - 1u64] == 61u8 || tok[n - 1u64] == 46u8) { n -= 1u64 }
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    let colon: bool = false
     let i: u64 = 0u64
-    while i < end {
-        let c: u8 = val[i]
-        if !(c >= 97u8 && c <= 122u8) && !(i == 0u64 && c >= 65u8 && c <= 90u8) { return false }
+    while i < n {
+        let c: u8 = tok[i]
+        let v: u8 = if c >= 65u8 && c <= 90u8 { c - 65u8 }
+            else if c >= 97u8 && c <= 122u8 { c - 71u8 }
+            else if c >= 48u8 && c <= 57u8 { c + 4u8 }
+            else if c == 43u8 || c == 45u8 { 62u8 }
+            else if c == 47u8 || c == 95u8 { 63u8 }
+            else { return false }
+        acc = ((acc << 6u32) | v.to_u32()) & 0xFFFFu32
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            let d: u8 = ((acc >> bits) & 0xFFu32).to_u8()
+            if d < 32u8 || d == 127u8 { return false }
+            colon = colon || d == 58u8
+        }
         i += 1u64
     }
-    end > 0u64
+    colon
+}
+
+/// "Bearer tokens" and "Bearer authentication." describe the scheme. No other word is assumed harmless.
+priv fn is_bearer_prose(tok: [u8]) -> bool {
+    let n: u64 = tok.len
+    while n > 0u64 && tok[n - 1u64] == 46u8 { n -= 1u64 }
+    let word: [u8] = tok[0u64..n]
+    n == 0u64 || word == b"token" || word == b"tokens" || word == b"auth" || word == b"authentication" || word == b"authorization" || word == b"scheme"
+}
+
+priv fn has_digit(s: [u8]) -> bool {
+    for c in s { if c >= 48u8 && c <= 57u8 { return true } }
+    false
+}
+
+/// True when an unquoted `key=value` passes a variable or constant along instead of spelling a secret out, as in
+/// `password=None`, `password=password`, `password=self.password` or `password=force_bytes(password)`.
+/// Anything doubtful counts as a secret.
+priv fn is_code_reference(key: [u8], val: [u8]) -> bool {
+    if val == b"None" || val == b"None)" || val == b"None):" || val == b"undefined" { return true }
+    let i: u64 = 0u64
+    let seg: u64 = 0u64
+    while i < val.len && (is_cred_word_byte(val[i]) || val[i] == 46u8) {
+        if val[i] == 46u8 { seg = i + 1u64 }
+        i += 1u64
+    }
+    if i == 0u64 || !(val[0] == 95u8 || (val[0] | 32u8) >= 97u8 && (val[0] | 32u8) <= 122u8) { return false }
+    // Whatever follows the name must be code punctuation that closes or continues an expression.
+    if i < val.len && val[i] != 41u8 && val[i] != 40u8 && val[i] != 91u8 { return false }
+    if i < val.len && val[i] != 41u8 && seg == 0u64 { return bytes_contains(val, key) }
+    if match_ci_at(val, 0u64, b"self.") || match_ci_at(val, 0u64, b"this.") { return true }
+    let last: [u8] = val[seg..i]
+    last.len == key.len && match_ci_at(last, 0u64, key)
 }
 
 priv fn match_secret_header_or_kv_at(bytes: [u8], pos: u64) -> Option<(u64, u64)> {
@@ -619,7 +669,7 @@ priv fn match_secret_header_or_kv_at(bytes: [u8], pos: u64) -> Option<(u64, u64)
             vstart += 1u64
         }
         let vend: u64 = cred_token_span_end(bytes, vstart)
-        if is_non_placeholder_secret(bytes[vstart..vend]) && (bearer || !is_plain_word(bytes[vstart..vend])) {
+        if is_non_placeholder_secret(bytes[vstart..vend]) && (if bearer { !is_bearer_prose(bytes[vstart..vend]) } else { has_digit(bytes[vstart..vend]) || is_basic_credential(bytes[vstart..vend]) }) {
             return .Some((vstart, vend))
         }
     }
@@ -640,7 +690,8 @@ priv fn match_secret_header_or_kv_at(bytes: [u8], pos: u64) -> Option<(u64, u64)
                 while p_cur < bytes.len && (bytes[p_cur] == 32u8 || bytes[p_cur] == 9u8) {
                     p_cur += 1u64
                 }
-                if p_cur < bytes.len && bytes[p_cur] == 58u8 {
+                // `Authorization::Value` is a path in Rust or C++, not a header.
+                if p_cur < bytes.len && bytes[p_cur] == 58u8 && !(p_cur + 1u64 < bytes.len && bytes[p_cur + 1u64] == 58u8) {
                     let vstart: u64 = p_cur + 1u64
                     while vstart < bytes.len && (bytes[vstart] == 32u8 || bytes[vstart] == 9u8) {
                         vstart += 1u64
@@ -694,7 +745,10 @@ priv fn match_secret_header_or_kv_at(bytes: [u8], pos: u64) -> Option<(u64, u64)
                     vstart += 1u64
                 }
                 let vend: u64 = cred_kv_value_end(bytes, vstart)
-                if is_non_placeholder_secret(bytes[vstart..vend]) {
+                let quoted: bool = vstart > pos + kv.len
+                if is_non_placeholder_secret(bytes[vstart..vend])
+                    && (quoted || !is_code_reference(kv[0u64..kv.len - 1u64], bytes[vstart..vend]))
+                {
                     return .Some((vstart, vend))
                 }
             }

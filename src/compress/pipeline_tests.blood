@@ -181,13 +181,16 @@ test "opt-in repair targets retain exact code while lookups and unrelated reads 
 test "prose after the word basic is not a credential while real Basic tokens still are" {
     for prose in [
         "Basic statistics module.", "unlike the basic reader, we prefer", "basic Windows code",
-        "the basic picture is:", "# create basic member (possibly isolate value)",
+        "the basic picture is:", "test basic SamplesRead merging", "basic flag_value types", "basic DSN-based connection",
+        "password=None)", "password=password, realm=realm", "password=self.password,", "secret=_secret()", "HTTPAdapter(password=force_bytes(password), salt=salt)",
+        "return Authorization::from_header(value)", "Bearer tokens are opaque.", "<label for=sk-toggleable__label-content>", "# create basic member (possibly isolate value)",
     ] {
         assert !contains_credential_pattern(prose)
     }
     for secret in [
-        "Basic dXNlcjpwYXNz", "basic dXNlcjpwYXNzd29yZA==", "curl -H 'Basic abc123def'", "basic admin/pass",
+        "Basic dXNlcjpwYXNz", "basic dXNlcjpwYXNzd29yZA==", "curl -H 'Basic abc123def'", "Basic YWRtaW46c3VwZXJzZWNyZXQ=",
         "Authorization: Basic statistics", "\"authorization\": \"basic lettersonly\"", "Bearer lettersonly",
+        "password=correcthorse", "password=hunter22,", "password=\"None-of-it\"", "secret=passw0rd)", "Bearer secret",
     ] {
         assert contains_credential_pattern(secret)
     }
