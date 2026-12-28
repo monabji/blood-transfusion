@@ -26,7 +26,7 @@ def job(binary, model, task_id, quick, profile):
             cmd += ["--mode=safe"]
             if profile == "local":
                 cmd.append("--local-tools")
-            if profile == "full":
+            if profile in ("full", "compact"):
                 assert task.primary_source in task.prompt
                 cmd += ["--context-file", task.primary_source]
                 if model != MODELS["luna"]:
@@ -37,13 +37,18 @@ def job(binary, model, task_id, quick, profile):
         if model == MODELS["luna"]:
             cmd += ["--codex-chatgpt", "--", "codex", "exec", "--sandbox", "workspace-write",
                     "--web-search", "disabled", "--no-subagents",
-                    *([] if profile == "full" else ["--ignore-user-config"]),
+                    *([] if profile in ("full", "compact") else ["--ignore-user-config"]),
                     "--skip-git-repo-check", "-m", model, "--effort", "medium", "--json"]
         else:
             cmd += ["--", "claude", "-p", "--model", model, "--permission-mode", "acceptEdits",
                     "--allowedTools", "Bash(python3 -m unittest:*)", "Bash(node --test:*)",
                     "--output-format", "json", "--no-session-persistence", "--"]
-        cmd.append((BRIEF if quick and profile == "brief" else "") + task.prompt)
+        prompt = task.prompt
+        if quick and profile == "brief":
+            prompt = BRIEF + prompt
+        if quick and profile == "compact":
+            prompt += "\nSkip narration. Report changes and test results in one sentence, plus any failures or limitations."
+        cmd.append(prompt)
         start = time.monotonic()
         rc, out, err, timeout = _run_with_process_group(cmd, work, 120, env)
         seconds = round(time.monotonic() - start, 3)
@@ -53,7 +58,7 @@ def job(binary, model, task_id, quick, profile):
                 conn.row_factory = sqlite3.Row
                 requests = [dict(r) for r in conn.execute(
                     """SELECT model,status,tap_ok,fail_open,api_input,api_cache_read,api_cache_write,
-                    api_output,cost_usd,prep_us,ttft_ms,orig_est_tokens,sent_est_tokens
+                    api_output,cost_usd,prep_us,ttft_ms,stream,total_ms,proxy_us,store_wait_us,orig_est_tokens,sent_est_tokens
                     FROM requests WHERE route IN ('anthropic.messages','openai.responses') ORDER BY rowid""")]
         visible, hidden, tampered, *_ = _run_verification_tests(task, work)
         complete = bool(requests) and all(
@@ -70,12 +75,15 @@ if __name__ == "__main__":
     parser.add_argument("model", choices=MODELS)
     parser.add_argument("output", type=Path)
     parser.add_argument("--rounds", type=int, default=1)
-    parser.add_argument("--profile", choices=["brief", "local", "safe", "full"], default="brief")
+    parser.add_argument("--profile", choices=["brief", "local", "safe", "full", "compact"], default="brief")
     parser.add_argument("--extended", action="store_true")
     parser.add_argument("--start-pair", type=int, default=1, help="1-based index, retains original order")
+    parser.add_argument("--end-pair", type=int, help="inclusive last pair for budgeted runs")
     args = parser.parse_args()
     if args.extended:
         TASKS += ["py_03_lru_ttl_cache", "js_03_retry_backoff", "py_04_csv_dialect", "js_04_glob_matcher"]
+    if args.end_pair is not None and not args.start_pair <= args.end_pair <= len(TASKS):
+        parser.error("end pair outside task range")
     if not 1 <= args.start_pair <= len(TASKS):
         parser.error("start pair outside task range")
     if args.model == "luna" and args.profile == "local":
@@ -83,7 +91,7 @@ if __name__ == "__main__":
     with args.output.open("x") as f:
         for rep in range(args.rounds):
             for index, task in enumerate(TASKS):
-                if index + 1 < args.start_pair:
+                if index + 1 < args.start_pair or (args.end_pair is not None and index + 1 > args.end_pair):
                     continue
                 first = bool((index + rep) % 2)
                 for quick in (first, not first):
