@@ -1,8 +1,13 @@
 """Offline checks for cache policy variants and request-weighted latency."""
 
+import json
+import sqlite3
+import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
+import generate_report
 import run_agent_eval as runner
 
 
@@ -46,8 +51,79 @@ class AgentLatencyTests(unittest.TestCase):
         for incomplete in [dict(failed, attempt_usage_complete=False),
                            dict(failed, cost_provenance="unpriced_or_free_tier")]:
             _, csv = runner.aggregate_results([incomplete, job], ["safe"])
+            self.assertIsNone(csv[0]["total_attempt_actual_billed_usd"])
             self.assertIsNone(csv[0]["usd_per_solved_task"])
             self.assertEqual(csv[0]["wall_s_per_solved_task"], 26)
+
+    def test_all_inference_statuses_count_toward_billing_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "usage.sqlite"
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute("""
+                    CREATE TABLE requests (
+                        status INTEGER, route TEXT, cost_usd REAL, tap_ok INTEGER, api_input INTEGER,
+                        api_cache_read INTEGER, api_cache_write INTEGER, api_output INTEGER,
+                        orig_est_tokens INTEGER, sent_est_tokens INTEGER, new_stripped_bytes INTEGER,
+                        replayed_stripped_bytes INTEGER, saved_logs_bytes INTEGER, saved_dedup_bytes INTEGER,
+                        saved_junk_bytes INTEGER, saved_slicer_bytes INTEGER, saved_tools_bytes INTEGER,
+                        proxy_us INTEGER, ttft_ms INTEGER, fail_open INTEGER, sse_events INTEGER
+                    )
+                """)
+                conn.executemany("""
+                    INSERT INTO requests (status, route, cost_usd, tap_ok, api_input, proxy_us, sse_events)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, [
+                    (200, "anthropic.messages", 0.02, 1, 10, 10, 1),
+                    (429, "anthropic.messages", 0.0, 1, 0, 90, 1),
+                    (503, "anthropic.count_tokens", None, 0, 0, 90, 0),
+                    (503, "passthrough", None, 0, 0, 90, 0),
+                ])
+                conn.commit()
+                metrics, transient = runner.extract_db_telemetry(db)
+                self.assertTrue(transient)
+                self.assertFalse(metrics["usage_complete"])
+                self.assertEqual(metrics["actual_billed_usd"], 0.02)
+                conn.execute("UPDATE requests SET cost_usd = 0.03, api_input = 20 WHERE status = 429")
+                conn.commit()
+                metrics, transient = runner.extract_db_telemetry(db)
+                self.assertTrue(transient)
+                self.assertTrue(metrics["usage_complete"])
+                self.assertEqual(metrics["actual_billed_usd"], 0.05)
+                self.assertEqual(metrics["api_input"], 30)
+                self.assertEqual(metrics["turns"], 1)
+                self.assertEqual(metrics["request_proxy_us"], [10])
+                conn.execute("DELETE FROM requests WHERE status = 200")
+                conn.commit()
+                metrics, _ = runner.extract_db_telemetry(db)
+                self.assertTrue(metrics["usage_complete"])
+                self.assertEqual(metrics["turns"], 0)
+                self.assertEqual(metrics["actual_billed_usd"], 0.03)
+
+    def test_incomplete_costs_and_deltas_are_suppressed_in_report(self):
+        base = dict(mode="passthrough", task_id="a", turns=1, tap_ok_count=1,
+                    attempts=1, cost_provenance="proxy_priced", attempt_usage_complete=False,
+                    actual_billed_usd=2, usage_complete=False, total_attempt_actual_billed_usd=2,
+                    total_attempt_wall_s=10, passed=True)
+        safe = dict(base, mode="safe", attempt_usage_complete=True, usage_complete=True,
+                    actual_billed_usd=1, total_attempt_actual_billed_usd=1)
+        result, csv = runner.aggregate_results([base, safe], ["passthrough", "safe"])
+        self.assertIsNone(csv[0]["total_attempt_actual_billed_usd"])
+        self.assertIsNone(result["runs"][0]["total_attempt_actual_billed_usd"])
+        self.assertIsNone(csv[0]["actual_billed_usd"])
+        self.assertIsNone(csv[0]["usd_per_solved_task"])
+        self.assertEqual(csv[1]["total_attempt_actual_billed_usd"], 1)
+        # Cover older summaries carrying numeric subtotals alongside an incomplete run.
+        summary = result["summary"]["passthrough"]
+        del summary["attempt_usage_complete"]
+        summary.update(total_attempt_actual_billed_usd=2, usd_per_solved_task=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bench3_agent_eval.json").write_text(json.dumps(result))
+            md = generate_report.build_report(root, root, root / "out.md")
+        retry_table = md.split("### Cost and Time Including Retries", 1)[1].split("\n\n", 2)[1]
+        self.assertIn("| Passthrough | n/a | n/a | n/a |", retry_table)
+        self.assertIn("| Safe | $1.0000 | n/a | $0.0000 |", retry_table)
+        self.assertNotIn("$2.0000", md)
 
     def test_cache_policy_conflicts_rejected_before_execution(self):
         self.assertEqual(runner.main(["--cache-ttl", "5m"]), 2)

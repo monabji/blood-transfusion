@@ -315,6 +315,7 @@ def parse_edit_telemetry(stdout_text: str) -> Tuple[int, int]:
 def _empty_db_metrics() -> Dict[str, Any]:
     return {
         "turns": 0,
+        "usage_complete": False,
         "api_input": 0,
         "api_cache_read": 0,
         "api_cache_write": 0,
@@ -347,23 +348,10 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
     if not db_path.exists():
         return empty, False
 
-    saw_transient_http = False
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
     try:
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
-        err_row = cur.execute(
-            """
-            SELECT COUNT(*) AS n
-            FROM requests
-            WHERE (status = 429 OR (status >= 500 AND status <= 599))
-              AND route != 'anthropic.count_tokens'
-              AND route != 'passthrough'
-            """
-        ).fetchone()
-        if err_row and int(err_row["n"] or 0) > 0:
-            saw_transient_http = True
-
         cols = {row[1] for row in cur.execute("PRAGMA table_info(requests)")}
         saved_system_expr = (
             "saved_system_bytes"
@@ -371,26 +359,30 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
             else "0 AS saved_system_bytes"
         )
         sse_expr = "sse_events" if "sse_events" in cols else "NULL AS sse_events"
-        rows = cur.execute(
+        requests = cur.execute(
             f"""
             SELECT
-                api_input, api_cache_read, api_cache_write, api_output,
+                status, api_input, api_cache_read, api_cache_write, api_output,
                 orig_est_tokens, sent_est_tokens,
                 new_stripped_bytes, replayed_stripped_bytes,
                 saved_logs_bytes, saved_dedup_bytes, saved_junk_bytes,
                 saved_slicer_bytes, saved_tools_bytes, {saved_system_expr},
                 proxy_us, ttft_ms, cost_usd, fail_open, tap_ok, {sse_expr}
             FROM requests
-            WHERE status >= 200 AND status < 300
-              AND route != 'anthropic.count_tokens'
+            WHERE route != 'anthropic.count_tokens'
               AND route != 'passthrough'
             """
         ).fetchall()
     finally:
         conn.close()
 
-    if not rows:
-        return empty, saw_transient_http
+    if not requests:
+        return empty, False
+
+    saw_transient_http = any(r["status"] == 429 or 500 <= r["status"] < 600 for r in requests)
+    rows = [r for r in requests if 200 <= r["status"] < 300]
+    priced_rows = [r for r in requests if (r["cost_usd"] or 0) > 0]
+    usage_rows = [r for r in requests if 200 <= r["status"] < 300 or (r["cost_usd"] or 0) > 0]
 
     proxy_us = [
         float(r["proxy_us"])
@@ -402,12 +394,11 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
         for r in rows
         if r["ttft_ms"] is not None and float(r["ttft_ms"]) > 0.0
     ]
-    api_input = sum(int(r["api_input"] or 0) for r in rows)
-    api_cache_read = sum(int(r["api_cache_read"] or 0) for r in rows)
-    api_cache_write = sum(int(r["api_cache_write"] or 0) for r in rows)
-    api_output = sum(int(r["api_output"] or 0) for r in rows)
-    has_positive_cost = any(float(r["cost_usd"] or 0.0) > 0.0 for r in rows)
-    cost_provenance = "proxy_priced" if has_positive_cost else "unpriced_or_free_tier"
+    api_input = sum(int(r["api_input"] or 0) for r in usage_rows)
+    api_cache_read = sum(int(r["api_cache_read"] or 0) for r in usage_rows)
+    api_cache_write = sum(int(r["api_cache_write"] or 0) for r in usage_rows)
+    api_output = sum(int(r["api_output"] or 0) for r in usage_rows)
+    cost_provenance = "proxy_priced" if priced_rows else "unpriced_or_free_tier"
 
     equiv_sonnet4 = (
         api_input * 3.0
@@ -423,7 +414,8 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
 
     metrics = {
         "turns": len(rows),
-        "usage_complete": all(r["tap_ok"] and (r["cost_usd"] or 0) > 0 for r in rows),
+        # Zero here does not establish that the provider charged nothing.
+        "usage_complete": len(priced_rows) == len(requests) and all(r["tap_ok"] for r in requests),
         "api_input": api_input,
         "api_cache_read": api_cache_read,
         "api_cache_write": api_cache_write,
@@ -443,7 +435,7 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
         "proxy_p50_us": round(_percentile(proxy_us, 50.0), 2),
         "proxy_p95_us": round(_percentile(proxy_us, 95.0), 2),
         "ttft_median_ms": round(float(statistics.median(ttft_ms)), 2) if ttft_ms else 0.0,
-        "actual_billed_usd": round(sum(float(r["cost_usd"] or 0.0) for r in rows), 8),
+        "actual_billed_usd": round(sum(float(r["cost_usd"]) for r in priced_rows), 8),
         "cost_provenance": cost_provenance,
         "equiv_sonnet4_usd": round(equiv_sonnet4, 8),
         "equiv_gpt41_usd": round(equiv_gpt41, 8),
@@ -818,7 +810,6 @@ def run_single(
                 "total_attempt_api_input": total_attempt_api_input,
                 "total_attempt_api_cache_read": total_attempt_api_cache_read,
                 "total_attempt_api_output": total_attempt_api_output,
-                "total_attempt_actual_billed_usd": round(total_attempt_actual_billed_usd, 8),
                 **metrics,
             }
             last_record = record
@@ -851,7 +842,6 @@ def run_single(
                 "total_attempt_api_input": total_attempt_api_input,
                 "total_attempt_api_cache_read": total_attempt_api_cache_read,
                 "total_attempt_api_output": total_attempt_api_output,
-                "total_attempt_actual_billed_usd": round(total_attempt_actual_billed_usd, 8),
                 **_empty_db_metrics(),
             }
         finally:
@@ -859,6 +849,9 @@ def run_single(
             shutil.rmtree(tmp_root, ignore_errors=True)
 
         last_record["attempt_usage_complete"] = usage_complete
+        last_record["total_attempt_actual_billed_usd"] = (
+            round(total_attempt_actual_billed_usd, 8) if usage_complete else None
+        )
         last_record["cache_ttl"] = cache_label(last_record) if cache_ttl == "default" else cache_ttl
         # Includes workspace setup, verification, cleanup and transport backoff.
         last_record["total_attempt_wall_s"] = round(time.monotonic() - task_start, 3)
@@ -943,6 +936,14 @@ def _record_key(
     )
 
 
+def _attempt_usage_complete(row: Dict[str, Any]) -> bool:
+    if "attempt_usage_complete" not in row:
+        return priced(row)
+    return (row["attempt_usage_complete"] is True
+            and row.get("cost_provenance") == "proxy_priced"
+            and (row.get("total_attempt_actual_billed_usd") or 0) > 0)
+
+
 def _dedupe_latest(
     records: List[Dict[str, Any]],
     default_driver: str = "",
@@ -957,14 +958,20 @@ def _dedupe_latest(
         if prev is not None and prev.get("transport_error"):
             # A resumed job adds new attempts to the previous exhausted retry budget.
             rec = dict(rec)
-            rec["attempt_usage_complete"] = priced(prev) and priced(rec)
+            rec["attempt_usage_complete"] = _attempt_usage_complete(prev) and _attempt_usage_complete(rec)
+            rec["total_attempt_actual_billed_usd"] = (
+                round(rec["total_attempt_actual_billed_usd"] + prev["total_attempt_actual_billed_usd"], 8)
+                if rec["attempt_usage_complete"] else None
+            )
             for field in ("attempts", "total_attempt_api_input", "total_attempt_api_cache_read",
                           "total_attempt_api_cache_write", "total_attempt_api_output",
-                          "total_attempt_actual_billed_usd", "total_attempt_wall_s"):
+                          "total_attempt_wall_s"):
                 if field in prev and field in rec:
                     rec[field] += prev[field]
                 else:
                     rec.pop(field, None)
+        if not _attempt_usage_complete(rec):
+            rec = dict(rec, total_attempt_actual_billed_usd=None, attempt_usage_complete=False)
         latest[key] = rec
     return sorted(
         latest.values(),
@@ -1033,6 +1040,7 @@ def aggregate_results(
         ]
         wall_vals = [float(r.get("wall_time_s", 0.0)) for r in rows]
         billed_sum = round(sum(float(r.get("actual_billed_usd", 0.0)) for r in rows), 8)
+        final_usage_complete = bool(rows) and all(r.get("usage_complete", True) for r in rows)
         mode_cost_provenance = (
             "proxy_priced"
             if any(float(r.get("actual_billed_usd", 0.0)) > 0.0 for r in rows)
@@ -1047,12 +1055,10 @@ def aggregate_results(
         total_attempt_out = sum(
             int(r.get("total_attempt_api_output", r.get("api_output", 0))) for r in all_mode_rows
         )
-        total_attempt_usd = round(
-            sum(
-                float(r.get("total_attempt_actual_billed_usd", r.get("actual_billed_usd", 0.0)))
-                for r in all_mode_rows
-            ),
-            8,
+        attempt_usage_complete = bool(all_mode_rows) and all(map(_attempt_usage_complete, all_mode_rows))
+        total_attempt_usd = (
+            round(sum(float(r["total_attempt_actual_billed_usd"]) for r in all_mode_rows), 8)
+            if attempt_usage_complete else None
         )
 
         requests = [v for r in rows for v in r.get("request_proxy_us", [])]
@@ -1095,6 +1101,7 @@ def aggregate_results(
                 if all("attempts" in r for r in all_mode_rows) else None
             ),
             "total_attempt_api_output": total_attempt_out,
+            "attempt_usage_complete": attempt_usage_complete,
             "total_attempt_actual_billed_usd": total_attempt_usd,
             "cache_hit_pct": round((total_cr / cache_denom) * 100.0, 2) if cache_denom else 0.0,
             "total_new_stripped_bytes": sum(int(r.get("new_stripped_bytes", 0)) for r in rows),
@@ -1112,7 +1119,7 @@ def aggregate_results(
             "p95_proxy_us": round(_percentile(proxy_p95_vals, 95.0), 2) if proxy_p95_vals else 0.0,
             "median_ttft_ms": round(float(statistics.median(ttft_vals)), 2) if ttft_vals else 0.0,
             "avg_wall_time_s": round(float(statistics.mean(wall_vals)), 2) if wall_vals else 0.0,
-            "actual_billed_usd": billed_sum,
+            "actual_billed_usd": billed_sum if final_usage_complete else None,
             "cost_provenance": mode_cost_provenance,
             "equiv_sonnet4_usd": round(sum(float(r.get("equiv_sonnet4_usd", 0.0)) for r in rows), 8),
             "equiv_gpt41_usd": round(sum(float(r.get("equiv_gpt41_usd", 0.0)) for r in rows), 8),
@@ -1143,8 +1150,8 @@ def aggregate_results(
         "pass_denominator_note": _PASS_DENOMINATOR_NOTE,
         "latency_agg_note": _LATENCY_AGG_NOTE,
         "pricing_note": (
-            "actual_billed_usd is summed from provider usage priced by the proxy in SQLite "
-            "(cost_provenance='proxy_priced' when any row > 0, else 'unpriced_or_free_tier'). "
+            "USD totals require complete priced usage for the requests they cover. "
+            "proxy_priced indicates observed priced usage. "
             "equiv_sonnet4_usd and equiv_gpt41_usd are synthetic reference estimates at published list rates."
         ),
         "summary": summary_by_mode,
@@ -1268,10 +1275,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 status = "TAMPER_FAIL"
             else:
                 status = "PASS" if rec.get("passed", False) else "FAIL"
-            if rec.get("cost_provenance") == "proxy_priced" and float(rec.get("actual_billed_usd", 0.0)) > 0.0:
+            if rec.get("usage_complete"):
                 cost_str = f"usd=${float(rec['actual_billed_usd']):.5f} (proxy_priced)"
             else:
-                cost_str = "cost=unpriced"
+                cost_str = "cost=unknown"
             print(
                 f"[{rec.get('task_id', task.task_id)} | {mode:<11}] {status:<13} "
                 f"turns={rec.get('turns', 0)} edits={rec.get('edit_calls', 0)}"
