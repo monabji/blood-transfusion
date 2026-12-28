@@ -596,15 +596,30 @@ priv fn match_secret_prefix_at(bytes: [u8], pos: u64) -> Option<u64> {
     .None
 }
 
+/// True for a plain word such as `statistics.` or `Windows`. Prose like "Basic statistics module" is not an
+/// auth scheme, and base64 of `user:password` practically always mixes case, digits or symbols.
+priv fn is_plain_word(val: [u8]) -> bool {
+    let end: u64 = val.len
+    while end > 0u64 && val[end - 1u64] == 46u8 { end -= 1u64 }
+    let i: u64 = 0u64
+    while i < end {
+        let c: u8 = val[i]
+        if !(c >= 97u8 && c <= 122u8) && !(i == 0u64 && c >= 65u8 && c <= 90u8) { return false }
+        i += 1u64
+    }
+    end > 0u64
+}
+
 priv fn match_secret_header_or_kv_at(bytes: [u8], pos: u64) -> Option<(u64, u64)> {
     // Scheme prefixes: Bearer / Basic
     if is_word_boundary_before(bytes, pos) && (match_ci_at(bytes, pos, b"bearer ") || match_ci_at(bytes, pos, b"basic ")) {
-        let vstart: u64 = pos + (if match_ci_at(bytes, pos, b"bearer ") { 7u64 } else { 6u64 })
+        let bearer: bool = match_ci_at(bytes, pos, b"bearer ")
+        let vstart: u64 = pos + (if bearer { 7u64 } else { 6u64 })
         while vstart < bytes.len && (bytes[vstart] == 32u8 || bytes[vstart] == 9u8) {
             vstart += 1u64
         }
         let vend: u64 = cred_token_span_end(bytes, vstart)
-        if is_non_placeholder_secret(bytes[vstart..vend]) {
+        if is_non_placeholder_secret(bytes[vstart..vend]) && (bearer || !is_plain_word(bytes[vstart..vend])) {
             return .Some((vstart, vend))
         }
     }

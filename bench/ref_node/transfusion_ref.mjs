@@ -761,7 +761,10 @@ function matchSecretHeaderOrKvAt(buf, pos) {
     let vstart = pos + (matchCiAt(buf, pos, B_BEARER) ? 7 : 6);
     while (vstart < buf.length && (buf[vstart] === 32 || buf[vstart] === 9)) vstart++;
     const vend = credTokenSpanEnd(buf, vstart);
-    if (isNonPlaceholderSecret(buf.subarray(vstart, vend))) return true;
+    const token = buf.subarray(vstart, vend);
+    // "Basic statistics module" is prose. A real Basic token practically always mixes case, digits or symbols.
+    const prose = !matchCiAt(buf, pos, B_BEARER) && /^[A-Za-z][a-z]*\.*$/.test(token.toString("latin1"));
+    if (isNonPlaceholderSecret(token) && !prose) return true;
   }
   for (const hk of [B_X_API_KEY, B_AUTH]) {
     if (matchCiAt(buf, pos, hk)) {

@@ -83,7 +83,10 @@ SECRET = re.compile(
     r"-----BEGIN [^\n]{0,80}PRIVATE KEY-----|(?<![a-zA-Z0-9_])(?:"
     r"(?:sk-(?:ant|proj|live|test|oai|secret)-|gh[posu]_|github_pat_|glpat-|nvapi-)[\w./+=-]{6,}|"
     r"sk-[\w./+=-]{20,}|xox[bp]-[\w./+=-]{8,}|(?:AKIA|ASIA)[\w./+=-]{16,}|"
-    r"(?i:(?:bearer |basic )[ \t]*[\w./+=-]{6,}|"
+    # "Basic statistics module" is prose. After a bare scheme a plain word is not a token.
+    r"[bB][aA][sS][iI][cC] [ \t]*(?![A-Za-z][a-z]*\.*(?![\w./+=-]))[\w./+=-]{6,}|"
+    r"(?i:bearer [ \t]*[\w./+=-]{6,}|"
+    r"authorization\\*[\"']?[ \t]*:[ \t]*\\*[\"']?basic [ \t]*[\w./+=-]{6,}|"
     r"(?:(?:x-api-key|authorization)\\*[\"']?[ \t]*:[ \t]*\\*|(?:api[_-]?key|secret|password|passwd|access_token|refresh_token|client_secret|aws_secret_access_key)=)"
     r"[\"']?(?!<?redacted>?\b)[^ \t\r\n\"'\\,;}\]]{6,}))",
     re.ASCII,
