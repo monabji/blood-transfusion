@@ -297,3 +297,26 @@ test "First output excludes SSE preambles and waits for a complete text or tool 
         assert tap.finish().tap_ok
     }
 }
+
+test "complete content frames and arbitrary splits preserve usage and event boundaries" {
+    let cfg = TapConfig {
+        route: .AnthropicMessages, status: 200, is_sse: true, is_json: false,
+        encoding: .Identity, record_body: true, record_max_bytes: 4096,
+    }
+    let frame = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"é\"}}\n\n"
+    let usage = "event: content_block_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":23}}\n\n"
+    let stream: [u8] = "$frame$frame$frame$usage"
+    let reference = ResponseTap.new(cfg)
+    feed_in_slices(mut reference, stream, 1u64)
+    let expected = reference.finish()
+    assert expected.tap_ok && expected.sse_events == 4 && expected.usage.output == 23
+    let pos = 0u64
+    while pos <= stream.len {
+        let tap = ResponseTap.new(cfg)
+        tap.on_chunk(stream[0u64..pos])
+        tap.on_chunk(stream[pos..stream.len])
+        assert tap.saw_output
+        assert tap.finish() == expected
+        pos += 1u64
+    }
+}

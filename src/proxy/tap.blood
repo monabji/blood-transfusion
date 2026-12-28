@@ -76,6 +76,7 @@ pub struct ResponseTap {
     priv usage: UsageTokens = UsageTokens {},
     priv sse_events: u64 = 0,
     priv saw_output: bool = false,
+    priv at_event_boundary: bool = false,
 }
 
 pub fn ResponseTap.new(cfg: TapConfig) -> ResponseTap {
@@ -279,6 +280,22 @@ pub fn ResponseTap.finish(mut tap: ResponseTap) -> TapSummary {
     }
 }
 
+// Once output has started, an Anthropic event with both names equal to
+// content_block_delta cannot contribute usage (Cursor uses the first key).
+// Only accept a complete two-line LF frame at a known dispatch boundary.
+// All partial, extended, CRLF and noncanonical frames use the normal parser.
+priv fn complete_delta_end(src: [u8], at: u64) -> u64 {
+    let prefix = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\","
+    let rest = at + prefix.len
+    if rest >= src.len || src[at..rest] != prefix { return at }
+    let end = std.bytes.find_byte2(src, rest, src.len, 13u8, 10u8)
+    if end + 1u64 >= src.len || src[end] != 10u8 || src[end + 1u64] != 10u8
+        || end - at > http.SSE_LINE_MAX || !std.bytes.is_valid_utf8_range(src, rest, end) {
+        return at
+    }
+    end + 2u64
+}
+
 priv fn ResponseTap.feed_decoded(mut tap: ResponseTap, decoded: [u8]) {
     if decoded.len == 0 {
         return
@@ -300,6 +317,15 @@ priv fn ResponseTap.feed_decoded(mut tap: ResponseTap, decoded: [u8]) {
     if tap.cfg.is_sse {
         let at: u64 = 0
         while at < decoded.len {
+            if tap.at_event_boundary && tap.saw_output && tap.cfg.route == RouteKind.AnthropicMessages {
+                let next = complete_delta_end(decoded, at)
+                if next > at {
+                    tap.sse_events += 1u64
+                    at = next
+                    continue
+                }
+            }
+            tap.at_event_boundary = false
             let before_at: u64 = at
             let ev_res: Result<Option<http.SseEvent>, http.BadReply> = try {
                 Result<Option<http.SseEvent>, http.BadReply>.Ok {
@@ -310,6 +336,7 @@ priv fn ResponseTap.feed_decoded(mut tap: ResponseTap, decoded: [u8]) {
             }
             match move ev_res {
                 .Ok(.Some(ev)) => {
+                    tap.at_event_boundary = at > 0u64 && decoded[at - 1u64] == 10u8
                     tap.sse_events += 1
                     if tap.cfg.status >= 200 && tap.cfg.status < 300 {
                         tap.parse_sse_event(ev)
