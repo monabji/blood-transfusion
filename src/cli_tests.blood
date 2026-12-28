@@ -371,11 +371,45 @@ test "full tool jobs retain child flags and reject incompatible sessions" {
 }
 
 test "source excerpt preserves code, marks the tail and skips unsafe data" {
-    assert source_excerpt(".env", "sample") == ""
-    assert source_excerpt("src.py", "a\x00b") == ""
-    assert source_excerpt("src.py", "  x\r\ny").contains("  x\r\ny")
+    assert source_excerpt(".env", "sample", 1) == ""
+    assert source_excerpt("src.py", "a\x00b", 1) == ""
+    assert source_excerpt("src.py", "  x\r\ny", 1).contains("  x\r\ny")
     let body = std.bytes.Bytes.with_capacity(500)
     for _ in 0..82 { body.push_bytes("  x\n") }
-    let excerpt = source_excerpt("src.py", body.view_of())
+    let excerpt = source_excerpt("src.py", body.view_of(), 1)
     assert excerpt.contains("lines 1-80") && excerpt.contains("[lines 81-82 omitted by transfusion]")
+}
+
+test "context start sends complete numbered lines or skips missing ranges" {
+    let .Ok(.Run(a)) = parse_cli_args(["run", "--context-file=x", "--context-start=3", "codex", "exec", "task"]) else { assert false; return }
+    assert a.context_start == 3
+    assert parse_cli_args(["run", "--context-start=1", "codex", "exec", "task"]) is .Err(_)
+    assert parse_cli_args(["run", "--context-start=0", "--context-file=x", "claude", "-p", "task"]) is .Err(_)
+    let body = std.bytes.Bytes.with_capacity(500)
+    body.push_bytes("skip\nsecond\n  third\r\n")
+    for _ in 0..80 { body.push_bytes("x\n") }
+    let part = source_excerpt("a.py", body.view_of(), 3)
+    assert part.contains("lines 3-82") && part.contains("[lines 1-2 omitted by transfusion]\n  third\r\n")
+    assert !part.contains("skip") && part.contains("[lines 83-83 omitted by transfusion]")
+    assert source_excerpt("a.py", "a\nb", 3) == ""
+    assert source_excerpt("a.py", "a\nb", 2).contains("]\nb\n")
+}
+
+test "compact reply targets only a delimited fresh task" {
+    let .Ok(.Run(a)) = parse_cli_args(["run", "--compact-reply", "--stable-prompt", "claude", "-p", "--model", "m", "--", "fix"]) else { assert false; return }
+    assert a.cmd[4] == "m" && a.cmd[5] == "--" && a.cmd[6].starts_with("fix\nSkip narration.")
+    let .Ok(.Run(b)) = parse_cli_args(["run", "--compact-reply", "codex", "exec", "--", "fix"]) else { assert false; return }
+    assert b.cmd[3] == a.cmd[6]
+    assert parse_cli_args(["run", "--compact-reply", "codex", "exec", "--model", "m"]) is .Err(_)
+    assert parse_cli_args(["run", "--compact-reply", "codex", "exec", "resume", "--", "x"]) is .Err(_)
+    assert parse_cli_args(["run", "--compact-reply", "claude", "-p", "--", "one", "--", "two"]) is .Err(_)
+}
+
+test "fresh OpenCode jobs allow excerpts and concise reporting, never resume" {
+    let .Ok(.Run(a)) = parse_cli_args(["run", "--compact-reply", "--context-file=x", "opencode", "run", "--standalone", "--", "fix"]) else { assert false; return }
+    assert a.context_file == "x" && a.cmd[2] == "--standalone" && a.cmd[4].starts_with("fix\nSkip narration.")
+    for option in ["-c", "--continue", "--session=old", "-s", "--fork"] {
+        assert parse_cli_args(["run", "--context-file=x", "opencode", "run", option.clone(), "task"]) is .Err(_)
+    }
+    assert parse_cli_args(["run", "--stable-prompt", "opencode", "run", "task"]) is .Err(_)
 }

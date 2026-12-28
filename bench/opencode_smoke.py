@@ -21,6 +21,9 @@ class Stub(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        messages = json.dumps(body["messages"])
+        if "context-check-715" in messages and "Skip narration." in messages and "Read uuid.py" in messages:
+            self.server.saw_context = True
         result = next((m["content"] for m in body["messages"] if m["role"] == "tool"), None)
         chunks = [{"role": "assistant"}]
         if result is None and any(t.get("function", {}).get("name") == "read" for t in body.get("tools", [])):
@@ -49,7 +52,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
 
 
 def run(binary, work, server, mode, ranged):
-    server.ranged, server.results = ranged, []
+    server.ranged, server.results, server.saw_context = ranged, [], False
     db = work.parent / f"{mode}-{ranged}.db"
     with proxy(binary, mode, db, f"http://127.0.0.1:{server.server_port}") as port:
         provider = {"npm": "@ai-sdk/openai-compatible", "name": "Fixture", "options": {"baseURL": f"http://127.0.0.1:{port}/v1",
@@ -57,9 +60,13 @@ def run(binary, work, server, mode, ranged):
         config = dict(provider={"fixture": provider}, enabled_providers=["fixture"], permission={"*": "deny", "read": "allow"})
         env = dict(HOME=str(work.parent), PATH=os.environ["PATH"], OPENCODE_CONFIG_CONTENT=json.dumps(config),
                    OPENCODE_DISABLE_AUTOUPDATE="1", OPENCODE_DISABLE_MODELS_FETCH="1")
-        done = subprocess.run([shutil.which("opencode"), "run", "--standalone", "--archived", "--format", "json",
-                              "-m", "fixture/local", "Read uuid.py and inspect `uuid1`."], cwd=work, env=env,
+        (work / "excerpt.txt").write_text("ignore first line\ncontext-check-715\n")
+        done = subprocess.run([binary, "run", "--quiet", "--db", str(work.parent / "wrapper.db"),
+                               "--context-file", "excerpt.txt", "--context-start", "2", "--compact-reply",
+                               "--", shutil.which("opencode"), "run", "--standalone", "--archived", "--format", "json",
+                              "-m", "fixture/local", "--", "Read uuid.py and inspect `uuid1`."], cwd=work, env=env,
                               capture_output=True, timeout=60)
+        assert server.saw_context, "OpenCode missed the task, excerpt or compact instruction"
         if done.returncode or not server.results:
             raise RuntimeError(f"OpenCode failed {done.returncode}, no file read")
     with closing(sqlite3.connect(db)) as conn:

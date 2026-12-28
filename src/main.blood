@@ -464,8 +464,10 @@ Proxy options
   --no-hud                  Plain request logs instead of the live terminal display
   --codex-chatgpt           Run Codex via its ChatGPT login and the local Responses proxy.
   --short-cache             Run only. Request a 5m Claude Code cache for short, continuous jobs.
+  --compact-reply          Request concise reporting for fresh claude -p, codex exec or opencode run jobs ending in -- TASK.
   --stable-prompt           Fresh claude -p jobs. Move dynamic system sections into user context.
-  --context-file PATH       Feed up to 80 lines (3500 bytes) to claude -p or codex exec on stdin.
+  --context-start N         Start the file excerpt at line N (default 1).
+  --context-file PATH       Feed up to 80 lines (3500 bytes) to claude -p, codex exec or opencode run on stdin.
                             Only use with a trusted source file and a task supplied as an argument.
   --local-tools             New claude -p jobs only. Skip configured MCP and skills, limit built-ins
                             to Bash, Read, Edit, Write, Glob and Grep.
