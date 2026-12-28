@@ -29,6 +29,7 @@ priv struct QueryInfo {
     terms: Vec<str>,
     term_set: std.Map<str, bool>,
     constants: std.Map<str, bool>,
+    quoted: std.Map<str, bool>,
     focused: bool = false,
     has_compound: bool = false,
     term_hashes: std.Map<u64, u64>,
@@ -376,6 +377,7 @@ priv fn collect_query(ctx: CompressContext, file_path: str, focused: bool) -> Qu
         terms: [],
         term_set: std.Map.new<str, bool>(),
         constants: std.Map.new<str, bool>(),
+        quoted: std.Map.new<str, bool>(),
         term_hashes: std.Map.new<u64, u64>(),
         min_term_len: 999_999u64,
         max_term_len: 0u64,
@@ -420,6 +422,10 @@ priv fn collect_query(ctx: CompressContext, file_path: str, focused: bool) -> Qu
                     i += 1u64
                 }
                 push_split_ident_terms(mut q, sb[st..i])
+                if si == 0u64 && st > 0u64 && i - st >= 3u64 && (sb[st - 1u64] == 96u8 || sb[st - 1u64] == 46u8)
+                    && (match_exact_at(sb, i, b"`") || match_exact_at(sb, i, b"()`")) {
+                    q.quoted.insert(ascii_lower_str(std.text.from_utf8_lossy(sb[st..i])), true)
+                }
             } else {
                 i += 1u64
             }
@@ -2027,7 +2033,7 @@ priv fn score_symbol(
 
     // Explicit constants always count. Other body words are weaker hints
     // when the query has already identified an exact definition.
-    if score < RELEVANT_SCORE && (q.constants.len() > 0u64 || score + q.terms.len() * 15u64 >= RELEVANT_SCORE) && sym.body_end > sym.body_start {
+    if score < RELEVANT_SCORE && (q.constants.len() > 0u64 || q.quoted.len() > 0u64 || score + q.terms.len() * 15u64 >= RELEVANT_SCORE) && sym.body_end > sym.body_start {
         let start = spans[sym.body_start].start
         let end = spans[sym.body_end].content_end
         score += score_body(bytes[start..end], q, mut hit_stamp, stamp_id, RELEVANT_SCORE - score)
@@ -2062,6 +2068,16 @@ priv fn score_body(body: [u8], q: QueryInfo, mut hits: Vec<u64>, stamp: u64, nee
             if end - st < q.min_term_len || end - st > q.max_term_len { continue }
             let tok = body[st..end]
             if q.term_hashes.get_cloned(fnv1a_64_ascii_lower(tok)) is .Some(idx) {
+                // A nested declaration belongs to its enclosing symbol. Keep the
+                // enclosing body even when an earlier reference already scored.
+                if q.quoted.len() > 0u64 && q.quoted.contains_str(q.terms[idx]) && term_slice_matches_idx(tok, q.terms[idx]) {
+                    let end_kw = st
+                    while end_kw > 0u64 && (body[end_kw - 1u64] == 32u8 || body[end_kw - 1u64] == 9u8) { end_kw -= 1u64 }
+                    let start_kw = end_kw
+                    while start_kw > 0u64 && is_ident_byte(body[start_kw - 1u64]) { start_kw -= 1u64 }
+                    let kw = body[start_kw..end_kw]
+                    if kw == b"def" || kw == b"function" || kw == b"fn" { return RELEVANT_SCORE }
+                }
                 if hits[idx] != stamp && term_slice_matches_idx(tok, q.terms[idx]) {
                     if q.constants.contains_str(q.terms[idx]) { return RELEVANT_SCORE }
                     hits[idx] = stamp
@@ -2630,7 +2646,24 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
     out.push_u64(kept_code)
     out.push_str("/")
     out.push_u64(code_count)
-    out.push_str(" lines. To see hidden code, read only its lines with offset and limit]")
+    out.push_str(" lines")
+    // Give the caller a precise coverage check without claiming semantic completeness.
+    if q.quoted.len() > 0u64 {
+        let shown = 0u64
+        for sym in symbols.view_of() {
+            if shown == 3u64 { break }
+            if sym.is_container || sym.score < RELEVANT_SCORE || !q.quoted.contains_str(ascii_lower_str(sym.name)) { continue }
+            let line = sym.decl
+            while line <= sym.body_end && keep[line] && line_nums[line] == line_nums[sym.decl] + (line - sym.decl) {
+                line += 1u64
+            }
+            if line > sym.body_end {
+                out.push_str(". ${sym.name} lines ${line_nums[sym.decl]}-${line_nums[sym.body_end]} shown verbatim")
+                shown += 1u64
+            }
+        }
+    }
+    out.push_str(". Read omitted ranges with offset and limit]")
 
     let comp_text = std.text.from_utf8_lossy(out.view_of())
     if omitted_code >= 30u64

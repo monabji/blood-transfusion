@@ -1215,6 +1215,7 @@ test "a backticked function name without underscores focuses the slice like a sn
     let quoted = slice_code_query_aware(inp, CompressContext { latest_user_prompt: "$words `save`?" })
     let called = slice_code_query_aware(inp, CompressContext { latest_user_prompt: "$words `Pickler.save()`?" })
     assert quoted.changed && quoted.comp_text == called.comp_text
+    assert quoted.comp_text.contains("save lines 226-239 shown verbatim")
     assert quoted.comp_text.contains("def save(value):\n    value = answer(inside, number, statements, value) + 0\n")
     // Unquoted, the ordinary words match every body and nothing can be dropped.
     assert !slice_code_query_aware(inp, CompressContext { latest_user_prompt: "$words save?" }).changed
@@ -1242,4 +1243,21 @@ test "slicer sees definitions with wrapped headers, nested classes and module wr
     assert seen("m.jsx", "function A() {\n  return <div>Don't {x}</div>;\n}\nfunction B() {\n  return <p>{f(<b>a</b>, c)}</p>;\n}\n").contains("parsed=true lines=6 symbols=2")
     // Rust string literals may span lines and hold braces.
     assert seen("m.rs", "fn a() {\n    let s = \"open {\n  still {\";\n}\nfn b() {\n    p(\"x \\\n  }\");\n}\n").contains("parsed=true lines=8 symbols=2")
+}
+
+test "a quoted nested callback keeps its outer function even after an earlier mention" {
+    let src = std.bytes.Bytes.new()
+    src.push_str(make_py_file())
+    src.push_str("def outer():\n    # onexc is passed to the cleanup handler\n    def onexc(func, path, exc):\n")
+    for _ in 0..25 { src.push_str("        path = normalize(path)\n") }
+    src.push_str("        return path\n    return cleanup(onexc)\n")
+    src.push_str(make_py_file())
+    let inp = CompressInput { tool_name: "Read", file_path: "example.py", meta_known: true, content: std.text.from_utf8_lossy(src.view_of()) }
+    let ctx = CompressContext { latest_user_prompt: "Inspect `onexc`" }
+    let out = slice_code_query_aware(inp, ctx)
+    assert out.changed && out == slice_code_query_aware(inp, ctx)
+    assert out.comp_text.contains("    def onexc(func, path, exc):\n        path = normalize(path)")
+    assert out.comp_text.contains("        return path\n    return cleanup(onexc)")
+    let other = slice_code_query_aware(inp, CompressContext { latest_user_prompt: "Inspect `compute_digest`" })
+    assert !other.comp_text.contains("def onexc(")
 }
