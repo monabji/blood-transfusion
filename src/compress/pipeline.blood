@@ -81,7 +81,8 @@ pub fn run_compression_pipeline(
     }
 
     // 4. Pass 4 (query-aware line-number-preserving code slicer — Balanced / Aggressive only).
-    if mode == CompressionMode.Balanced || mode == CompressionMode.Aggressive {
+    // A nonempty slice cannot save as many bytes as the entire input.
+    if mode == CompressionMode.Aggressive || (mode == CompressionMode.Balanced && orig_len > ctx.min_slice_savings) {
         if accept_opt(orig_len, slice_code_query_aware_opt(inp, ctx)) is .Some(slice_out) {
             if mode == CompressionMode.Aggressive || orig_len - slice_out.comp_text.len() >= ctx.min_slice_savings {
                 return slice_out
