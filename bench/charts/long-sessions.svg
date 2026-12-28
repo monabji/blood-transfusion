@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 488" role="img" aria-labelledby="title desc">
+<title id="title">The cost of reading and revisiting code</title>
+<desc id="desc">Mean peak prompt tokens per turn. The two models reviewed different sets of Python modules. The final four turns revisit earlier files.</desc>
+<rect width="1000" height="488" rx="18" fill="#10151d"/>
+<g font-family="system-ui,sans-serif" fill="#f1f5f9">
+<text x="38" y="46" font-size="25" font-weight="700">How much context does a review carry?</text>
+<text x="38" y="76" fill="#bbc6d6" font-size="16">Mean peak prompt per turn  /  10 module reads, then 4 revisits</text>
+<path d="M649 42h32" stroke="#aab8d0" stroke-width="4"/><text x="692" y="47" font-size="15">Passthrough</text>
+<path d="M825 42h32" stroke="#42e1c0" stroke-width="4"/><text x="867" y="47" font-size="15">Balanced</text>
+<text x="38" y="127" font-weight="650" font-size="21">Haiku 5.5</text>
+<text x="473" y="127" fill="#42e1c0" font-size="18" text-anchor="end">69.7% lower cost</text>
+<rect x="367.5" y="157" width="108" height="214" fill="#222e40"/>
+<path d="M92 371h383" stroke="#364357"/><text x="82" y="376" fill="#bbc6d6" font-size="14" text-anchor="end">0k</text>
+<path d="M92 301h383" stroke="#364357"/><text x="82" y="306" fill="#bbc6d6" font-size="14" text-anchor="end">100k</text>
+<path d="M92 231h383" stroke="#364357"/><text x="82" y="236" fill="#bbc6d6" font-size="14" text-anchor="end">200k</text>
+<path d="M92 161h383" stroke="#364357"/><text x="82" y="166" fill="#bbc6d6" font-size="14" text-anchor="end">300k</text>
+<polyline fill="none" stroke="#aab8d0" stroke-linejoin="round" stroke-width="3" points="92,331.1 121,309.8 150,288.1 179,268.2 208,247.1 237,231.7 266,214.3 295,198.9 324,182.7 353,165.4 382,165.4 411,165.2 440,165.1 469,165.0"/>
+<circle cx="92" cy="331.1" r="3.5" fill="#aab8d0"/>
+<circle cx="121" cy="309.8" r="3.5" fill="#aab8d0"/>
+<circle cx="150" cy="288.1" r="3.5" fill="#aab8d0"/>
+<circle cx="179" cy="268.2" r="3.5" fill="#aab8d0"/>
+<circle cx="208" cy="247.1" r="3.5" fill="#aab8d0"/>
+<circle cx="237" cy="231.7" r="3.5" fill="#aab8d0"/>
+<circle cx="266" cy="214.3" r="3.5" fill="#aab8d0"/>
+<circle cx="295" cy="198.9" r="3.5" fill="#aab8d0"/>
+<circle cx="324" cy="182.7" r="3.5" fill="#aab8d0"/>
+<circle cx="353" cy="165.4" r="3.5" fill="#aab8d0"/>
+<circle cx="382" cy="165.4" r="3.5" fill="#aab8d0"/>
+<circle cx="411" cy="165.2" r="3.5" fill="#aab8d0"/>
+<circle cx="440" cy="165.1" r="3.5" fill="#aab8d0"/>
+<circle cx="469" cy="165.0" r="3.5" fill="#aab8d0"/>
+<polyline fill="none" stroke="#42e1c0" stroke-linejoin="round" stroke-width="3" points="92,344.8 121,340.4 150,328.7 179,324.0 208,317.4 237,313.0 266,306.5 295,300.7 324,295.6 353,288.4 382,287.1 411,286.5 440,285.2 469,284.5"/>
+<circle cx="92" cy="344.8" r="3.5" fill="#42e1c0"/>
+<circle cx="121" cy="340.4" r="3.5" fill="#42e1c0"/>
+<circle cx="150" cy="328.7" r="3.5" fill="#42e1c0"/>
+<circle cx="179" cy="324.0" r="3.5" fill="#42e1c0"/>
+<circle cx="208" cy="317.4" r="3.5" fill="#42e1c0"/>
+<circle cx="237" cy="313.0" r="3.5" fill="#42e1c0"/>
+<circle cx="266" cy="306.5" r="3.5" fill="#42e1c0"/>
+<circle cx="295" cy="300.7" r="3.5" fill="#42e1c0"/>
+<circle cx="324" cy="295.6" r="3.5" fill="#42e1c0"/>
+<circle cx="353" cy="288.4" r="3.5" fill="#42e1c0"/>
+<circle cx="382" cy="287.1" r="3.5" fill="#42e1c0"/>
+<circle cx="411" cy="286.5" r="3.5" fill="#42e1c0"/>
+<circle cx="440" cy="285.2" r="3.5" fill="#42e1c0"/>
+<circle cx="469" cy="284.5" r="3.5" fill="#42e1c0"/>
+<text x="92" y="393" fill="#bbc6d6" text-anchor="middle" font-size="14">1</text>
+<text x="179" y="393" fill="#bbc6d6" text-anchor="middle" font-size="14">4</text>
+<text x="266" y="393" fill="#bbc6d6" text-anchor="middle" font-size="14">7</text>
+<text x="353" y="393" fill="#bbc6d6" text-anchor="middle" font-size="14">10</text>
+<text x="469" y="393" fill="#bbc6d6" text-anchor="middle" font-size="14">14</text>
+<text x="38" y="429" font-size="16">8 pairs  ·  Correct 111 → 111 of 112  ·  759s → 769s</text>
+<text x="523" y="127" font-weight="650" font-size="21">GPT-6 Luna</text>
+<text x="958" y="127" fill="#42e1c0" font-size="18" text-anchor="end">26.8% lower cost</text>
+<rect x="852.5" y="157" width="108" height="214" fill="#222e40"/>
+<path d="M577 371h383" stroke="#364357"/><text x="567" y="376" fill="#bbc6d6" font-size="14" text-anchor="end">0k</text>
+<path d="M577 301h383" stroke="#364357"/><text x="567" y="306" fill="#bbc6d6" font-size="14" text-anchor="end">33k</text>
+<path d="M577 231h383" stroke="#364357"/><text x="567" y="236" fill="#bbc6d6" font-size="14" text-anchor="end">67k</text>
+<path d="M577 161h383" stroke="#364357"/><text x="567" y="166" fill="#bbc6d6" font-size="14" text-anchor="end">100k</text>
+<polyline fill="none" stroke="#aab8d0" stroke-linejoin="round" stroke-width="3" points="577,335.7 606,321.0 635,301.1 664,281.8 693,263.8 722,247.1 751,231.3 780,215.6 809,199.3 838,184.6 867,183.6 896,182.6 925,180.6 954,179.1"/>
+<circle cx="577" cy="335.7" r="3.5" fill="#aab8d0"/>
+<circle cx="606" cy="321.0" r="3.5" fill="#aab8d0"/>
+<circle cx="635" cy="301.1" r="3.5" fill="#aab8d0"/>
+<circle cx="664" cy="281.8" r="3.5" fill="#aab8d0"/>
+<circle cx="693" cy="263.8" r="3.5" fill="#aab8d0"/>
+<circle cx="722" cy="247.1" r="3.5" fill="#aab8d0"/>
+<circle cx="751" cy="231.3" r="3.5" fill="#aab8d0"/>
+<circle cx="780" cy="215.6" r="3.5" fill="#aab8d0"/>
+<circle cx="809" cy="199.3" r="3.5" fill="#aab8d0"/>
+<circle cx="838" cy="184.6" r="3.5" fill="#aab8d0"/>
+<circle cx="867" cy="183.6" r="3.5" fill="#aab8d0"/>
+<circle cx="896" cy="182.6" r="3.5" fill="#aab8d0"/>
+<circle cx="925" cy="180.6" r="3.5" fill="#aab8d0"/>
+<circle cx="954" cy="179.1" r="3.5" fill="#aab8d0"/>
+<polyline fill="none" stroke="#42e1c0" stroke-linejoin="round" stroke-width="3" points="577,341.2 606,332.0 635,324.8 664,314.1 693,307.1 722,290.4 751,282.6 780,266.9 809,250.7 838,243.9 867,243.0 896,241.7 925,239.7 954,238.5"/>
+<circle cx="577" cy="341.2" r="3.5" fill="#42e1c0"/>
+<circle cx="606" cy="332.0" r="3.5" fill="#42e1c0"/>
+<circle cx="635" cy="324.8" r="3.5" fill="#42e1c0"/>
+<circle cx="664" cy="314.1" r="3.5" fill="#42e1c0"/>
+<circle cx="693" cy="307.1" r="3.5" fill="#42e1c0"/>
+<circle cx="722" cy="290.4" r="3.5" fill="#42e1c0"/>
+<circle cx="751" cy="282.6" r="3.5" fill="#42e1c0"/>
+<circle cx="780" cy="266.9" r="3.5" fill="#42e1c0"/>
+<circle cx="809" cy="250.7" r="3.5" fill="#42e1c0"/>
+<circle cx="838" cy="243.9" r="3.5" fill="#42e1c0"/>
+<circle cx="867" cy="243.0" r="3.5" fill="#42e1c0"/>
+<circle cx="896" cy="241.7" r="3.5" fill="#42e1c0"/>
+<circle cx="925" cy="239.7" r="3.5" fill="#42e1c0"/>
+<circle cx="954" cy="238.5" r="3.5" fill="#42e1c0"/>
+<text x="577" y="393" fill="#bbc6d6" text-anchor="middle" font-size="14">1</text>
+<text x="664" y="393" fill="#bbc6d6" text-anchor="middle" font-size="14">4</text>
+<text x="751" y="393" fill="#bbc6d6" text-anchor="middle" font-size="14">7</text>
+<text x="838" y="393" fill="#bbc6d6" text-anchor="middle" font-size="14">10</text>
+<text x="954" y="393" fill="#bbc6d6" text-anchor="middle" font-size="14">14</text>
+<text x="523" y="429" font-size="16">4 pairs  ·  Correct 49 → 54 of 56  ·  287s → 320s</text>
+<text x="38" y="466" fill="#bbc6d6" font-size="14">Different modules and scales. Cost uses reported usage at project rates. Review only. See the editing baseline below.</text></g></svg>

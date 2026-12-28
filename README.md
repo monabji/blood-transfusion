@@ -2,7 +2,11 @@
 
 # Blood Transfusion
 
-A local, prompt-cache-aware LLM proxy with sub-millisecond compression (`< 1ms` p95 on payloads up to 250 KiB), written in **Blood** (`anomalyco/blood`) that sits between AI coding agents (`claude`, `opencode`, `codex`) and Anthropic/OpenAI APIs to cut token waste without hurting coding accuracy or breaking prompt caching. Lower billed cost is the goal, but `safe` and `balanced` have not shown it yet (see below).
+Blood Transfusion is a local proxy for Claude Code, Codex and OpenCode. It trims large tool results once, saves the decision in SQLite and replays the same bytes on later turns. It runs on loopback and makes no extra model calls.
+
+![Cost, accuracy and prompt growth in paired review sessions](bench/charts/long-sessions.svg)
+
+**The strongest use case is reading large files.** On 14-turn code reviews, Balanced reduced usage-based cost by **69.7% on Haiku 5.5** and **26.8% on GPT-6 Luna**. Both took longer. On a separate Luna editing baseline, both arms fixed **27/28** bugs. The proxy removed no bytes and Balanced cost 22.7% more. [See tasks, uncertainty, timing and limitations](bench/LONG-SESSIONS.md).
 
 ## Quick Start
 
@@ -18,10 +22,14 @@ blood build --release -o ./transfusion
 Starts Transfusion on an ephemeral loopback port, injects `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL`, and prints a summary when the agent exits:
 
 ```bash
-./transfusion run -- claude
+./transfusion run --mode=balanced -- claude
+./transfusion run --mode=balanced --codex-chatgpt -- codex -m gpt-6-luna
 ./transfusion run --mode=balanced -- opencode
-./transfusion run --mode=aggressive -- codex
 ```
+
+**Codex** users signed in with ChatGPT can use `--codex-chatgpt` to route HTTP Responses through Transfusion for that invocation. Codex manages the login. The flag selects the ChatGPT backend and rejects upstream overrides. For API keys, omit the flag and point the provider at the proxy’s `/v1` endpoint.
+
+**OpenCode** providers with their own base URL can ignore the environment. Start `./transfusion --mode=balanced` and set your OpenAI-compatible provider’s `options.baseURL` to `http://127.0.0.1:7777/v1` when using the OpenAI API. For other hosts, configure the matching upstream explicitly. Check `./transfusion stats` for traffic before assuming a client is connected.
 
 For continuous Claude Code jobs, try `./transfusion run --short-cache -- claude -p "…"`. This sets [Claude Code’s conversation cache lifetime](https://code.claude.com/docs/en/env-vars) to five minutes in the child process. It can lower write costs when the client would otherwise use one hour. Keep the default for interactive sessions with longer pauses, where rewriting expired context can cost more. This flag does not change the model, tools, subagent cache setting or prompt text.
 
