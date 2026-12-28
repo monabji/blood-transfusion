@@ -427,6 +427,6 @@ test "logs collapses CMake and Ninja compile progress while keeping diagnostics 
     assert !compact_logs(CompressInput { tool_name: "Bash", meta_known: true, has_explicit_range: true, content: raw }).changed
 
     // Verbose commands, trailing text and look-alikes are not progress lines.
-    let odd = "[1/9] Building CXX object a.o failed: disk full\n[2/9] Building CXX object b.o failed: disk full\n[3/9] /usr/bin/c++ -c c.cpp -o c.o\n[4/9] /usr/bin/c++ -c d.cpp -o d.o\n[x/9] Building CXX object e.o\n[y/9] Building CXX object f.o\n"
+    let odd = "[  ] Building CXX object fake.o\n[4/] Building CXX object fake.o\n[3/9] Building ERROR object fake.o\n[1/9] Building CXX object a.o failed: disk full\n[2/9] Building CXX object b.o failed: disk full\n[3/9] /usr/bin/c++ -c c.cpp -o c.o\n[4/9] /usr/bin/c++ -c d.cpp -o d.o\n[x/9] Building CXX object e.o\n[y/9] Building CXX object f.o\n"
     assert !compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: odd }).changed
 }

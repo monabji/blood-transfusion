@@ -331,18 +331,23 @@ priv fn is_native_compile_line(tr: [u8]) -> bool {
         return false
     }
     let i: u64 = 1u64
-    while i < close {
-        let c: u8 = tr[i]
-        if !((c >= 48u8 && c <= 57u8) || c == 32u8 || c == 47u8 || c == 37u8) { // digits, ' ', '/', '%'
-            return false
-        }
+    while i < close && tr[i] == 32u8 { i += 1u64 }
+    let first = i
+    while i < close && tr[i] >= 48u8 && tr[i] <= 57u8 { i += 1u64 }
+    if i == first || i >= close { return false }
+    if tr[i] == 37u8 {
+        if i + 1u64 != close { return false }
+    } else if tr[i] == 47u8 {
         i += 1u64
-    }
+        let total = i
+        while i < close && tr[i] >= 48u8 && tr[i] <= 57u8 { i += 1u64 }
+        if i == total || i != close { return false }
+    } else { return false }
     let lang: u64 = close + 11u64
-    let lang_end: u64 = std.bytes.find_byte(tr, lang, tr.len, 32u8)
-    if lang_end == lang || !match_exact_at(tr, lang_end, b" object ") {
-        return false
-    }
+    let lang_end = if match_exact_at(tr, lang, b"C object ") { lang + 1u64 }
+        else if match_exact_at(tr, lang, b"CXX object ") { lang + 3u64 }
+        else if match_exact_at(tr, lang, b"CUDA object ") { lang + 4u64 }
+        else { return false }
     let path: u64 = lang_end + 8u64
     path < tr.len
         && std.bytes.find_byte(tr, path, tr.len, 32u8) >= tr.len
