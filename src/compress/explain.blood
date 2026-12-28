@@ -3,21 +3,7 @@ namespace transfusion.compress
 /// Why one file read went through Balanced the way it did. Used by the offline repository scan only.
 pub struct SkipReport {
     pub reason: str,
-    pub detail: str = "",
     pub sent_bytes: u64 = 0,
-}
-
-/// Byte offset of the first text the credential screen refuses, or `None`.
-priv fn first_credential_at(bytes: [u8]) -> Option<u64> {
-    let after_word: bool = false
-    let i: u64 = 0u64
-    while i < bytes.len {
-        let is_w: bool = is_cred_word_byte(bytes[i])
-        if (bytes[i] == 45u8 || (is_w && !after_word)) && credential_starts_at(bytes, i) { return .Some(i) }
-        after_word = is_w
-        i += 1u64
-    }
-    .None
 }
 
 /// Definitions the slicer sees, whether their nesting parsed, and the number of code lines.
@@ -60,9 +46,8 @@ pub fn outline(inp: CompressInput) -> str {
 pub fn explain_skip(inp: CompressInput) -> SkipReport {
     let bytes: [u8] = inp.content
     let whole: u64 = bytes.len
-    if first_credential_at(bytes) is .Some(at) {
-        let end: u64 = if at + 60u64 < whole { at + 60u64 } else { whole }
-        return SkipReport { reason: "credential", detail: std.text.from_utf8_lossy(bytes[at..end]), sent_bytes: whole }
+    if contains_credential_pattern(bytes) {
+        return SkipReport { reason: "credential", sent_bytes: whole }
     }
     let out = run_compression_pipeline(.Aggressive, inp, .None, CompressContext {})
     if out.changed {

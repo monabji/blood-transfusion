@@ -1,5 +1,5 @@
 // Offline scan for files Balanced leaves whole by mistake. Reads one path per line on LIST and prints
-// `reason<TAB>original bytes<TAB>sent bytes<TAB>path<TAB>detail`, using the numbered text Claude Code's Read returns:
+// `reason<TAB>original bytes<TAB>sent bytes<TAB>path`, using the numbered text Claude Code's Read returns:
 //   blood run --release transfusion.skip_scan.main -- LIST
 // `--outline FILE` lists the definitions the slicer found in one file, and `--slice FILE` prints its output.
 namespace transfusion.skip_scan
@@ -28,6 +28,10 @@ pub fn main() -> u8 {
         try {
             if outline {
                 let text = numbered(std.sys.Fs.read_text(args[1])?)
+                if transfusion.compress.contains_credential_pattern(text) {
+                    std.sys.Stdio.eprintln("skip_scan: sensitive content")
+                    return 1u8
+                }
                 let inp = transfusion.compress.CompressInput { tool_name: "Read", file_path: args[1].clone(), meta_known: true, content: text }
                 let out: str = if args[0] == "--outline" { transfusion.compress.outline(inp) } else {
                     transfusion.compress.slice_code_query_aware(inp, transfusion.compress.CompressContext {}).comp_text
@@ -52,9 +56,7 @@ pub fn main() -> u8 {
                     tool_use_id: "scan", tool_name: "Read", file_path: path.clone(), meta_known: true,
                     content: content, content_hash: hash,
                 })
-                let detail = std.text.from_utf8_lossy(rep.detail)
-                    .replace("\n", " ").replace("\t", " ")
-                let _ = std.sys.Stdio.write_out("${rep.reason}\t$whole\t${rep.sent_bytes}\t$path\t$detail\n")?
+                let _ = std.sys.Stdio.write_out("${rep.reason}\t$whole\t${rep.sent_bytes}\t$path\n")?
             }
             0u8
         } catch { _ => { std.sys.Stdio.eprintln("skip_scan: cannot read LIST or write output"); 1u8 } }
