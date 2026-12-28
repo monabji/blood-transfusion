@@ -112,7 +112,7 @@ def split(row, ttl):
     """One request in the shape bill_breakdown prices. The proxy keeps one figure for cache writes of both lifetimes."""
     writes = (row["api_cache_write"], 0) if ttl == "5m" else (0, row["api_cache_write"])
     return dict(input=row["api_input"], read=row["api_cache_read"], write_5m=writes[0], write_1h=writes[1], output=row["api_output"],
-                req_bytes=row["req_bytes"], prep_us=row["prep_us"], store_wait_us=row["store_wait_us"])
+                ttft_ms=row["ttft_ms"], total_ms=row["total_ms"], req_bytes=row["req_bytes"], prep_us=row["prep_us"], store_wait_us=row["store_wait_us"])
 
 
 def turn(binary, arm, work, db, sid, first, prompt, ttl, model, parse):

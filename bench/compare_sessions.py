@@ -18,7 +18,7 @@ def load(path: Path) -> list[dict]:
     rows = [dict(row, key=(row["session"],)) for row in json.loads(text)["runs"] if not row.get("error")]
     for turn in (turn for row in rows for turn in row["turns"]):
         turn["requests"] = [dict(api_input=r["input"], api_cache_read=r["read"], api_cache_write=r["write_5m"] + r["write_1h"],
-                                 api_output=r["output"], prep_us=r["prep_us"]) for r in turn["requests"]]
+                                 api_output=r["output"], prep_us=r["prep_us"], ttft_ms=r.get("ttft_ms")) for r in turn["requests"]]
     return rows
 
 
@@ -47,6 +47,17 @@ def percentile(values: list[int], share: float) -> int | None:
     return sorted(values)[math.ceil(len(values) * share) - 1] if values else None
 
 
+def latency(turns: list[dict]) -> dict:
+    """Never substitute a turn's sum of waits for time to its first generated output."""
+    groups = [t["requests"] for t in turns]
+    waits = [r.get("ttft_ms") for group in groups for r in group]
+    if not groups or not all(groups) or any(v is None or v <= 0 for v in waits):
+        return {}
+    first = [group[0]["ttft_ms"] for group in groups]
+    return dict(first_request_median_ms=statistics.median(first),
+                request_median_ms=statistics.median(waits), cumulative_wait_ms=sum(waits))
+
+
 def describe(rows: list[dict]) -> dict:
     reqs, turns = [r for row in rows for r in requests(row)], [t for row in rows for t in row["turns"]]
     delays, tools = [r["prep_us"] for r in reqs if r.get("prep_us") is not None], Counter()
@@ -55,7 +66,7 @@ def describe(rows: list[dict]) -> dict:
     return dict(
         sessions=len(rows), turns=len(turns), right=sum(bool(t.get("solved", t.get("correct"))) for t in turns),
         usd=round(sum(map(usd, rows)), 4), requests=len(reqs), over_100k=sum(prompt(r) > 100_000 for r in reqs),
-        seconds=round(sum(t["seconds"] for t in turns)), output=sum(r["api_output"] for r in reqs),
+        seconds=round(sum(t["seconds"] for t in turns), 3), latency=latency(turns), output=sum(r["api_output"] for r in reqs),
         input=sum(r["api_input"] for r in reqs), http_errors=sum(r.get("status", 200) != 200 for r in reqs),
         cache_write=sum(r["api_cache_write"] for r in reqs), cache_read=sum(r["api_cache_read"] for r in reqs),
         peak_prompt=round(statistics.mean(max(map(prompt, requests(row))) for row in rows)),
@@ -89,6 +100,9 @@ def compare(rows: list[dict], base: str = "passthrough") -> dict:
         measures = dict(cost=usd, input=lambda r: sum(q["api_input"] for q in requests(r)),
                         cache_read=lambda r: sum(q["api_cache_read"] for q in requests(r)), seconds=lambda r: sum(t["seconds"] for t in r["turns"]), output=lambda r: sum(q["api_output"] for q in requests(r)),
                         cache_write=lambda r: sum(q["api_cache_write"] for q in requests(r)))
+        if all(latency(row["turns"]) for pair in pairs for row in pair):
+            measures["first_request_ms"] = lambda row: sum(t["requests"][0]["ttft_ms"] for t in row["turns"])
+            measures["cumulative_wait_ms"] = lambda row: sum(q["ttft_ms"] for q in requests(row))
         out[arm] = dict(pairs=len(pairs), unpaired=len(set(theirs) ^ set(arms[base])), base=describe([a for a, _ in pairs]), arm=describe([b for _, b in pairs]),
                         changes={name: change([(f(a), f(b)) for a, b in pairs]) for name, f in measures.items()},
                         per_pair=[dict(key=list(k), usd=[round(usd(a), 4), round(usd(b), 4)]) for k, (a, b) in zip(keys, pairs)])
