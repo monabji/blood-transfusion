@@ -114,7 +114,7 @@ def main():
         return child(args.requests, args.limit)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    report = dict(python=platform.python_version(), sessions=args.sessions, requests=args.requests, modes={})
+    report = dict(python=platform.python_version(), sessions=args.sessions, requests=args.requests, limit=args.limit, modes={})
     with tempfile.TemporaryDirectory(prefix="tf-delay-", dir=args.db_dir) as tmp:
         for mode in args.modes.split(","):
             rows, first, seen = [], [], 0
@@ -135,7 +135,10 @@ def main():
             for r in rows + first:
                 r["without_store_us"] = r["prep_us"] - r["store_wait_us"]
             added = [r for r in rows if r["store_wait_us"] > 0]
-            report["modes"][mode] = dict(all_but_first=summary(rows), first_of_session_us=[r["prep_us"] for r in first], with_new_text=summary(added),
+            near = [r for r in rows if 180_000 <= r["req_bytes"] <= 220_000]
+            report["modes"][mode] = dict(all_requests=summary(rows + first), near_200kb=summary(near),
+                                         near_200kb_with_store=summary([r for r in near if r["store_wait_us"] > 0]),
+                                         all_but_first=summary(rows), first_of_session_us=[r["prep_us"] for r in first], with_new_text=summary(added),
                                          over_500kb=summary([r for r in rows if r["req_bytes"] > 500_000]),
                                          largest_request=max(r["req_bytes"] for r in rows))
     server.shutdown()
