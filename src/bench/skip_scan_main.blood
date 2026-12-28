@@ -21,19 +21,24 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         let outline: bool = args.len() == 2u64 && (args[0] == "--outline" || args[0] == "--slice")
-        if args.len() != 1u64 && !outline {
-            std.sys.Stdio.eprintln("usage: skip_scan LIST | --outline FILE | --slice FILE")
+        let review = args.len() == 3u64 && (args[0] == "--review" || args[0] == "--raw-review")
+        if args.len() != 1u64 && !outline && !review {
+            std.sys.Stdio.eprintln("usage: skip_scan LIST | --outline FILE | --slice FILE | --review FILE PROMPT | --raw-review FILE PROMPT")
             return 2u8
         }
         try {
-            if outline {
-                let text = numbered(std.sys.Fs.read_text(args[1])?)
+            if outline || review {
+                let raw = std.sys.Fs.read_text(args[1])?
+                let text = if args[0] == "--raw-review" { raw.clone() } else { numbered(raw) }
                 if transfusion.compress.contains_credential_pattern(text) {
                     std.sys.Stdio.eprintln("skip_scan: sensitive content")
                     return 1u8
                 }
                 let inp = transfusion.compress.CompressInput { tool_name: "Read", file_path: args[1].clone(), meta_known: true, content: text }
-                let out: str = if args[0] == "--outline" { transfusion.compress.outline(inp) } else {
+                let out: str = if review {
+                    transfusion.compress.run_compression_pipeline(.Balanced, inp, .None,
+                        transfusion.compress.CompressContext { latest_user_prompt: args[2].clone() }).comp_text
+                } else if args[0] == "--outline" { transfusion.compress.outline(inp) } else {
                     transfusion.compress.slice_code_query_aware(inp, transfusion.compress.CompressContext {}).comp_text
                 }
                 let _ = std.sys.Stdio.write_out(out)?

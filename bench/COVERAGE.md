@@ -27,6 +27,13 @@ The previous and updated builds used the same working tree apart from the slicer
 
 Offline, the nested callback fix kept the requested function in 10/10 Luna-format files, up from 9/10. The missed callback was inside TemporaryDirectory._rmtree in tempfile.py. Input grew from 196,888 to 198,820 bytes across those files. Haiku-format initial coverage stayed 10/10. Neither plan contained the four unasked revisit targets in its initial excerpts. The existing scan of 3,319 slices passed the line and omission checks using the repaired four-column TSV reader. This scan checks source preservation without a query. Quoted query cases have separate Blood tests.
 
+Recheck which requested functions stay intact, without using quota.
+
+```sh
+blood build --release transfusion.skip_scan.main -o /tmp/skip_scan
+python3 bench/review_coverage.py /tmp/skip_scan
+```
+
 Compare saved results without using quota.
 
 ```sh
