@@ -158,6 +158,7 @@ To win over Hacker News, X, and power users paying $100–$200/mo, TRANSFUSION m
 - [x] Reproducible benchmark report checked into `bench/RESULTS.md` with raw JSON/CSV data (`bench/results/`) and 4 SVG charts (`bench/charts/`).
 - [x] [Paired source audits and streaming checks](bench/PHASE5-PREFILL.md) measured 64.6% fewer new input tokens on large requests with all 12 answers correct per arm. Median time to first output increased. The separate 24-task coding comparison matched baseline success with 22.3% lower cost at normal effort.
 - [ ] **Phase 5 remains open.** The [short-job follow-up](bench/PHASE5-FOLLOWUP.md) measured 27.6% lower usage-priced cost for aggressive with a five-minute cache. The timing, accuracy confidence and full-corpus latency gates remain open.
+- [x] Later rounds, all small samples: [full tools](bench/FULL-TOOLS.md), [compact replies](bench/COMPACT.md), [source coverage](bench/COVERAGE.md), [lean jobs](bench/LEAN.md) and [connection warming](bench/CONNECTION.md), which showed no gain and was removed. The short-job cost and 1.5× TTFT targets remain open.
 - [ ] *Unfulfilled headline targets in the original runs:*
   - **Cost (25–45% lower): missed in every mode.** The live session has no valid result (see Part C). Agent eval, observed final-attempt cost only: +0.7%, +0.8%, -3.6%. The matched follow-up is in `bench/PRELAUNCH.md`.
   - **TTFT (1.4×–2.5× faster): not shown.** Agent eval median TTFT was slower than `passthrough` (`572 ms`) in all three compression modes (`612`–`686 ms`).
