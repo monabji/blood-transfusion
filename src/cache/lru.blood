@@ -149,30 +149,18 @@ priv fn BlockLru.evict_tail(mut lru: BlockLru) -> bool {
     if lru.tail == LRU_NONE {
         return false
     }
-    let idx: u64 = lru.tail
-    lru.unlink(idx)
-    let dead_key: str = lru.nodes[idx].key.clone()
-    let _ = lru.index.remove(dead_key)
-    lru.cur_bytes = lru.cur_bytes.saturating_sub(lru.nodes[idx].mem_bytes)
-    lru.len = lru.len.saturating_sub(1u64)
+    let key = lru.nodes[lru.tail].key.clone()
+    if !lru.remove(key) { return false }
     lru.evictions += 1u64
-    lru.nodes[idx].alive = false
-    lru.nodes[idx].key = ""
-    lru.nodes[idx].entry = BlockCacheEntry {}
-    lru.nodes[idx].mem_bytes = 0u64
-    lru.nodes[idx].gen += 1u64
-    lru.free_slots.push(idx)
     true
 }
 
-/// Removes `key` if present. The server never needs it: only blocks that were saved are inserted.
 pub fn BlockLru.remove(mut lru: BlockLru, key: str) -> bool {
     let .Some(idx) = lru.index.get_cloned_str(key) else {
         return false
     }
     lru.unlink(idx)
-    let dead_key: str = lru.nodes[idx].key.clone()
-    let _ = lru.index.remove(dead_key)
+    let _ = lru.index.remove(key)
     lru.cur_bytes = lru.cur_bytes.saturating_sub(lru.nodes[idx].mem_bytes)
     lru.len = lru.len.saturating_sub(1u64)
     lru.nodes[idx].alive = false
