@@ -180,3 +180,7 @@ Each arm fixes its policy and owns a private, never-evicting in-memory cache fro
 what each arm sent for every tool result and compares the literal prefix at every earlier breakpoint. The pair
 is invalid (exit 1, no timings) if either arm fails open, fills its cache, loses a memo, breaks a prefix or
 rewrites an explicit range. The result says nothing about tool calls, accuracy, cost or completion time.
+
+## Pre-launch live study
+
+[PRELAUNCH.md](PRELAUNCH.md) has the matched before and after results, including where Balanced does not help.
