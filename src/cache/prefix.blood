@@ -1622,15 +1622,21 @@ priv fn codex_cat_path(input: str) -> str fails { std.NotFound } {
         buf.push_byte(c)
     }
     let compact = std.text.from_utf8_lossy(buf.view_of())
-    let pair = std.text.split_once(compact, "=awaittools.exec_command({cmd:\"cat ")?
-    let decl = std.text.split_once(pair.before, "const")?
-    let id: [u8] = decl.after
-    if decl.before.len() != 0u64 || id.len == 0u64 || id.len > 32u64 { return "" }
-    for ch in id {
-        if !(ch >= 97u8 && ch <= 122u8) && !(ch >= 65u8 && ch <= 90u8) && ch != 95u8 { return "" }
+    let pair = std.text.split_once(compact, "awaittools.exec_command({cmd:\"cat ")?
+    let tail = if pair.before == "text((" { "})).output)" } else {
+        let keyword = if pair.before.starts_with("const") { "const" } else { "let" }
+        let decl = std.text.split_once(pair.before, keyword)?
+        let binding = std.text.split_once(decl.after, "=")?
+        let id: [u8] = binding.before
+        if decl.before.len() != 0u64 || binding.after.len() != 0u64 || id.len == 0u64 || id.len > 32u64 { return "" }
+        for ch in id {
+            if !(ch >= 97u8 && ch <= 122u8) && !(ch >= 65u8 && ch <= 90u8) && ch != 95u8 { return "" }
+        }
+        "});text(${binding.before}.output)"
     }
     let file = std.text.split_once(pair.after, "\"")?
-    if !codex_literal_path(file.before) { return "" }
+    let path = if file.before.starts_with("-- ") { std.text.split_once(file.before, "-- ")?.after } else { file.before.clone() }
+    if !codex_literal_path(path) { return "" }
     let rest = file.after.clone()
     if rest.starts_with(",workdir:\"") {
         let dir = std.text.split_once(rest, ",workdir:\"")?
@@ -1645,9 +1651,8 @@ priv fn codex_cat_path(input: str) -> str fails { std.NotFound } {
         for ch in digits { if ch < 48u8 || ch > 57u8 { return "" } }
         rest = "}${end.after}"
     }
-    let tail = "});text(${decl.after}.output)"
     if rest != tail && rest != "$tail;" { return "" }
-    file.before.clone()
+    path
 }
 
 priv fn codex_literal_path(path: str) -> bool {

@@ -2583,8 +2583,15 @@ test "Codex exec only slices a complete literal cat and keeps the timing header 
     let file = w4b_json_str(make_p3_rust_file(0u64))
     let cmd = "const r = await tools.exec_command({cmd:\"cat src/main.rs\",workdir:\"/tmp/repo\",max_output_tokens:20000}); text(r.output);"
     assert codex_cat_path(cmd)? == "src/main.rs"
+    let direct = "text((await tools.exec_command({cmd:'cat -- src/main.rs'})).output)"
+    let local = "let res = await tools.exec_command({cmd:'cat src/main.rs'}); text(res.output)"
+    assert codex_cat_path(direct)? == "src/main.rs" && codex_cat_path(local)? == "src/main.rs"
     let header = w4b_json_str("Script completed\nWall time 0.0 seconds\nOutput:\n")
-    for input in [cmd.clone(), "const r=await tools.exec_command({cmd:'sed -n 1,5p src/main.rs'});text(r.output);",
+    for input in [cmd.clone(), direct.clone(), local.clone(),
+                  "text((await tools.exec_command({cmd:'cat src/main.rs'})).output.trim())",
+                  "let r=await tools.exec_command({cmd:'cat src/main.rs'});text(other.output)",
+                  "text((await tools.exec_command({cmd:'cat -- src/main.rs other.rs'})).output)",
+                  "const r=await tools.exec_command({cmd:'sed -n 1,5p src/main.rs'});text(r.output);",
                   "const r=await tools.exec_command({cmd:'cat src/main.rs | head'});text(r.output);",
                   "const r=await tools.exec_command({cmd:'cat src/main.rs'});text(r.output.slice(8));"] {
         let js = w4b_json_str(input)
@@ -2593,7 +2600,7 @@ test "Codex exec only slices a complete literal cat and keeps the timing header 
         let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
         let result = process_request_prefix_mode(.OpenAiResponses, body, "", "", .Balanced, mu, Option.None)
         assert !result.fail_open
-        if input == cmd {
+        if input == cmd || input == direct || input == local {
             assert result.blocks_modified == 1u64
             let .Some(bytes) = move result.rewritten else { assert false; return }
             let text = std.text.from_utf8_lossy(bytes.view_of())
