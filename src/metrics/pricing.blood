@@ -41,7 +41,7 @@ priv fn normalize_model_name(model: str) -> str {
         if slash == end { break }
         match lower[start..slash] {
             "anthropic" | "openai" | "google" | "~google" | "deepseek" | "~deepseek"
-            | "meta" | "openrouter" | "opencode" | "opencode-go" => start = slash + 1u64,
+            | "meta" | "tencent" | "subquadratic" | "openrouter" | "opencode" | "opencode-go" => start = slash + 1u64,
             _ => break,
         }
     }
@@ -130,6 +130,11 @@ pub fn lookup_model_pricing(model: str) -> Option<ModelPricing> {
         | "deepseek-v4.1-flash-1214" | "deepseek-v4.1-flash-1017" => .Some(rates(0.15, 0.15, 0.15, 0.003, 0.60)),
         "deepseek-v4.1-flash-fast" => .Some(rates(0.60, 0.60, 0.60, 0.012, 2.40)),
         "deepseek-v4.1-flash-ultra-fast" => .Some(rates(1.20, 1.20, 1.20, 0.024, 4.80)),
+
+        // OpenCode Zen and Tencent TokenHub (Flash), 2026-12-29.
+        "subq-savant-1.5" | "subq-savant-1.4" => .Some(rates(0.10, 0.10, 0.10, 0.01, 0.50)),
+        "hy4" => .Some(rates(0.834, 0.834, 0.834, 0.042, 2.501)),
+        "hy4.1-flash" | "hy4-flash" => .Some(rates(0.07, 0.07, 0.07, 0.003, 0.28)),
 
         "muse-ember-1.1" => .Some(rates(0.07, 0.07, 0.07, 0.002, 0.35)),
         "muse-ember-1.0" | "muse-ember" => .Some(rates(0.10, 0.10, 0.10, 0.004, 0.50)),

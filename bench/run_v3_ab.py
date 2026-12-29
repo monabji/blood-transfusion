@@ -30,6 +30,8 @@ MODELS = {
     "astra": "gpt-6.3-astra",
     "flash-free": "opencode/deepseek-v4.1-flash-free",
     "ember-free": "opencode/muse-ember-1.1-free",
+    "hy4-flash-free": "opencode/hy4-flash-free",
+    "subq-savant": "opencode/subq-savant-1.5",
     "deepseek": "opencode/deepseek-v4.1-flash",
     "ember": "opencode/muse-ember-1.1",
     "gemini-helium": "opencode/gemini-helium",

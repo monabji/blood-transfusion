@@ -323,6 +323,12 @@ class TestUpdateBenchmarks(unittest.TestCase):
 
 
 class TestRunV3ABHelpers(unittest.TestCase):
+    def test_hy4_and_subq_model_ids_and_report_names(self):
+        self.assertEqual(run_v3_ab.MODELS["hy4-flash-free"], "opencode/hy4-flash-free")
+        self.assertEqual(ub.NAMES["hy4-flash-free"], "Hy4.1 Flash Free")
+        self.assertEqual(run_v3_ab.MODELS["subq-savant"], "opencode/subq-savant-1.5")
+        self.assertEqual(ub.NAMES["subq-savant"], "SubQ Savant 1.5")
+
     def test_pair_order_alternates(self):
         self.assertEqual(run_v3_ab.pair_order(0), ("vanilla", "transfusion"))
         self.assertEqual(run_v3_ab.pair_order(1), ("transfusion", "vanilla"))

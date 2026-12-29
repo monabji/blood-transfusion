@@ -382,11 +382,21 @@ test "Gemini Pro and Muse 1.0 change every rate only above 200k prompt tokens" {
     }
 }
 
+test "SubQ Savant and Hy4 rates include provider and gateway aliases" {
+    for model in ["opencode/subq-savant-1.5", "openrouter/subquadratic/subq-savant-1.5", "subq-savant-1.4"] {
+        assert_rates(model, "0.1 0.1 0.1 0.01 0.5")
+    }
+    assert_rates("opencode/hy4", "0.834 0.834 0.834 0.042 2.501")
+    for model in ["openrouter/tencent/hy4.1-flash", "openrouter/tencent/hy4.1-flash:tee", "hy4-flash"] {
+        assert lookup_model_pricing(model) == Option.Some(rates(0.07, 0.07, 0.07, 0.003, 0.28))
+    }
+}
+
 test "free tiers have known zero cost and savings even on long prompts" {
     let u = UsageTokens { input: 300_000, cache_read: 400, output: 50 }
     let route = RouteKind.OpenAiChatCompletions
     for model in ["deepseek-v4.1-flash-free", "meta/muse-ember-1.1-free", "google/gemini-3.1-pro:FREE",
-        "openrouter/free", "OPENCODE/CLAUDE-SONNET-5.6-FREE", "openai/gpt-6.3-astra:free"] {
+        "opencode/hy4-flash-free", "openrouter/free", "OPENCODE/CLAUDE-SONNET-5.6-FREE", "openai/gpt-6.3-astra:free"] {
         assert is_free_tier_model(model)
         assert lookup_model_pricing(model) is .None && lookup_long_prompt_tier(model) is .None
         let cost = compute_cost_usd(route, 200, model, u)

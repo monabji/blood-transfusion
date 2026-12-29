@@ -21,6 +21,8 @@ NAMES = {
     "ember": "Muse Ember 1.1",
     "flash-free": "DeepSeek v4.1 Flash / Free",
     "ember-free": "Muse Ember 1.1 Free",
+    "hy4-flash-free": "Hy4.1 Flash Free",
+    "subq-savant": "SubQ Savant 1.5",
 }
 PASS_FIELDS = (
     "saved_logs_bytes",
@@ -196,7 +198,7 @@ def scoreboard(live, local, compact):
         else:
             evidence = "No paired run"
             if model.endswith("-free"):
-                pilot = compact[model.split("-")[0]]
+                pilot = compact.get(model.removesuffix("-free"), [])
                 if any(r["status"] == 429 for job in pilot for r in job["requests"]):
                     evidence = "Free pilot HTTP 429"
             rows.append([name, *([DASH]*5), evidence])
