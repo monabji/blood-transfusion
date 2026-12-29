@@ -3,9 +3,12 @@ namespace transfusion
 pub const DEFAULT_PORT: u16 = 7777
 pub const DEFAULT_ANTHROPIC_UPSTREAM: str = "https://api.anthropic.com"
 pub const DEFAULT_OPENAI_UPSTREAM: str = "https://api.openai.com"
+pub const CHATGPT_CODEX_UPSTREAM: str = "https://chatgpt.com/backend-api/codex"
 pub const MAX_REQUEST_HEAD_BYTES: u64 = 65_536
 pub const MAX_REQUEST_HEADERS: u64 = 128
-pub const MAX_REQUEST_BODY_BYTES: u64 = 20_971_520 // 20 MiB
+/// Largest request body read from a client, before and after decompression. OpenAI accepts 512 MB per request and
+/// Codex resends every screenshot each turn, so a lower cap here would end long sessions that the provider still takes.
+pub const MAX_REQUEST_BODY_BYTES: u64 = 536_870_912 // 512 MiB
 pub const DEFAULT_RECORD_MAX_BYTES: u64 = 20_971_520 // 20 MiB
 pub const DEFAULT_RECORD_RESP_MAX_BYTES: u64 = 16_777_216 // 16 MiB
 priv const LARGE_BODY_META_SCAN_LIMIT: u64 = 524_288 // 512 KiB
@@ -37,6 +40,9 @@ pub struct ProxyConfig {
     pub cache_max_bytes: u64 = DEFAULT_LRU_MAX_BYTES,
     pub warm_load_limit: u64 = 4096,
     pub mode: transfusion.compress.CompressionMode = transfusion.compress.CompressionMode.Safe,
+    /// Set for the background service: the file its mode follows, and the name its status page gives.
+    pub control_path: str = "",
+    pub service_id: str = "transfusion-foreground",
 }
 
 @derive(std.Eq, std.Show, Copy)
@@ -469,7 +475,12 @@ pub fn resolve_upstream_url(cfg: ProxyConfig, target: str, provider: Provider) -
     } else {
         base
     }
-    if target.starts_with("/") {
+    // The explicitly selected ChatGPT Codex backend serves Responses without the API's /v1 prefix.
+    if provider == Provider.OpenAi && clean_base == CHATGPT_CODEX_UPSTREAM && target.starts_with("/v1/") {
+        let bytes: [u8] = target
+        let suffix = std.text.from_utf8_lossy(bytes[3u64..bytes.len])
+        "$clean_base$suffix"
+    } else if target.starts_with("/") {
         "$clean_base$target"
     } else {
         "$clean_base/$target"
@@ -599,7 +610,16 @@ pub fn build_upstream_request(
     } else {
         "/"
     }
-    let url: str = resolve_upstream_url(cfg, target, provider)
+    // Codex signed in with ChatGPT sends this header, and its token only works on the ChatGPT backend.
+    let chatgpt = provider == Provider.OpenAi && fwd_headers.contains("chatgpt-account-id")
+        && cfg.force_upstream is .None && cfg.openai_upstream == DEFAULT_OPENAI_UPSTREAM
+    let url: str = if chatgpt {
+        let routed = cfg.clone()
+        routed.openai_upstream = CHATGPT_CODEX_UPSTREAM
+        resolve_upstream_url(routed, target, provider)
+    } else {
+        resolve_upstream_url(cfg, target, provider)
+    }
     let req = http.ClientRequest.new(head.method, url)
         .with_timeout(http.ClientTimeout.streaming())
     req.headers = fwd_headers

@@ -3436,6 +3436,10 @@ _TASKS_BY_ID: Dict[str, TaskSpec] = {t.task_id: t for t in TASKS}
 
 
 def get_task(task_id: str) -> TaskSpec:
+    # Keep historical "all" runs comparable. Repository cases are opt-in via --tasks.
+    if task_id.startswith("repo_"):
+        from .repository import repository_task
+        return repository_task(task_id)
     if task_id not in _TASKS_BY_ID:
         raise KeyError(f"Unknown task_id: {task_id}")
     return _TASKS_BY_ID[task_id]

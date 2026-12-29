@@ -16,6 +16,8 @@ priv struct SymbolBlock {
     kind_label: str,
     container_name: str,
     sig_start: u64,
+    /// First line of the header itself, after any leading docs and attributes.
+    decl: u64,
     sig_end: u64,
     body_start: u64,
     body_end: u64,
@@ -27,6 +29,7 @@ priv struct QueryInfo {
     terms: Vec<str>,
     term_set: std.Map<str, bool>,
     constants: std.Map<str, bool>,
+    quoted: std.Map<str, bool>,
     focused: bool = false,
     has_compound: bool = false,
     term_hashes: std.Map<u64, u64>,
@@ -374,6 +377,7 @@ priv fn collect_query(ctx: CompressContext, file_path: str, focused: bool) -> Qu
         terms: [],
         term_set: std.Map.new<str, bool>(),
         constants: std.Map.new<str, bool>(),
+        quoted: std.Map.new<str, bool>(),
         term_hashes: std.Map.new<u64, u64>(),
         min_term_len: 999_999u64,
         max_term_len: 0u64,
@@ -418,6 +422,10 @@ priv fn collect_query(ctx: CompressContext, file_path: str, focused: bool) -> Qu
                     i += 1u64
                 }
                 push_split_ident_terms(mut q, sb[st..i])
+                if si == 0u64 && st > 0u64 && i - st >= 3u64 && (sb[st - 1u64] == 96u8 || sb[st - 1u64] == 46u8)
+                    && (match_exact_at(sb, i, b"`") || match_exact_at(sb, i, b"()`")) {
+                    q.quoted.insert(ascii_lower_str(std.text.from_utf8_lossy(sb[st..i])), true)
+                }
             } else {
                 i += 1u64
             }
@@ -458,6 +466,15 @@ priv const MAX_TEMPLATE_DEPTH: u64 = 64u64
 /// Score at which a symbol is relevant to the query and kept verbatim.
 priv const RELEVANT_SCORE: u64 = 35u64
 /// Leading / trailing code lines that are always kept verbatim.
+/// Longest function or class header that is still recognised.
+priv const MAX_HEADER_LINES: u64 = 1_024u64
+/// Header lines that a dropped definition keeps. Leading docs do not count.
+priv const DROPPED_HEAD_LINES: u64 = 12u64
+/// A block that is not itself a known container is searched for definitions when it is at least this long and
+/// covers half the file, such as a module wrapper, `extern "C"` or one function holding a whole module.
+priv const MIN_WRAPPER_LINES: u64 = 200u64
+/// Most definitions one omission marker lists.
+priv const MAX_MARKER_LABELS: u64 = 256u64
 priv const HEADER_KEEP_LINES: u64 = 35u64
 priv const TAIL_KEEP_LINES: u64 = 15u64
 /// Symbols starting inside the header window are kept whole up to this many lines.
@@ -470,6 +487,7 @@ priv const MAX_PROMOTED_CALLEES: u64 = 8u64
 priv const CALLEE_SCORE: u64 = 40u64
 priv const MAX_TEST_LABEL_LEN: u64 = 40u64
 
+@derive(Copy)
 priv struct BraceLexState {
     in_block_comment: bool = false,
     block_comment_depth: u64 = 0,
@@ -482,6 +500,7 @@ priv struct BraceLexState {
     template_depth: u64 = 0,
     template_overflow: bool = false,
     in_go_raw_str: bool = false,
+    in_dq_str: bool = false,
 }
 
 @derive(Copy)
@@ -581,6 +600,21 @@ priv fn is_cpp_raw_prefix_ok(code: [u8], r_pos: u64) -> bool {
     false
 }
 
+/// Offset just past the quote that closes the literal opened at `open` on this line, or 0 when none does.
+/// The offset is past the end of `code` when a trailing backslash continues the literal on the next line.
+priv fn quoted_end(code: [u8], open: u64) -> u64 {
+    let i: u64 = open + 1u64
+    while i < code.len {
+        if code[i] == 92u8 {
+            i += 2u64
+            continue
+        }
+        if code[i] == code[open] { return i + 1u64 }
+        i += 1u64
+    }
+    if i > code.len { i } else { 0u64 }
+}
+
 priv fn scan_line_braces(
     lang: SliceLang,
     code: [u8],
@@ -606,6 +640,7 @@ priv fn scan_line_braces(
         || st.in_cpp_raw_str
         || st.in_template_str
         || st.in_go_raw_str
+        || st.in_dq_str
     let i: u64 = 0u64
     while i < code.len {
         if in_special {
@@ -697,6 +732,21 @@ priv fn scan_line_braces(
                 continue
             }
 
+            // Rust and Blood string literals span lines. Others do after a trailing backslash.
+            if st.in_dq_str {
+                if code[i] == 92u8 {
+                    i += 2u64
+                    continue
+                }
+                if code[i] == 34u8 {
+                    st.in_dq_str = false
+                    in_special = false
+                    prev_byte = 34u8
+                }
+                i += 1u64
+                continue
+            }
+
             // Go backtick raw strings: backslashes do NOT escape; only '`' terminates.
             if st.in_go_raw_str {
                 if code[i] == 96u8 { // '`'
@@ -730,8 +780,9 @@ priv fn scan_line_braces(
             i += 2u64
             continue
         }
-        // TS/JS regex literal /.../ when preceded by expression-prefix punctuation or keyword
-        if has_template && c == 47u8 && (is_ts_regex_prev(prev_byte) || is_ts_regex_keyword_before(code, i)) {
+        // TS/JS regex literal /.../ when preceded by expression-prefix punctuation or keyword. `</` closes a JSX tag.
+        if has_template && c == 47u8 && (i == 0u64 || code[i - 1u64] != 60u8)
+            && (is_ts_regex_prev(prev_byte) || is_ts_regex_keyword_before(code, i)) {
             let rj: u64 = i + 1u64
             let in_cls: bool = false
             let closed_re: bool = false
@@ -845,19 +896,19 @@ priv fn scan_line_braces(
         }
         // Double-quoted string "..."
         if c == 34u8 {
-            i += 1u64
-            while i < code.len {
-                if code[i] == 92u8 {
-                    i += 2u64
-                    continue
-                }
-                if code[i] == 34u8 {
-                    i += 1u64
-                    break
-                }
-                i += 1u64
-            }
+            let end = quoted_end(code, i)
             prev_byte = 34u8
+            if end > 0u64 && end <= code.len {
+                i = end
+            } else if nested_bc || end > code.len {
+                st.in_dq_str = true
+                in_special = true
+                i = code.len
+            } else if has_template {
+                i += 1u64 // A lone quote in JSX text, not a string.
+            } else {
+                i = code.len
+            }
             continue
         }
         // Single-quoted literal / lifetime guard
@@ -888,18 +939,8 @@ priv fn scan_line_braces(
                 }
                 continue
             } else {
-                i += 1u64
-                while i < code.len {
-                    if code[i] == 92u8 {
-                        i += 2u64
-                        continue
-                    }
-                    if code[i] == 39u8 {
-                        i += 1u64
-                        break
-                    }
-                    i += 1u64
-                }
+                let end = quoted_end(code, i)
+                i = if end > 0u64 { end } else if has_template { i + 1u64 } else { code.len }
                 prev_byte = 39u8
                 continue
             }
@@ -1194,6 +1235,27 @@ priv fn parse_tsjs_decl(tr: [u8], inside_class: bool) -> Option<(str, str, bool)
             }
         }
     }
+    // Arrow function whose parameters wrap: const NAME: TYPE = (
+    if var_rest is .Some(rest) && find_subbytes(rest, 0u64, b" = ") is .Some(eq) {
+        let value = trim_ascii_slice(rest[eq + 3u64..rest.len])
+        if bytes_starts_with(value, b"async ") { value = trim_ascii_slice(value[6u64..value.len]) }
+        if value.len > 0u64 && value[0] == 40u8 && (value[value.len - 1u64] == 40u8 || value[value.len - 1u64] == 44u8) {
+            let (name, _) = read_ident_at(rest, 0u64)
+            if name.len() > 0u64 { return .Some(("arrow", name, false)) }
+        }
+    }
+    // `exports.name = function (...) {` or `Type.prototype.name = (...) => {`
+    if find_subbytes(cur, 0u64, b" = ") is .Some(eq) {
+        let value = trim_ascii_slice(cur[eq + 3u64..cur.len])
+        if bytes_starts_with(value, b"async ") { value = trim_ascii_slice(value[6u64..value.len]) }
+        if bytes_starts_with(value, b"function") || (bytes_starts_with(value, b"(") && bytes_contains(value, b"=> {")) {
+            let ns: u64 = eq
+            while ns > 0u64 && is_ident_byte(cur[ns - 1u64]) { ns -= 1u64 }
+            if ns < eq && is_ident_start_byte(cur[ns]) && (ns == 0u64 || cur[ns - 1u64] == 46u8) {
+                return .Some(("fn", std.text.from_utf8_lossy(cur[ns..eq]), false))
+            }
+        }
+    }
     // test("...") / it("...") / describe("...") blocks (the caller requires an opening '{')
     if !inside_class {
         return parse_tsjs_test_decl(cur)
@@ -1249,7 +1311,7 @@ priv fn parse_go_decl(tr: [u8]) -> Option<(str, str, bool)> {
     .None
 }
 
-priv fn parse_ccpp_decl(tr: [u8]) -> Option<(str, str, bool)> {
+priv fn parse_ccpp_decl(tr: [u8], after_type: bool) -> Option<(str, str, bool)> {
     if strip_keyword_prefix(tr, b"namespace ") is .Some(rest) {
         let (name, _) = read_ident_at(rest, 0u64)
         return .Some(("namespace", if name.len() > 0u64 { name } else { "anon" }, true))
@@ -1268,7 +1330,10 @@ priv fn parse_ccpp_decl(tr: [u8]) -> Option<(str, str, bool)> {
     }
     // Function definition heuristic: contains '(' and ')' and ends/opens with '{', excluding control keywords.
     let lp = std.bytes.find_byte(tr, 0u64, tr.len, 40u8) // '('
-    if lp > 0u64 && lp < tr.len && bytes_contains(tr[lp..tr.len], b")") && !bytes_starts_with(tr, b"#") {
+    let last: u8 = if tr.len > 0u64 { tr[tr.len - 1u64] } else { 0u8 }
+    if lp > 0u64 && lp < tr.len && !bytes_starts_with(tr, b"#")
+        && (bytes_contains(tr[lp..tr.len], b")") || ((last == 44u8 || last == 40u8) && !bytes_contains(tr[0u64..lp], b"=")))
+    {
         // Walk backwards from '(' to read function name.
         let ne: u64 = lp
         while ne > 0u64 && tr[ne - 1u64] == 32u8 {
@@ -1278,7 +1343,7 @@ priv fn parse_ccpp_decl(tr: [u8]) -> Option<(str, str, bool)> {
         while ns > 0u64 && is_ident_byte(tr[ns - 1u64]) {
             ns -= 1u64
         }
-        if ne > ns && ns > 0u64 {
+        if ne > ns && (ns > 0u64 || after_type) {
             let fname = std.text.from_utf8_lossy(tr[ns..ne])
             if !is_control_keyword(fname) && !bytes_starts_with(tr, b"typedef ") {
                 return .Some(("fn", fname, false))
@@ -1386,6 +1451,22 @@ priv fn looks_like_decl_start(lang: SliceLang, tr: [u8]) -> bool {
 priv const LEX_LO: [u8; 16] = [2, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 4, 0, 4, 0, 1]
 priv const LEX_HI: [u8; 16] = [0, 0, 1, 0, 0, 0, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0]
 
+priv fn is_wrapper_block(lines: u64, code_count: u64) -> bool {
+    lines >= MIN_WRAPPER_LINES && lines * 2u64 >= code_count
+}
+
+/// True when the line above `idx` holds only a C return type, as in `static int` above `name(args)`.
+priv fn follows_return_type(bytes: [u8], spans: [LineSpan], code_starts: [u64], first: u64, idx: u64) -> bool {
+    if idx <= first { return false }
+    let tr = trim_ascii_slice(bytes[code_starts[idx - 1u64]..spans[idx - 1u64].content_end])
+    if tr.len == 0u64 || !is_ident_start_byte(tr[0]) { return false }
+    for c in tr {
+        if !is_ident_byte(c) && c != 32u8 && c != 9u8 && c != 42u8 && c != 38u8 && c != 58u8 && c != 60u8 && c != 62u8 { return false }
+    }
+    // A label or access specifier such as `public:` is not a type.
+    tr[tr.len - 1u64] != 58u8 && tr != b"else" && tr != b"do"
+}
+
 priv fn scan_brace_symbols(
     lang: SliceLang,
     bytes: [u8],
@@ -1409,7 +1490,7 @@ priv fn scan_brace_symbols(
             special = std.bytes.find_stop_nibble(bytes, start, bytes.len, LEX_LO, LEX_HI)
         }
         let info = if special >= end && !lex.in_block_comment && !lex.in_raw_str
-            && !lex.in_cpp_raw_str && !lex.in_template_str && !lex.in_go_raw_str {
+            && !lex.in_cpp_raw_str && !lex.in_template_str && !lex.in_go_raw_str && !lex.in_dq_str {
             LineBraceInfo {
                 depth_before: depth, depth_after: depth, first_open_depth: depth,
                 has_open_brace: false, has_semi_before_brace: std.bytes.find_byte(bytes, start, end, 59u8) < end,
@@ -1434,6 +1515,7 @@ priv fn scan_brace_symbols(
         && lex.template_depth == 0u64
         && !lex.template_overflow
         && !lex.in_go_raw_str
+        && !lex.in_dq_str
     if !balanced_ok {
         return ([], false)
     }
@@ -1442,6 +1524,7 @@ priv fn scan_brace_symbols(
     let container_end_stack: Vec<u64> = []
     let container_is_class_stack: Vec<bool> = []
     let container_name_stack: Vec<str> = []
+    let container_depth_stack: Vec<u64> = []
 
     let li: u64 = 0u64
     while li < code_count {
@@ -1450,13 +1533,14 @@ priv fn scan_brace_symbols(
             let _ = try { container_end_stack.pop()? } catch { std.NotFound {} => 0u64 }
             let _ = try { container_is_class_stack.pop()? } catch { std.NotFound {} => false }
             let _ = try { container_name_stack.pop()? } catch { std.NotFound {} => "<empty>" }
+            let _ = try { container_depth_stack.pop()? } catch { std.NotFound {} => 0u64 }
         }
 
         let info = infos[li]
         let in_container: bool = container_end_stack.len() > 0u64
         let is_depth_ok: bool =
             info.depth_before == 0u64
-            || (in_container && info.depth_before == 1u64)
+            || (in_container && info.depth_before == container_depth_stack[container_depth_stack.len() - 1u64] + 1u64)
 
         if is_depth_ok {
             let tr = trim_ascii_slice(bytes[code_starts[abs_li]..spans[abs_li].content_end])
@@ -1468,7 +1552,7 @@ priv fn scan_brace_symbols(
                     .Rust | .Blood => parse_rust_blood_decl(tr),
                     .TsJs => parse_tsjs_decl(tr, inside_class),
                     .Go => parse_go_decl(tr),
-                    .CCpp => parse_ccpp_decl(tr),
+                    .CCpp => parse_ccpp_decl(tr, follows_return_type(bytes, spans, code_starts, first_code_idx, abs_li)),
                     _ => Option.None,
                 }
                 if decl_opt is .Some((kind_label, name, is_container)) {
@@ -1477,42 +1561,59 @@ priv fn scan_brace_symbols(
                     let open_depth: u64 = info.depth_before
                     let aborted: bool = false
                     // Semicolon-less TS `type` aliases must open '{' on the decl line or next line.
-                    let max_look: u64 = if kind_label == "type" { 2u64 } else { 8u64 }
+                    let max_look: u64 = if kind_label == "type" { 2u64 } else { MAX_HEADER_LINES }
                     let look: u64 = li
                     let look_lim: u64 = if li + max_look < code_count { li + max_look } else { code_count }
-                    let go_pdepth: i64 = 0i64
+                    // Braces inside an open parameter list are types or defaults, not the body. Test blocks are
+                    // the exception: their body sits inside the call's own parentheses.
+                    let in_call: bool = kind_label == "test" || kind_label == "describe"
+                    let pdepth: i64 = 0i64
+                    let decl_indent: u64 = count_indent(bytes[code_starts[abs_li]..spans[abs_li].content_end])
+                    let fallback: Option<u64> = Option.None
                     while look < look_lim {
                         let li_info = infos[look]
-                        let l_tr = trim_ascii_slice(bytes[code_starts[first_code_idx + look]..spans[first_code_idx + look].content_end])
-                        if look > li && li_info.depth_before == info.depth_before {
-                            if looks_like_decl_start(lang, l_tr) {
-                                aborted = true
-                                break
-                            }
-                        }
-                        if li_info.has_open_brace {
-                            sig_end_rel = look
-                            open_depth = li_info.first_open_depth
-                            found_open = true
-                            break
-                        }
-                        if li_info.has_semi_before_brace {
+                        let l_code: [u8] = bytes[code_starts[first_code_idx + look]..spans[first_code_idx + look].content_end]
+                        let l_tr = trim_ascii_slice(l_code)
+                        if look > li && li_info.depth_before == info.depth_before
+                            && (pdepth <= 0i64 || count_indent(l_code) <= decl_indent)
+                            && looks_like_decl_start(lang, l_tr)
+                        {
                             aborted = true
                             break
                         }
-                        if lang == SliceLang.Go && kind_label == "func" {
-                            let gp: u64 = 0u64
-                            while gp < l_tr.len {
-                                if l_tr[gp] == 40u8 { go_pdepth += 1i64 }
-                                else if l_tr[gp] == 41u8 { go_pdepth -= 1i64 }
-                                gp += 1u64
-                            }
-                            if go_pdepth <= 0i64 {
+                        for ch in l_tr {
+                            if ch == 40u8 { pdepth += 1i64 }
+                            else if ch == 41u8 { pdepth -= 1i64 }
+                        }
+                        if li_info.has_open_brace {
+                            if kind_label == "arrow" && pdepth <= 0i64 && !bytes_contains(l_tr, b"=>") {
                                 aborted = true
                                 break
                             }
+                            if in_call || pdepth <= 0i64 {
+                                sig_end_rel = look
+                                open_depth = if look == li { li_info.first_open_depth } else { info.depth_before }
+                                found_open = true
+                                break
+                            }
+                            if fallback is .None { fallback = Option.Some(look) }
+                        }
+                        if li_info.has_semi_before_brace && pdepth <= 0i64 {
+                            aborted = true
+                            break
+                        }
+                        if lang == SliceLang.Go && kind_label == "func" && pdepth <= 0i64 {
+                            aborted = true
+                            break
                         }
                         look += 1u64
+                    }
+                    if !found_open && kind_label != "arrow" && fallback is .Some(at) {
+                        // Parentheses never balanced, so take the first brace after the name.
+                        sig_end_rel = at
+                        open_depth = infos[at].first_open_depth
+                        found_open = true
+                        aborted = false
                     }
                     if found_open && !aborted {
                         let body_end_rel: u64 = sig_end_rel
@@ -1525,7 +1626,9 @@ priv fn scan_brace_symbols(
                             body_end_rel = scan
                             scan += 1u64
                         }
-                        let sig_start_abs = attach_leading_docs(lang, bytes, spans, code_starts, abs_li)
+                        let decl_top: u64 = if lang == SliceLang.CCpp && kind_label == "fn"
+                            && follows_return_type(bytes, spans, code_starts, first_code_idx, abs_li) { abs_li - 1u64 } else { abs_li }
+                        let sig_start_abs = attach_leading_docs(lang, bytes, spans, code_starts, decl_top)
                         if sig_start_abs < first_code_idx {
                             sig_start_abs = first_code_idx
                         }
@@ -1537,27 +1640,40 @@ priv fn scan_brace_symbols(
                         } else {
                             ""
                         }
+                        if kind_label == "arrow" { kind_label = "fn" }
                         let push_cname = name.clone()
+                        let nests: bool = is_container || is_wrapper_block(body_end_rel - li + 1u64, code_count)
                         symbols.push(SymbolBlock {
                             name,
                             kind_label,
                             container_name: cur_container,
                             sig_start: sig_start_abs,
+                            decl: abs_li,
                             sig_end: sig_end_abs,
                             body_start: sig_end_abs,
                             body_end: body_end_abs,
-                            is_container,
+                            is_container: nests,
                             score: 0u64,
                         })
-                        if is_container && body_end_rel > sig_end_rel {
+                        if nests && body_end_rel > sig_end_rel {
                             container_end_stack.push(body_end_abs)
                             container_is_class_stack.push(is_cls_iface)
                             container_name_stack.push(push_cname)
+                            container_depth_stack.push(open_depth)
                             li = sig_end_rel + 1u64
                             continue
                         }
                         li = body_end_rel + 1u64
                         continue
+                    }
+                } else if info.depth_after > info.depth_before && (code_count - li) * 2u64 >= code_count {
+                    let end_rel: u64 = li
+                    while end_rel + 1u64 < code_count && infos[end_rel].depth_after > info.depth_before { end_rel += 1u64 }
+                    if is_wrapper_block(end_rel - li + 1u64, code_count) {
+                        container_end_stack.push(first_code_idx + end_rel)
+                        container_is_class_stack.push(false)
+                        container_name_stack.push("")
+                        container_depth_stack.push(info.depth_after - 1u64)
                     }
                 }
             }
@@ -1585,11 +1701,21 @@ priv fn count_indent(code: [u8]) -> u64 {
 
 /// Scans a Python def/class header line for its closing `:` at paren depth 0 outside strings/comments.
 /// Returns `(found_colon, has_inline_suite)`.
-priv fn python_header_colon_info(line: [u8], mut pdepth: i64) -> (bool, bool) {
+/// `triple` is the quote byte of a triple-quoted string left open by an earlier header line, or 0.
+priv fn python_header_colon_info(line: [u8], mut pdepth: i64, mut triple: u8) -> (bool, bool) {
     let i: u64 = 0u64
     let in_q: u8 = 0u8
     while i < line.len {
         let c: u8 = line[i]
+        if triple != 0u8 {
+            if c == triple && i + 2u64 < line.len && line[i + 1u64] == c && line[i + 2u64] == c {
+                triple = 0u8
+                i += 3u64
+            } else {
+                i += if c == 92u8 { 2u64 } else { 1u64 }
+            }
+            continue
+        }
         if in_q != 0u8 {
             if c == 92u8 {
                 i += 2u64
@@ -1605,6 +1731,11 @@ priv fn python_header_colon_info(line: [u8], mut pdepth: i64) -> (bool, bool) {
             return (false, false)
         }
         if c == 34u8 || c == 39u8 {
+            if i + 2u64 < line.len && line[i + 1u64] == c && line[i + 2u64] == c {
+                triple = c
+                i += 3u64
+                continue
+            }
             in_q = c
             i += 1u64
             continue
@@ -1704,9 +1835,10 @@ priv fn scan_python_symbols(
     }
 
     let symbols: Vec<SymbolBlock> = []
-    let cur_class_name: str = ""
-    let cur_class_indent: u64 = 0u64
-    let in_class: bool = false
+    // Enclosing classes, outermost first. Function bodies are skipped, so any `def` reached is a member of the
+    // innermost class or sits at module level, possibly under `if` or `try`.
+    let class_names: Vec<str> = []
+    let class_indents: Vec<u64> = []
     let li: u64 = 0u64
     while li < code_count {
         if in_triple_state[li] || is_blank[li] {
@@ -1714,9 +1846,9 @@ priv fn scan_python_symbols(
             continue
         }
         let ind = indents[li]
-        if in_class && ind <= cur_class_indent {
-            in_class = false
-            cur_class_name = ""
+        while class_indents.len() > 0u64 && ind <= class_indents[class_indents.len() - 1u64] {
+            class_indents.truncate(class_indents.len() - 1u64)
+            class_names.truncate(class_names.len() - 1u64)
         }
         let tr = trim_ascii_slice(bytes[code_starts[first_code_idx + li]..spans[first_code_idx + li].content_end])
         let decl_opt: Option<(str, str, bool)> = if strip_keyword_prefix(tr, b"def ") is .Some(rest) {
@@ -1733,69 +1865,68 @@ priv fn scan_python_symbols(
         }
 
         if decl_opt is .Some((kind_label, name, is_container)) {
-            if ind == 0u64 || (in_class && ind <= 4u64) {
-                let sig_end_rel: u64 = li
-                let has_inline_suite: bool = false
-                let found_colon: bool = false
-                let pdepth: i64 = 0i64
-                let scan_sig: u64 = li
-                let sig_lim: u64 = if li + 6u64 < code_count { li + 6u64 } else { code_count }
-                while scan_sig < sig_lim {
-                    let s_tr = trim_ascii_slice(bytes[code_starts[first_code_idx + scan_sig]..spans[first_code_idx + scan_sig].content_end])
-                    let (fc, inl) = python_header_colon_info(s_tr, mut pdepth)
-                    sig_end_rel = scan_sig
-                    if fc {
-                        found_colon = true
-                        has_inline_suite = inl
-                        break
-                    }
-                    scan_sig += 1u64
+            let sig_end_rel: u64 = li
+            let has_inline_suite: bool = false
+            let found_colon: bool = false
+            let pdepth: i64 = 0i64
+            let triple: u8 = 0u8
+            let scan_sig: u64 = li
+            let sig_lim: u64 = if li + MAX_HEADER_LINES < code_count { li + MAX_HEADER_LINES } else { code_count }
+            while scan_sig < sig_lim {
+                let s_tr = trim_ascii_slice(bytes[code_starts[first_code_idx + scan_sig]..spans[first_code_idx + scan_sig].content_end])
+                let (fc, inl) = python_header_colon_info(s_tr, mut pdepth, mut triple)
+                sig_end_rel = scan_sig
+                if fc {
+                    found_colon = true
+                    has_inline_suite = inl
+                    break
                 }
-                if !found_colon {
-                    li += 1u64
-                    continue
-                }
-                let body_end_rel: u64 = sig_end_rel
-                if !has_inline_suite {
-                    let scan: u64 = sig_end_rel + 1u64
-                    while scan < code_count {
-                        if !in_triple_state[scan] && !is_blank[scan] && indents[scan] <= ind {
-                            break
-                        }
-                        if !is_blank[scan] {
-                            body_end_rel = scan
-                        }
-                        scan += 1u64
-                    }
-                }
-                let abs_li: u64 = first_code_idx + li
-                let sig_start_abs = attach_leading_docs(SliceLang.Python, bytes, spans, code_starts, abs_li)
-                if sig_start_abs < first_code_idx {
-                    sig_start_abs = first_code_idx
-                }
-                let cname: str = if in_class && !is_container { cur_class_name.clone() } else { "" }
-                let next_class_name = name.clone()
-                symbols.push(SymbolBlock {
-                    name,
-                    kind_label,
-                    container_name: cname,
-                    sig_start: sig_start_abs,
-                    sig_end: first_code_idx + sig_end_rel,
-                    body_start: first_code_idx + sig_end_rel,
-                    body_end: first_code_idx + body_end_rel,
-                    is_container,
-                    score: 0u64,
-                })
-                if is_container && !has_inline_suite {
-                    in_class = true
-                    cur_class_name = next_class_name
-                    cur_class_indent = ind
-                    li = sig_end_rel + 1u64
-                    continue
-                }
-                li = body_end_rel + 1u64
+                scan_sig += 1u64
+            }
+            if !found_colon {
+                li += 1u64
                 continue
             }
+            let body_end_rel: u64 = sig_end_rel
+            if !has_inline_suite {
+                let scan: u64 = sig_end_rel + 1u64
+                while scan < code_count {
+                    if !in_triple_state[scan] && !is_blank[scan] && indents[scan] <= ind {
+                        break
+                    }
+                    if !is_blank[scan] {
+                        body_end_rel = scan
+                    }
+                    scan += 1u64
+                }
+            }
+            let abs_li: u64 = first_code_idx + li
+            let sig_start_abs = attach_leading_docs(SliceLang.Python, bytes, spans, code_starts, abs_li)
+            if sig_start_abs < first_code_idx {
+                sig_start_abs = first_code_idx
+            }
+            let cname: str = if class_names.len() > 0u64 && !is_container { class_names[class_names.len() - 1u64].clone() } else { "" }
+            let next_class_name = name.clone()
+            symbols.push(SymbolBlock {
+                name,
+                kind_label,
+                container_name: cname,
+                sig_start: sig_start_abs,
+                decl: abs_li,
+                sig_end: first_code_idx + sig_end_rel,
+                body_start: first_code_idx + sig_end_rel,
+                body_end: first_code_idx + body_end_rel,
+                is_container,
+                score: 0u64,
+            })
+            if is_container && !has_inline_suite {
+                class_names.push(next_class_name)
+                class_indents.push(ind)
+                li = sig_end_rel + 1u64
+                continue
+            }
+            li = body_end_rel + 1u64
+            continue
         }
         li += 1u64
     }
@@ -1902,7 +2033,7 @@ priv fn score_symbol(
 
     // Explicit constants always count. Other body words are weaker hints
     // when the query has already identified an exact definition.
-    if score < RELEVANT_SCORE && (q.constants.len() > 0u64 || score + q.terms.len() * 15u64 >= RELEVANT_SCORE) && sym.body_end > sym.body_start {
+    if score < RELEVANT_SCORE && (q.constants.len() > 0u64 || q.quoted.len() > 0u64 || score + q.terms.len() * 15u64 >= RELEVANT_SCORE) && sym.body_end > sym.body_start {
         let start = spans[sym.body_start].start
         let end = spans[sym.body_end].content_end
         score += score_body(bytes[start..end], q, mut hit_stamp, stamp_id, RELEVANT_SCORE - score)
@@ -1937,6 +2068,16 @@ priv fn score_body(body: [u8], q: QueryInfo, mut hits: Vec<u64>, stamp: u64, nee
             if end - st < q.min_term_len || end - st > q.max_term_len { continue }
             let tok = body[st..end]
             if q.term_hashes.get_cloned(fnv1a_64_ascii_lower(tok)) is .Some(idx) {
+                // A nested declaration belongs to its enclosing symbol. Keep the
+                // enclosing body even when an earlier reference already scored.
+                if q.quoted.len() > 0u64 && q.quoted.contains_str(q.terms[idx]) && term_slice_matches_idx(tok, q.terms[idx]) {
+                    let end_kw = st
+                    while end_kw > 0u64 && (body[end_kw - 1u64] == 32u8 || body[end_kw - 1u64] == 9u8) { end_kw -= 1u64 }
+                    let start_kw = end_kw
+                    while start_kw > 0u64 && is_ident_byte(body[start_kw - 1u64]) { start_kw -= 1u64 }
+                    let kw = body[start_kw..end_kw]
+                    if kw == b"def" || kw == b"function" || kw == b"fn" { return RELEVANT_SCORE }
+                }
                 if hits[idx] != stamp && term_slice_matches_idx(tok, q.terms[idx]) {
                     if q.constants.contains_str(q.terms[idx]) { return RELEVANT_SCORE }
                     hits[idx] = stamp
@@ -2135,6 +2276,54 @@ priv fn coalesced_run_start(lang: SliceLang, bytes: [u8], spans: [LineSpan], cod
     at
 }
 
+// The coding trials used "Fix ..." with backtick-quoted source paths. Keep
+// this experiment narrow: tool arguments and diagnostics cannot opt a file in.
+priv fn named_repair_target(prompt: str, path: [u8]) -> bool {
+    let text = trim_ascii_slice(prompt)
+    if path.len == 0u64 || !match_ci_at(text, 0u64, b"fix ") {
+        return false
+    }
+    let pos: u64 = 4u64
+    while pos < text.len {
+        let open = std.bytes.find_byte(text, pos, text.len, 96u8)
+        if open == text.len { break }
+        let end = std.bytes.find_byte(text, open + 1u64, text.len, 96u8)
+        if end == text.len { break }
+        let name = text[open + 1u64..end]
+        if name.len > 0u64 && bytes_ends_with(path, name) {
+            let start = path.len - name.len
+            if start == 0u64 || path[start - 1u64] == 47u8 || path[start - 1u64] == 92u8 {
+                return true
+            }
+        }
+        pos = end + 1u64
+    }
+    false
+}
+
+/// True if a backtick span in `prompt`, such as `save` or `Pickler.save()`, ends in the exact name of a function.
+priv fn prompt_quotes_symbol(prompt: str, symbols: [SymbolBlock]) -> bool {
+    let text: [u8] = prompt
+    let pos: u64 = 0u64
+    while pos < text.len {
+        let open = std.bytes.find_byte(text, pos, text.len, 96u8)
+        if open == text.len { break }
+        let end = std.bytes.find_byte(text, open + 1u64, text.len, 96u8)
+        if end == text.len { break }
+        let stop = if end >= open + 3u64 && text[end - 2u64] == 40u8 && text[end - 1u64] == 41u8 { end - 2u64 } else { end }
+        let start = stop
+        while start > open + 1u64 && is_ident_byte(text[start - 1u64]) { start -= 1u64 }
+        if stop - start >= 3u64 {
+            for sym in symbols {
+                let name: [u8] = sym.name
+                if !sym.is_container && name == text[start..stop] { return true }
+            }
+        }
+        pos = end + 1u64
+    }
+    false
+}
+
 priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> Option<CompressOutcome> {
     if inp.has_explicit_range || inp.is_error || inp.is_multi_part {
         return .None
@@ -2145,6 +2334,9 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
         return .None
     }
 
+    if ctx.preserve_repair_targets && named_repair_target(ctx.latest_user_prompt, inp.file_path) {
+        return .None
+    }
     let spans = split_line_spans(bytes)
     let gutter = detect_gutter(bytes, spans.view_of())
     let first_code_idx: u64 = if gutter.has_gutter { gutter.first_code_idx } else { 0u64 }
@@ -2209,6 +2401,10 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
                 break
             }
         }
+    }
+    // Backticks around a definition's exact name are just as precise when it has no underscore.
+    if !q.focused && prompt_quotes_symbol(ctx.latest_user_prompt, symbols.view_of()) {
+        q = collect_query(ctx, inp.file_path, true)
     }
     let hit_stamp: Vec<u64> = Vec.with_capacity<u64>(q.terms.len())
     let hsi: u64 = 0u64
@@ -2289,7 +2485,7 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
         if dropped[di] {
             let sym = symbols[non_container_indices[di]]
             let last_omit: u64 = if lang == SliceLang.Python { sym.body_end + 1u64 } else { sym.body_end }
-            let oi: u64 = sym.sig_end + 1u64
+            let oi: u64 = std.num.min(sym.sig_end + 1u64, sym.decl + DROPPED_HEAD_LINES)
             while oi < last_omit {
                 keep[oi] = false
                 oi += 1u64
@@ -2391,8 +2587,11 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
             while sym_cursor < nc_len && symbols[non_container_indices[sym_cursor]].body_end < ei {
                 sym_cursor += 1u64
             }
+            // Every hidden definition is listed with its own lines, so one ranged read can fetch exactly it.
             let labels: Vec<str> = []
             let total_labels: u64 = 0u64
+            let last_owner: str = ""
+            let whole: bool = sym_cursor + 1u64 < nc_len && symbols[non_container_indices[sym_cursor + 1u64]].sig_start <= last_idx
             let sc_i: u64 = sym_cursor
             while sc_i < nc_len {
                 let sym = symbols[non_container_indices[sc_i]]
@@ -2400,25 +2599,13 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
                     break
                 }
                 if sym.body_end >= ei {
-                    let lbl: str = if sym.container_name.len() > 0u64 {
-                        "${sym.kind_label} ${sym.container_name}$sep_str${sym.name}"
-                    } else {
-                        "${sym.kind_label} ${sym.name}"
-                    }
-                    let dup: bool = false
-                    let di: u64 = 0u64
-                    while di < labels.len() {
-                        if labels[di] == lbl {
-                            dup = true
-                            break
-                        }
-                        di += 1u64
-                    }
-                    if !dup {
-                        total_labels += 1u64
-                        if labels.len() < 5u64 {
-                            labels.push(lbl)
-                        }
+                    total_labels += 1u64
+                    if labels.len() < MAX_MARKER_LABELS {
+                        // The kind and class are written once per stretch of siblings.
+                        let owner: str = if sym.container_name.len() > 0u64 { "${sym.kind_label} ${sym.container_name}$sep_str" } else { "${sym.kind_label} " }
+                        let lbl: str = if owner == last_owner { sym.name.clone() } else { "$owner${sym.name}" }
+                        last_owner = owner
+                        labels.push(if whole { "$lbl ${line_nums[sym.sig_start]}-${line_nums[sym.body_end]}" } else { lbl })
                     }
                 }
                 sc_i += 1u64
@@ -2459,7 +2646,24 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
     out.push_u64(kept_code)
     out.push_str("/")
     out.push_u64(code_count)
-    out.push_str(" lines; request omitted line ranges with offset/limit for verbatim code]")
+    out.push_str(" lines")
+    // Give the caller a precise coverage check without claiming semantic completeness.
+    if q.quoted.len() > 0u64 {
+        let shown = 0u64
+        for sym in symbols.view_of() {
+            if shown == 3u64 { break }
+            if sym.is_container || sym.score < RELEVANT_SCORE || !q.quoted.contains_str(ascii_lower_str(sym.name)) { continue }
+            let line = sym.decl
+            while line <= sym.body_end && keep[line] && line_nums[line] == line_nums[sym.decl] + (line - sym.decl) {
+                line += 1u64
+            }
+            if line > sym.body_end {
+                out.push_str(". ${sym.name} lines ${line_nums[sym.decl]}-${line_nums[sym.body_end]} shown verbatim")
+                shown += 1u64
+            }
+        }
+    }
+    out.push_str(". Read omitted ranges with offset and limit]")
 
     let comp_text = std.text.from_utf8_lossy(out.view_of())
     if omitted_code >= 30u64

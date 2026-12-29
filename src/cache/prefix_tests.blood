@@ -1,6 +1,6 @@
 namespace transfusion
 
-// Functional tests assert replay semantics, not the 5 ms production deadline (covered by the stalled-store test).
+// Functional tests assert replay semantics, not the 50 ms production deadline (covered by the stalled-store test).
 priv const FUNCTIONAL_DB_TIMEOUT_NS: u64 = 500_000_000u64
 priv const STORE_READY_TIMEOUT_NS: u64 = 10_000_000_000u64
 
@@ -329,7 +329,7 @@ test "mid-session pass_ver upgrade keeps historical turns byte-identical across 
 
 test "review regressions: timeout/full-queue fail-open, collisions, trailing JSON, dup keys, range aliases, snapshots" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        // 1. Stalled store with 50 missed blocks fails open in ONE ~5ms deadline (never 250ms!)
+        // 1. Stalled store with 50 missed blocks fails open in ONE 50 ms deadline (never one per block)
         let stalled_state = PrefixCacheState.new(1u64, 1_000_000u64)
         stalled_state.blocks_db_may_have_more = true
         let stalled_mu = std.sync.Mutex.new(move stalled_state)
@@ -356,7 +356,7 @@ test "review regressions: timeout/full-queue fail-open, collisions, trailing JSO
         let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
         assert ps.fail_open
         assert ps.rewritten is .None
-        assert elapsed_ms < 50u64 // single 5ms deadline, not 50*5ms = 250ms!
+        assert elapsed_ms < 1000u64 // one deadline, not 50 of them
         std.sync.Channel.close_drain(move stalled_ch) { move c => release_store_command(move c) }
         let _ = std.sync.Mutex.into_inner(move stalled_mu)
 
@@ -513,7 +513,7 @@ priv fn make_p3_rust_file(variant: u64) -> str {
     b.push_str("    $ln→use std::collections::HashMap;\n")
     ln += 1u64
     let f: u64 = 1u64
-    while f <= 13u64 {
+    while f <= 40u64 {
         let name: str = if f == 4u64 { "parse_headers" } else if f == 10u64 { "validate_sig" } else { "helper_$f" }
         b.push_str("    $ln→pub fn $name<'a>(s: &'a str) -> usize {\n")
         ln += 1u64
@@ -715,7 +715,7 @@ priv fn run_p3_15turn_mode(
                 assert sent_str.contains("ultra_secret_p3_value_0123456789abcdef")
             }
             if turn >= 8u64 && (mode == transfusion.compress.CompressionMode.Balanced || mode == transfusion.compress.CompressionMode.Aggressive) {
-                assert sent_str.contains("omitted by transfusion: fn helper_3, fn parse_headers")
+                assert sent_str.contains("omitted by transfusion: fn helper_3 ") && sent_str.contains(", parse_headers ")
             }
             if turn >= 10u64 {
                 assert sent_str.contains("EXPLICIT_RANGE_ESCAPE_P3_VERBATIM_0123456789")
@@ -977,7 +977,7 @@ test "Phase 3 restart replays compressed blocks and stalled GetBlocks DB fails o
         let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
         assert p_stall.fail_open
         assert p_stall.rewritten is .None
-        assert elapsed_ms < 50u64
+        assert elapsed_ms < 1000u64
         std.sync.Channel.close_drain(move stalled_ch) { move c => release_store_command(move c) }
         let _ = std.sync.Mutex.into_inner(move stalled_mu)
     }
@@ -1008,7 +1008,7 @@ test "Phase 3 extract_compress_context decodes JSON escapes so \\nvalidate_sig k
     let out = std.text.from_utf8_lossy(nb.view_of())
     assert out.contains("pub fn validate_sig<'a>(s: &'a str) -> usize {")
     assert out.contains("let v15 = s.len() + 15;")
-    assert out.contains("omitted by transfusion: fn helper_3, fn parse_headers")
+    assert out.contains("omitted by transfusion: fn helper_3 ") && out.contains(", parse_headers ")
     let _ = std.sync.Mutex.into_inner(move mu)
 }
 
@@ -1316,7 +1316,9 @@ test "Phase 3 StorePolicy.Unavailable fails open, MemoryOnly blocks post-evictio
     assert prb.fail_open
     assert prb.rewritten is .None
     let rb_inner = std.sync.Mutex.into_inner(move rb_mu)
-    assert rb_inner.blocks.len() == 0u64
+    // Everything this request introduced is pinned whole, so the next turn repeats the same bytes.
+    assert rb_inner.blocks.len() > 0u64
+    for n in rb_inner.blocks.nodes.view_of() { assert n.entry.unchanged }
     assert rb_inner.snapshots.len() == 0u64
     std.sync.Channel.close_drain(move rb_ch) { move c => release_store_command(move c) }
 }
@@ -1385,7 +1387,7 @@ test "Phase 3 ignores system-reminder query blocks and bypasses Codex sed -n ran
     }
     let sr = std.text.from_utf8_lossy(nbr.view_of())
     assert sr.contains("pub fn validate_sig<'a>(s: &'a str) -> usize {")
-    assert sr.contains("omitted by transfusion: fn helper_3, fn parse_headers")
+    assert sr.contains("omitted by transfusion: fn helper_3 ") && sr.contains(", parse_headers ")
 
     let req_sed = std.bytes.Bytes.new()
     req_sed.push_str(r#"{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"Fix validate_sig"},{"role":"assistant","content":[{"type":"tool_use","id":"sd1","name":"Bash","input":{"command":"sed -n '1,80p' src/big_parser.rs"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"sd1","content":"#)
@@ -1438,7 +1440,7 @@ test "Phase 3 extended shell/PascalCase escape hatches, whitespace user text fil
     let .Some(nb_ws) = move p_ws.rewritten else { assert false; return }
     let s_ws = std.text.from_utf8_lossy(nb_ws.view_of())
     assert s_ws.contains("pub fn validate_sig<'a>(s: &'a str) -> usize {")
-    assert s_ws.contains("omitted by transfusion: fn helper_3, fn parse_headers")
+    assert s_ws.contains("omitted by transfusion: fn helper_3 ") && s_ws.contains(", parse_headers ")
     let _ = std.sync.Mutex.into_inner(move mu)
 
     // --record redaction edge cases: double-escaped JSON header, space before ':', single-line JSON PEM preserving closing '}'
@@ -2073,7 +2075,8 @@ test "AnthropicCountTokens applies prompt passes consistently without pinning, a
     let full = process_request_prefix_mode(.AnthropicMessages, body, "", "", .Aggressive, full_mu, Option.Some(ch))
     assert full.fail_open && (full.rewritten is .None) && full.pass_savings.total() == 0u64
     let inner = std.sync.Mutex.into_inner(move full_mu)
-    assert inner.blocks.len() == 0u64 && inner.snapshots.len() == 0u64
+    assert inner.snapshots.len() == 0u64
+    for n in inner.blocks.nodes.view_of() { assert n.entry.unchanged }
     std.sync.Channel.close_drain(move ch) { move c => release_store_command(move c) }
 }
 
@@ -2338,4 +2341,295 @@ test "A cold scan hands escaped tool results to the resolver without retaining t
     assert scan.decoded[0].idx == 0u64 && scan.decoded[0].buf.view_of() == std.bytes.of_str(a).view_of()
     assert scan.decoded[1].idx == 2u64 && scan.decoded[1].buf.view_of() == std.bytes.of_str(b).view_of()
     assert state.ctx.decoded.len() == 0u64 && state.ctx.decoded_capacity == 0u64
+}
+
+test "legacy repair policy replays a full memo across restart and fails open if the memo is lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-repair-replay-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = dir.join("repair.sqlite")?
+        let source = make_p3_rust_file(0u64)
+        let first_user = r#"{"role":"user","content":"Fix `big_parser.rs`"}"#
+        let read = r#"{"role":"assistant","content":[{"type":"tool_use","id":"read","name":"Read","input":{"file_path":"src/big_parser.rs"}}]}"#
+        let result = "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"read\",\"content\":${w4b_json_str(source)}}]}"
+        let later = r#"{"role":"assistant","content":"I read the file."},{"role":"user","content":"Explain validate_sig"}"#
+        let first = "{\"messages\":[$first_user,$read,$result]}"
+        let continued = "{\"messages\":[$first_user,$read,$result,$later]}"
+        let scan = scan_llm_request(.AnthropicMessages, first, "")
+        assert scan.targets.len() == 1u64
+        let sid = scan.fingerprint.session_id
+        let target = scan.targets[0]
+
+        // A genuinely absent policy lets Balanced slice this fixture under the later prompt.
+        let control = w4b_lifetime(dir.join("control.sqlite")?, .AnthropicMessages, .Balanced, [continued.clone()])
+        assert !control[0].fail_open && control[0].text.contains("omitted by transfusion")
+
+        provide { sql.sqlite.Open(db, .{}) } {
+            init_telemetry_schema()?
+            assert insert_compressed_block(CompressedBlockRow {
+                session_id: sid.clone(), tool_use_id: REPAIR_POLICY_KEY, content_hash: sid.clone(),
+                pass_ver: 1, pass_name: REPAIR_POLICY_ON, orig_bytes: 0, comp_bytes: 0, comp_text: "", unchanged: 1,
+            })?
+            assert insert_compressed_block(CompressedBlockRow {
+                session_id: sid.clone(), tool_use_id: target.block_key.clone(), content_hash: target.content_hash.clone(),
+                pass_ver: 1, pass_name: "", orig_bytes: target.orig_bytes.to_i64(),
+                comp_bytes: target.orig_bytes.to_i64(), comp_text: "", unchanged: 1,
+            })?
+        }
+        for mode in [transfusion.compress.CompressionMode.Safe, .Balanced] {
+            let replay = w4b_lifetime(db, .AnthropicMessages, mode, [first.clone(), continued.clone()])
+            assert !replay[0].fail_open && replay[0].text == first
+            assert !replay[1].fail_open && replay[1].text == continued
+        }
+        provide { sql.sqlite.Open(db, .{}) } {
+            assert sql.exec(
+                "DELETE FROM compressed_blocks WHERE session_id = ? AND tool_use_id = ?",
+                [sql.text(sid), sql.text(target.block_key)],
+            )? == 1
+        }
+        for route in [RouteKind.AnthropicMessages, .AnthropicCountTokens] {
+            let fallback = w4b_lifetime(db, route, .Balanced, [continued.clone(), continued.clone()])
+            for sent in fallback.view_of() {
+                assert sent.fail_open && sent.text == continued
+                assert sent.fresh == 0u64 && sent.replayed == 0u64
+            }
+        }
+        provide { sql.sqlite.Open(db, .{}) } {
+            assert lookup_compressed_block(sid, target.block_key, target.content_hash)? is .None
+        }
+    }
+}
+
+/// A session of `turns` test runs, each with its own long output.
+priv fn save_first_body(turns: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"run the tests\"}")
+    let log = make_p3_pytest_log()
+    let t: u64 = 0u64
+    while t < turns {
+        b.push_str(",{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"sf$t\",\"name\":\"Bash\",\"input\":{\"command\":\"pytest\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"sf$t\",\"content\":")
+        std.json.push_str(mut b, "run $t\n$log")
+        b.push_str("}]}")
+        t += 1u64
+    }
+    b.push_str("]}")
+    b.to_str() ?? ""
+}
+
+priv fn save_first_send(turns: u64, mu: view std.sync.Mutex<PrefixCacheState>, ch: view std.sync.Channel<StoreCommand>) -> (str, PrefixProcessResult) {
+    let body = save_first_body(turns)
+    let p = process_request_prefix_mode(.AnthropicMessages, body, "", "", .Safe, mu, Option.Some(ch))
+    let sent: str = match p.rewritten { .Some(nb) => std.text.from_utf8_lossy(nb.view_of()), .None => body }
+    (sent, p)
+}
+
+/// True when `next` repeats every message of `prev` byte for byte.
+priv fn save_first_extends(prev: str, next: str) -> bool {
+    next.starts_with(prev[0..prev.len - 2u64])
+}
+
+test "new text is sent compressed only once saved, and a failed save never changes what was sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-save-first-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("s.sqlite")?
+        let healthy = std.sync.Atomic.new<bool>(true)
+        let sent: Vec<str> = []
+        // Nobody drains this one, so nothing sent to it is ever saved.
+        let stuck: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
+        let life: u64 = 0u64
+        while life < 2u64 {
+            let st = PrefixCacheState.new(64u64, 4_194_304u64)
+            st.blocks_db_may_have_more = life > 0u64
+            let mu = std.sync.Mutex.new(move st)
+            let ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
+            scope {
+                let worker = fork { run_store_worker(db_path, true, healthy, ch) }
+                assert await_store_ready(ch)
+                if life == 0u64 {
+                    let (a, pa) = save_first_send(1u64, mu, ch)
+                    assert !pa.fail_open && pa.blocks_modified == 1u64
+                    // The save gets no answer: the new output goes out whole, the older one is still replayed.
+                    let (b, pb) = save_first_send(2u64, mu, stuck)
+                    assert pb.fail_open && pb.store_missed && pb.blocks_modified == 1u64
+                    assert save_first_extends(a, b)
+                    let (c, pc) = save_first_send(3u64, mu, ch)
+                    assert !pc.fail_open && pc.blocks_modified == 2u64
+                    assert save_first_extends(b, c)
+                    sent.push(c)
+                } else {
+                    // After a restart nothing records the second output, so it must have been sent whole.
+                    let (d, pd) = save_first_send(4u64, mu, ch)
+                    assert !pd.fail_open && pd.blocks_modified == 3u64
+                    assert save_first_extends(sent[0], d)
+                }
+                std.sync.Channel.close(ch)
+                let _ = std.tasks.Task.join_ok(move worker)
+            }
+            std.sync.Channel.close_drain(move ch) { move c => release_store_command(move c) }
+            let _ = std.sync.Mutex.into_inner(move mu)
+            life += 1u64
+        }
+        std.sync.Channel.close_drain(move stuck) { move c => release_store_command(move c) }
+    }
+}
+
+test "a stalled read replays what is known and leaves the rest whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-stalled-read-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("s.sqlite")?
+        let healthy = std.sync.Atomic.new<bool>(true)
+        let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+        let ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
+        let stuck: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
+        scope {
+            let worker = fork { run_store_worker(db_path, true, healthy, ch) }
+            assert await_store_ready(ch)
+            let (a, _) = save_first_send(1u64, mu, ch)
+            mu.with { mut st => st.blocks_db_may_have_more = true }
+            let (b, pb) = save_first_send(2u64, mu, stuck)
+            assert pb.fail_open && pb.blocks_modified == 1u64
+            assert save_first_extends(a, b)
+            let (c, pc) = save_first_send(3u64, mu, ch)
+            assert !pc.fail_open && save_first_extends(b, c)
+            std.sync.Channel.close(ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.close_drain(move ch) { move c => release_store_command(move c) }
+        std.sync.Channel.close_drain(move stuck) { move c => release_store_command(move c) }
+        let _ = std.sync.Mutex.into_inner(move mu)
+    }
+}
+
+test "a batch its sender gave up on is not saved, and an existing row wins over a new one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-batch-claim-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("s.sqlite")?
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            init_telemetry_schema()?
+            let _ = sql.exec("CREATE TRIGGER skip_block BEFORE INSERT ON compressed_blocks WHEN NEW.tool_use_id = 'ignored' BEGIN SELECT RAISE(IGNORE); END", [])?
+        }
+        let healthy = std.sync.Atomic.new<bool>(true)
+        let row = CompressedBlockRow {
+            session_id: "s", tool_use_id: "t", content_hash: "h", pass_ver: 1, orig_bytes: 9, comp_bytes: 5,
+            comp_text: "first", pass_name: "p", unchanged: 0,
+        }
+        let ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(8)
+        scope {
+            // Queued before the writer starts, and given up on after BATCH_WAIT_NS.
+            assert save_blocks(ch, [row.clone()], []) is .None
+            let worker = fork { run_store_worker(db_path, true, healthy, ch) }
+            assert await_store_ready(ch)
+            let keys: Vec<BlockLookupKey> = [BlockLookupKey { session_id: "s", tool_use_id: "t", content_hash: "h" }]
+            let .Some(found) = lookup_blocks_read_through(ch, move keys, STORE_READY_TIMEOUT_NS) else { assert false; return }
+            assert found[0] is .Absent
+            let .Some(one) = save_blocks(ch, [row.clone()], []) else { assert false; return }
+            assert one[0].comp_text == "first"
+            let other = row.clone()
+            other.comp_text = "other"
+            let .Some(two) = save_blocks(ch, [move other], []) else { assert false; return }
+            assert two[0].comp_text == "first"
+            let accepted = row.clone()
+            accepted.tool_use_id = "accepted"
+            let ignored = row.clone()
+            ignored.tool_use_id = "ignored"
+            assert save_blocks(ch, [move accepted, move ignored], []) is .None
+            let verify: Vec<BlockLookupKey> = [BlockLookupKey { session_id: "s", tool_use_id: "accepted", content_hash: "h" }]
+            let .Some(after) = lookup_blocks_read_through(ch, move verify, STORE_READY_TIMEOUT_NS) else { assert false; return }
+            assert after[0] is .Absent
+            assert healthy.load(.Acquire)
+            std.sync.Channel.close(ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.close_drain(move ch) { move c => release_store_command(move c) }
+    }
+}
+
+test "smaller cuts are kept only on the way to the model's long-prompt price, and stay once made" {
+    // A cut of 4 to 16 KB, between the two floors.
+    let whole = make_p3_rust_file(0u64)
+    let end: u64 = find_subslice(whole, 0u64, "pub fn helper_16<") ?? 0u64
+    let rs: str = std.text.from_utf8_lossy(whole[0u64..end])
+    for (model, pad, sliced) in [
+        ("claude-haiku-5-5", 0u64, false), ("claude-haiku-5-5", 260_000u64, true), ("claude-haiku-5-5", 420_000u64, false),
+        ("claude-sonnet-5-6", 260_000u64, false),
+    ] {
+        let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+        let body = near_tier_body(model, pad, rs, "")
+        let p = process_request_prefix_mode(.AnthropicMessages, body, "", "", .Balanced, mu, Option.None)
+        assert !p.fail_open && (p.blocks_modified == 1u64) == sliced
+        // The session then grows past the line. What was sent stays the same.
+        let grown = near_tier_body(model, pad, rs, w4b_repeat("z", 300_000u64))
+        let q = process_request_prefix_mode(.AnthropicMessages, grown, "", "", .Balanced, mu, Option.None)
+        assert !q.fail_open && (q.blocks_modified == 1u64) == sliced
+        let _ = std.sync.Mutex.into_inner(move mu)
+    }
+}
+
+/// One file read after `pad` bytes of earlier talk, then `more` if there is any.
+priv fn near_tier_body(model: str, pad: u64, code: str, more: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"${w4b_repeat("a", pad)} Fix validate_sig\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"nt\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/big.rs\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"nt\",\"content\":")
+    std.json.push_str(mut b, code)
+    b.push_str("}]}")
+    if more.len > 0u64 { b.push_str(",{\"role\":\"assistant\",\"content\":\"ok\"},{\"role\":\"user\",\"content\":\"$more\"}") }
+    b.push_str("]}")
+    b.to_str() ?? ""
+}
+
+test "Codex exec only slices a complete literal cat and keeps the timing header and historical prefix" {
+    let file = w4b_json_str(make_p3_rust_file(0u64))
+    let cmd = "const r = await tools.exec_command({cmd:\"cat src/main.rs\",workdir:\"/tmp/repo\",max_output_tokens:20000}); text(r.output);"
+    assert codex_cat_path(cmd)? == "src/main.rs"
+    let direct = "text((await tools.exec_command({cmd:'cat -- src/main.rs'})).output)"
+    let local = "let res = await tools.exec_command({cmd:'cat src/main.rs'}); text(res.output)"
+    assert codex_cat_path(direct)? == "src/main.rs" && codex_cat_path(local)? == "src/main.rs"
+    let header = w4b_json_str("Script completed\nWall time 0.0 seconds\nOutput:\n")
+    for input in [cmd.clone(), direct.clone(), local.clone(),
+                  "text((await tools.exec_command({cmd:'cat src/main.rs'})).output.trim())",
+                  "let r=await tools.exec_command({cmd:'cat src/main.rs'});text(other.output)",
+                  "text((await tools.exec_command({cmd:'cat -- src/main.rs other.rs'})).output)",
+                  "const r=await tools.exec_command({cmd:'sed -n 1,5p src/main.rs'});text(r.output);",
+                  "const r=await tools.exec_command({cmd:'cat src/main.rs | head'});text(r.output);",
+                  "const r=await tools.exec_command({cmd:'cat src/main.rs'});text(r.output.slice(8));"] {
+        let js = w4b_json_str(input)
+        let items = "{\"role\":\"user\",\"content\":\"inspect parse_headers\"},{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"input\":$js,\"call_id\":\"c\"},{\"type\":\"custom_tool_call_output\",\"call_id\":\"c\",\"output\":[{\"type\":\"input_text\",\"text\":$header},{\"type\":\"input_text\",\"text\":$file}]}"
+        let body = "{\"model\":\"gpt-6-luna\",\"input\":[$items]}"
+        let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+        let result = process_request_prefix_mode(.OpenAiResponses, body, "", "", .Balanced, mu, Option.None)
+        assert !result.fail_open
+        if input == cmd || input == direct || input == local {
+            assert result.blocks_modified == 1u64
+            let .Some(bytes) = move result.rewritten else { assert false; return }
+            let text = std.text.from_utf8_lossy(bytes.view_of())
+            assert text.contains(header) && text.contains("parse_headers") && text.contains("omitted by transfusion")
+            let later = "{\"model\":\"gpt-6-luna\",\"input\":[$items,{\"role\":\"user\",\"content\":\"inspect validate_sig\"}]}"
+            let replay = process_request_prefix_mode(.OpenAiResponses, later, "", "", .Balanced, mu, Option.None)
+            let .Some(next) = move replay.rewritten else { assert false; return }
+            assert starts_with_bytes(next.view_of(), bytes.view_of()[0..bytes.len() - 2u64])
+        } else {
+            assert result.blocks_seen == 0u64 && result.rewritten is .None
+        }
+        let _ = std.sync.Mutex.into_inner(move mu)
+    }
+}
+
+test "Codex partial, mixed, sensitive and already truncated output stays verbatim" {
+    let file = make_p3_rust_file(0u64)
+    for (path, prefix, extra) in [
+        ("src/main.rs", "Warning: truncated output (original token count: 16000)\n", ""),
+        ("src/main.rs", "", ",{\"type\":\"input_image\",\"image_url\":\"x\"}"),
+        (".ssh/main.rs", "", ""),
+    ] {
+        let js = w4b_json_str("const r=await tools.exec_command({cmd:'cat $path'});text(r.output);")
+        let data = w4b_json_str("$prefix$file")
+        let header = w4b_json_str("Script completed\nWall time 0.0 seconds\nOutput:\n")
+        let body = "{\"model\":\"m\",\"input\":[{\"role\":\"user\",\"content\":\"go\"},{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"input\":$js,\"call_id\":\"c\"},{\"type\":\"custom_tool_call_output\",\"call_id\":\"c\",\"output\":[{\"type\":\"input_text\",\"text\":$header},{\"type\":\"input_text\",\"text\":$data}$extra]}]}"
+        let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+        let result = process_request_prefix_mode(.OpenAiResponses, body, "", "", .Balanced, mu, Option.None)
+        assert !result.fail_open && result.rewritten is .None
+        let _ = std.sync.Mutex.into_inner(move mu)
+    }
 }

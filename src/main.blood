@@ -1,7 +1,9 @@
 namespace transfusion
 
+pub const TRANSFUSION_VERSION: str = "0.1.0"
+
 pub fn version_banner() -> str {
-    "transfusion 0.1.0 (blood)\n"
+    "transfusion $TRANSFUSION_VERSION (blood)\n"
 }
 
 priv fn run_bench_spike() needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -434,11 +436,18 @@ priv fn bench_phase3_e2e(iters: u64, raw: [u8], head_end: u64, body_len: u64) ->
 
 priv fn usage_text() -> str {
     r#"Usage
-  transfusion [PROXY_OPTIONS]
+  transfusion                        Open the app: switch, modes and stats
+  transfusion on [PROXY_OPTIONS]     Filter Claude Code, Codex and OpenCode from now on
+  transfusion off [--now]            Send new sessions straight to the provider (--now stops the proxy too)
+  transfusion mode safe|balanced|aggressive
+  transfusion status                 Show whether it is on and which agents use it
+  transfusion demo                   Look around the app with sample data
+  transfusion proxy [PROXY_OPTIONS]  Run the proxy in this terminal instead of the background
   transfusion run [PROXY_OPTIONS] [--] CMD [ARGS...]
   transfusion inspect [req_id|last] [--block N] [--width W] [--full] [--unified]
   transfusion stats [--days N] [--project NAME] [--json] [--width W]
   transfusion receipt [--markdown|--md] [--since today|7d|30d|all] [--session last] [--copy]
+  transfusion lean [--json] [--claude-dir PATH] [--codex-dir PATH]
   transfusion probe                  Check Anthropic and OpenAI connectivity
   transfusion bench replay (--corpus PATH | --from-db PATH) [--mode MODE] [--iters N] [--warmup N] [--out PATH]
   transfusion bench cache-check --trajectory PATH [--mode MODE] [--restart-turn N] [--out PATH]
@@ -461,8 +470,17 @@ Proxy options
   --project NAME            Label telemetry (defaults to the current directory name)
   --copy                    Copy the export command for the bound port
   --compact                 Single-line status for small terminals
-  --no-hud                  Plain request logs instead of the live terminal display
+  --no-hud                  Plain request logs instead of the status box
+  --codex-chatgpt           Run Codex via its ChatGPT login and the local Responses proxy.
+  --no-title                Claude -p only. Skip automatic title requests and terminal status updates.
   --short-cache             Run only. Request a 5m Claude Code cache for short, continuous jobs.
+  --compact-reply          Request concise reporting for fresh claude -p, codex exec or opencode run jobs ending in -- TASK.
+  --stable-prompt           Fresh claude -p jobs. Move dynamic system sections into user context.
+  --context-start N         Start the file excerpt at line N (default 1).
+  --context-file PATH       Feed up to 80 lines (3500 bytes) to claude -p, codex exec or opencode run on stdin.
+                            Only use with a trusted source file and a task supplied as an argument.
+  --local-tools             New claude -p jobs only. Skip configured MCP and skills, limit built-ins
+                            to Bash, Read, Edit, Write, Glob and Grep.
   --quiet                   Suppress startup, request logs and run summary
 
 Common options
@@ -474,6 +492,12 @@ Options accept --name value or --name=value. Environment defaults use TRANSFUSIO
 with PORT, MODE, DB, RECORD (1 or true), UPSTREAM, ANTHROPIC_UPSTREAM or OPENAI_UPSTREAM.
 Run passes every argument after CMD directly to the child and returns its exit code.
 
+The switch
+  On starts the proxy as a systemd user service (Linux) and adds its address to
+  ~/.claude/settings.json, ~/.codex/config.toml and opencode.json. Off takes it out again. An agent
+  that already has its own address is left alone. An open Claude Code session can pick up the
+  address while it runs, which refills its prompt cache once.
+
 Claude Code tool search
   Claude Code before 2.1.304 loads every MCP tool schema upfront behind a proxy, which costs more
   than running it without one. Run sets ENABLE_TOOL_SEARCH=true for the child to prevent this,
@@ -482,7 +506,8 @@ Claude Code tool search
   also loads every MCP schema upfront, with or without this proxy.
 
 Examples
-  transfusion --mode=balanced --copy
+  transfusion on --mode=balanced
+  transfusion proxy --port=7800 --copy
   transfusion run -- claude --help
   transfusion inspect last --block 1 --unified
   transfusion stats --days 14 --json
@@ -522,8 +547,12 @@ priv fn receipt_command(args: ReceiptArgs) -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live,
+        std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
+    } {
         let args = std.os.args()
+        if args.len() == 0 && ui_should_open() { return run_ui(false) }
         let action = match parse_cli_args_with_env(args.view_of()) {
             .Ok(parsed) => parsed,
             .Err(msg) => {
@@ -535,6 +564,28 @@ pub fn main() -> u8 {
             .Help => cli_output(usage_text()),
             .Version => cli_output(version_banner()),
             .Run(run) => run_wrapped_agent(run),
+            .Demo => {
+                if ui_should_open() { run_ui(true) } else {
+                    std.sys.Stdio.eprintln("transfusion: the app needs an interactive terminal with color. See transfusion --help for commands.")
+                    1u8
+                }
+            },
+            .SwitchOn(on) => switch_on_command(state_dir(), on),
+            .SwitchOff(stop) => switch_off_command(state_dir(), stop),
+            .SwitchMode(mode) => switch_mode_command(state_dir(), mode),
+            .SwitchStatus => switch_status_command(state_dir()),
+            .Service(home) => {
+                let .Some(cfg) = service_config(home, switch_load(home), service_name(home)) else {
+                    std.sys.Stdio.eprintln("transfusion service: unusable options in $home/control")
+                    return 1u8
+                }
+                try { run_proxy_server(cfg)?; 0u8 } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("transfusion service: could not listen on 127.0.0.1:${cfg.port}")
+                        1u8
+                    }
+                }
+            },
             .Serve(serve) => try {
                 run_proxy_server(serve.cfg, serve.copy_export)?
                 0u8
@@ -557,6 +608,11 @@ pub fn main() -> u8 {
                 run_stats_command(stats.db_path, stats.project, opts)
             },
             .Receipt(receipt) => receipt_command(receipt),
+            .Lean(lean) => {
+                let args = lean
+                args.opts.color = resolve_color_enabled(args.color_choice, 1)
+                run_lean_command(args)
+            },
             .BenchReplay(r) => bench_replay(r),
             .BenchCacheCheck(c) => bench_cache_check(c),
             .BenchSpike => try {

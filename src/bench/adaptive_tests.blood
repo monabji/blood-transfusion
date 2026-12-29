@@ -1,0 +1,156 @@
+namespace transfusion
+
+priv const ADAPTIVE_FIXTURE: str = "bench/fixtures/trajectory_adaptive_anthropic.jsonl"
+
+priv fn adaptive_row(turn: u64, body: str) -> str {
+    "{\"turn\":$turn,\"route\":\"anthropic.messages\",\"client_session_id\":\"s\",\"body\":$body}\n"
+}
+
+/// `n` reads of distinct sources after a prompt naming the first one.
+priv fn adaptive_body(prompt: str, n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$prompt\"}")
+    let i: u64 = 0
+    while i < n {
+        b.push_str(",{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"r$i\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/f$i.rs\"}}]}")
+        b.push_str(",{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"r$i\",\"content\":${w4b_json_str(make_p3_rust_file(0u64))},\"cache_control\":{\"type\":\"ephemeral\"}}]}")
+        i += 1
+    }
+    b.push_str("]}")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+test "adaptive replay keeps the named repair target literal, its rereads cheap and every prefix intact" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bench-adaptive-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let out = dir.join("report.json")?
+        let again = dir.join("again.json")?
+        assert bench_adaptive(BenchAdaptiveArgs { trajectory: ADAPTIVE_FIXTURE, out: out.clone() }) == 0
+        assert bench_adaptive(BenchAdaptiveArgs { trajectory: ADAPTIVE_FIXTURE, out: again.clone() }) == 0
+        let json = std.sys.Fs.read_text(out)?
+        assert json == std.sys.Fs.read_text(again)?
+        let c = std.json.Cursor.new(json)
+        assert c.field("valid")?.as_bool()?
+        for name in ["control", "preserve"] {
+            let arm = c.field("arms")?.field(name)?
+            assert arm.field("prefix_breaks")?.as_u64()? == 0
+            assert arm.field("breakpoints_checked")?.as_u64()? == 23
+        }
+        // Per read: control pass, preserve pass, preserve literal.
+        let want: [(str, str, bool); 7] = [
+            ("slicer", "", true), // the file the first prompt asks to fix
+            ("slicer", "slicer", false), // unrelated file, same prompt
+            ("", "", true), // explicit range
+            ("slicer", "dedup_unchanged", false), // the target again: only the arm that kept it can refer back
+            ("slicer", "slicer", false), // unrelated file under a later prompt
+            ("slicer", "dedup_diff", false), // the target after an edit
+            ("slicer", "slicer", false), // named by an earlier lookup only
+        ]
+        let p = std.json.Pull.new(c.field("blocks")?.raw()?)
+        p.enter_array()?
+        let i: u64 = 0
+        while p.next_elem_kind()? is .Some(_) {
+            let block = std.json.Cursor.new(p.read_raw()?)
+            let (control, preserve, literal) = want[i]
+            assert block.field("control")?.field("pass")?.as_str()? == control
+            assert block.field("preserve")?.field("pass")?.as_str()? == preserve
+            assert block.field("preserve")?.field("literal")?.as_bool()? == literal
+            assert block.field("control")?.field("literal")?.as_bool()? == (control == "")
+            assert block.field("diverged")?.as_bool()? == (control != preserve)
+            i += 1
+        }
+        assert i == 7 && c.field("diverged_blocks")?.as_u64()? == 3
+    }
+}
+
+test "adaptive replay sends tabs, trailing blanks and whitespace-only lines of the target byte for byte" {
+    provide { std.sys.Host } {
+        let .Some(rows) = bench_read(ADAPTIVE_FIXTURE) else { assert false; return }
+        assert rows[1].body.contains(r#"\t\t  \n"#) && rows[1].body.contains(r#"plan 0.\"\"\"  \n"#)
+        let cache = bench_cache()
+        let kept = adaptive_run(rows[1], true, cache)
+        let _ = std.sync.Mutex.into_inner(move cache)
+        assert !kept.fail_open && kept.cache_misses == 1
+        assert kept.rewritten is .None // forwarded as received
+        let sliced = bench_cache()
+        let normal = adaptive_run(rows[1], false, sliced)
+        let _ = std.sync.Mutex.into_inner(move sliced)
+        assert normal.sent_bytes < kept.sent_bytes
+    }
+}
+
+test "adaptive replay invalidates the pair on a full cache or changed client history" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bench-adaptive-bad-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("t.jsonl")?
+        let out = dir.join("report.json")?
+        let one = adaptive_row(1, adaptive_body("Fix `src/f0.rs`", 1))
+        let grown = adaptive_row(2, adaptive_body("Fix `src/f0.rs`", 3))
+        let edited = adaptive_row(2, adaptive_body("Fix `src/f1.rs`", 3))
+        let full: u64 = DEFAULT_LRU_MAX_ENTRIES
+        let cases: [(str, u64, str); 3] = [
+            (grown.clone(), full, ""),
+            (grown, 2u64, "cache_sealed"),
+            (edited, full, "client_history_changed"),
+        ]
+        for case in cases {
+            let (second, entries, reason) = case
+            std.sys.Fs.write_atomic(path, "$one$second")?
+            let code = bench_adaptive(BenchAdaptiveArgs { trajectory: path.clone(), out: out.clone(), iters: 1, max_entries: entries })
+            let json = std.sys.Fs.read_text(out)?
+            let c = std.json.Cursor.new(json)
+            assert c.field("valid")?.as_bool()? == (reason == "")
+            assert code == (if reason == "" { 0u8 } else { 1u8 })
+            assert c.field("arms")?.field("control")?.field("invalid_reason")?.as_str()? == reason
+            // A run that lost its guarantee reports no timings to compare.
+            assert (c.opt_field("last_turn_latency")? is .Some(_)) == (reason == "")
+        }
+    }
+}
+
+test "adaptive arm notices memos that vanish between turns and never recovers" {
+    let first = BenchPayload { route: .AnthropicMessages, session_id: "s", turn: 1, body: adaptive_body("Fix `src/f0.rs`", 2) }
+    let second = BenchPayload { route: .AnthropicMessages, session_id: "s", turn: 2, body: adaptive_body("Fix `src/f0.rs`", 3) }
+    let arm = AdaptiveArm { preserve: true, name: "preserve" }
+    let cache = bench_cache()
+    assert adaptive_turn(mut arm, first, adaptive_blocks(first.route, first.body, "s").view_of(), cache).len() == 2
+    assert arm.invalid == "" && arm.replayable == 2
+    let _ = std.sync.Mutex.into_inner(move cache)
+    let empty = bench_cache()
+    assert adaptive_turn(mut arm, second, adaptive_blocks(second.route, second.body, "s").view_of(), empty).len() == 0
+    let _ = std.sync.Mutex.into_inner(move empty)
+    assert arm.invalid == "lost_history" && arm.invalid_turn == 2
+    let truncated = BenchPayload { route: .AnthropicMessages, session_id: "s", turn: 3, body: "{\"messages\":[" }
+    let third = bench_cache()
+    let _ = adaptive_turn(mut arm, truncated, [], third)
+    let _ = std.sync.Mutex.into_inner(move third)
+    assert arm.invalid == "lost_history" && arm.invalid_turn == 2
+}
+
+test "adaptive prefix comparison is literal at each breakpoint" {
+    let a = bench_prompt(r#"{"messages":[{"role":"user","content":"a","cache_control":{}},{"role":"user","content":"b","cache_control":{}}]}"#, .AnthropicMessages)?
+    let grown = bench_prompt(r#"{"messages":[{"role":"user","content":"a","cache_control":{}},{"role":"user","content":"b","cache_control":{}},{"role":"user","content":"c"}]}"#, .AnthropicMessages)?
+    let spaced = bench_prompt(r#"{"messages":[{"role":"user","content":"a","cache_control":{}},{"role":"user","content":"b ","cache_control":{}}]}"#, .AnthropicMessages)?
+    assert a.ends.len() == 2
+    assert adaptive_breaks(a, grown) == 0
+    assert adaptive_breaks(a, spaced) == 1
+    assert adaptive_breaks(grown, a) == 0
+}
+
+test "adaptive arm is invalid as soon as a request fails open" {
+    let bodies: [str; 3] = [
+        r#"{"model":"m","messages":[{"role":"user","content":"\ud800"}]}"#,
+        r#"{"model":"m","messages":[{"role":"user","content":"a"}],"messages":[]}"#,
+        r#"{"model":"m","messages":[{"role":"user","content":"a"}]"#,
+    ]
+    for body in bodies {
+        let row = BenchPayload { route: .AnthropicMessages, session_id: "s", turn: 1, body: body.clone() }
+        let arm = AdaptiveArm { preserve: true, name: "preserve" }
+        let cache = bench_cache()
+        assert adaptive_turn(mut arm, row, [], cache).len() == 0
+        let _ = std.sync.Mutex.into_inner(move cache)
+        assert arm.invalid == "fail_open" && arm.sent_bytes == 0
+    }
+}

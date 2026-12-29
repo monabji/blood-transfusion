@@ -1,0 +1,94 @@
+namespace transfusion
+
+priv fn warn_test_row(sid: str, model: str, ts: i64, cr: i64, cw: i64) -> RequestRow {
+    RequestRow {
+        id: "r_${sid}_$ts",
+        ts,
+        session_id: sid.clone(),
+        provider: "anthropic",
+        route: "anthropic.messages",
+        method: "POST",
+        path: "/v1/messages",
+        status: 200,
+        model: model.clone(),
+        stream: 1,
+        req_bytes: 1000,
+        resp_bytes: 500,
+        sse_events: 5,
+        orig_est_tokens: 1000,
+        sent_est_tokens: 1000,
+        api_input: 10,
+        api_cache_read: cr,
+        api_cache_write: cw,
+        api_output: 100,
+        proxy_us: 100,
+        ttft_ms: 200,
+        total_ms: 500,
+        cost_usd: 0.05,
+        saved_usd: 0.0,
+        tap_ok: 1,
+        fail_open: 0,
+    }
+}
+
+test "warnings: Haiku nearing and crossing 100K cliff" {
+    let below = evaluate_request_warnings("claude-haiku-5-5", 79_999u64, 70_000u64, 5_000i64)
+    assert below.len() == 0u64
+
+    let near = evaluate_request_warnings("claude-haiku-5-5", 88_000u64, 80_000u64, 5_000i64)
+    assert near.len() == 1u64
+    assert near[0].kind == CostWarningKind.HaikuNear100k
+    assert near[0].headline.contains("100K")
+
+    let over = evaluate_request_warnings("claude-haiku-5-5", 125_000u64, 110_000u64, 5_000i64)
+    assert over.len() == 1u64
+    assert over[0].kind == CostWarningKind.HaikuOver100k
+    assert over[0].headline.contains("5x")
+}
+
+test "warnings: returning after an hour estimates rebuild cost" {
+    let rebuild = estimate_rebuild_usd("claude-opus-5-6", 250_000u64, true)
+    assert rebuild > 1.99 && rebuild < 2.01 // 250K * $8/MTok = $2.00
+
+    let ws = evaluate_request_warnings("claude-opus-5-6", 260_000u64, 250_000u64, 4_200_000i64)
+    assert ws.len() == 2u64 // ReturningAfterHour + VeryLargeSession
+    assert ws[0].kind == CostWarningKind.ReturningAfterHour
+    assert ws[0].headline.contains("1h 10m")
+    assert ws[0].headline.contains("$2.00")
+    assert ws[1].kind == CostWarningKind.VeryLargeSession
+}
+
+test "warnings: active session scanner warns proactively before stale rebuild" {
+    let now: i64 = 1_798_500_000_000i64
+    let rows: Vec<RequestRow> = [
+        // Stale Opus session idle 2 hours with 300K cached -> proactive rebuild warning
+        warn_test_row("s_stale", "claude-opus-5-6", now - 7_200_000i64, 290_000i64, 10_000i64),
+        // Active Haiku session nearing 100K (idle 2 min)
+        warn_test_row("s_haiku", "claude-haiku-5-5", now - 120_000i64, 85_000i64, 5_000i64),
+        // Active large Opus session at 290K (idle 1 min)
+        warn_test_row("s_big", "claude-opus-5-6", now - 60_000i64, 285_000i64, 5_000i64),
+    ]
+    let ws = evaluate_active_session_warnings(rows.view_of(), now, true)
+    assert ws.len() == 4u64
+    assert ws[0].kind == CostWarningKind.HaikuNear100k
+    assert ws[1].kind == CostWarningKind.ReturningAfterHour
+    assert ws[2].kind == CostWarningKind.VeryLargeSession
+    assert ws[2].headline.contains("auto-compact")
+    assert ws[3].kind == CostWarningKind.CodexFastMode
+
+    let txt = format_warnings_text(ws.view_of())
+    assert txt.contains("no context is ever cut silently")
+    assert txt.contains("Haiku 5.5")
+    assert txt.contains("$2.40")
+    assert format_warning_oneline(ws[1]).contains("start a fresh session")
+}
+
+test "warnings: ignores old >24h sessions and small sessions" {
+    let now: i64 = 1_798_500_000_000i64
+    let rows: Vec<RequestRow> = [
+        warn_test_row("s_old", "claude-opus-5-6", now - 100_000_000i64, 300_000i64, 10_000i64),
+        warn_test_row("s_small", "claude-opus-5-6", now - 4_000_000i64, 20_000i64, 5_000i64),
+    ]
+    let ws = evaluate_active_session_warnings(rows.view_of(), now, false)
+    assert ws.len() == 0u64
+}

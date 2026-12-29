@@ -58,6 +58,8 @@ pub struct StatsTotals {
     pub cost_usd: f64 = 0.0,
     pub unpriced_requests: u64 = 0,
     pub saved_usd: f64 = 0.0,
+    /// Part of `saved_usd` that comes from cheaper cache writes.
+    pub saved_cache_usd: f64 = 0.0,
     pub pass_savings: PassSavingsBytes = PassSavingsBytes {},
     pub proxy_p50_us: u64 = 0,
     pub proxy_p95_us: u64 = 0,
@@ -123,6 +125,11 @@ pub struct ReceiptSummary {
 
 priv fn clamp_pos_u64(v: i64) -> u64 {
     if v > 0i64 { v.to_u64() } else { 0u64 }
+}
+
+/// Savings can be negative, so only values that are not numbers are dropped.
+priv fn finite_f64(v: f64) -> f64 {
+    if std.f64.is_nan(v) || std.f64.is_infinite(v) { 0.0 } else { v }
 }
 
 priv fn safe_f64(v: f64) -> f64 {
@@ -254,7 +261,7 @@ priv fn bucket_acc_add(mut acc: BucketAcc, r: RequestRow) {
     acc.bucket.replayed_stripped_bytes += clamp_pos_u64(r.replayed_stripped_bytes)
     acc.bucket.cost_usd += safe_f64(r.cost_usd)
     if is_unpriced_row(r) { acc.bucket.unpriced_requests += 1u64 }
-    acc.bucket.saved_usd += safe_f64(r.saved_usd)
+    acc.bucket.saved_usd += finite_f64(r.saved_usd)
     acc.bucket.pass_savings = acc.bucket.pass_savings.add(row_pass_savings(r))
 }
 
@@ -290,7 +297,8 @@ priv fn totals_acc_add(mut acc: TotalsAcc, r: RequestRow) {
     acc.totals.replayed_stripped_bytes += clamp_pos_u64(r.replayed_stripped_bytes)
     acc.totals.cost_usd += safe_f64(r.cost_usd)
     if is_unpriced_row(r) { acc.totals.unpriced_requests += 1u64 }
-    acc.totals.saved_usd += safe_f64(r.saved_usd)
+    acc.totals.saved_usd += finite_f64(r.saved_usd)
+    acc.totals.saved_cache_usd += finite_f64(r.saved_cache_usd)
     acc.totals.pass_savings = acc.totals.pass_savings.add(row_pass_savings(r))
     if r.fail_open != 0i64 {
         acc.totals.fail_open_count += 1u64
@@ -936,7 +944,7 @@ priv fn push_summary_row(mut out: std.bytes.Bytes, label: str, t: StatsTotals, c
     let proxy_str = "${t.proxy_p50_us}/${t.proxy_p95_us}µs"
     let ttft_str = format_duration_ms(t.ttft_med_ms)
     let billed_str = mark_unpriced(format_usd_compact(t.cost_usd), t.cost_usd, t.unpriced_requests)
-    let saved_str = mark_unpriced(format_usd_compact(t.saved_usd), t.cost_usd, t.unpriced_requests)
+    let saved_str = mark_unpriced(format_saved_usd(t.saved_usd), t.cost_usd, t.unpriced_requests)
 
     out.push_str("  ")
     out.push_str(pad_right_vis(label, 10u64))
@@ -1018,7 +1026,7 @@ priv fn push_bucket_table(
         out.push_str(pad_left_vis(cache_pct, 8u64))
         out.push_str(pad_left_vis(mark_unpriced(format_usd_compact(b.cost_usd), b.cost_usd, b.unpriced_requests), 10u64))
         out.push_str(c_green(color))
-        out.push_str(pad_left_vis(mark_unpriced(format_usd_compact(b.saved_usd), b.cost_usd, b.unpriced_requests), 10u64))
+        out.push_str(pad_left_vis(mark_unpriced(format_saved_usd(b.saved_usd), b.cost_usd, b.unpriced_requests), 10u64))
         out.push_str(c_reset(color))
         if with_bar {
             let metric: f64 = if b.saved_usd > 0.0 { b.saved_usd } else { b.cost_usd }
@@ -1124,6 +1132,10 @@ pub fn render_stats_text(rep: StatsReport, opts: StatsOptions) -> str {
     let bar_w: u64 = if opts.width >= 60u16 { 40u64 } else { 24u64 }
     out.push_str(rep_format_pass_bar(pass_src, bar_w, color))
     out.push_str("\n")
+    let cache_saved: f64 = if rep.window.requests > 0u64 { rep.window.saved_cache_usd } else { rep.all_time.saved_cache_usd }
+    if cache_saved != 0.0 {
+        out.push_str("  Cheaper cache writes  ${format_saved_usd(cache_saved)}\n")
+    }
 
     push_bucket_table(mut out, "Daily Breakdown (UTC)", "Date", rep.daily.view_of(), true, color)
     push_bucket_table(mut out, "Weekly Trend (4 rolling 7d windows)", "Week", rep.weekly.view_of(), true, color)
@@ -1174,7 +1186,8 @@ priv fn write_totals_json(mut w: std.json.Writer, t: StatsTotals) {
     w.field_u64("fail_open_count", t.fail_open_count)
     w.field_f64("cost_usd", safe_f64(t.cost_usd))
     w.field_u64("unpriced_requests", t.unpriced_requests)
-    w.field_f64("saved_usd", safe_f64(t.saved_usd))
+    w.field_f64("saved_usd", finite_f64(t.saved_usd))
+    w.field_f64("saved_cache_usd", finite_f64(t.saved_cache_usd))
     w.key("pass_savings")
     write_pass_savings_json(mut w, t.pass_savings)
     w.end_object()
@@ -1205,7 +1218,7 @@ priv fn write_buckets_json(mut w: std.json.Writer, buckets: [StatsBucket]) {
         w.field_f64("cache_hit_pct", pct_f64(b.api_cache_read, cache_den))
         w.field_f64("cost_usd", safe_f64(b.cost_usd))
         w.field_u64("unpriced_requests", b.unpriced_requests)
-        w.field_f64("saved_usd", safe_f64(b.saved_usd))
+        w.field_f64("saved_usd", finite_f64(b.saved_usd))
         w.key("pass_savings")
         write_pass_savings_json(mut w, b.pass_savings)
         w.end_object()
@@ -1400,10 +1413,10 @@ priv fn format_models_csv(models: [str], backticks: bool) -> str {
 priv fn format_billed_saved_line(cost_usd: f64, saved_usd: f64, unpriced: u64) -> str {
     if unpriced > 0u64 {
         if cost_usd <= 0.0 { return "unpriced (no list price when recorded)" }
-        return "${format_usd_compact(cost_usd)}+ billed · ${format_usd_compact(saved_usd)}+ saved ($unpriced unpriced)"
+        return "${format_usd_compact(cost_usd)}+ billed · ${format_saved_usd(saved_usd)}+ saved ($unpriced unpriced)"
     }
     let billed = format_usd_compact(cost_usd)
-    let saved = format_usd_compact(saved_usd)
+    let saved = format_saved_usd(saved_usd)
     let pre = safe_f64(cost_usd) + safe_f64(saved_usd)
     if pre > 0.0 && saved_usd > 0.0 {
         let pct_tenths: u64 = (safe_f64(saved_usd) * 1000.0 / pre + 0.5).to_u64()
@@ -1613,7 +1626,9 @@ pub fn run_stats_command(
             let body: str = if opts.json {
                 "${render_stats_json(rep)}\n"
             } else {
-                render_stats_text(rep, opts)
+                let ws = evaluate_active_session_warnings(rows.view_of(), now_ms, false)
+                let warn_txt = format_warnings_text(ws.view_of())
+                if warn_txt.len() > 0u64 { "${render_stats_text(rep, opts)}$warn_txt" } else { render_stats_text(rep, opts) }
             }
             let wrote: bool = try {
                 let _ = std.sys.Stdio.write_out_or_broken_pipe(body)?

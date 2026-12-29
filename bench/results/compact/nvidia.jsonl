@@ -1,0 +1,2 @@
+{"model": "nvidia/qwen/qwen4-35b-a3b", "task_id": "py_01_rate_limiter", "mode": "passthrough", "wall_time_s": 90.027, "timed_out": true, "api_input": 16718, "api_output": 87, "visible_passed": false, "hidden_passed": false}
+{"model": "nvidia/qwen/qwen4-35b-a3b", "task_id": "py_01_rate_limiter", "mode": "safe", "wall_time_s": 90.006, "timed_out": true, "api_input": 14600, "api_output": 59, "visible_passed": false, "hidden_passed": false}

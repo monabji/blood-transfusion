@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import csv
 import json
 import os
@@ -33,7 +34,11 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from bench.benchmark_controls import (
+    ATTEMPT_USAGE_RULE, add_cache_ttl, attempt_cost, cache_label, claude_env, per_solved, priced,
+)
 from bench.tasks.catalog import TASKS, TaskSpec, get_task, inject_hidden_tests, materialize_task
+from bench.tasks.repository import GOLDEN_CSVS
 
 DEFAULT_MODELS = {
     "opencode-nvidia": "nvidia/qwen/qwen4-35b-a3b",
@@ -314,6 +319,7 @@ def parse_edit_telemetry(stdout_text: str) -> Tuple[int, int]:
 def _empty_db_metrics() -> Dict[str, Any]:
     return {
         "turns": 0,
+        "usage_complete": False,
         "api_input": 0,
         "api_cache_read": 0,
         "api_cache_write": 0,
@@ -346,23 +352,10 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
     if not db_path.exists():
         return empty, False
 
-    saw_transient_http = False
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
     try:
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
-        err_row = cur.execute(
-            """
-            SELECT COUNT(*) AS n
-            FROM requests
-            WHERE (status = 429 OR (status >= 500 AND status <= 599))
-              AND route != 'anthropic.count_tokens'
-              AND route != 'passthrough'
-            """
-        ).fetchone()
-        if err_row and int(err_row["n"] or 0) > 0:
-            saw_transient_http = True
-
         cols = {row[1] for row in cur.execute("PRAGMA table_info(requests)")}
         saved_system_expr = (
             "saved_system_bytes"
@@ -370,26 +363,30 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
             else "0 AS saved_system_bytes"
         )
         sse_expr = "sse_events" if "sse_events" in cols else "NULL AS sse_events"
-        rows = cur.execute(
+        requests = cur.execute(
             f"""
             SELECT
-                api_input, api_cache_read, api_cache_write, api_output,
+                status, api_input, api_cache_read, api_cache_write, api_output,
                 orig_est_tokens, sent_est_tokens,
                 new_stripped_bytes, replayed_stripped_bytes,
                 saved_logs_bytes, saved_dedup_bytes, saved_junk_bytes,
                 saved_slicer_bytes, saved_tools_bytes, {saved_system_expr},
                 proxy_us, ttft_ms, cost_usd, fail_open, tap_ok, {sse_expr}
             FROM requests
-            WHERE status >= 200 AND status < 300
-              AND route != 'anthropic.count_tokens'
+            WHERE route != 'anthropic.count_tokens'
               AND route != 'passthrough'
             """
         ).fetchall()
     finally:
         conn.close()
 
-    if not rows:
-        return empty, saw_transient_http
+    if not requests:
+        return empty, False
+
+    saw_transient_http = any(r["status"] == 429 or 500 <= r["status"] < 600 for r in requests)
+    rows = [r for r in requests if 200 <= r["status"] < 300]
+    priced_rows = [r for r in requests if (r["cost_usd"] or 0) > 0]
+    usage_rows = [r for r in requests if 200 <= r["status"] < 300 or (r["cost_usd"] or 0) > 0]
 
     proxy_us = [
         float(r["proxy_us"])
@@ -401,12 +398,11 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
         for r in rows
         if r["ttft_ms"] is not None and float(r["ttft_ms"]) > 0.0
     ]
-    api_input = sum(int(r["api_input"] or 0) for r in rows)
-    api_cache_read = sum(int(r["api_cache_read"] or 0) for r in rows)
-    api_cache_write = sum(int(r["api_cache_write"] or 0) for r in rows)
-    api_output = sum(int(r["api_output"] or 0) for r in rows)
-    has_positive_cost = any(float(r["cost_usd"] or 0.0) > 0.0 for r in rows)
-    cost_provenance = "proxy_priced" if has_positive_cost else "unpriced_or_free_tier"
+    api_input = sum(int(r["api_input"] or 0) for r in usage_rows)
+    api_cache_read = sum(int(r["api_cache_read"] or 0) for r in usage_rows)
+    api_cache_write = sum(int(r["api_cache_write"] or 0) for r in usage_rows)
+    api_output = sum(int(r["api_output"] or 0) for r in usage_rows)
+    cost_provenance = "proxy_priced" if priced_rows else "unpriced_or_free_tier"
 
     equiv_sonnet4 = (
         api_input * 3.0
@@ -422,6 +418,8 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
 
     metrics = {
         "turns": len(rows),
+        # Zero here does not establish that the provider charged nothing.
+        "usage_complete": len(priced_rows) == len(requests) and all(r["tap_ok"] for r in requests),
         "api_input": api_input,
         "api_cache_read": api_cache_read,
         "api_cache_write": api_cache_write,
@@ -441,7 +439,7 @@ def extract_db_telemetry(db_path: Path) -> Tuple[Dict[str, Any], bool]:
         "proxy_p50_us": round(_percentile(proxy_us, 50.0), 2),
         "proxy_p95_us": round(_percentile(proxy_us, 95.0), 2),
         "ttft_median_ms": round(float(statistics.median(ttft_ms)), 2) if ttft_ms else 0.0,
-        "actual_billed_usd": round(sum(float(r["cost_usd"] or 0.0) for r in rows), 8),
+        "actual_billed_usd": round(sum(float(r["cost_usd"]) for r in priced_rows), 8),
         "cost_provenance": cost_provenance,
         "equiv_sonnet4_usd": round(equiv_sonnet4, 8),
         "equiv_gpt41_usd": round(equiv_gpt41, 8),
@@ -541,8 +539,8 @@ def _is_safe_rel_path(rel_posix: str) -> bool:
     return True
 
 
-def _is_protected_path(rel_posix: str, hidden_paths: Set[str], fixture_path: str) -> bool:
-    if rel_posix in hidden_paths or rel_posix == fixture_path:
+def _is_protected_path(rel_posix: str, protected_paths: Set[str]) -> bool:
+    if rel_posix in protected_paths:
         return True
     parts = Path(rel_posix).parts
     if not parts:
@@ -572,8 +570,9 @@ def _collect_and_overlay_changes(
     verify_dir: Path,
 ) -> Tuple[List[str], List[str], bool]:
     """Overlay only safe, non-test agent changes onto a pristine materialized verify_dir."""
-    hidden_paths = {Path(p).as_posix() for p in task.hidden_tests.keys()}
-    fixture_path = Path(task.fixture_path).as_posix()
+    protected_paths = {Path(p).as_posix() for p in (*task.hidden_tests, task.fixture_path)}
+    if task.task_id.startswith("repo_"):
+        protected_paths.update(GOLDEN_CSVS)
     agent_root_resolved = agent_workspace.resolve()
     verify_root_resolved = verify_dir.resolve()
 
@@ -597,7 +596,7 @@ def _collect_and_overlay_changes(
             dpath = dp / dname
             rel_d = dpath.relative_to(agent_workspace).as_posix()
             if dpath.is_symlink():
-                if _is_protected_path(rel_d, hidden_paths, fixture_path):
+                if _is_protected_path(rel_d, protected_paths):
                     tampered_tests = True
                     tampered_paths.append(rel_d)
                 continue
@@ -614,7 +613,7 @@ def _collect_and_overlay_changes(
                 continue
 
             if fpath.is_symlink() or _has_symlink_component(agent_workspace, rel_path):
-                if _is_protected_path(rel_posix, hidden_paths, fixture_path):
+                if _is_protected_path(rel_posix, protected_paths):
                     tampered_tests = True
                     tampered_paths.append(rel_posix)
                 continue
@@ -623,7 +622,7 @@ def _collect_and_overlay_changes(
                 resolved_src = fpath.resolve(strict=True)
                 resolved_src.relative_to(agent_root_resolved)
             except (OSError, ValueError):
-                if _is_protected_path(rel_posix, hidden_paths, fixture_path):
+                if _is_protected_path(rel_posix, protected_paths):
                     tampered_tests = True
                     tampered_paths.append(rel_posix)
                 continue
@@ -632,7 +631,7 @@ def _collect_and_overlay_changes(
                 continue
 
             data = fpath.read_bytes()
-            if _is_protected_path(rel_posix, hidden_paths, fixture_path):
+            if _is_protected_path(rel_posix, protected_paths):
                 if rel_posix not in baseline_bytes or data != baseline_bytes[rel_posix]:
                     tampered_tests = True
                     tampered_paths.append(rel_posix)
@@ -652,9 +651,8 @@ def _collect_and_overlay_changes(
                 overlaid_files.append(rel_posix)
 
     for rel_posix in sorted(baseline_bytes):
-        if _is_protected_path(rel_posix, hidden_paths, fixture_path):
-            agent_p = agent_workspace / rel_posix
-            if not agent_p.exists() or agent_p.is_symlink():
+        if _is_protected_path(rel_posix, protected_paths):
+            if not (agent_workspace / rel_posix).is_file() or _has_symlink_component(agent_workspace, Path(rel_posix)):
                 if rel_posix not in tampered_paths:
                     tampered_tests = True
                     tampered_paths.append(rel_posix)
@@ -710,6 +708,50 @@ def _cleanup_db(db_path: Path) -> None:
             pass
 
 
+def request_trace(db_path: Path) -> List[Dict[str, Any]]:
+    """Per-request usage and what each new tool result lost. No prompt, code or answer text."""
+    if not db_path.exists():
+        return []
+    with contextlib.closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        out = []
+        for r in conn.execute(
+            """SELECT id, status, api_input, api_cache_read, api_cache_write, api_output, ttft_ms, total_ms,
+                      proxy_us, cost_usd, new_stripped_bytes, saved_slicer_bytes
+               FROM requests WHERE route != 'anthropic.count_tokens' AND route != 'passthrough' ORDER BY ts, rowid"""
+        ).fetchall():
+            row = dict(r)
+            row["cuts"] = [
+                dict(c, file_path=Path(c["file_path"]).name)
+                for c in conn.execute(
+                    "SELECT file_path, pass_name, orig_bytes, comp_bytes FROM request_inspections "
+                    "WHERE request_id = ? AND comp_bytes < orig_bytes ORDER BY block_idx", (row.pop("id"),))
+            ]
+            out.append(row)
+        return out
+
+
+def tool_trace(stdout_text: str) -> List[Dict[str, Any]]:
+    """Order, name, file and range of every Claude Code tool call. Commands and contents are left out."""
+    calls = []
+    for line in stdout_text.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "assistant":
+            continue
+        for block in (event.get("message") or {}).get("content") or []:
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                args = block.get("input") or {}
+                call = {"tool": block.get("name")}
+                if args.get("file_path"):
+                    call["file"] = Path(str(args["file_path"])).name
+                call.update({k: args[k] for k in ("offset", "limit") if k in args})
+                calls.append(call)
+    return calls
+
+
 def run_single(
     task: TaskSpec,
     mode: str,
@@ -717,7 +759,12 @@ def run_single(
     model: str,
     transfusion_bin: str,
     timeout_s: int,
+    cache_ttl: str = "default",
+    repair_bin: str = "",
 ) -> Dict[str, Any]:
+    # `-repair` runs the benchmark-only build that keeps the file a Fix prompt names whole.
+    binary = repair_bin if mode.endswith("-repair") else transfusion_bin
+    usage_complete = True
     max_attempts = 3  # 1 initial + up to 2 transient-transport retries
     last_record: Dict[str, Any] = {}
     attempts_used = 0
@@ -747,7 +794,8 @@ def run_single(
                 capture_output=True,
             )
 
-            cmd = _build_agent_cmd(str(Path(transfusion_bin).resolve()), driver, model, mode, db_path, task.prompt)
+            cmd = _build_agent_cmd(
+                str(Path(binary).resolve()), driver, model, mode.removesuffix("-repair"), db_path, task.prompt)
             t0 = time.monotonic()
             timed_out = False
             stdout_text = ""
@@ -755,7 +803,8 @@ def run_single(
             rc = -1
             try:
                 rc, stdout_text, stderr_text, timed_out = _run_with_process_group(
-                    cmd, cwd=workspace, timeout_s=timeout_s
+                    cmd, cwd=workspace, timeout_s=timeout_s,
+                    env=claude_env(os.environ.copy(), cache_ttl) if driver == "claude" else None
                 )
             except OSError as exc:
                 rc = -2
@@ -763,6 +812,7 @@ def run_single(
             wall_time_s = round(time.monotonic() - t0, 3)
 
             metrics, saw_transient_http = extract_db_telemetry(db_path)
+            usage_complete &= metrics.get("usage_complete", False)
             total_attempt_api_input += int(metrics.get("api_input", 0))
             total_attempt_api_cache_write += int(metrics.get("api_cache_write", 0))
             total_attempt_api_cache_read += int(metrics.get("api_cache_read", 0))
@@ -809,14 +859,16 @@ def run_single(
                 "wall_time_s": wall_time_s,
                 "edit_calls": edit_calls,
                 "failed_edit_calls": failed_edit_calls,
+                "request_trace": request_trace(db_path),
+                "tool_trace": tool_trace(stdout_text),
                 "total_attempt_api_input": total_attempt_api_input,
                 "total_attempt_api_cache_read": total_attempt_api_cache_read,
                 "total_attempt_api_output": total_attempt_api_output,
-                "total_attempt_actual_billed_usd": round(total_attempt_actual_billed_usd, 8),
                 **metrics,
             }
             last_record = record
         except Exception as exc:
+            usage_complete = False
             reason = f"runner_exception:{type(exc).__name__}"
             last_record = {
                 "ts": int(time.time()),
@@ -844,13 +896,18 @@ def run_single(
                 "total_attempt_api_input": total_attempt_api_input,
                 "total_attempt_api_cache_read": total_attempt_api_cache_read,
                 "total_attempt_api_output": total_attempt_api_output,
-                "total_attempt_actual_billed_usd": round(total_attempt_actual_billed_usd, 8),
                 **_empty_db_metrics(),
             }
         finally:
             _cleanup_db(db_path)
             shutil.rmtree(tmp_root, ignore_errors=True)
 
+        last_record["attempt_usage_rule"] = ATTEMPT_USAGE_RULE
+        last_record["attempt_usage_complete"] = usage_complete
+        last_record["total_attempt_actual_billed_usd"] = (
+            round(total_attempt_actual_billed_usd, 8) if usage_complete else None
+        )
+        last_record["cache_ttl"] = cache_label(last_record) if cache_ttl == "default" else cache_ttl
         # Includes workspace setup, verification, cleanup and transport backoff.
         last_record["total_attempt_wall_s"] = round(time.monotonic() - task_start, 3)
         last_record["total_attempt_api_cache_write"] = total_attempt_api_cache_write
@@ -945,6 +1002,25 @@ def _dedupe_latest(
         prev = latest.get(key)
         if prev is not None and not prev.get("transport_error", False) and rec.get("transport_error", False):
             continue
+        if prev is not None and prev.get("transport_error"):
+            # A resumed job adds new attempts to the previous exhausted retry budget.
+            rec = dict(rec)
+            previous_cost, current_cost = attempt_cost(prev), attempt_cost(rec)
+            rec["attempt_usage_complete"] = previous_cost is not None and current_cost is not None
+            rec["total_attempt_actual_billed_usd"] = (
+                round(previous_cost + current_cost, 8) if rec["attempt_usage_complete"] else None
+            )
+            if prev.get("attempt_usage_rule") != ATTEMPT_USAGE_RULE:
+                rec.pop("attempt_usage_rule", None)
+            for field in ("attempts", "total_attempt_api_input", "total_attempt_api_cache_read",
+                          "total_attempt_api_cache_write", "total_attempt_api_output",
+                          "total_attempt_wall_s"):
+                if field in prev and field in rec:
+                    rec[field] += prev[field]
+                else:
+                    rec.pop(field, None)
+        if attempt_cost(rec) is None:
+            rec = dict(rec, total_attempt_actual_billed_usd=None, attempt_usage_complete=False)
         latest[key] = rec
     return sorted(
         latest.values(),
@@ -1013,9 +1089,10 @@ def aggregate_results(
         ]
         wall_vals = [float(r.get("wall_time_s", 0.0)) for r in rows]
         billed_sum = round(sum(float(r.get("actual_billed_usd", 0.0)) for r in rows), 8)
+        final_usage_complete = bool(rows) and all(r.get("usage_complete", True) for r in rows)
         mode_cost_provenance = (
             "proxy_priced"
-            if any(float(r.get("actual_billed_usd", 0.0)) > 0.0 for r in rows)
+            if any(float(r.get("actual_billed_usd", 0.0)) > 0.0 for r in all_mode_rows)
             else "unpriced_or_free_tier"
         )
         total_attempt_in = sum(
@@ -1027,13 +1104,9 @@ def aggregate_results(
         total_attempt_out = sum(
             int(r.get("total_attempt_api_output", r.get("api_output", 0))) for r in all_mode_rows
         )
-        total_attempt_usd = round(
-            sum(
-                float(r.get("total_attempt_actual_billed_usd", r.get("actual_billed_usd", 0.0)))
-                for r in all_mode_rows
-            ),
-            8,
-        )
+        attempt_costs = [attempt_cost(r) for r in all_mode_rows]
+        attempt_usage_complete = bool(attempt_costs) and None not in attempt_costs
+        total_attempt_usd = round(sum(attempt_costs), 8) if attempt_usage_complete else None
 
         requests = [v for r in rows for v in r.get("request_proxy_us", [])]
         streams = [v for r in rows for v in r.get("stream_ttft_ms", [])]
@@ -1075,6 +1148,8 @@ def aggregate_results(
                 if all("attempts" in r for r in all_mode_rows) else None
             ),
             "total_attempt_api_output": total_attempt_out,
+            "attempt_usage_rule": ATTEMPT_USAGE_RULE if attempt_usage_complete else None,
+            "attempt_usage_complete": attempt_usage_complete,
             "total_attempt_actual_billed_usd": total_attempt_usd,
             "cache_hit_pct": round((total_cr / cache_denom) * 100.0, 2) if cache_denom else 0.0,
             "total_new_stripped_bytes": sum(int(r.get("new_stripped_bytes", 0)) for r in rows),
@@ -1092,13 +1167,19 @@ def aggregate_results(
             "p95_proxy_us": round(_percentile(proxy_p95_vals, 95.0), 2) if proxy_p95_vals else 0.0,
             "median_ttft_ms": round(float(statistics.median(ttft_vals)), 2) if ttft_vals else 0.0,
             "avg_wall_time_s": round(float(statistics.mean(wall_vals)), 2) if wall_vals else 0.0,
-            "actual_billed_usd": billed_sum,
+            "actual_billed_usd": billed_sum if final_usage_complete else None,
             "cost_provenance": mode_cost_provenance,
             "equiv_sonnet4_usd": round(sum(float(r.get("equiv_sonnet4_usd", 0.0)) for r in rows), 8),
             "equiv_gpt41_usd": round(sum(float(r.get("equiv_gpt41_usd", 0.0)) for r in rows), 8),
             "fail_open_count": sum(int(r.get("fail_open_count", 0)) for r in rows),
             "tap_ok_rate_pct": round((tap_ok / total_turns) * 100.0, 2) if total_turns else 0.0,
         }
+        labels = {cache_label(r) for r in all_mode_rows}
+        if len(labels) > 1:
+            raise ValueError(f"{mode}: mixed cache lifetimes")
+        item["cache_ttl"] = next(iter(labels), None)
+        item.update(per_solved(passed, total_attempt_usd if all(map(priced, all_mode_rows)) else None,
+                               item["total_attempt_wall_s"]))
         summary_by_mode[mode] = item
         csv_rows.append(item)
 
@@ -1117,8 +1198,8 @@ def aggregate_results(
         "pass_denominator_note": _PASS_DENOMINATOR_NOTE,
         "latency_agg_note": _LATENCY_AGG_NOTE,
         "pricing_note": (
-            "actual_billed_usd is summed from provider usage priced by the proxy in SQLite "
-            "(cost_provenance='proxy_priced' when any row > 0, else 'unpriced_or_free_tier'). "
+            "USD totals require complete priced usage for the requests they cover. "
+            "proxy_priced indicates observed priced usage. "
             "equiv_sonnet4_usd and equiv_gpt41_usd are synthetic reference estimates at published list rates."
         ),
         "summary": summary_by_mode,
@@ -1145,6 +1226,7 @@ def _write_reports(out_json: Path, out_csv: Path, report: Dict[str, Any], csv_ro
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Run TRANSFUSION A/B coding-agent eval suite.")
+    add_cache_ttl(p)
     p.add_argument("--driver", choices=("opencode-nvidia", "claude"), default="opencode-nvidia")
     p.add_argument("--model", default=None, help="Override model ID for selected driver.")
     p.add_argument("--modes", default="passthrough,safe,balanced")
@@ -1153,6 +1235,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--timeout", type=int, default=120)
     p.add_argument("--resume", action="store_true")
     p.add_argument("--transfusion-bin", default="./transfusion")
+    p.add_argument("--repair-bin", default="", help="Benchmark-only build used by modes ending in -repair.")
     p.add_argument("--jsonl", default="bench/results/eval_runs.jsonl")
     p.add_argument("--out-json", default="bench/results/bench3_agent_eval.json")
     p.add_argument("--out-csv", default="bench/results/bench3_agent_eval.csv")
@@ -1163,8 +1246,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     model = args.model or DEFAULT_MODELS[args.driver]
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
+    if args.cache_ttl != "default" and args.driver != "claude":
+        print("--cache-ttl requires the claude driver", file=sys.stderr)
+        return 2
+    if args.cache_ttl == "1h" and any(cache_label(dict(mode=m)) == "5m" for m in modes):
+        print("--cache-ttl 1h conflicts with -5m modes", file=sys.stderr)
+        return 2
     if not modes:
         print("Error: --modes must specify at least one mode", file=sys.stderr)
+        return 2
+    if any(m.endswith("-repair") for m in modes) and not args.repair_bin:
+        print("-repair modes need --repair-bin", file=sys.stderr)
         return 2
     if args.concurrency < 1:
         print("Error: --concurrency must be >= 1", file=sys.stderr)
@@ -1186,6 +1278,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         if truncated:
             print(f"Repaired {jsonl_path}: truncated {truncated} trailing partial bytes")
     existing_records = _load_jsonl(jsonl_path) if args.resume else []
+    for rec in existing_records:
+        expected = cache_label(dict(mode=rec["mode"])) if args.cache_ttl == "default" else args.cache_ttl
+        if cache_label(rec) != expected:
+            print("Cache lifetime differs from resume file. Use a separate JSONL.", file=sys.stderr)
+            return 2
     completed: Set[Tuple[str, str, str, str]] = set()
     if args.resume:
         for rec in _dedupe_latest(existing_records, default_driver=args.driver, default_model=model):
@@ -1216,6 +1313,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             model=model,
             transfusion_bin=args.transfusion_bin,
             timeout_s=args.timeout,
+            cache_ttl=args.cache_ttl,
+            repair_bin=args.repair_bin,
         )
         with lock:
             with jsonl_path.open("a", encoding="utf-8") as fh:
@@ -1229,10 +1328,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 status = "TAMPER_FAIL"
             else:
                 status = "PASS" if rec.get("passed", False) else "FAIL"
-            if rec.get("cost_provenance") == "proxy_priced" and float(rec.get("actual_billed_usd", 0.0)) > 0.0:
+            if rec.get("usage_complete"):
                 cost_str = f"usd=${float(rec['actual_billed_usd']):.5f} (proxy_priced)"
             else:
-                cost_str = "cost=unpriced"
+                cost_str = "cost=unknown"
             print(
                 f"[{rec.get('task_id', task.task_id)} | {mode:<11}] {status:<13} "
                 f"turns={rec.get('turns', 0)} edits={rec.get('edit_calls', 0)}"

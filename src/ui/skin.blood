@@ -1,0 +1,102 @@
+namespace transfusion
+
+/// One named colour scheme for the full-screen app. All fields are packed `Copy` colours.
+pub struct UiSkin {
+    pub name: str,
+    pub light: bool,
+    pub bg: tui.Color,
+    pub panel: tui.Color,
+    pub raised: tui.Color,
+    pub line: tui.Color,
+    pub text: tui.Color,
+    pub muted: tui.Color,
+    pub faint: tui.Color,
+    pub accent: tui.Color,
+    pub accent_hi: tui.Color,
+    pub accent_lo: tui.Color,
+    pub on_accent: tui.Color,
+    pub good: tui.Color,
+    pub warn: tui.Color,
+    pub plasma: tui.Color,
+}
+
+pub const UI_SKIN_COUNT: u64 = 4
+
+/// Skin names in picker order. The index is what the preference file stores by name.
+pub fn ui_skin_name(ix: u64) -> str {
+    match ix {
+        1 => "venous",
+        2 => "plasma",
+        3 => "sterile",
+        _ => "arterial",
+    }
+}
+
+pub fn ui_skin_about(ix: u64) -> str {
+    match ix {
+        1 => "cool violet, for late shifts",
+        2 => "warm amber",
+        3 => "light, clinic white",
+        _ => "deep red, the default",
+    }
+}
+
+pub fn ui_skin(ix: u64) -> UiSkin {
+    match ix {
+        1 => UiSkin {
+            name: "venous", light: false,
+            bg: tui.Color.hex(0x0c0b14), panel: tui.Color.hex(0x14121f), raised: tui.Color.hex(0x1e1b2e), line: tui.Color.hex(0x322d4a),
+            text: tui.Color.hex(0xebe8f5), muted: tui.Color.hex(0x9c95b8), faint: tui.Color.hex(0x5f597c),
+            accent: tui.Color.hex(0xa06bff), accent_hi: tui.Color.hex(0xd3b8ff), accent_lo: tui.Color.hex(0x3c1d7a), on_accent: tui.Color.hex(0x120a24),
+            good: tui.Color.hex(0x7fd8b0), warn: tui.Color.hex(0xf0b866), plasma: tui.Color.hex(0xf0c98a),
+        },
+        2 => UiSkin {
+            name: "plasma", light: false,
+            bg: tui.Color.hex(0x100d07), panel: tui.Color.hex(0x19150c), raised: tui.Color.hex(0x261f12), line: tui.Color.hex(0x40341e),
+            text: tui.Color.hex(0xf6eedd), muted: tui.Color.hex(0xab9d80), faint: tui.Color.hex(0x6e6249),
+            accent: tui.Color.hex(0xf5a524), accent_hi: tui.Color.hex(0xffdf9e), accent_lo: tui.Color.hex(0x7a4306), on_accent: tui.Color.hex(0x1c1203),
+            good: tui.Color.hex(0x9bd67f), warn: tui.Color.hex(0xff8a5b), plasma: tui.Color.hex(0xffd36b),
+        },
+        3 => UiSkin {
+            name: "sterile", light: true,
+            bg: tui.Color.hex(0xfbf8f5), panel: tui.Color.hex(0xf3ede8), raised: tui.Color.hex(0xe9e0d9), line: tui.Color.hex(0xd3c5bc),
+            text: tui.Color.hex(0x2a1a1a), muted: tui.Color.hex(0x75605c), faint: tui.Color.hex(0x9c8882),
+            accent: tui.Color.hex(0xc4122f), accent_hi: tui.Color.hex(0xe8405a), accent_lo: tui.Color.hex(0x7d0a1d), on_accent: tui.Color.hex(0xfff6f4),
+            good: tui.Color.hex(0x1f7d4d), warn: tui.Color.hex(0xa35a00), plasma: tui.Color.hex(0xb27a10),
+        },
+        _ => UiSkin {
+            name: "arterial", light: false,
+            bg: tui.Color.hex(0x0f090a), panel: tui.Color.hex(0x181011), raised: tui.Color.hex(0x241719), line: tui.Color.hex(0x3f2628),
+            text: tui.Color.hex(0xf4eae5), muted: tui.Color.hex(0xab928d), faint: tui.Color.hex(0x6f5552),
+            accent: tui.Color.hex(0xf0283f), accent_hi: tui.Color.hex(0xff8b8b), accent_lo: tui.Color.hex(0x6b0a18), on_accent: tui.Color.hex(0xfff4f2),
+            good: tui.Color.hex(0x86d8a4), warn: tui.Color.hex(0xf2b45c), plasma: tui.Color.hex(0xf0c674),
+        },
+    }
+}
+
+priv fn skin_pen(c: tui.Color) -> tui.InkPen { tui.InkPen { foreground: c } }
+
+/// Maps a skin onto the toolkit theme so inputs, overlays and focus rings match it.
+pub fn ui_theme(skin: UiSkin, depth: terminal.ColorDepth) -> tui.Theme {
+    let mode: ui.tokens.Theme = if skin.light { .Light } else { .Dark }
+    tui.Theme {
+        sunken: skin.bg,
+        base: skin.bg,
+        raised: skin.panel,
+        overlay: skin.panel,
+        selected: skin.raised,
+        text: skin_pen(skin.text),
+        title: tui.InkPen { foreground: skin.text, attributes: ui.tokens.ATTR_BOLD },
+        quiet: skin_pen(skin.muted),
+        faint: skin_pen(skin.faint),
+        accent: skin_pen(skin.accent),
+        link: skin_pen(skin.accent_hi),
+        ok: skin_pen(skin.good),
+        warn: skin_pen(skin.warn),
+        danger: skin_pen(skin.accent),
+        border: skin.line,
+        border_focus: skin.accent,
+        depth,
+        mode,
+    }
+}

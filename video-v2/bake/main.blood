@@ -1,0 +1,93 @@
+/// Bakes the film's liquid simulations to disk. Usage: bake <shot> <out dir> <cells per metre>
+namespace bloodshot.bake
+
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+priv fn save(dir: str, f: u64, m: bloodshot.Mesh3D) needs { std.sys.Fs } fails { bloodshot.Error } {
+    try { std.sys.Fs.write_atomic("$dir/$f.mesh", bloodshot.txkit.pack_mesh(m).view_of())? } catch { _ => fail bloodshot.Error { kind: bloodshot.ErrorKind.Host, detail: "cannot write bake" } }
+}
+
+/// One liquid frame: step, skin, save.
+priv fn shoot(mut w: bloodshot.LiquidWorld, dir: str, f: u64, dt: f32, skin: bloodshot.LiquidSurfaceOptions, start: u64)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { bloodshot.Error } {
+    let st = w.step(dt)
+    let pts = w.to_surface_particles(0.0)
+    let out = bloodshot.surface_liquid_par(pts.view_of(), skin, 0u32)?
+    // Loose drops become little spheres of their own.
+    let mesh = out.mesh
+    let seed = bloodshot.Mesh3D.sphere(1.0, 1)
+    for d in out.droplets {
+        let r = d.radius
+        mesh.push_mesh(seed, bloodshot.Transform3D.at(d.position).scaled(r, r, r))
+    }
+    save(dir, f, mesh)?
+    std.sys.Stdio.eprintln("$dir $f: ${st.particle_count} parts, ${mesh.indices.len() / 3} tris, ${out.droplets.len()} drops, ${(std.sys.Clock.now() - start) / 1000000} ms")
+}
+
+priv fn door(side: f32, t: f32, open_s: f32) -> bloodshot.LiquidCollider {
+    let rate: f32 = 0.62
+    let moving = t > 0.05 && t < 0.05 + 0.62 / rate
+    let gap = ui.clamp01((t - 0.05) / open_s) * 0.62
+    let _ = moving
+    bloodshot.LiquidCollider {
+        id: 1u32, shape: .Box { half: v(0.40, 1.40, 0.07) }, position: v(side * (0.40 + gap), 1.30, -9.2)
+        linear_vel: v(if t > 0.05 && gap < 0.62 { side * 0.62 / open_s } else { 0.0 }, 0.0, 0.0)
+    }
+}
+
+/// Two steel doors part, and a full reservoir comes down the aisle toward the lens at +Z.
+priv fn flood(dir: str, dx: f32) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { bloodshot.Error } {
+    let w = bloodshot.LiquidWorld.new(bloodshot.LiquidConfig {
+        origin: v(-0.75, 0.0, -14.4)
+        nx: (1.5 / dx).to_u32(), ny: (2.6 / dx).to_u32(), nz: (16.4 / dx).to_u32(), dx
+        density: 1060.0, viscosity: 0.0, surface_tension: 0.0
+        max_particles: 3000000, narrow_band_cells: 3.0, pressure_tol: 0.001, flip_blend: 0.7
+        walls: bloodshot.LiquidWalls { pos_z: false }
+    })
+    let l = w.push_collider(door(-1.0, 0.0, 0.8))
+    let r = w.push_collider(door(1.0, 0.0, 0.8))
+    w.push_box(v(-0.74, 0.0, -14.39), v(0.74, 2.45, -9.29), v(0.0, 0.0, 0.0))
+    let start = std.sys.Clock.now()
+    let dt: f32 = 1.0 / 60.0
+    for f in 0..190 {
+        let t = f.to_f32() * dt
+        w.set_collider(l, door(-1.0, t, 0.8))
+        w.set_collider(r, door(1.0, t, 0.8))
+        shoot(mut w, dir, f, dt, bloodshot.LiquidSurfaceOptions { voxel_size: 0.55 * dx, smooth_radius: 1.7 * dx, isolated_neighbors: 3u32, droplet_radius_scale: 0.8 }, start)?
+    }
+}
+
+/// A single heavy drop into a steel dish, at thousandths of a second.
+priv fn crown(dir: str, dx: f32) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { bloodshot.Error } {
+    let h: f32 = 0.0040
+    let half: f32 = 0.054
+    let w = bloodshot.LiquidWorld.new(bloodshot.LiquidConfig {
+        origin: v(-half, -0.002, -half)
+        nx: (2.0 * half / dx).to_u32(), ny: (0.074 / dx).to_u32(), nz: (2.0 * half / dx).to_u32(), dx
+        density: 1060.0, viscosity: 0.0035, surface_tension: 0.050
+        max_particles: 3000000, narrow_band_cells: 0.0, pressure_tol: 0.001, flip_blend: 0.9, reseed_density: false
+        max_substeps: 40u32
+    })
+    let _ = w.push_collider(bloodshot.LiquidCollider { id: 1u32, shape: .HollowCylinder { inner_radius: 0.050, wall: 0.003, height: 0.012, floor_thickness: 0.002 }, position: v(0.0, -0.002, 0.0) })
+    w.push_cylinder(v(0.0, 0.0, 0.0), 0.0499, h, v(0.0, 0.0, 0.0))
+    // Three overlapping lobes: no drop falls perfectly round, and the rim needs a reason to finger.
+    w.push_sphere(v(0.0006, h + 0.0445, -0.0004), 0.0086, v(0.06, -2.35, -0.05))
+    let start = std.sys.Clock.now()
+    for f in 0..190 {
+        // The surface gets a whisper of agitation just before contact.
+        shoot(mut w, dir, f, 0.0006, bloodshot.LiquidSurfaceOptions { voxel_size: 0.55 * dx, smooth_radius: 2.1 * dx, isolated_neighbors: 3u32, droplet_radius_scale: 0.9, smooth_iters: 6u32 }, start)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let dx = 1.0 / (std.num.parse_u64(args[2]) ?? 20).to_f32()
+        try {
+            if args[0] == "flood" { flood(args[1], dx)? }
+            if args[0] == "crown" { crown(args[1], dx)? }
+            0u8
+        } catch { _ => { std.sys.Stdio.eprintln("bake failed"); 1u8 } }
+    }
+}

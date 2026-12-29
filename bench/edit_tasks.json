@@ -1,0 +1,1008 @@
+{
+ "click": {
+  "url": "https://github.com/pallets/click",
+  "commit": "fb0a8e1a6283e5267478120a6cc0a01909fff3b0",
+  "tasks": [
+   {
+    "fix": "ff253079f9d8d9fce2c269fc4253ec9ffaea7c4e",
+    "subject": "Restore `Parameter.human_readable_name`, refs #3877",
+    "source": [
+     "src/click/core.py"
+    ],
+    "targets": [
+     "tests/test_arguments.py",
+     "tests/test_deprecations.py",
+     "tests/test_options.py"
+    ],
+    "tests": [
+     "tests/test_deprecations.py::test_parameter_human_readable_name_deprecated[argument]",
+     "tests/test_deprecations.py::test_parameter_human_readable_name_deprecated[option]",
+     "tests/test_deprecations.py::test_parameter_human_readable_name_override_deprecated[Argument]",
+     "tests/test_deprecations.py::test_parameter_human_readable_name_override_deprecated[Option]",
+     "tests/test_deprecations.py::test_parameter_human_readable_name_override_deprecated[Parameter]",
+     "tests/test_deprecations.py::test_unnormalized_explicit_name_deprecated[final-sigma]",
+     "tests/test_deprecations.py::test_unnormalized_explicit_name_deprecated[kelvin-sign]",
+     "tests/test_deprecations.py::test_unnormalized_explicit_name_deprecated[mixed-case]"
+    ],
+    "file_bytes": 173671
+   },
+   {
+    "fix": "74f019190968ade4214d5ecff0c6053367d964b4",
+    "subject": "Reject a partial value for an argument after a variadic one",
+    "source": [
+     "src/click/core.py"
+    ],
+    "targets": [
+     "tests/test_arguments.py"
+    ],
+    "tests": [
+     "tests/test_arguments.py::test_variadic_then_pair[False-optional-then-pair]",
+     "tests/test_arguments.py::test_variadic_then_pair[False-pair-then-optional]",
+     "tests/test_arguments.py::test_variadic_then_pair[False-required-pair]",
+     "tests/test_arguments.py::test_variadic_then_pair[True-optional-then-pair]",
+     "tests/test_arguments.py::test_variadic_then_pair[True-pair-then-optional]",
+     "tests/test_arguments.py::test_variadic_then_pair[True-required-pair]"
+    ],
+    "file_bytes": 173671
+   },
+   {
+    "fix": "b15f28270a1ec17a11af3de29dc586d3524fb71a",
+    "subject": "Accept a non-string value after an optional-value option",
+    "source": [
+     "src/click/core.py"
+    ],
+    "targets": [
+     "tests/test_options.py"
+    ],
+    "tests": [
+     "tests/test_options.py::test_optional_value_accepts_a_non_string_token"
+    ],
+    "file_bytes": 173671
+   },
+   {
+    "fix": "c4dd0cd968f61d0ee7a163af810bd695ed893ec3",
+    "subject": "Stop passing a deprecated command's help text through `gettext`",
+    "source": [
+     "src/click/core.py"
+    ],
+    "targets": [
+     "tests/test_commands.py"
+    ],
+    "tests": [
+     "tests/test_commands.py::test_deprecated_help_text_is_not_translated"
+    ],
+    "file_bytes": 173671
+   },
+   {
+    "fix": "762c97eef7c1b3779678992f26a553a2a8c80793",
+    "subject": "Fix double-bracketing of choices in synopsis",
+    "source": [
+     "src/click/core.py"
+    ],
+    "targets": [
+     "tests/test_basic.py"
+    ],
+    "tests": [
+     "tests/test_basic.py::test_choice_argument_optional_metavar",
+     "tests/test_basic.py::test_datetime_argument_optional_metavar"
+    ],
+    "file_bytes": 173671
+   },
+   {
+    "fix": "3a3e0350b6a2ea3e799440d48e779acabcf44de9",
+    "subject": "Split string values from `default_map` for multi-value parameters",
+    "source": [
+     "src/click/core.py"
+    ],
+    "targets": [
+     "tests/test_defaults.py"
+    ],
+    "tests": [
+     "tests/test_defaults.py::test_default_map_nargs[default_map0-option_kwargs0-cli_args0-expected0]",
+     "tests/test_defaults.py::test_default_map_nargs[default_map1-option_kwargs1-cli_args1-expected1]"
+    ],
+    "file_bytes": 173671
+   },
+   {
+    "fix": "d340b0c1202284a1b9d0ca892549208527d586ce",
+    "subject": "Fix speculative speculative empty string check",
+    "source": [
+     "src/click/core.py"
+    ],
+    "targets": [
+     "tests/test_options.py"
+    ],
+    "tests": [
+     "tests/test_options.py::test_show_default_with_empty_string[non-string-comparable-object]"
+    ],
+    "file_bytes": 173671
+   },
+   {
+    "fix": "f2ae679984c3dfaa0c7639686cd793f59eb4d9b8",
+    "subject": "Use the value of Enum choices to render default",
+    "source": [
+     "src/click/core.py"
+    ],
+    "targets": [
+     "tests/test_options.py"
+    ],
+    "tests": [
+     "tests/test_options.py::test_choice_default_rendering[Color-Color.GREEN-GREEN]",
+     "tests/test_options.py::test_choice_default_rendering[ColorInt-2-GREEN]",
+     "tests/test_options.py::test_choice_default_rendering[HashType-HashType.SHA1-SHA1]",
+     "tests/test_options.py::test_choice_default_rendering[HashType-HashType.SHA256-SHA256]",
+     "tests/test_options.py::test_choice_default_rendering[Letter-42_value-NAME_3]",
+     "tests/test_options.py::test_choice_default_rendering[Letter-Value-1-NAME_1]",
+     "tests/test_options.py::test_choice_default_rendering[Letter-Value_2-NAME_2]",
+     "tests/test_options.py::test_choice_default_rendering[Number-2-TWO]"
+    ],
+    "file_bytes": 173671
+   },
+   {
+    "fix": "32ae2acd3474a57d2450ea849545b2e1258bf76a",
+    "subject": "choice shell autocompletion to use normalize_choice()",
+    "source": [
+     "src/click/types.py"
+    ],
+    "targets": [
+     "tests/test_shell_completion.py"
+    ],
+    "tests": [
+     "tests/test_shell_completion.py::test_choice_case_sensitive[False-expect0]"
+    ],
+    "file_bytes": 46667
+   }
+  ]
+ },
+ "django": {
+  "url": "https://github.com/django/django",
+  "commit": "bb4be85f88aa6535bcebf2cf2f7ea5661d8b45b5",
+  "tasks": [
+   {
+    "fix": "de37857e23ad9852f0df343ffb38a69683fd0691",
+    "subject": "Fixed #37372 -- Made handling of NULL values in __in lookups consistent.",
+    "source": [
+     "django/db/models/lookups.py",
+     "django/db/models/sql/query.py"
+    ],
+    "targets": [
+     "lookup.tests"
+    ],
+    "tests": [
+     "lookup.tests.LookupTests.test_in_append_or_isnull",
+     "lookup.tests.LookupTests.test_in_append_or_isnull_join",
+     "lookup.tests.LookupTests.test_in_negated_none"
+    ],
+    "file_bytes": 129646
+   },
+   {
+    "fix": "f10b8bdb493e9dddea3cd3ac52ddf6a32cf35a1b",
+    "subject": "Fixed #37525 -- Stopped resolving annotation names after relations.",
+    "source": [
+     "django/db/models/sql/query.py"
+    ],
+    "targets": [
+     "annotations.tests"
+    ],
+    "tests": [
+     "annotations.tests.AliasTests.test_alias_after_relation",
+     "annotations.tests.NonAggregateAnnotationTestCase.test_annotation_after_relation"
+    ],
+    "file_bytes": 129646
+   },
+   {
+    "fix": "0d27781fae8fc6b2c2abdd859191559b184f6e68",
+    "subject": "Refs #37373 -- Prevented reusing the same alias in extra() and annotate().",
+    "source": [
+     "django/db/models/sql/query.py"
+    ],
+    "targets": [
+     "extra_regress.tests"
+    ],
+    "tests": [
+     "extra_regress.tests.ExtraRegressTests.test_annotate_then_extra_raises_for_same_alias",
+     "extra_regress.tests.ExtraRegressTests.test_extra_then_annotate_raises_for_same_alias"
+    ],
+    "file_bytes": 129646
+   },
+   {
+    "fix": "2f9b2a6bb04f93e9226d9ebed80da19745049551",
+    "subject": "Fixed #37480 -- Corrected FieldError for annotations masked by values().",
+    "source": [
+     "django/db/models/sql/query.py"
+    ],
+    "targets": [
+     "annotations.tests"
+    ],
+    "tests": [
+     "annotations.tests.AliasTests.test_values_alias_containing_lookup_separator",
+     "annotations.tests.AliasTests.test_values_transform_on_annotation_masked_by_values",
+     "annotations.tests.NonAggregateAnnotationTestCase.test_values_masked_annotation_error_message_after_values_pk"
+    ],
+    "file_bytes": 129646
+   },
+   {
+    "fix": "29d2c0ba4ec475d355f7a18a1a6ab47ddea4a7ca",
+    "subject": "Fixed #37474 -- Fixed crash when cloning combined queries ordered by unselected fields.",
+    "source": [
+     "django/db/models/sql/query.py"
+    ],
+    "targets": [
+     "queries.test_qs_combinators"
+    ],
+    "tests": [
+     "queries.test_qs_combinators.QuerySetSetOperationTests.test_order_by_unselected_field_cloned_values"
+    ],
+    "file_bytes": 129646
+   },
+   {
+    "fix": "9e2e5a31e2ef2e8673d3c2a38d2a391dbf42cf23",
+    "subject": "Fixed #37499 -- Clarified QuerySet.contains() error for unset primary keys.",
+    "source": [
+     "django/db/models/query.py"
+    ],
+    "targets": [
+     "queries.test_contains"
+    ],
+    "tests": [
+     "queries.test_contains.ContainsTests.test_unsaved_obj"
+    ],
+    "file_bytes": 123049
+   },
+   {
+    "fix": "83f15ad66da658d121f4d3beefc5f30ffdfd328a",
+    "subject": "Fixed CVE-2026-127929 -- Rejected reverse relations in ModelAdmin.lookup_allowed().",
+    "source": [
+     "django/contrib/admin/options.py"
+    ],
+    "targets": [
+     "modeladmin.tests"
+    ],
+    "tests": [
+     "modeladmin.tests.ModelAdminTests.test_lookup_allowed_rejects_reverse_relation"
+    ],
+    "file_bytes": 117371
+   },
+   {
+    "fix": "3a88a554a0f45792e91e9338bbd01346af654b57",
+    "subject": "Fixed CVE-2026-119642 -- Handled the \"pk\" alias in ModelAdmin.lookup_allowed().",
+    "source": [
+     "django/contrib/admin/options.py"
+    ],
+    "targets": [
+     "modeladmin.tests"
+    ],
+    "tests": [
+     "modeladmin.tests.ModelAdminTests.test_disallowed_filtering_mti_pk",
+     "modeladmin.tests.ModelAdminTests.test_disallowed_filtering_o2o_pk"
+    ],
+    "file_bytes": 117371
+   },
+   {
+    "fix": "5d6d1f051e0930537b8eda9760d05441d4279594",
+    "subject": "Fixed #37471 -- Made models.E050 detect generic relations with database-level on_delete.",
+    "source": [
+     "django/db/models/base.py"
+    ],
+    "targets": [
+     "invalid_models_tests.test_models"
+    ],
+    "tests": [
+     "invalid_models_tests.test_models.RelatedFieldTests.test_on_delete_db_variant_generic_relation"
+    ],
+    "file_bytes": 100387
+   },
+   {
+    "fix": "f608b2407eb85b6874ba1b80c7fd4967bfef8164",
+    "subject": "Fixed #37519, Refs #31317 -- Preserved unrelated deferred SQL when removing unique_together.",
+    "source": [
+     "django/db/backends/base/schema.py"
+    ],
+    "targets": [
+     "migrations.test_operations"
+    ],
+    "tests": [
+     "migrations.test_operations.OperationTests.test_alter_unique_together_preserves_deferred_field_index",
+     "migrations.test_operations.OperationTests.test_alter_unique_together_preserves_deferred_foreign_key",
+     "migrations.test_operations.OperationTests.test_alter_unique_together_preserves_deferred_meta_index",
+     "migrations.test_operations.OperationTests.test_alter_unique_together_preserves_deferred_named_unique_constraint"
+    ],
+    "file_bytes": 86185
+   },
+   {
+    "fix": "84bc44fe170cc08106eda73f3a383a39c643d888",
+    "subject": "Fixed #37520 -- Preserved NULL when negating nullable boolean expressions.",
+    "source": [
+     "django/db/models/expressions.py"
+    ],
+    "targets": [
+     "expressions.tests"
+    ],
+    "tests": [
+     "expressions.tests.NegatedExpressionTests.test_values_null"
+    ],
+    "file_bytes": 78114
+   },
+   {
+    "fix": "c67d872765e05ebd009fadf7de8d834b01bae9e4",
+    "subject": "Fixed #37513 -- Raised DoesNotExist for missing non-nullable FKs with FETCH_PEERS.",
+    "source": [
+     "django/db/models/fields/related_descriptors.py"
+    ],
+    "targets": [
+     "many_to_one.tests"
+    ],
+    "tests": [
+     "many_to_one.tests.ManyToOneTests.test_fetch_mode_fetch_peers_missing_related_object"
+    ],
+    "file_bytes": 70010
+   }
+  ]
+ },
+ "jinja": {
+  "url": "https://github.com/pallets/jinja",
+  "commit": "b09c8735acaa4c2672efd24a254c417c161c0ded",
+  "tasks": [
+   {
+    "fix": "56a724644b1ad9cb03745c10cca732715cdc79e9",
+    "subject": "fix f-string syntax error in code generation",
+    "source": [
+     "src/jinja2/compiler.py"
+    ],
+    "targets": [
+     "tests/test_compile.py"
+    ],
+    "tests": [
+     "tests/test_compile.py::test_undefined_import_curly_name"
+    ],
+    "file_bytes": 73918
+   },
+   {
+    "fix": "4936e4d48207c449f7713392e1ae83a1407aec1d",
+    "subject": "make tuple unpacking deterministic in compiler",
+    "source": [
+     "src/jinja2/compiler.py"
+    ],
+    "targets": [
+     "tests/test_compile.py"
+    ],
+    "tests": [
+     "tests/test_compile.py::test_block_set_vars_unpacking_deterministic",
+     "tests/test_compile.py::test_loop_set_vars_unpacking_deterministic",
+     "tests/test_compile.py::test_top_level_set_vars_unpacking_deterministic"
+    ],
+    "file_bytes": 73918
+   },
+   {
+    "fix": "baff54fe1d7b74c9fa8adb9d1324a77b8a2640ad",
+    "subject": "imported macros can access template globals in async mode",
+    "source": [
+     "src/jinja2/compiler.py"
+    ],
+    "targets": [
+     "tests/test_async.py",
+     "tests/test_imports.py"
+    ],
+    "tests": [
+     "tests/test_async.py::TestAsyncImports::test_from_import_with_globals",
+     "tests/test_async.py::TestAsyncImports::test_import_with_globals",
+     "tests/test_async.py::TestAsyncImports::test_import_with_globals_override"
+    ],
+    "file_bytes": 73918
+   },
+   {
+    "fix": "f3bc9c6a915badd3871eb1bc5aae5421d2f6496d",
+    "subject": "clear assignments in loops at end of iteration",
+    "source": [
+     "src/jinja2/compiler.py"
+    ],
+    "targets": [
+     "tests/test_regression.py"
+    ],
+    "tests": [
+     "tests/test_regression.py::TestBug::test_nested_loop_scoping"
+    ],
+    "file_bytes": 73918
+   },
+   {
+    "fix": "d05bd3858c3f4990e91201dae058147caf317462",
+    "subject": "Pass context when using select",
+    "source": [
+     "src/jinja2/filters.py"
+    ],
+    "targets": [
+     "tests/test_regression.py"
+    ],
+    "tests": [
+     "tests/test_regression.py::TestBug::test_pass_context_with_select"
+    ],
+    "file_bytes": 54599
+   },
+   {
+    "fix": "2eb4542cbab101910d220229a8f09c94f76c19d1",
+    "subject": "int filter handles OverflowError to handle scientific notation",
+    "source": [
+     "src/jinja2/filters.py"
+    ],
+    "targets": [
+     "tests/test_filters.py"
+    ],
+    "tests": [
+     "tests/test_filters.py::TestFilter::test_int[1e10000-0]"
+    ],
+    "file_bytes": 54599
+   },
+   {
+    "fix": "d655030770081e2dfe46f90e27620472a502289d",
+    "subject": "disallow invalid characters in keys to xmlattr filter",
+    "source": [
+     "src/jinja2/filters.py"
+    ],
+    "targets": [
+     "tests/test_filters.py"
+    ],
+    "tests": [
+     "tests/test_filters.py::TestFilter::test_xmlattr_key_invalid[/]",
+     "tests/test_filters.py::TestFilter::test_xmlattr_key_invalid[=]",
+     "tests/test_filters.py::TestFilter::test_xmlattr_key_invalid[>]",
+     "tests/test_filters.py::TestFilter::test_xmlattr_key_invalid[\\n]",
+     "tests/test_filters.py::TestFilter::test_xmlattr_key_invalid[\\t]",
+     "tests/test_filters.py::TestFilter::test_xmlattr_key_invalid[\\x0c]"
+    ],
+    "file_bytes": 54599
+   },
+   {
+    "fix": "051df10c7b95b735ee53eeb1e9c8de1eb48ead14",
+    "subject": "fix check for empty required block (#1858)",
+    "source": [
+     "src/jinja2/parser.py"
+    ],
+    "targets": [
+     "tests/test_inheritance.py"
+    ],
+    "tests": [
+     "tests/test_inheritance.py::TestInheritance::test_invalid_required"
+    ],
+    "file_bytes": 40095
+   }
+  ]
+ },
+ "networkx": {
+  "url": "https://github.com/networkx/networkx",
+  "commit": "b8ddbea92fd41f6c6086d73197922bceed6d9924",
+  "tasks": [
+   {
+    "fix": "95976b10caa5fb51e8bad996f7147ade46b6897a",
+    "subject": "ENH, VIZ: Add arrowstyle property(ies) to legend for directed edges (#9069)",
+    "source": [
+     "networkx/drawing/nx_pylab.py"
+    ],
+    "targets": [
+     "networkx/drawing/tests/test_pylab.py"
+    ],
+    "tests": [
+     "networkx/drawing/tests/test_pylab.py::test_nodes_edges_with_label_appear_in_legend"
+    ],
+    "file_bytes": 106750
+   },
+   {
+    "fix": "0c3f0e8d089917f505e518ac8d70a22c827a7420",
+    "subject": "ENH: draw_networkx_labels control rotation and alignment for node labels (#8907)",
+    "source": [
+     "networkx/drawing/nx_pylab.py"
+    ],
+    "targets": [
+     "networkx/drawing/tests/test_pylab.py"
+    ],
+    "tests": [
+     "networkx/drawing/tests/test_pylab.py::test_display_node_labels"
+    ],
+    "file_bytes": 106750
+   },
+   {
+    "fix": "c70ef2a552438ab2b6af2749cb42f4897f459fe9",
+    "subject": "BUG: Fix find_negative_cycle for a single-node negative self-loop (#9122)",
+    "source": [
+     "networkx/algorithms/shortest_paths/weighted.py"
+    ],
+    "targets": [
+     "networkx/algorithms/shortest_paths/tests/test_weighted.py"
+    ],
+    "tests": [
+     "networkx/algorithms/shortest_paths/tests/test_weighted.py::TestBellmanFordAndGoldbergRadzik::test_find_negative_cycle_single_node_self_loop"
+    ],
+    "file_bytes": 85213
+   },
+   {
+    "fix": "c94928ed94899033126c9d47f797a1f698584b20",
+    "subject": "fix: handle empty candidate sets in ISMAGS.largest_common_subgraph (#8890)",
+    "source": [
+     "networkx/algorithms/isomorphism/ismags.py"
+    ],
+    "targets": [
+     "networkx/algorithms/isomorphism/tests/test_ismags.py"
+    ],
+    "tests": [
+     "networkx/algorithms/isomorphism/tests/test_ismags.py::TestLargestCommonSubgraph::test_largest_subgraph_color_mismatches",
+     "networkx/algorithms/isomorphism/tests/test_ismags.py::TestLargestCommonSubgraph::test_largest_subgraph_empty_graphs"
+    ],
+    "file_bytes": 71337
+   },
+   {
+    "fix": "139259c6c5479b35ddde9318203ae715b25a3192",
+    "subject": "Fix ISMAGS ignoring matches when graph has extra node/edge colors (gh-8738) (#8800)",
+    "source": [
+     "networkx/algorithms/isomorphism/ismags.py"
+    ],
+    "targets": [
+     "networkx/algorithms/isomorphism/tests/test_ismags.py"
+    ],
+    "tests": [
+     "networkx/algorithms/isomorphism/tests/test_ismags.py::TestDiGraphISO::test_incoming_edge_monomorphism_color[False]",
+     "networkx/algorithms/isomorphism/tests/test_ismags.py::TestDiGraphISO::test_incoming_edge_monomorphism_color[True]",
+     "networkx/algorithms/isomorphism/tests/test_ismags.py::TestLargestCommonSubgraph::test_extra_colors",
+     "networkx/algorithms/isomorphism/tests/test_ismags.py::TestSubgraphIsomorphism::test_edgeless_subgraph_with_edge_match",
+     "networkx/algorithms/isomorphism/tests/test_ismags.py::TestSubgraphIsomorphism::test_subgraph_color_with_only_node",
+     "networkx/algorithms/isomorphism/tests/test_ismags.py::TestSubgraphIsomorphism::test_subgraph_with_graph_only_node_color"
+    ],
+    "file_bytes": 71337
+   },
+   {
+    "fix": "892de25b36a610a2b7664653138f30849f509e6d",
+    "subject": "ENH: Consistent node location in bipartite_layout (#8982) (#8984)",
+    "source": [
+     "networkx/drawing/layout.py"
+    ],
+    "targets": [
+     "networkx/drawing/tests/test_layout.py"
+    ],
+    "tests": [
+     "networkx/drawing/tests/test_layout.py::test_bipartite_layout_default_nodes[G1]",
+     "networkx/drawing/tests/test_layout.py::test_bipartite_layout_default_nodes_in_graph_order"
+    ],
+    "file_bytes": 66574
+   },
+   {
+    "fix": "30bfe1b2c32afa8d3abdc4d2a10bcacd33b3dce5",
+    "subject": "Allow spectral_layout to handle dim>=len(G). Added dim tests. (#8801)",
+    "source": [
+     "networkx/drawing/layout.py"
+    ],
+    "targets": [
+     "networkx/drawing/tests/test_layout.py"
+    ],
+    "tests": [
+     "networkx/drawing/tests/test_layout.py::test_dim_parameter[4-spectral_layout]",
+     "networkx/drawing/tests/test_layout.py::test_dim_parameter[5-spectral_layout]"
+    ],
+    "file_bytes": 66574
+   },
+   {
+    "fix": "d0e6fafb92f35f7171f7c16cc5063f425562ae4e",
+    "subject": "BUG: asadpour_atsp leaves \"demand\" node attributes on the input graph (#8975)",
+    "source": [
+     "networkx/algorithms/approximation/traveling_salesman.py"
+    ],
+    "targets": [
+     "networkx/algorithms/approximation/tests/test_traveling_salesman.py"
+    ],
+    "tests": [
+     "networkx/algorithms/approximation/tests/test_traveling_salesman.py::test_asadpour_leaves_input_graph_unmodified"
+    ],
+    "file_bytes": 57051
+   },
+   {
+    "fix": "05809740ff46c1bd03998bcef1d7686444048371",
+    "subject": "Improving views exceptions (#8588)",
+    "source": [
+     "networkx/classes/reportviews.py"
+    ],
+    "targets": [
+     "networkx/classes/tests/test_reportviews.py"
+    ],
+    "tests": [
+     "networkx/classes/tests/test_reportviews.py::TestInMultiEdgeView::test_getitem",
+     "networkx/classes/tests/test_reportviews.py::TestMultiEdgeView::test_getitem",
+     "networkx/classes/tests/test_reportviews.py::TestOutMultiEdgeView::test_getitem"
+    ],
+    "file_bytes": 53702
+   },
+   {
+    "fix": "6f0fa509fbf8c6e6f41e8e890ca4e0774e145332",
+    "subject": "Add utility to extract faces from PlanarEmbedding (#8512)",
+    "source": [
+     "networkx/algorithms/planarity.py"
+    ],
+    "targets": [
+     "networkx/algorithms/tests/test_planarity.py"
+    ],
+    "tests": [
+     "networkx/algorithms/tests/test_planarity.py::TestPlanarEmbeddingClass::test_faces_cycle_graph_and_half_edge_partition",
+     "networkx/algorithms/tests/test_planarity.py::TestPlanarEmbeddingClass::test_faces_disconnected_components_return_component_local_boundary_walks",
+     "networkx/algorithms/tests/test_planarity.py::TestPlanarEmbeddingClass::test_faces_isolated_nodes_have_no_faces",
+     "networkx/algorithms/tests/test_planarity.py::TestPlanarEmbeddingClass::test_faces_k4_match_euler_formula",
+     "networkx/algorithms/tests/test_planarity.py::TestPlanarEmbeddingClass::test_faces_tree_has_single_face_walk_with_repeated_vertices"
+    ],
+    "file_bytes": 50894
+   },
+   {
+    "fix": "56c7b0d0b6141ec0ffa6a9ebb5494417120b7f50",
+    "subject": "BUG: Fix vf2 handling of isomorphism_iter with isolated subgraph nodes (#8895)",
+    "source": [
+     "networkx/algorithms/isomorphism/isomorphvf2.py"
+    ],
+    "targets": [
+     "networkx/algorithms/isomorphism/tests/test_common.py",
+     "networkx/algorithms/isomorphism/tests/test_isomorphvf2.py"
+    ],
+    "tests": [
+     "networkx/algorithms/isomorphism/tests/test_common.py::test_full_graph_or_subgraph_isomorphisms_iter[vf2-DiGraph]",
+     "networkx/algorithms/isomorphism/tests/test_common.py::test_full_graph_or_subgraph_isomorphisms_iter[vf2-Graph]",
+     "networkx/algorithms/isomorphism/tests/test_common.py::test_full_graph_or_subgraph_isomorphisms_iter[vf2-MultiDiGraph]",
+     "networkx/algorithms/isomorphism/tests/test_common.py::test_full_graph_or_subgraph_isomorphisms_iter[vf2-MultiGraph]",
+     "networkx/algorithms/isomorphism/tests/test_isomorphvf2.py::test_isomorphism_iter3[False]",
+     "networkx/algorithms/isomorphism/tests/test_isomorphvf2.py::test_isomorphism_iter3[True]"
+    ],
+    "file_bytes": 48272
+   },
+   {
+    "fix": "46a639aeb9bd4db8da444bd6a532df567b9a73cc",
+    "subject": "BUG: fix SpanningTreeIterator AttributeError when using next() directly (#8584)",
+    "source": [
+     "networkx/algorithms/tree/mst.py"
+    ],
+    "targets": [
+     "networkx/algorithms/tree/tests/test_mst.py"
+    ],
+    "tests": [
+     "networkx/algorithms/tree/tests/test_mst.py::TestSpanningTreeIterator::test_next_without_iter"
+    ],
+    "file_bytes": 47459
+   }
+  ]
+ },
+ "rich": {
+  "url": "https://github.com/Textualize/rich",
+  "commit": "7d1483398facc2a90e7dd247cf5a355980fb2d97",
+  "tasks": [
+   {
+    "fix": "a3b27a3aba6dddc480467d479c12d7dc5756b5ca",
+    "subject": "Fix record and capture",
+    "source": [
+     "rich/console.py"
+    ],
+    "targets": [
+     "tests/test_console.py"
+    ],
+    "tests": [
+     "tests/test_console.py::test_capture_and_record"
+    ],
+    "file_bytes": 100622
+   },
+   {
+    "fix": "76dfb9654b1ea469ca957a0312ef9ab536dc0f3e",
+    "subject": "optimized divide",
+    "source": [
+     "rich/console.py",
+     "rich/segment.py"
+    ],
+    "targets": [
+     "tests/test_panel.py"
+    ],
+    "tests": [
+     "tests/test_panel.py::test_render_size"
+    ],
+    "file_bytes": 100622
+   },
+   {
+    "fix": "1e0e33e9440a17c3d041ad907bea554188f3a37f",
+    "subject": "tweaked backgorund and border of terminal",
+    "source": [
+     "rich/_export_format.py",
+     "rich/console.py"
+    ],
+    "targets": [
+     "tests/test_console.py"
+    ],
+    "tests": [
+     "tests/test_console.py::test_export_svg",
+     "tests/test_console.py::test_export_svg_specified_unique_id",
+     "tests/test_console.py::test_save_svg"
+    ],
+    "file_bytes": 100622
+   },
+   {
+    "fix": "bed8ee9b4aa71964e9cecb59b046c44cd8268abc",
+    "subject": "Show elapsed time when finished in rich.progress.track()",
+    "source": [
+     "rich/progress.py"
+    ],
+    "targets": [
+     "tests/test_progress.py"
+    ],
+    "tests": [
+     "tests/test_progress.py::test_track"
+    ],
+    "file_bytes": 59913
+   },
+   {
+    "fix": "f8b536ca066c75c2d71b166adc618b11a82dfae0",
+    "subject": "Fix missing `mode` property on file wrapper",
+    "source": [
+     "rich/progress.py"
+    ],
+    "targets": [
+     "tests/test_progress.py"
+    ],
+    "tests": [
+     "tests/test_progress.py::test_wrap_file"
+    ],
+    "file_bytes": 59913
+   },
+   {
+    "fix": "b2ef89655df6674505015333e0872e0ad75d2b8b",
+    "subject": "added test",
+    "source": [
+     "rich/progress.py"
+    ],
+    "targets": [
+     "tests/test_progress.py"
+    ],
+    "tests": [
+     "tests/test_progress.py::test_task_progress_column_speed"
+    ],
+    "file_bytes": 59913
+   },
+   {
+    "fix": "482dcee134c4de5c49db781f100e1e99ad84a3fd",
+    "subject": "tests",
+    "source": [
+     "rich/text.py"
+    ],
+    "targets": [
+     "tests/test_text.py"
+    ],
+    "tests": [
+     "tests/test_text.py::test_extend_style"
+    ],
+    "file_bytes": 47269
+   }
+  ]
+ },
+ "sqlalchemy": {
+  "url": "https://github.com/sqlalchemy/sqlalchemy",
+  "commit": "f33348ac54a4a406ceb1031050d389d9ad0c05c6",
+  "tasks": [
+   {
+    "fix": "5384e32e722862c08804f9e30c097190a4b3d082",
+    "subject": "validate mssql collation names; quote mysql DDL collations",
+    "source": [
+     "lib/sqlalchemy/dialects/mssql/base.py",
+     "lib/sqlalchemy/dialects/mysql/base.py",
+     "lib/sqlalchemy/sql/compiler.py"
+    ],
+    "targets": [
+     "test/dialect/mssql/test_compiler.py",
+     "test/dialect/mysql/test_types.py"
+    ],
+    "tests": [
+     "test/dialect/mssql/test_compiler.py::CompileTest::test_collation_name_invalid[Latin1-General-ddl]",
+     "test/dialect/mssql/test_compiler.py::CompileTest::test_collation_name_invalid[Latin1-General-expression]",
+     "test/dialect/mssql/test_compiler.py::CompileTest::test_collation_name_invalid[[Latin1_General_CI_AS]-ddl]",
+     "test/dialect/mssql/test_compiler.py::CompileTest::test_collation_name_invalid[[Latin1_General_CI_AS]-expression]"
+    ],
+    "file_bytes": 309380
+   },
+   {
+    "fix": "439116dc5c86f47469c0f76b414f9dca2b0ff88b",
+    "subject": "copy CTEs from all FROM locations when cloning select()",
+    "source": [
+     "lib/sqlalchemy/sql/selectable.py"
+    ],
+    "targets": [
+     "test/sql/test_external_traversal.py"
+    ],
+    "tests": [
+     "test/sql/test_external_traversal.py::ClauseTest::test_clone_cte_not_in_columns[cloned_traverse-columns_with_only_columns]",
+     "test/sql/test_external_traversal.py::ClauseTest::test_clone_cte_not_in_columns[cloned_traverse-join_from]",
+     "test/sql/test_external_traversal.py::ClauseTest::test_clone_cte_not_in_columns[cloned_traverse-join_with_only_columns]",
+     "test/sql/test_external_traversal.py::ClauseTest::test_clone_cte_not_in_columns[cloned_traverse-select_from]",
+     "test/sql/test_external_traversal.py::ClauseTest::test_clone_cte_not_in_columns[cloned_traverse-select_from_grouping]",
+     "test/sql/test_external_traversal.py::ClauseTest::test_clone_cte_not_in_columns[cloned_traverse-select_from_join]"
+    ],
+    "file_bytes": 261772
+   },
+   {
+    "fix": "05cef010947fefd3bada1b8af529d34863adcaa9",
+    "subject": "include correlate(None), correlate_except(None) in Select cache key",
+    "source": [
+     "lib/sqlalchemy/sql/selectable.py"
+    ],
+    "targets": [
+     "test/sql/test_compare.py",
+     "test/sql/test_compiler.py"
+    ],
+    "tests": [
+     "test/sql/test_compare.py::CacheKeyTest::test_cache_key",
+     "test/sql/test_compare.py::CompareAndCopyTest::test_compare_labels",
+     "test/sql/test_compiler.py::CorrelateTest::test_correlate_none_cached[auto]",
+     "test/sql/test_compiler.py::CorrelateTest::test_correlate_none_cached[except_none]",
+     "test/sql/test_compiler.py::CorrelateTest::test_correlate_none_cached[none]"
+    ],
+    "file_bytes": 261772
+   },
+   {
+    "fix": "cd10f43e3f91e2377968225ef3b654a9f02897d2",
+    "subject": "postgresql: reflect tsquery and regconfig columns",
+    "source": [
+     "lib/sqlalchemy/dialects/postgresql/base.py"
+    ],
+    "targets": [
+     "test/dialect/postgresql/test_reflection.py"
+    ],
+    "tests": [
+     "test/dialect/postgresql/test_reflection.py::CustomTypeReflectionTest::test_tsquery_and_regconfig_reflected"
+    ],
+    "file_bytes": 215165
+   },
+   {
+    "fix": "395af12a10f80a0b0923cf43ed5248df5662baed",
+    "subject": "apply override binds to previously collected parameters",
+    "source": [
+     "lib/sqlalchemy/sql/elements.py"
+    ],
+    "targets": [
+     "test/orm/test_relationship_criteria.py",
+     "test/sql/test_compare.py"
+    ],
+    "tests": [
+     "test/orm/test_relationship_criteria.py::RelationshipCriteriaTest::test_local_criteria_aliased_subquery_cached[lazyload]",
+     "test/orm/test_relationship_criteria.py::RelationshipCriteriaTest::test_local_criteria_aliased_subquery_cached[selectinload]",
+     "test/orm/test_relationship_criteria.py::RelationshipCriteriaTest::test_nested_criteria_aliased_subquery_cached[lazyload]",
+     "test/orm/test_relationship_criteria.py::RelationshipCriteriaTest::test_nested_criteria_aliased_subquery_cached[selectinload]",
+     "test/sql/test_compare.py::CacheKeyTest::test_apply_params_to_element_previously_visited"
+    ],
+    "file_bytes": 198726
+   },
+   {
+    "fix": "b31cf13e2f49c18db2f2d164284591d7d388b3bd",
+    "subject": "group _OverrideBinds as its wrapped element",
+    "source": [
+     "lib/sqlalchemy/sql/elements.py"
+    ],
+    "targets": [
+     "test/orm/test_relationship_criteria.py",
+     "test/sql/test_compare.py"
+    ],
+    "tests": [
+     "test/orm/test_relationship_criteria.py::RelationshipCriteriaTest::test_local_criteria_or_grouping_cached[lazyload]",
+     "test/orm/test_relationship_criteria.py::RelationshipCriteriaTest::test_local_criteria_or_grouping_cached[selectinload]",
+     "test/orm/test_relationship_criteria.py::RelationshipCriteriaTest::test_local_criteria_or_grouping_cached[subqueryload]"
+    ],
+    "file_bytes": 198726
+   },
+   {
+    "fix": "6c517d6f07eb5a11b463ba51a7d8f638a696ec91",
+    "subject": "accept plain collection type for function collection_class",
+    "source": [
+     "lib/sqlalchemy/orm/relationships.py"
+    ],
+    "targets": [
+     "test/orm/declarative/test_dc_transforms.py",
+     "test/orm/declarative/test_dc_transforms_future_anno_sync.py"
+    ],
+    "tests": [
+     "test/orm/declarative/test_dc_transforms.py::RelationshipDefaultFactoryTest::test_no_funny_business_custom_collection[ordering_list_separate_function]",
+     "test/orm/declarative/test_dc_transforms.py::RelationshipDefaultFactoryTest::test_no_funny_business_custom_collection[ordering_list_set]",
+     "test/orm/declarative/test_dc_transforms.py::UseDescriptorDefaultsTest::test_default_factory_function_collection[False-plain-function]",
+     "test/orm/declarative/test_dc_transforms.py::UseDescriptorDefaultsTest::test_default_factory_function_collection[False-plain-ordering_list]",
+     "test/orm/declarative/test_dc_transforms.py::UseDescriptorDefaultsTest::test_default_factory_function_collection[True-plain-function]",
+     "test/orm/declarative/test_dc_transforms.py::UseDescriptorDefaultsTest::test_default_factory_function_collection[True-plain-ordering_list]",
+     "test/orm/declarative/test_dc_transforms_future_anno_sync.py::RelationshipDefaultFactoryTest::test_no_funny_business_custom_collection[ordering_list_separate_function]",
+     "test/orm/declarative/test_dc_transforms_future_anno_sync.py::RelationshipDefaultFactoryTest::test_no_funny_business_custom_collection[ordering_list_set]"
+    ],
+    "file_bytes": 135458
+   },
+   {
+    "fix": "670eceb383c4d4e8fe597b2cc780a6a09db83cd0",
+    "subject": "adapt correlated LATERAL for remaining loaders",
+    "source": [
+     "lib/sqlalchemy/orm/relationships.py",
+     "lib/sqlalchemy/orm/strategies.py",
+     "lib/sqlalchemy/orm/util.py"
+    ],
+    "targets": [
+     "test/orm/test_ac_relationships.py"
+    ],
+    "tests": [
+     "test/orm/test_ac_relationships.py::LateralRelationshipCompileTest::test_from_aliased_parent[join]",
+     "test/orm/test_ac_relationships.py::LateralRelationshipCompileTest::test_from_aliased_parent[joinedload]",
+     "test/orm/test_ac_relationships.py::LateralRelationshipCompileTest::test_nested_joinedload_wrapped",
+     "test/orm/test_ac_relationships.py::LateralRelationshipCompileTest::test_orm_join[aliased]"
+    ],
+    "file_bytes": 135458
+   },
+   {
+    "fix": "c6b4ee6538fb15aec99c1e6db1528cc01ee89503",
+    "subject": "Fix filter_by() raising AmbiguousColumnError for expressions on the same entity",
+    "source": [
+     "lib/sqlalchemy/orm/attributes.py",
+     "lib/sqlalchemy/orm/context.py"
+    ],
+    "targets": [
+     "test/ext/test_hybrid.py",
+     "test/orm/test_core_compilation.py"
+    ],
+    "tests": [
+     "test/ext/test_hybrid.py::PropertyExpressionTest::test_access_from_unmapped",
+     "test/ext/test_hybrid.py::PropertyExpressionTest::test_entity_namespace_annotation[not_use_aliased]",
+     "test/ext/test_hybrid.py::PropertyExpressionTest::test_entity_namespace_annotation[use_aliased]",
+     "test/ext/test_hybrid.py::PropertyExpressionTest::test_filter_by_joined_inh[not_use_aliased]",
+     "test/ext/test_hybrid.py::PropertyExpressionTest::test_filter_by_joined_inh[use_aliased]",
+     "test/orm/test_core_compilation.py::FilterByTest::test_filter_by_w_mapped_attribute_and_hybrid[not_use_aliased]",
+     "test/orm/test_core_compilation.py::FilterByTest::test_filter_by_w_mapped_attribute_and_hybrid[use_aliased]",
+     "test/orm/test_core_compilation.py::FilterByTest::test_filter_by_w_mapped_attribute_and_table[cast]"
+    ],
+    "file_bytes": 128774
+   },
+   {
+    "fix": "0933c819e4998973cf5191d79274d80892d46c24",
+    "subject": "don't adapt subclass table to aliased columns in compound eager",
+    "source": [
+     "lib/sqlalchemy/orm/context.py",
+     "lib/sqlalchemy/orm/util.py"
+    ],
+    "targets": [
+     "test/orm/inheritance/test_relationship.py"
+    ],
+    "tests": [
+     "test/orm/inheritance/test_relationship.py::CompoundEagerAliasedSubclassOrderByTest::test_load[person-distinct-flat]",
+     "test/orm/inheritance/test_relationship.py::CompoundEagerAliasedSubclassOrderByTest::test_load[person-distinct-not_flat]",
+     "test/orm/inheritance/test_relationship.py::CompoundEagerAliasedSubclassOrderByTest::test_load[person-offset-flat]",
+     "test/orm/inheritance/test_relationship.py::CompoundEagerAliasedSubclassOrderByTest::test_load[person-offset-not_flat]",
+     "test/orm/inheritance/test_relationship.py::CompoundEagerAliasedSubclassOrderByTest::test_load[person_alias-distinct-flat]",
+     "test/orm/inheritance/test_relationship.py::CompoundEagerAliasedSubclassOrderByTest::test_load[person_alias-distinct-not_flat]",
+     "test/orm/inheritance/test_relationship.py::CompoundEagerAliasedSubclassOrderByTest::test_load[person_alias-offset-flat]",
+     "test/orm/inheritance/test_relationship.py::CompoundEagerAliasedSubclassOrderByTest::test_load[person_alias-offset-not_flat]"
+    ],
+    "file_bytes": 128774
+   },
+   {
+    "fix": "81328f23c71c99023f72ff9bcc6131b7bf13276c",
+    "subject": "use cached options for subqueryload",
+    "source": [
+     "lib/sqlalchemy/orm/strategies.py"
+    ],
+    "targets": [
+     "test/orm/test_subquery_relations.py"
+    ],
+    "tests": [
+     "test/orm/test_subquery_relations.py::NestedOptsUnderAliasedSubqloadCachedTest::test_nested_opts[alias_root-load_only]",
+     "test/orm/test_subquery_relations.py::NestedOptsUnderAliasedSubqloadCachedTest::test_nested_opts[alias_root-selectinload]",
+     "test/orm/test_subquery_relations.py::NestedOptsUnderAliasedSubqloadCachedTest::test_nested_opts[alias_root-subqueryload]",
+     "test/orm/test_subquery_relations.py::NestedOptsUnderAliasedSubqloadCachedTest::test_nested_opts[alias_root-undefer]",
+     "test/orm/test_subquery_relations.py::NestedOptsUnderAliasedSubqloadCachedTest::test_nested_opts[not_alias_root-load_only]",
+     "test/orm/test_subquery_relations.py::NestedOptsUnderAliasedSubqloadCachedTest::test_nested_opts[not_alias_root-selectinload]",
+     "test/orm/test_subquery_relations.py::NestedOptsUnderAliasedSubqloadCachedTest::test_nested_opts[not_alias_root-subqueryload]",
+     "test/orm/test_subquery_relations.py::NestedOptsUnderAliasedSubqloadCachedTest::test_nested_opts[not_alias_root-undefer]"
+    ],
+    "file_bytes": 124589
+   },
+   {
+    "fix": "0cd0748ae333e4c0ca10e8ae24c7ecea85eeaec4",
+    "subject": "honor Connection class-level events when engine has none",
+    "source": [
+     "lib/sqlalchemy/engine/base.py"
+    ],
+    "targets": [
+     "test/engine/test_execute.py"
+    ],
+    "tests": [
+     "test/engine/test_execute.py::EngineEventsTest::test_connection_clslevel_events[not_engine_has_events]",
+     "test/engine/test_execute.py::EngineEventsTest::test_connection_clslevel_events_after_connect[not_engine_has_events]"
+    ],
+    "file_bytes": 124350
+   }
+  ]
+ }
+}

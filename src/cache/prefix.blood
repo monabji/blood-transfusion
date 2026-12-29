@@ -2,10 +2,14 @@ namespace transfusion
 
 pub const MAX_PERSIST_BLOCK_BYTES: u64 = 4_194_304 // 4 MiB
 pub const MAX_SNAPSHOT_BYTES: u64 = 1_048_576 // 1 MiB
-priv const DB_READ_THROUGH_TIMEOUT_NS: u64 = 5_000_000u64 // 5 ms total request deadline
+/// Total time one request waits for stored blocks. Only a cache miss waits at all, and giving up costs the
+/// provider's prompt cache, which is far more expensive than this.
+priv const DB_READ_THROUGH_TIMEOUT_NS: u64 = 50_000_000u64
 priv const TOOLS_POLICY_KEY: str = "__session_tools_policy__"
 priv const TOOLS_MIN_MEMO_KEY: str = "__session_tools_min_v1__"
 priv const SYS_POLICY_KEY: str = "__session_sys_policy__"
+priv const REPAIR_POLICY_KEY: str = "__session_repair_policy__"
+priv const REPAIR_POLICY_ON: str = "repair_targets_v1"
 priv const SPAN_MIN_MEMO_KEY: str = "__session_span_min_v1__"
 // Below this many raw JSON bytes a system text can never reach Pass 6's 1 KiB decoded floor.
 priv const SYS_SPAN_MIN_RAW_BYTES: u64 = 1024u64
@@ -87,12 +91,16 @@ pub struct ScannedRequest {
     pub latest_user_spans: Vec<(u64, u64)> = [],
     pub recent_error_spans: Vec<(u64, u64)> = [],
     pub recent_tool_arg_spans: Vec<(u64, u64)> = [],
+    /// Byte offset just past the latest assistant message. Results before it were in an earlier request.
+    pub last_assistant_end: u64 = 0,
     priv decoded: Vec<DecodedTarget> = [],
     pub last_decoded_tidx: Option<u64> = Option.None,
     pub last_decoded_span_start: u64 = 0,
     pub last_decoded_span_end: u64 = 0,
     pub last_decoded_bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
     pub fail_open: bool = false,
+    /// One-hour `cache_control` values of the newest messages, to be sent with a five-minute lifetime.
+    priv hour_markers: Vec<(u64, u64)> = [],
 }
 
 /// Everything the conversation scan learns beside `tool_result` targets. Span lists only ever grow, so
@@ -206,9 +214,20 @@ pub struct PrefixProcessResult {
     pub cache_misses: u64 = 0,
     pub blocks_modified: u64 = 0,
     pub fail_open: bool = false,
+    /// The store did not answer or could not save, so new text was sent whole. Older text was still replayed.
+    pub store_missed: bool = false,
+    /// Time spent waiting for the store to read or save blocks.
+    pub store_wait_ns: u64 = 0,
+    /// The conversation tail was sent with five-minute cache markers in place of one-hour ones.
+    pub short_cache: bool = false,
+    /// See `LifetimeChoice.lapsed_tokens`.
+    pub lapsed_tokens: u64 = 0,
 }
 
 priv struct ToolCallMeta {
+    codex_cat: bool = false,
+    /// A Codex `exec` script that runs plain shell commands. See `codex_runs_commands`.
+    codex_exec: bool = false,
     name: str = "",
     file_path: str = "",
     meta_known: bool = false,
@@ -877,7 +896,9 @@ priv fn scan_tool_result_array_content(
         elem_spans_e.push(ee)
         elem_is_obj.push(ek is .Object)
     }
-    let is_multi_part: bool = elem_spans_s.len() != 1u64
+    if meta.codex_cat && elem_spans_s.len() != 2u64 { return true }
+    let codex_header = false
+    let is_multi_part: bool = elem_spans_s.len() != 1u64 && !meta.codex_cat
     let elem_idx: u64 = 0u64
     while elem_idx < elem_spans_s.len() {
         if elem_is_obj[elem_idx] {
@@ -910,6 +931,15 @@ priv fn scan_tool_result_array_content(
                         save_previous_decode(mut ctx_meta, targets, mut target_scratch)
                         let ls = skip_json_ws(el_raw, ep.offset())
                         let decoded = ep.read_str_bytes(mut target_scratch)?
+                        if meta.codex_cat {
+                            if elem_idx == 0u64 {
+                                if decoded.len > 128u64 { return true }
+                                let text = std.text.from_utf8_lossy(decoded)
+                                codex_header = text.starts_with("Script completed\nWall time ") && text.ends_with(" seconds\nOutput:\n")
+                            } else if !codex_header || starts_with_bytes(decoded, b"Warning: truncated output") {
+                                return true
+                            }
+                        }
                         let hash = sha256_hex(decoded)
                         let orig_b = decoded.len
                         let le = ep.offset()
@@ -932,6 +962,10 @@ priv fn scan_tool_result_array_content(
                 type_count == 1u64
                 && text_count == 1u64
                 && (el_type == "text" || el_type == "input_text" || el_type == "output_text")
+            if meta.codex_cat {
+                if !is_text_el || el_type != "input_text" { return true }
+                if elem_idx == 0u64 { elem_idx += 1u64; continue }
+            }
             if is_text_el && is_valid_quoted_span(body, t_start, t_end) {
                 targets.push(ToolResultTarget {
                     tool_use_id: tool_use_id.clone(),
@@ -1573,6 +1607,130 @@ priv fn scan_openai_chat_message(
     true
 }
 
+/// Recognize only a single literal file dump whose stdout is returned verbatim.
+/// Never evaluate JavaScript or infer a filename from a range, pipeline or interpolation.
+priv fn codex_cat_path(input: str) -> str fails { std.NotFound } {
+    let raw: [u8] = input
+    if raw.len > 2048u64 { return "" }
+    let buf = std.bytes.Bytes.new()
+    let quote: u8 = 0u8
+    let i: u64 = 0u64
+    while i < raw.len {
+        let c = raw[i]
+        i += 1u64
+        if c == 92u8 || c == 96u8 { return "" }
+        if quote == 0u8 {
+            if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { continue }
+            if c == 34u8 || c == 39u8 { quote = c; buf.push_byte(34u8); continue }
+        } else if c == quote {
+            quote = 0u8
+            buf.push_byte(34u8)
+            continue
+        }
+        buf.push_byte(c)
+    }
+    let compact = std.text.from_utf8_lossy(buf.view_of())
+    let pair = std.text.split_once(compact, "awaittools.exec_command({cmd:\"cat ")?
+    let tail = if pair.before == "text((" { "})).output)" } else {
+        let keyword = if pair.before.starts_with("const") { "const" } else { "let" }
+        let decl = std.text.split_once(pair.before, keyword)?
+        let binding = std.text.split_once(decl.after, "=")?
+        let id: [u8] = binding.before
+        if decl.before.len() != 0u64 || binding.after.len() != 0u64 || id.len == 0u64 || id.len > 32u64 { return "" }
+        for ch in id {
+            if !(ch >= 97u8 && ch <= 122u8) && !(ch >= 65u8 && ch <= 90u8) && ch != 95u8 { return "" }
+        }
+        "});text(${binding.before}.output)"
+    }
+    let file = std.text.split_once(pair.after, "\"")?
+    let path = if file.before.starts_with("-- ") { std.text.split_once(file.before, "-- ")?.after } else { file.before.clone() }
+    if !codex_literal_path(path) { return "" }
+    let rest = file.after.clone()
+    if rest.starts_with(",workdir:\"") {
+        let dir = std.text.split_once(rest, ",workdir:\"")?
+        let end = std.text.split_once(dir.after, "\"")?
+        if !codex_literal_path(end.before) || is_sensitive_file_path(end.before) { return "" }
+        rest = end.after.clone()
+    }
+    if rest.starts_with(",max_output_tokens:") {
+        let lim = std.text.split_once(rest, ",max_output_tokens:")?
+        let end = std.text.split_once(lim.after, "}")?
+        let digits: [u8] = end.before
+        for ch in digits { if ch < 48u8 || ch > 57u8 { return "" } }
+        rest = "}${end.after}"
+    }
+    if rest != tail && rest != "$tail;" { return "" }
+    path
+}
+
+/// Whether any word of a shell command prints file text, which an agent may go on to edit.
+priv fn shows_file_text(cmd: [u8]) -> bool {
+    let word = std.bytes.Bytes.new()
+    for i in 0..cmd.len + 1u64 {
+        let c: u8 = if i < cmd.len { cmd[i] } else { 32u8 }
+        if is_ident_word_byte(c) { word.push_byte(c); continue }
+        for tool in ["cat", "bat", "nl", "less", "more", "head", "tail", "sed", "awk", "grep", "rg", "show", "diff"] {
+            if word.view_of() == std.bytes.of_str(tool).view_of() { return true }
+        }
+        word.clear()
+    }
+    false
+}
+
+priv fn is_ident_word_byte(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+}
+
+/// Whether a Codex `exec` script only runs shell commands whose output may be compacted like any other command's.
+/// Every command must be a string literal that prints no file text, and the script must not cut the output itself.
+priv fn codex_runs_commands(input: str) -> bool {
+    for cut in [".slice(", ".split(", ".substring(", ".substr(", ".match("] { if input.contains(cut) { return false } }
+    let raw: [u8] = input
+    let call: [u8] = b"exec_command("
+    let found: bool = false
+    let at: u64 = 0u64
+    while true {
+        let hit: u64 = std.bytes.find(raw, at, raw.len, call)
+        if hit == raw.len { return found }
+        let i: u64 = skip_json_ws(raw, hit + call.len)
+        if i >= raw.len || raw[i] != 123u8 { return false } // '{'
+        i = skip_json_ws(raw, i + 1u64)
+        if !starts_with_bytes(raw[i..raw.len], b"cmd") { return false }
+        i = skip_json_ws(raw, i + 3u64)
+        if i >= raw.len || raw[i] != 58u8 { return false } // ':'
+        i = skip_json_ws(raw, i + 1u64)
+        if i >= raw.len || (raw[i] != 34u8 && raw[i] != 39u8 && raw[i] != 96u8) { return false }
+        let quote: u8 = raw[i]
+        let cmd = std.bytes.Bytes.new()
+        i += 1u64
+        while i < raw.len && raw[i] != quote {
+            if raw[i] == 92u8 && i + 1u64 < raw.len {
+                i += 1u64
+                cmd.push_byte(if raw[i] == 110u8 { 10u8 } else { raw[i] })
+            } else {
+                // A template can splice in a range computed at run time.
+                if quote == 96u8 && raw[i] == 36u8 { return false }
+                cmd.push_byte(raw[i])
+            }
+            i += 1u64
+        }
+        if i >= raw.len || is_shell_range_command(cmd.view_of()) || shows_file_text(cmd.view_of()) { return false }
+        found = true
+        at = i + 1u64
+    }
+    false
+}
+
+priv fn codex_literal_path(path: str) -> bool {
+    if path.len() == 0u64 || path.starts_with("-") { return false }
+    let bytes: [u8] = path
+    for c in bytes {
+        if !(c >= 97u8 && c <= 122u8) && !(c >= 65u8 && c <= 90u8) && !(c >= 48u8 && c <= 57u8)
+            && c != 46u8 && c != 47u8 && c != 95u8 && c != 45u8 { return false }
+    }
+    true
+}
+
 /// Consumes one Responses `input[]` item at `p` (a parser over the whole `body`) in a single pass.
 priv fn scan_openai_responses_item(
     body: [u8],
@@ -1591,6 +1749,9 @@ priv fn scan_openai_responses_item(
     let role: str = ""
     let role_count: u64 = 0u64
     let name: str = ""
+    let custom_input: str = ""
+    let input_count: u64 = 0u64
+    let name_count: u64 = 0u64
     let call_id: str = ""
     let call_id_count: u64 = 0u64
     let output_count: u64 = 0u64
@@ -1625,7 +1786,11 @@ priv fn scan_openai_responses_item(
             } else {
                 p.skip_value()?
             }
+        } else if std.json.key_eq(k, "input") {
+            input_count += 1u64
+            if p.peek_kind()? is .Str { custom_input = p.read_str()? } else { p.skip_value()? }
         } else if std.json.key_eq(k, "name") {
+            name_count += 1u64
             if p.peek_kind()? is .Str {
                 name = p.read_str()?
             } else {
@@ -1690,7 +1855,19 @@ priv fn scan_openai_responses_item(
     if type_count > 1u64 || role_count > 1u64 || call_id_count > 1u64 || output_count > 1u64 || content_count > 1u64 {
         return false
     }
-    let turn_index: u64 = group.next(item_type == "function_call_output")
+    let custom = item_type == "custom_tool_call_output"
+    let turn_index: u64 = group.next(item_type == "function_call_output" || custom)
+    if item_type == "custom_tool_call" {
+        ctx_meta.last_assistant_end = p.offset()
+        if call_id.len() > 0u64 {
+            let is_exec: bool = name == "exec" && input_count == 1u64 && name_count == 1u64 && !has_args
+            let path = if is_exec { codex_cat_path(custom_input) ?? "" } else { "" }
+            let codex_cat: bool = path.len() > 0u64
+            let codex_exec: bool = is_exec && !codex_cat && codex_runs_commands(custom_input)
+            tool_calls.insert(call_id, ToolCallMeta { name, file_path: path, meta_known: true, codex_cat, codex_exec })
+        }
+        return true
+    }
     if role == "assistant" || item_type == "function_call" {
         ctx_meta.last_assistant_end = p.offset()
     }
@@ -1703,8 +1880,9 @@ priv fn scan_openai_responses_item(
         tool_calls.insert(call_id, move meta)
         return true
     }
-    if item_type == "function_call_output" && call_id_count == 1u64 && call_id.len() > 0u64 && output_count == 1u64 {
+    if (custom || item_type == "function_call_output") && call_id_count == 1u64 && call_id.len() > 0u64 && output_count == 1u64 {
         let meta: ToolCallMeta = tool_calls.lookup(call_id)
+        if custom != (meta.codex_cat || meta.codex_exec) || (custom && !o_is_arr) { return true }
         if o_is_str {
             let abs_start = o_local_start
             let abs_end = o_local_end
@@ -1775,6 +1953,8 @@ priv struct TopFields {
     sys_count: u64 = 0,
     tools_count: u64 = 0,
     items_count: u64 = 0,
+    /// A top-level `cache_control`, which places a breakpoint of its own after every other one.
+    auto_cache: bool = false,
     tools_span_start: u64 = 0,
     tools_span_end: u64 = 0,
     system_spans: Vec<(u64, u64)> = [],
@@ -1994,6 +2174,7 @@ priv fn scan_top_fields(
                 p.skip_value()?
             }
         } else {
+            if anthropic && std.json.key_eq(k, "cache_control") { st.top.auto_cache = true }
             p.skip_value()?
         }
     }
@@ -2087,6 +2268,7 @@ priv fn finish_scan(route: RouteKind, client_session_id: str, mut st: ScanState)
         stream: st.top.stream,
         tools_span_start: st.top.tools_span_start,
         tools_span_end: st.top.tools_span_end,
+        last_assistant_end: st.ctx.last_assistant_end,
         targets: std.mem.replace(mut st.targets, []),
     }
     // Top-level spans are fresh only when this request pins the session policy.
@@ -2462,7 +2644,16 @@ priv fn openai_array_prompt(body: [u8], raw: [u8]) -> str fails { std.json.Bad }
     last
 }
 
-priv fn extract_compress_context(body: [u8], scan: ScannedRequest) -> transfusion.compress.CompressContext fails { std.json.Bad } {
+priv fn stripped_bytes(e: BlockCacheEntry) -> u64 {
+    if e.unchanged { 0u64 } else { e.orig_bytes.saturating_sub(e.comp_bytes) }
+}
+
+/// Rough prompt size of a request body. Agent requests, mostly source code in JSON, take about 3.5 bytes a token.
+priv fn estimate_prompt_tokens(body_bytes: u64) -> u64 {
+    body_bytes * 2u64 / 7u64
+}
+
+priv fn extract_compress_context(body: [u8], scan: ScannedRequest, preserve_repair_targets: bool = false) -> transfusion.compress.CompressContext fails { std.json.Bad } {
     let prompt_b = std.bytes.Bytes.new()
     let prompt_scratch = std.bytes.Bytes.new()
     for (s, e) in scan.latest_user_spans.view_of() {
@@ -2490,6 +2681,7 @@ priv fn extract_compress_context(body: [u8], scan: ScannedRequest) -> transfusio
         ai += 1u64
     }
     transfusion.compress.CompressContext {
+        preserve_repair_targets,
         latest_user_prompt: std.text.from_utf8_lossy(prompt_b.view_of()),
         recent_error_text: std.text.from_utf8_lossy(err_b.view_of()),
         recent_tool_args: std.text.from_utf8_lossy(arg_b.view_of()),
@@ -2658,7 +2850,7 @@ priv fn resolve_miss_block(
 
 /// Runs the full prefix-stability pipeline using a caller-supplied compression callback.
 /// - Enforces explicit-range escape hatch and sensitive-path bypass before lookup/compression.
-/// - Issues at most ONE batched `GetBlocks` read-through per request with a single 5 ms deadline.
+/// - Issues at most ONE batched `GetBlocks` read-through per request with a single `DB_READ_THROUGH_TIMEOUT_NS` deadline.
 /// - Fails open cleanly on DB `Unavailable` or `PutBlock` queue saturation (rolling back LRU).
 /// - Persists `unchanged = 1` with empty `comp_text` so raw tool outputs never hit disk in plaintext.
 priv fn process_request_prefix_with(
@@ -3050,6 +3242,7 @@ priv struct PolicySlot {
 
 priv const POLICY_TOOLS: u64 = 0u64
 priv const POLICY_SYSTEM: u64 = 1u64
+priv const POLICY_REPAIR: u64 = 2u64
 
 /// Policy hash of a session part, or the SHA-256 of nothing when the session has no such part. Both
 /// are fixed for a given `session_id`, which already covers the system, tools and first-user hashes.
@@ -3160,11 +3353,12 @@ priv fn hydrate_db_block_entry(row: CompressedBlockRow, fallback_orig_bytes: u64
     }
 }
 
-/// Production Phase 3 entrypoint with explicit `StorePolicy`:
+/// Production entrypoint with explicit `StorePolicy`:
 /// - `StorePolicy.Unavailable`: fails open immediately (zero compression, zero `tools[]` minification).
 /// - `StorePolicy.MemoryOnly` (`--no-db`): never evicts a pinned block or policy. Once one does not fit, every
 ///   later miss stays raw while retained entries keep replaying.
-/// - `StorePolicy.Persistent`: atomic request-wide `PutBatch` publication with full LRU rollback on queue full.
+/// - `StorePolicy.Persistent`: new blocks are committed to SQLite before they are sent. If that fails they are sent
+///   whole, with `fail_open` set, and stay whole.
 /// Pass 2 bases are strictly transcript-local and bound into cache keys (`:b<hash8>`) so cross-conversation
 /// disclosure is structurally impossible. `AnthropicCountTokens` is strictly read-only; under `MemoryOnly` it
 /// plans admission against the remaining capacity so it counts exactly what inference would send.
@@ -3177,6 +3371,25 @@ pub fn process_request_prefix_mode_with_policy(
     store_policy: StorePolicy,
     cache_mu: view std.sync.Mutex<PrefixCacheState>,
     store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
+) -> PrefixProcessResult {
+    process_request_prefix_fixed_repair(
+        route, body, content_encoding, client_session_id, mode, store_policy, cache_mu, store_ch_opt, false,
+    )
+}
+
+/// Body of `process_request_prefix_mode_with_policy`, with `CompressContext.preserve_repair_targets` fixed by
+/// the caller for every miss. The option is not pinned in any store, so only an offline benchmark arm that owns
+/// a private MemoryOnly cache may set it. Everything else goes through the wrapper above, which passes false.
+priv fn process_request_prefix_fixed_repair(
+    route: RouteKind,
+    body: [u8],
+    content_encoding: str,
+    client_session_id: str,
+    mode: transfusion.compress.CompressionMode,
+    store_policy: StorePolicy,
+    cache_mu: view std.sync.Mutex<PrefixCacheState>,
+    store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
+    preserve_repair_targets: bool,
 ) -> PrefixProcessResult {
     let res = PrefixProcessResult {
         orig_bytes: body.len,
@@ -3231,8 +3444,21 @@ pub fn process_request_prefix_mode_with_policy(
         return res
     }
     let scan = finish_scan(route, client_session_id, mut state)
+    let choice = LifetimeChoice { short: false }
+    if route == RouteKind.AnthropicMessages && mode != transfusion.compress.CompressionMode.Passthrough
+        && scan.fingerprint.valid && !state.top.auto_cache
+    {
+        let ends: Vec<u64> = Vec.with_capacity<u64>(state.marks.len())
+        for m in state.marks.view_of() { ends.push(m.end) }
+        let markers = tail_hour_markers(body, state.items_start, ends.view_of())
+        if markers.len() > 0u64 {
+            choice = cache_mu.with { mut st => st.lifetimes.choose(scan.fingerprint.session_id) }
+            if choice.short { scan.hour_markers = move markers }
+        }
+    }
 
-    res = resolve_scanned_request(route, body, mode, store_policy, cache_mu, store_ch_opt, mut scan, mut settled)
+    res = resolve_scanned_request(route, body, mode, preserve_repair_targets, store_policy, cache_mu, store_ch_opt, mut scan, mut settled)
+    res.lapsed_tokens = choice.lapsed_tokens
 
     // Put the advanced (or a new) checkpoint back. Any failure discards it: the next turn starts over.
     let keep: bool = !is_readonly_route && !res.fail_open && scan.fingerprint.valid
@@ -3283,6 +3509,7 @@ priv fn resolve_scanned_request(
     route: RouteKind,
     body: [u8],
     mode: transfusion.compress.CompressionMode,
+    preserve_repair_targets: bool,
     store_policy: StorePolicy,
     cache_mu: view std.sync.Mutex<PrefixCacheState>,
     store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
@@ -3334,6 +3561,11 @@ priv fn resolve_scanned_request(
             active: has_tools_policy_key || scan.system_spans.len() > 0u64,
             row_key: SYS_POLICY_KEY,
             content_hash: policy_content_hash(scan.fingerprint.system_hash),
+        },
+        PolicySlot {
+            active: store_policy == StorePolicy.Persistent && n_targets > 0u64,
+            row_key: REPAIR_POLICY_KEY,
+            content_hash: session_id.clone(),
         },
     ]
     let ps: u64 = 0u64
@@ -3442,11 +3674,11 @@ priv fn resolve_scanned_request(
 
     // Step 1: ONE short Mutex lock to batch-check BlockLru for all targets + pinned session policies.
     let cached_entries: Vec<Option<BlockCacheEntry>> = Vec.with_capacity<Option<BlockCacheEntry>>(n_targets)
-    let policy_keys: [str; 2] = [policies[POLICY_TOOLS].cache_key.clone(), policies[POLICY_SYSTEM].cache_key.clone()]
-    let policy_cached: Vec<Option<BlockCacheEntry>> = Vec.with_capacity<Option<BlockCacheEntry>>(2u64)
+    let policy_cached: Vec<Option<BlockCacheEntry>> = Vec.with_capacity<Option<BlockCacheEntry>>(policies.len())
     let blocks_evicted: bool = false
     let stage_blocks: bool = !is_readonly_route || memory_only
     let misses_stay_raw: bool = false
+    let store_missed: bool = false
     let should_read_blocks_db: bool = cache_mu.with { mut st =>
         let li: u64 = 0u64
         while li < n_targets {
@@ -3454,13 +3686,15 @@ priv fn resolve_scanned_request(
                 cached_entries.push(Option.None)
             } else {
                 let hit = st.blocks.get(keys[li])
-                if hit is .Some(_) { fresh[li - n_settled].handle = st.blocks.handle(keys[li]) }
+                if hit is .Some(_) {
+                    fresh[li - n_settled].handle = st.blocks.handle(keys[li])
+                }
                 cached_entries.push(move hit)
             }
             li += 1u64
         }
-        for pkey in policy_keys {
-            policy_cached.push(if pkey.len() > 0u64 { st.blocks.get(pkey) } else { Option.None })
+        for slot in policies.view_of() {
+            policy_cached.push(if slot.active { st.blocks.get(slot.cache_key) } else { Option.None })
         }
         blocks_evicted = st.blocks.evictions() > 0u64
         misses_stay_raw = memory_only && (blocks_evicted || st.blocks.sealed())
@@ -3480,7 +3714,9 @@ priv fn resolve_scanned_request(
     let pm: u64 = 0u64
     while pm < policies.len() {
         policies[pm].entry = policy_cached[pm].clone()
-        if policies[pm].active && (policies[pm].entry is .None) {
+        if policies[pm].active && (policies[pm].entry is .None)
+            && (pm != POLICY_REPAIR || miss_indices.len() > 0u64)
+        {
             policy_miss.push(pm)
         }
         pm += 1u64
@@ -3518,22 +3754,23 @@ priv fn resolve_scanned_request(
             let now_ns = std.perf.now_ns()
             let rem_ns: u64 = if deadline_ns > now_ns { deadline_ns - now_ns } else { 0u64 }
             let outcomes_opt = lookup_blocks_read_through(ch, move lookup_keys, rem_ns)
-            let .Some(outcomes) = move outcomes_opt else {
-                res.fail_open = true
-                return res
+            res.store_wait_ns += std.perf.now_ns() - now_ns
+            // Without an answer, whatever is missing here goes out whole this once and the next turn asks again.
+            let outcomes: Vec<BlockLookupOutcome> = match move outcomes_opt {
+                .Some(got) => got,
+                .None => [],
             }
+            for o in outcomes.view_of() { if o is .Unavailable { store_missed = true } }
+            if outcomes.is_empty() { store_missed = true }
+            if store_missed { misses_stay_raw = true }
             let mlen: u64 = miss_indices.len()
             let oi: u64 = 0u64
-            while oi < mlen {
+            while oi < mlen && !outcomes.is_empty() {
                 let idx = miss_indices[oi]
                 let t = scan.targets[idx]
                 let out_item = outcomes[oi].clone()
                 match move out_item {
-                    .Unavailable => {
-                        res.fail_open = true
-                        return res
-                    },
-                    .Absent => (),
+                    .Unavailable | .Absent => (),
                     .Found(row) => {
                         let hydrated = hydrate_db_block_entry(row, t.orig_bytes, t.content_hash)
                         let (winning, handle) = cache_mu.with { mut st =>
@@ -3547,15 +3784,11 @@ priv fn resolve_scanned_request(
                 oi += 1u64
             }
             let po: u64 = 0u64
-            while po < policy_miss.len() {
+            while po < policy_miss.len() && !outcomes.is_empty() {
                 let slot = policy_miss[po]
                 let pol_item = outcomes[mlen + po].clone()
                 match move pol_item {
-                    .Unavailable => {
-                        res.fail_open = true
-                        return res
-                    },
-                    .Absent => (),
+                    .Unavailable | .Absent => (),
                     .Found(row) => {
                         let hydrated = hydrate_db_block_entry(row, 0u64, policies[slot].content_hash)
                         let (winning, _) = cache_mu.with { mut st =>
@@ -3569,11 +3802,39 @@ priv fn resolve_scanned_request(
         }
     }
 
-    // Resolve the session-pinned Pass 5 / Pass 6 policies (never shift mid-session across mode changes).
+    let has_any_confirmed_miss: bool = false
+    let has_any_hit: bool = n_settled > 0u64
+    let hc: u64 = 0u64
+    while hc < n_targets {
+        if !bypassed[hc] {
+            if (cached_entries[hc] is .None) && (db_resolved[hc] is .None) { has_any_confirmed_miss = true }
+            else { has_any_hit = true }
+        }
+        hc += 1u64
+    }
+    // A stored policy or result means this session went through a store before. Whatever it sent compressed has a
+    // row, so an older result without one was sent whole: its save failed, a read timed out, or a screen skipped it.
+    // Responses can list the outputs of parallel calls between those calls, so age is unknown there.
+    let session_known: bool = store_policy == StorePolicy.Persistent && route != RouteKind.OpenAiResponses
+        && (has_any_hit || (policies[POLICY_TOOLS].entry is .Some(_)) || (policies[POLICY_SYSTEM].entry is .Some(_)))
+    // Repair preservation is replay-only. Queue admission can precede a failed
+    // commit, and the local LRU cannot settle a policy race between SQLite users.
+    // Pinning a new policy would require durable, cross-process agreement before
+    // forwarding, including on prompt-only first turns. A legacy policy row
+    // cannot tell us which bytes were forwarded for a missing memo.
+    if has_any_confirmed_miss && policies[POLICY_REPAIR].entry is .Some(repair)
+        && repair.pass_name == REPAIR_POLICY_ON
+    {
+        res.replayed_stripped_bytes = 0u64
+        res.fail_open = true
+        return res
+    }
+
+    // Resolve the session-pinned tools and system policies.
     let staged_blocks: Vec<StagedBlock> = []
     let staged_snaps: Vec<FileSnapshotEntry> = []
     let sl: u64 = 0u64
-    while sl < policies.len() {
+    while sl < POLICY_REPAIR {
         if policies[sl].entry is .Some(pe) {
             policies[sl].name = pe.pass_name.clone()
         } else if policies[sl].active && !misses_stay_raw {
@@ -3608,23 +3869,14 @@ priv fn resolve_scanned_request(
         sl += 1u64
     }
 
-    // Lazily materialize query context ONLY when there is >= 1 confirmed miss and Balanced/Aggressive mode.
-    let has_any_confirmed_miss: bool = false
-    let hc: u64 = 0u64
-    while hc < n_targets {
-        if !bypassed[hc] && (cached_entries[hc] is .None) && (db_resolved[hc] is .None) {
-            has_any_confirmed_miss = true
-            break
-        }
-        hc += 1u64
-    }
+    // Lazily materialize query context only for misses in Balanced and Aggressive modes.
     let need_ctx: bool =
         has_any_confirmed_miss
         && (mode == transfusion.compress.CompressionMode.Balanced
             || mode == transfusion.compress.CompressionMode.Aggressive)
     let comp_ctx: transfusion.compress.CompressContext = if need_ctx {
         try {
-            extract_compress_context(body, scan)?
+            extract_compress_context(body, scan, preserve_repair_targets)?
         } catch {
             std.json.Bad { .. } => {
                 res.fail_open = true
@@ -3633,6 +3885,20 @@ priv fn resolve_scanned_request(
         }
     } else {
         transfusion.compress.CompressContext {}
+    }
+
+    if need_ctx {
+        // The stored outcome is replayed for good, so a later, longer prompt never changes this choice.
+        let cut: u64 = 0u64
+        for it in settled.items.view_of() { cut += it.stripped }
+        let ci: u64 = n_settled
+        while ci < n_targets {
+            if cached_entries[ci] is .Some(e) { cut += stripped_bytes(e) }
+            else if db_resolved[ci] is .Some(e) { cut += stripped_bytes(e) }
+            ci += 1u64
+        }
+        let tier: u64 = if lookup_long_prompt_tier(scan.model) is .Some(t) { t.above_prompt_tokens } else { 0u64 }
+        comp_ctx.min_slice_savings = transfusion.compress.balanced_slice_floor(estimate_prompt_tokens(body.len.saturating_sub(cut)), tier)
     }
 
     // Move zero-copy last-decoded target buffer out AFTER extract_compress_context borrows `scan`.
@@ -3700,7 +3966,7 @@ priv fn resolve_scanned_request(
                 res.cache_misses += 1u64
                 // A --no-db miss at capacity may already have been sent raw: never compress it.
                 if misses_stay_raw {
-                    fresh[i - n_settled].kind = SettledKind.SealedRaw
+                    if memory_only { fresh[i - n_settled].kind = SettledKind.SealedRaw }
                     i += 1u64
                     continue
                 }
@@ -3793,7 +4059,12 @@ priv fn resolve_scanned_request(
                     content: move orig_text,
                     content_hash: t.content_hash.clone(),
                 }
-                let out = transfusion.compress.run_compression_pipeline(mode, comp_inp, snap_ref_opt, comp_ctx)
+                let sent_whole: bool = session_known && t.span_end <= scan.last_assistant_end
+                let out = if sent_whole {
+                    transfusion.compress.unchanged_outcome(comp_inp.content)
+                } else {
+                    transfusion.compress.run_compression_pipeline(mode, comp_inp, snap_ref_opt, comp_ctx)
+                }
 
                 // Credential screening AFTER compression too (fail-open, never persist).
                 if out.changed && transfusion.compress.contains_credential_pattern(out.comp_text) {
@@ -3879,12 +4150,58 @@ priv fn resolve_scanned_request(
         i += 1u64
     }
 
-    // Step 4: ATOMIC request-wide publish (read-only count_tokens only plans it, and only in MemoryOnly mode).
+    // Step 4: save new blocks, then publish them to the shared cache (read-only count_tokens only plans it, and only
+    // in MemoryOnly mode). SQLite commits before anything compressed is sent, and its row is the one that counts.
     if stage_blocks && (staged_blocks.len() > 0u64 || staged_snaps.len() > 0u64) {
-        let (publish_failed, winners, handles): (bool, Vec<(u64, BlockCacheEntry)>, Vec<Option<BlockHandle>>) = cache_mu.with { mut st =>
-            let inserted_keys: Vec<str> = []
+        let stored: Vec<BlockCacheEntry> = []
+        let save_failed: bool = false
+        if store_policy == StorePolicy.Persistent {
+            let rows: Vec<CompressedBlockRow> = Vec.with_capacity<CompressedBlockRow>(staged_blocks.len())
+            for sb in staged_blocks.view_of() {
+                rows.push(CompressedBlockRow {
+                    session_id: session_id.clone(),
+                    tool_use_id: sb.tool_use_id.clone(),
+                    content_hash: sb.content_hash.clone(),
+                    pass_ver: sb.entry.pass_ver,
+                    orig_bytes: sb.entry.orig_bytes.to_i64(),
+                    comp_bytes: sb.entry.comp_bytes.to_i64(),
+                    comp_text: sb.entry.comp_text.clone(),
+                    pass_name: sb.entry.pass_name.clone(),
+                    unchanged: if sb.entry.unchanged { 1 } else { 0 },
+                })
+            }
+            let snaps: Vec<FileSnapshotRow> = Vec.with_capacity<FileSnapshotRow>(staged_snaps.len())
+            for sn in staged_snaps.view_of() {
+                snaps.push(FileSnapshotRow {
+                    session_id: sn.session_id.clone(),
+                    file_path: sn.file_path.clone(),
+                    content_hash: sn.content_hash.clone(),
+                    turn_seen: sn.turn_seen,
+                    content: sn.content.clone(),
+                })
+            }
+            let save_start: u64 = std.perf.now_ns()
+            let saved: Option<Vec<CompressedBlockRow>> = if store_ch_opt is .Some(ch) { save_blocks(ch, rows, snaps) } else { Option.None }
+            res.store_wait_ns += std.perf.now_ns() - save_start
+            if move saved is .Some(winners) {
+                let at: u64 = 0u64
+                for row in move winners {
+                    stored.push(hydrate_db_block_entry(row, staged_blocks[at].entry.orig_bytes, staged_blocks[at].content_hash))
+                    at += 1u64
+                }
+            } else {
+                // Not saved, so send these whole and keep them whole. Everything saved earlier still replays.
+                save_failed = true
+                for sb in staged_blocks.view_of() {
+                    let raw_name: str = if sb.policy_slot == Option.Some(POLICY_TOOLS) { "tools_raw" }
+                        else if sb.policy_slot is .Some(_) { NEW_SESSION_SYS_POLICY }
+                        else { "unsaved" }
+                    stored.push(BlockCacheEntry { pass_ver: sb.entry.pass_ver, orig_bytes: sb.entry.orig_bytes, comp_bytes: sb.entry.orig_bytes, pass_name: raw_name })
+                }
+            }
+        }
+        let (winners, handles): (Vec<(u64, BlockCacheEntry)>, Vec<Option<BlockHandle>>) = cache_mu.with { mut st =>
             let entry_handles: Vec<Option<BlockHandle>> = []
-            let batch_blocks: Vec<CompressedBlockRow> = []
             let conflicts: Vec<(u64, BlockCacheEntry)> = []
             let plan = st.blocks.admission_plan()
             let bi: u64 = 0u64
@@ -3899,87 +4216,23 @@ priv fn resolve_scanned_request(
                     // Declined for capacity: an unchanged, unnamed winner reverts this block or policy to raw.
                     st.blocks.pin_if_fits(sb.key, sb.entry.clone()) ?? (BlockCacheEntry {}, false)
                 } else {
-                    st.blocks.put_if_absent(sb.key.clone(), sb.entry.clone())
+                    let (kept, fresh_entry) = st.blocks.put_if_absent(sb.key.clone(), stored[bi].clone())
+                    (kept, fresh_entry && stored[bi] == sb.entry)
                 }
-                if inserted {
-                    inserted_keys.push(sb.key.clone())
-                    if store_policy == StorePolicy.Persistent {
-                        batch_blocks.push(CompressedBlockRow {
-                            session_id: session_id.clone(),
-                            tool_use_id: sb.tool_use_id.clone(),
-                            content_hash: sb.content_hash.clone(),
-                            pass_ver: win.pass_ver,
-                            orig_bytes: win.orig_bytes.to_i64(),
-                            comp_bytes: win.comp_bytes.to_i64(),
-                            comp_text: move win.comp_text,
-                            pass_name: move win.pass_name,
-                            unchanged: if win.unchanged { 1 } else { 0 },
-                        })
-                    }
-                } else {
-                    conflicts.push((bi, win))
-                }
+                if !inserted { conflicts.push((bi, win)) }
                 entry_handles.push(if is_readonly_route { Option.None } else { st.blocks.handle(sb.key) })
                 bi += 1u64
             }
 
-            let batch_snaps: Vec<FileSnapshotRow> = []
-            if store_policy == StorePolicy.Persistent {
-                let si: u64 = 0u64
-                while si < staged_snaps.len() {
-                    let sn = staged_snaps[si]
-                    batch_snaps.push(FileSnapshotRow {
-                        session_id: sn.session_id.clone(),
-                        file_path: sn.file_path.clone(),
-                        content_hash: sn.content_hash.clone(),
-                        turn_seen: sn.turn_seen,
-                        content: sn.content.clone(),
-                    })
-                    si += 1u64
-                }
-                if batch_blocks.len() > 0u64 || batch_snaps.len() > 0u64 {
-                    if store_ch_opt is .Some(ch) {
-                        let sent_ok = send_store_command_nonblocking(
-                            ch,
-                            StoreCommand.PutBatch { blocks: move batch_blocks, snapshots: move batch_snaps },
-                        )
-                        if !sent_ok {
-                            // Full rollback: remove every block inserted by THIS request; leave snapshots untouched.
-                            let rk: u64 = 0u64
-                            while rk < inserted_keys.len() {
-                                let _ = st.blocks.remove(inserted_keys[rk])
-                                rk += 1u64
-                            }
-                            return (true, [], [])
-                        }
-                    } else {
-                        let rk: u64 = 0u64
-                        while rk < inserted_keys.len() {
-                            let _ = st.blocks.remove(inserted_keys[rk])
-                            rk += 1u64
-                        }
-                        return (true, [], [])
-                    }
+            // Snapshots only ever describe text whose blocks were saved (or MemoryOnly mode).
+            if !save_failed {
+                for sn in staged_snaps.view_of() {
+                    let _ = st.snapshots.put_latest(make_snapshot_cache_key(sn.session_id, sn.file_path), sn.clone())
                 }
             }
-
-            // Update SnapshotLru ONLY after PutBatch succeeded (or in MemoryOnly mode).
-            let su: u64 = 0u64
-            while su < staged_snaps.len() {
-                let sn = staged_snaps[su]
-                let skey = make_snapshot_cache_key(sn.session_id, sn.file_path)
-                let _ = st.snapshots.put_latest(skey, sn.clone())
-                su += 1u64
-            }
-            (false, conflicts, entry_handles)
+            (conflicts, entry_handles)
         }
-        if publish_failed {
-            res.replayed_stripped_bytes = 0u64
-            res.fail_open = true
-            res.rewritten = Option.None
-            res.sent_bytes = body.len
-            return res
-        }
+        if save_failed { store_missed = true }
         // Conflicts arrive in staging order. Reconcile both the wire edit and
         // its inspection outside the lock, including unchanged -> changed races.
         let wi = 0u64
@@ -4125,6 +4378,17 @@ priv fn resolve_scanned_request(
         }
     }
 
+    // Shorten every marker or none: one left at an hour behind a shortened one would be rejected upstream.
+    let can_shorten: bool = scan.hour_markers.len() > 0u64
+    for (ms, me) in scan.hour_markers.view_of() {
+        for ed in edits.view_of() { if ed.start < me && ms < ed.end { can_shorten = false } }
+    }
+    if can_shorten {
+        for (ms, me) in scan.hour_markers.view_of() {
+            edits.push(RawSpanEdit { start: ms, end: me, is_raw_json: true, text: "", raw_bytes: std.bytes.of_str(SHORT_MARKER) })
+        }
+    }
+
     // Filter out any edit cleared by a concurrent winner (`win.unchanged == true`).
     let final_edits: Vec<RawSpanEdit> = Vec.with_capacity<RawSpanEdit>(edits.len())
     let final_block_mods: u64 = settled.edits.len()
@@ -4144,6 +4408,7 @@ priv fn resolve_scanned_request(
                 res.sent_bytes = new_body.len()
                 res.blocks_modified = final_block_mods - prompt_edits_count
                 res.rewritten = Option.Some(move new_body)
+                res.short_cache = can_shorten
             },
             .None => {
                 res.new_stripped_bytes = 0u64
@@ -4160,6 +4425,11 @@ priv fn resolve_scanned_request(
     if !is_readonly_route {
         let sent: [u8] = if res.rewritten is .Some(nb) { nb.view_of() } else { body }
         extend_settled(mut settled, scan.targets, bases, move live_by_path, fresh, placed, sent)
+    }
+    // Reported like any other fail-open. What was saved earlier has still been replayed above.
+    if store_missed {
+        res.store_missed = true
+        res.fail_open = true
     }
     res
 }

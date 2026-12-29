@@ -1,0 +1,1306 @@
+namespace transfusion
+
+// Lean start profiler (`transfusion lean`):
+// Measures what each tool, MCP server, and skill costs in startup tokens and real billed USD
+// across the user's local Claude Code and Codex session logs, and whether it was ever used.
+//
+// Attribution is strictly per-session: each MCP server, skill, or tool is billed ONLY for the
+// sessions in which it was actually present in the prompt (never max-extrapolated across sessions).
+//
+// Read-only and advisory: never modifies agent configs, never disables tools or skills, and
+// never logs or stores credentials or private conversation text.
+
+priv const LEAN_MAX_FILE_BYTES: u64 = 128_000_000u64
+priv const LEAN_MAX_SKILL_FILE_BYTES: u64 = 65_536u64
+priv const LEAN_MAX_FILES_PER_AGENT: u64 = 2048u64
+
+@derive(std.Eq, std.Show, Copy)
+pub struct LeanOptions {
+    pub json: bool = false,
+    pub color: bool = true,
+}
+
+pub struct LeanArgs {
+    pub claude_dir: str = "",
+    pub codex_dir: str = "",
+    pub agents_skills_dir: str = "",
+    pub opts: LeanOptions = LeanOptions {},
+    pub color_choice: ColorChoice = ColorChoice.Auto,
+}
+
+@derive(std.Eq, std.Show)
+pub struct LeanItem {
+    pub name: str,
+    pub kind: str, // "mcp", "skill", "builtin"
+    pub eager_bytes: u64 = 0,
+    pub instr_bytes: u64 = 0,
+    pub deferred_bytes: u64 = 0,
+    pub calls: u64 = 0,
+    pub sessions_used: u64 = 0,
+    pub sessions_present: u64 = 0,
+    pub est_tokens: u64 = 0,
+    pub est_usd: f64 = 0.0,
+    pub status: str = "unused", // "unused", "rare", "active"
+}
+
+@derive(std.Eq, std.Show)
+pub struct LeanAgentSummary {
+    pub agent: str,
+    pub sessions: u64 = 0,
+    pub requests: u64 = 0,
+    pub total_usd: f64 = 0.0,
+    pub usd_per_1k_startup_tokens: f64 = 0.0,
+    pub mcps: Vec<LeanItem> = [],
+    pub skills_total: u64 = 0,
+    pub skills_used: u64 = 0,
+    pub skills_unused_tokens: u64 = 0,
+    pub skills_unused_usd: f64 = 0.0,
+    pub unused_skills: Vec<LeanItem> = [],
+    pub builtins: Vec<LeanItem> = [],
+    pub unused_total_tokens: u64 = 0,
+    pub unused_total_usd: f64 = 0.0,
+    pub rare_total_tokens: u64 = 0,
+    pub rare_total_usd: f64 = 0.0,
+}
+
+@derive(std.Eq, std.Show)
+pub struct LeanReport {
+    pub claude: LeanAgentSummary,
+    pub codex: LeanAgentSummary,
+}
+
+// ---------------------------------------------------------------------------
+// Internal accumulators
+// ---------------------------------------------------------------------------
+
+priv struct ItemAcc {
+    pub name: str,
+    pub kind: str,
+    pub sum_eager_bytes: u64 = 0,
+    pub sum_instr_bytes: u64 = 0,
+    pub sum_deferred_bytes: u64 = 0,
+    pub sessions_present: u64 = 0,
+    pub calls: u64 = 0,
+    pub sessions_used: u64 = 0,
+    pub last_session_tag: u64 = 0,
+    pub billed_usd: f64 = 0.0,
+}
+
+/// Per-session presence bytes so each item is billed ONLY for sessions where it appeared.
+priv struct SessItemBytes {
+    pub name: str,
+    pub eager_bytes: u64 = 0,
+    pub instr_bytes: u64 = 0,
+    pub deferred_bytes: u64 = 0,
+}
+
+priv struct ClaudeSessAcc {
+    pub mcps: Vec<SessItemBytes> = [],
+    pub mcp_idx: std.Map<str, u64> = std.Map.new(),
+    pub skills: Vec<SessItemBytes> = [],
+    pub skill_idx: std.Map<str, u64> = std.Map.new(),
+    pub builtins: Vec<SessItemBytes> = [],
+    pub builtin_idx: std.Map<str, u64> = std.Map.new(),
+}
+
+priv struct ClaudeAcc {
+    pub sessions: u64 = 0,
+    pub requests: u64 = 0,
+    pub total_usd: f64 = 0.0,
+    pub startup_usd_per_1k_acc: f64 = 0.0,
+    pub mcps: Vec<ItemAcc> = [],
+    pub mcp_idx: std.Map<str, u64> = std.Map.new(),
+    pub skills: Vec<ItemAcc> = [],
+    pub skill_idx: std.Map<str, u64> = std.Map.new(),
+    pub builtins: Vec<ItemAcc> = [],
+    pub builtin_idx: std.Map<str, u64> = std.Map.new(),
+    pub seen_tool_ids: std.Map<str, bool> = std.Map.new(),
+}
+
+priv fn ensure_item(mut items: Vec<ItemAcc>, mut idx_map: std.Map<str, u64>, name: str, kind: str) -> u64 {
+    match idx_map.lookup_str(name) {
+        .Some(i) => i,
+        .None => {
+            let i = items.len()
+            idx_map.insert(name.clone(), i)
+            items.push(ItemAcc { name: name.clone(), kind: kind.clone() })
+            i
+        },
+    }
+}
+
+priv fn ensure_sess_item(mut items: Vec<SessItemBytes>, mut idx_map: std.Map<str, u64>, name: str) -> u64 {
+    match idx_map.lookup_str(name) {
+        .Some(i) => i,
+        .None => {
+            let i = items.len()
+            idx_map.insert(name.clone(), i)
+            items.push(SessItemBytes { name: name.clone() })
+            i
+        },
+    }
+}
+
+priv fn note_item_call(mut item: ItemAcc, session_tag: u64) {
+    item.calls += 1u64
+    if item.last_session_tag != session_tag {
+        item.last_session_tag = session_tag
+        item.sessions_used += 1u64
+    }
+}
+
+priv fn mcp_server_from_tool_name(name: str) -> Option<str> {
+    if !name.starts_with("mcp__") { return .None }
+    let b: [u8] = name
+    let i: u64 = 5u64
+    while i + 1u64 < b.len {
+        if b[i] == 95u8 && b[i + 1u64] == 95u8 { // "__"
+            if i == 5u64 { return .None }
+            return .Some(std.text.from_utf8_lossy(b[5..i]))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Normalizes MCP section titles (e.g. `claude.ai Google Drive` -> `claude_ai_Google_Drive`)
+/// so instructions match the `mcp__<server>__*` tool prefix.
+priv fn normalize_mcp_heading(raw: str) -> str {
+    let trimmed = raw.trim()
+    let b: [u8] = trimmed
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for c in b {
+        let is_alnum = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8)
+        if is_alnum || c == 45u8 || c == 95u8 {
+            out.push_byte(c)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn bytes_to_tokens(bytes: u64) -> u64 {
+    (bytes + 2u64) / 4u64
+}
+
+priv fn lean_item_status(calls: u64, sessions_used: u64, total_sessions: u64) -> str {
+    if calls == 0u64 { return "unused" }
+    if total_sessions >= 10u64 && sessions_used * 20u64 <= total_sessions { return "rare" }
+    "active"
+}
+
+// ---------------------------------------------------------------------------
+// Claude JSONL pure parser (operates on one JSONL text blob; no I/O)
+// ---------------------------------------------------------------------------
+
+priv struct ClaudeUsageLine {
+    pub mid: str = "",
+    pub model: str = "",
+    pub input: u64 = 0,
+    pub cache_read: u64 = 0,
+    pub cache_write: u64 = 0,
+    pub cache_write_5m: u64 = 0,
+    pub cache_write_1h: u64 = 0,
+    pub output: u64 = 0,
+    pub has_usage: bool = false,
+}
+
+priv fn parse_claude_shape_line(line: [u8], mut sess: ClaudeSessAcc) {
+    let _ = try {
+        let p = std.json.Pull.new(line)
+        if !(p.peek_kind()? is .Object) { return }
+        p.enter_object()?
+        while true {
+            let .Some(k) = p.next_field_key()? else { break }
+            if std.json.key_eq(k, "shape") && p.peek_kind()? is .Object {
+                p.enter_object()?
+                while true {
+                    let .Some(sk) = p.next_field_key()? else { break }
+                    if std.json.key_eq(sk, "tools") && p.peek_kind()? is .Array {
+                        let srv_bytes = std.Map.new<str, u64>()
+                        p.enter_array()?
+                        while true {
+                            let .Some(kind) = p.next_elem_kind()? else { break }
+                            if !(kind is .Object) { p.skip_value()?; continue }
+                            let raw_tool = p.read_raw()?
+                            let tlen = raw_tool.len
+                            let tp = std.json.Pull.new(raw_tool)
+                            let tname = ""
+                            if tp.peek_kind()? is .Object {
+                                tp.enter_object()?
+                                while true {
+                                    let .Some(tk) = tp.next_field_key()? else { break }
+                                    if std.json.key_eq(tk, "name") && tp.peek_kind()? is .Str {
+                                        tname = tp.read_str()?
+                                    } else {
+                                        tp.skip_value()?
+                                    }
+                                }
+                            }
+                            if tname.len() == 0u64 { continue }
+                            match mcp_server_from_tool_name(tname) {
+                                .Some(srv) => {
+                                    let prev = srv_bytes.lookup_str(srv) ?? 0u64
+                                    srv_bytes.insert(srv, prev + tlen)
+                                },
+                                .None => {
+                                    let ix = ensure_sess_item(mut sess.builtins, mut sess.builtin_idx, tname)
+                                    if tlen > sess.builtins[ix].eager_bytes { sess.builtins[ix].eager_bytes = tlen }
+                                },
+                            }
+                        }
+                        let keys = srv_bytes.keys()
+                        for srv in keys.view_of() {
+                            let sz = srv_bytes.lookup_str(srv) ?? 0u64
+                            let ix = ensure_sess_item(mut sess.mcps, mut sess.mcp_idx, srv)
+                            if sz > sess.mcps[ix].eager_bytes { sess.mcps[ix].eager_bytes = sz }
+                        }
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn scan_startup_text_for_mcps_and_skills(text: str, mut sess: ClaudeSessAcc) {
+    let lines = std.text.lines(text)
+    let in_mcp = false
+    let cur_mcp = ""
+    let cur_mcp_bytes: u64 = 0u64
+    let in_skills = false
+    let srv_def = std.Map.new<str, u64>()
+
+    for line in lines.view_of() {
+        let trimmed = line.trim()
+        if trimmed == "# MCP Server Instructions" {
+            in_mcp = true
+            in_skills = false
+            continue
+        }
+        if in_mcp {
+            if line.starts_with("# ") && trimmed != "# MCP Server Instructions" {
+                if cur_mcp.len() > 0u64 {
+                    let ix = ensure_sess_item(mut sess.mcps, mut sess.mcp_idx, cur_mcp)
+                    if cur_mcp_bytes > sess.mcps[ix].instr_bytes { sess.mcps[ix].instr_bytes = cur_mcp_bytes }
+                }
+                cur_mcp = ""
+                cur_mcp_bytes = 0u64
+                in_mcp = false
+            } else if line.starts_with("## ") {
+                if cur_mcp.len() > 0u64 {
+                    let ix = ensure_sess_item(mut sess.mcps, mut sess.mcp_idx, cur_mcp)
+                    if cur_mcp_bytes > sess.mcps[ix].instr_bytes { sess.mcps[ix].instr_bytes = cur_mcp_bytes }
+                }
+                let raw_name = std.text.from_utf8_lossy(std.bytes.of_str(line).view_of()[3..line.len()])
+                cur_mcp = normalize_mcp_heading(raw_name)
+                cur_mcp_bytes = line.len() + 1u64
+                continue
+            } else if cur_mcp.len() > 0u64 {
+                cur_mcp_bytes += line.len() + 1u64
+            }
+        }
+
+        if trimmed.starts_with("mcp__") || trimmed.starts_with("- mcp__") {
+            let clean = if trimmed.starts_with("- ") {
+                std.text.from_utf8_lossy(std.bytes.of_str(trimmed).view_of()[2..trimmed.len()])
+            } else {
+                trimmed
+            }
+            if mcp_server_from_tool_name(clean) is .Some(srv) {
+                let prev = srv_def.lookup_str(srv) ?? 0u64
+                srv_def.insert(srv, prev + line.len() + 1u64)
+            }
+        }
+
+        if trimmed.starts_with("The following skills are available") {
+            in_skills = true
+            continue
+        }
+        if in_skills {
+            if line.starts_with("# ") || line.starts_with("## ") || trimmed.starts_with("</") {
+                in_skills = false
+            } else if line.starts_with("- ") {
+                let rest = std.text.from_utf8_lossy(std.bytes.of_str(line).view_of()[2..line.len()])
+                let pair_opt: Option<std.text.Pair> = try { Option.Some(std.text.split_once(rest, ":")?) } catch { std.NotFound { .. } => Option.None }
+                if pair_opt is .Some(pair) {
+                    let sname = pair.before.trim()
+                    if sname.len() > 0u64 && sname.len() <= 80u64 && !sname.contains(" ") {
+                        let ix = ensure_sess_item(mut sess.skills, mut sess.skill_idx, sname)
+                        let lsz = line.len() + 1u64
+                        if lsz > sess.skills[ix].instr_bytes { sess.skills[ix].instr_bytes = lsz }
+                    }
+                }
+            }
+        }
+    }
+    if cur_mcp.len() > 0u64 {
+        let ix = ensure_sess_item(mut sess.mcps, mut sess.mcp_idx, cur_mcp)
+        if cur_mcp_bytes > sess.mcps[ix].instr_bytes { sess.mcps[ix].instr_bytes = cur_mcp_bytes }
+    }
+    let dkeys = srv_def.keys()
+    for srv in dkeys.view_of() {
+        let sz = srv_def.lookup_str(srv) ?? 0u64
+        let ix = ensure_sess_item(mut sess.mcps, mut sess.mcp_idx, srv)
+        if sz > sess.mcps[ix].deferred_bytes { sess.mcps[ix].deferred_bytes = sz }
+    }
+}
+
+priv fn parse_claude_blob_line(line: [u8], mut sess: ClaudeSessAcc) {
+    let has_mcp = std.bytes.find(line, 0u64, line.len, b"MCP Server Instructions") < line.len
+    let has_sk = std.bytes.find(line, 0u64, line.len, b"The following skills are available") < line.len
+    if !has_mcp && !has_sk { return }
+    let _ = try {
+        let p = std.json.Pull.new(line)
+        if !(p.peek_kind()? is .Object) { return }
+        p.enter_object()?
+        while true {
+            let .Some(k) = p.next_field_key()? else { break }
+            if std.json.key_eq(k, "message") && p.peek_kind()? is .Object {
+                p.enter_object()?
+                while true {
+                    let .Some(mk) = p.next_field_key()? else { break }
+                    if std.json.key_eq(mk, "content") && p.peek_kind()? is .Array {
+                        p.enter_array()?
+                        while true {
+                            let .Some(bk) = p.next_elem_kind()? else { break }
+                            if !(bk is .Object) { p.skip_value()?; continue }
+                            p.enter_object()?
+                            while true {
+                                let .Some(fk) = p.next_field_key()? else { break }
+                                if std.json.key_eq(fk, "text") && p.peek_kind()? is .Str {
+                                    let txt = p.read_str()?
+                                    scan_startup_text_for_mcps_and_skills(txt, mut sess)
+                                } else {
+                                    p.skip_value()?
+                                }
+                            }
+                        }
+                    } else if std.json.key_eq(mk, "content") && p.peek_kind()? is .Str {
+                        let txt = p.read_str()?
+                        scan_startup_text_for_mcps_and_skills(txt, mut sess)
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn parse_claude_assistant_line(
+    line: [u8],
+    session_tag: u64,
+    mut acc: ClaudeAcc,
+) -> ClaudeUsageLine {
+    let out = ClaudeUsageLine {}
+    let _ = try {
+        let p = std.json.Pull.new(line)
+        if !(p.peek_kind()? is .Object) { return out }
+        p.enter_object()?
+        while true {
+            let .Some(k) = p.next_field_key()? else { break }
+            if std.json.key_eq(k, "requestId") && p.peek_kind()? is .Str {
+                let rid = p.read_str()?
+                if out.mid.len() == 0u64 { out.mid = rid }
+            } else if std.json.key_eq(k, "message") && p.peek_kind()? is .Object {
+                p.enter_object()?
+                while true {
+                    let .Some(mk) = p.next_field_key()? else { break }
+                    if std.json.key_eq(mk, "id") && p.peek_kind()? is .Str {
+                        out.mid = p.read_str()?
+                    } else if std.json.key_eq(mk, "model") && p.peek_kind()? is .Str {
+                        out.model = p.read_str()?
+                    } else if std.json.key_eq(mk, "usage") && p.peek_kind()? is .Object {
+                        out.has_usage = true
+                        p.enter_object()?
+                        while true {
+                            let .Some(uk) = p.next_field_key()? else { break }
+                            if std.json.key_eq(uk, "input_tokens") && p.peek_kind()? is .Number {
+                                out.input = p.read_u64()?
+                            } else if std.json.key_eq(uk, "cache_read_input_tokens") && p.peek_kind()? is .Number {
+                                out.cache_read = p.read_u64()?
+                            } else if std.json.key_eq(uk, "cache_creation_input_tokens") && p.peek_kind()? is .Number {
+                                out.cache_write = p.read_u64()?
+                            } else if std.json.key_eq(uk, "output_tokens") && p.peek_kind()? is .Number {
+                                out.output = p.read_u64()?
+                            } else if std.json.key_eq(uk, "cache_creation") && p.peek_kind()? is .Object {
+                                p.enter_object()?
+                                while true {
+                                    let .Some(ck) = p.next_field_key()? else { break }
+                                    if std.json.key_eq(ck, "ephemeral_5m_input_tokens") && p.peek_kind()? is .Number {
+                                        out.cache_write_5m = p.read_u64()?
+                                    } else if std.json.key_eq(ck, "ephemeral_1h_input_tokens") && p.peek_kind()? is .Number {
+                                        out.cache_write_1h = p.read_u64()?
+                                    } else {
+                                        p.skip_value()?
+                                    }
+                                }
+                            } else {
+                                p.skip_value()?
+                            }
+                        }
+                    } else if std.json.key_eq(mk, "content") && p.peek_kind()? is .Array {
+                        p.enter_array()?
+                        while true {
+                            let .Some(bk) = p.next_elem_kind()? else { break }
+                            if !(bk is .Object) { p.skip_value()?; continue }
+                            let btype = ""
+                            let tuid = ""
+                            let tname = ""
+                            let skill_arg = ""
+                            p.enter_object()?
+                            while true {
+                                let .Some(fk) = p.next_field_key()? else { break }
+                                if std.json.key_eq(fk, "type") && p.peek_kind()? is .Str {
+                                    btype = p.read_str()?
+                                } else if std.json.key_eq(fk, "id") && p.peek_kind()? is .Str {
+                                    tuid = p.read_str()?
+                                } else if std.json.key_eq(fk, "name") && p.peek_kind()? is .Str {
+                                    tname = p.read_str()?
+                                } else if std.json.key_eq(fk, "input") && p.peek_kind()? is .Object && tname == "Skill" {
+                                    p.enter_object()?
+                                    while true {
+                                        let .Some(ik) = p.next_field_key()? else { break }
+                                        if (std.json.key_eq(ik, "skill") || std.json.key_eq(ik, "name")) && p.peek_kind()? is .Str {
+                                            skill_arg = p.read_str()?
+                                        } else {
+                                            p.skip_value()?
+                                        }
+                                    }
+                                } else {
+                                    p.skip_value()?
+                                }
+                            }
+                            if btype == "tool_use" && tname.len() > 0u64 {
+                                if tuid.len() > 0u64 {
+                                    if acc.seen_tool_ids.contains_str(tuid) { continue }
+                                    acc.seen_tool_ids.insert(tuid, true)
+                                }
+                                match mcp_server_from_tool_name(tname) {
+                                    .Some(srv) => {
+                                        let ix = ensure_item(mut acc.mcps, mut acc.mcp_idx, srv, "mcp")
+                                        note_item_call(mut acc.mcps[ix], session_tag)
+                                    },
+                                    .None => {
+                                        let ix = ensure_item(mut acc.builtins, mut acc.builtin_idx, tname, "builtin")
+                                        note_item_call(mut acc.builtins[ix], session_tag)
+                                        if tname == "Skill" && skill_arg.len() > 0u64 {
+                                            let six = ensure_item(mut acc.skills, mut acc.skill_idx, skill_arg, "skill")
+                                            note_item_call(mut acc.skills[six], session_tag)
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    out
+}
+
+priv fn merge_session_items(
+    sess_items: [SessItemBytes],
+    sess_usd_per_1k: f64,
+    kind: str,
+    mut global_items: Vec<ItemAcc>,
+    mut global_idx: std.Map<str, u64>,
+) {
+    for si in sess_items {
+        let tot_b = si.eager_bytes + si.instr_bytes + si.deferred_bytes
+        if tot_b == 0u64 { continue }
+        let ix = ensure_item(mut global_items, mut global_idx, si.name, kind)
+        global_items[ix].sum_eager_bytes += si.eager_bytes
+        global_items[ix].sum_instr_bytes += si.instr_bytes
+        global_items[ix].sum_deferred_bytes += si.deferred_bytes
+        global_items[ix].sessions_present += 1u64
+        let tok = bytes_to_tokens(tot_b)
+        global_items[ix].billed_usd += tok.to_f64() * sess_usd_per_1k / 1000.0
+    }
+}
+
+/// Folds one Claude Code session JSONL text into `acc`. Pure (no filesystem effects).
+/// Attributes item USD strictly to this session's actual rates and presence.
+pub fn fold_claude_session_jsonl(content: str, session_tag: u64, mut acc: ClaudeAcc) {
+    let msgs: Vec<ClaudeUsageLine> = []
+    let msg_idx = std.Map.new<str, u64>()
+    let sess = ClaudeSessAcc {}
+    let line_no: u64 = 0u64
+
+    for line in content.lines() {
+        line_no += 1u64
+        if line.len() < 16u64 { continue }
+        let raw: [u8] = line
+        if std.bytes.find(raw, 0u64, raw.len, b"\"api-request-shape\"") < raw.len {
+            parse_claude_shape_line(raw, mut sess)
+        } else if std.bytes.find(raw, 0u64, raw.len, b"\"api-request-blob\"") < raw.len {
+            parse_claude_blob_line(raw, mut sess)
+        } else if std.bytes.find(raw, 0u64, raw.len, b"\"assistant\"") < raw.len {
+            let ul = parse_claude_assistant_line(raw, session_tag, mut acc)
+            if ul.has_usage && ul.model.len() > 0u64 {
+                let key = if ul.mid.len() > 0u64 { ul.mid.clone() } else { "L$line_no" }
+                match msg_idx.lookup_str(key) {
+                    .Some(ix) => { msgs[ix] = ul },
+                    .None => {
+                        let ix = msgs.len()
+                        msg_idx.insert(key, ix)
+                        msgs.push(ul)
+                    },
+                }
+            }
+        }
+    }
+
+    if msgs.len() == 0u64 { return }
+    acc.sessions += 1u64
+    let sess_usd_per_1k: f64 = 0.0
+    let prev_cached: u64 = 0u64
+    for i in 0..msgs.len() {
+        let m = msgs[i]
+        let u = UsageTokens {
+            input: m.input,
+            cache_write: m.cache_write,
+            cache_write_1h: m.cache_write_1h,
+            cache_read: m.cache_read,
+            output: m.output,
+        }
+        let cost = compute_cost_usd(RouteKind.AnthropicMessages, 200u16, m.model, u)
+        if cost <= 0.0 { continue }
+        acc.requests += 1u64
+        acc.total_usd += cost
+
+        let .Some(p) = lookup_request_pricing(m.model, u) else { continue }
+        let is_cold = i == 0u64 || (prev_cached > 0u64 && m.cache_read + 2_000u64 < prev_cached && m.cache_write > 2_000u64)
+        if is_cold {
+            let rate = if m.cache_write_1h > 0u64 { p.cache_write_1h_per_mtok } else { p.cache_write_5m_per_mtok }
+            sess_usd_per_1k += rate / 1000.0
+        } else {
+            sess_usd_per_1k += p.cache_read_per_mtok / 1000.0
+        }
+        prev_cached = m.cache_read + m.cache_write
+    }
+    acc.startup_usd_per_1k_acc += sess_usd_per_1k
+
+    // Attribute ONLY items present in THIS session against THIS session's actual USD-per-1K!
+    merge_session_items(sess.mcps.view_of(), sess_usd_per_1k, "mcp", mut acc.mcps, mut acc.mcp_idx)
+    merge_session_items(sess.skills.view_of(), sess_usd_per_1k, "skill", mut acc.skills, mut acc.skill_idx)
+    merge_session_items(sess.builtins.view_of(), sess_usd_per_1k, "builtin", mut acc.builtins, mut acc.builtin_idx)
+}
+
+priv fn finalize_claude_summary(acc: ClaudeAcc) -> LeanAgentSummary {
+    let mcps: Vec<LeanItem> = []
+    let unused_tok: u64 = 0u64
+    let unused_usd: f64 = 0.0
+    let rare_tok: u64 = 0u64
+    let rare_usd: f64 = 0.0
+
+    for m in acc.mcps.view_of() {
+        let pres = if m.sessions_present > 0u64 { m.sessions_present } else { 1u64 }
+        let avg_eager = m.sum_eager_bytes / pres
+        let avg_instr = m.sum_instr_bytes / pres
+        let avg_def = m.sum_deferred_bytes / pres
+        let tok_when_present = bytes_to_tokens(avg_eager + avg_instr + avg_def)
+        let st = lean_item_status(m.calls, m.sessions_used, acc.sessions)
+        let weighted_tok: u64 = if acc.sessions > 0u64 {
+            bytes_to_tokens((m.sum_eager_bytes + m.sum_instr_bytes + m.sum_deferred_bytes) / acc.sessions)
+        } else { tok_when_present }
+        if st == "unused" {
+            unused_tok += weighted_tok
+            unused_usd += m.billed_usd
+        } else if st == "rare" {
+            rare_tok += weighted_tok
+            rare_usd += m.billed_usd
+        }
+        mcps.push(LeanItem {
+            name: m.name.clone(),
+            kind: "mcp",
+            eager_bytes: avg_eager,
+            instr_bytes: avg_instr,
+            deferred_bytes: avg_def,
+            calls: m.calls,
+            sessions_used: m.sessions_used,
+            sessions_present: m.sessions_present,
+            est_tokens: tok_when_present,
+            est_usd: m.billed_usd,
+            status: st,
+        })
+    }
+    mcps.sort_by { a, b => b.est_usd.cmp(a.est_usd) }
+
+    let skills_total: u64 = 0u64
+    let skills_used: u64 = 0u64
+    let skills_unused_tok: u64 = 0u64
+    let skills_unused_usd: f64 = 0.0
+    let unused_skills: Vec<LeanItem> = []
+    for sk in acc.skills.view_of() {
+        if sk.sessions_present == 0u64 && sk.calls == 0u64 { continue }
+        skills_total += 1u64
+        let pres = if sk.sessions_present > 0u64 { sk.sessions_present } else { 1u64 }
+        let avg_instr = sk.sum_instr_bytes / pres
+        let tok = bytes_to_tokens(avg_instr)
+        if sk.calls > 0u64 {
+            skills_used += 1u64
+        } else {
+            let w_tok = if acc.sessions > 0u64 { bytes_to_tokens(sk.sum_instr_bytes / acc.sessions) } else { tok }
+            skills_unused_tok += w_tok
+            skills_unused_usd += sk.billed_usd
+            unused_tok += w_tok
+            unused_usd += sk.billed_usd
+            unused_skills.push(LeanItem {
+                name: sk.name.clone(),
+                kind: "skill",
+                instr_bytes: avg_instr,
+                calls: 0,
+                sessions_used: 0,
+                sessions_present: sk.sessions_present,
+                est_tokens: tok,
+                est_usd: sk.billed_usd,
+                status: "unused",
+            })
+        }
+    }
+    unused_skills.sort_by { a, b => b.est_usd.cmp(a.est_usd) }
+
+    let builtins: Vec<LeanItem> = []
+    for bi in acc.builtins.view_of() {
+        if bi.sessions_present == 0u64 { continue }
+        let avg_eager = bi.sum_eager_bytes / bi.sessions_present
+        let tok = bytes_to_tokens(avg_eager)
+        let st = lean_item_status(bi.calls, bi.sessions_used, acc.sessions)
+        builtins.push(LeanItem {
+            name: bi.name.clone(),
+            kind: "builtin",
+            eager_bytes: avg_eager,
+            calls: bi.calls,
+            sessions_used: bi.sessions_used,
+            sessions_present: bi.sessions_present,
+            est_tokens: tok,
+            est_usd: bi.billed_usd,
+            status: st,
+        })
+    }
+    builtins.sort_by { a, b => b.est_usd.cmp(a.est_usd) }
+
+    LeanAgentSummary {
+        agent: "Claude Code",
+        sessions: acc.sessions,
+        requests: acc.requests,
+        total_usd: acc.total_usd,
+        usd_per_1k_startup_tokens: acc.startup_usd_per_1k_acc,
+        mcps,
+        skills_total,
+        skills_used,
+        skills_unused_tokens: skills_unused_tok,
+        skills_unused_usd,
+        unused_skills,
+        builtins,
+        unused_total_tokens: unused_tok,
+        unused_total_usd: unused_usd,
+        rare_total_tokens: rare_tok,
+        rare_total_usd: rare_usd,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Codex parser (config.toml MCPs + skills + session JSONLs)
+// ---------------------------------------------------------------------------
+
+priv struct CodexAcc {
+    pub sessions: u64 = 0,
+    pub requests: u64 = 0,
+    pub total_usd: f64 = 0.0,
+    pub startup_usd_per_1k_acc: f64 = 0.0,
+    pub mcps: Vec<ItemAcc> = [],
+    pub mcp_idx: std.Map<str, u64> = std.Map.new(),
+    pub skills: Vec<ItemAcc> = [],
+    pub skill_idx: std.Map<str, u64> = std.Map.new(),
+    pub builtins: Vec<ItemAcc> = [],
+    pub builtin_idx: std.Map<str, u64> = std.Map.new(),
+}
+
+/// Extracts `[mcp_servers.<name>]` table names from Codex `config.toml` (names only, never values/env).
+pub fn parse_codex_mcp_servers(toml_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = std.Map.new<str, bool>()
+    for line in toml_text.lines() {
+        let t = line.trim()
+        if !t.starts_with("[mcp_servers.") || !t.ends_with("]") { continue }
+        let inner = std.text.from_utf8_lossy(std.bytes.of_str(t).view_of()[13..t.len() - 1u64])
+        let p_opt: Option<std.text.Pair> = try { Option.Some(std.text.split_once(inner, ".")?) } catch { std.NotFound { .. } => Option.None }
+        let srv = match p_opt {
+            .Some(pair) => pair.before.trim(),
+            .None => inner.trim(),
+        }
+        if srv.len() > 0u64 && !seen.contains_str(srv) {
+            seen.insert(srv.clone(), true)
+            out.push(srv)
+        }
+    }
+    out
+}
+
+/// Folds one Codex session JSONL into `acc`. Pure (no filesystem effects).
+pub fn fold_codex_session_jsonl(content: str, session_tag: u64, mut acc: CodexAcc) {
+    let cur_model = ""
+    let prev_tot_in: u64 = 0u64
+    let prev_tot_cr: u64 = 0u64
+    let prev_tot_out: u64 = 0u64
+    let has_prev_tot: bool = false
+    let sess_reqs: u64 = 0u64
+
+    for line in content.lines() {
+        if line.len() < 16u64 { continue }
+        let raw: [u8] = line
+        let is_ctx = std.bytes.find(raw, 0u64, raw.len, b"\"turn_context\"") < raw.len
+            || std.bytes.find(raw, 0u64, raw.len, b"\"session_meta\"") < raw.len
+        let is_resp = std.bytes.find(raw, 0u64, raw.len, b"\"response_item\"") < raw.len
+        let is_tok = std.bytes.find(raw, 0u64, raw.len, b"\"token_count\"") < raw.len
+        if !is_ctx && !is_resp && !is_tok { continue }
+
+        let _ = try {
+            let p = std.json.Pull.new(raw)
+            if !(p.peek_kind()? is .Object) { continue }
+            let row_type = ""
+            let payload_buf = std.bytes.Bytes.new()
+            p.enter_object()?
+            while true {
+                let .Some(k) = p.next_field_key()? else { break }
+                if std.json.key_eq(k, "type") && p.peek_kind()? is .Str {
+                    row_type = p.read_str()?
+                } else if std.json.key_eq(k, "payload") && p.peek_kind()? is .Object {
+                    payload_buf.push_bytes(p.read_raw()?)
+                } else {
+                    p.skip_value()?
+                }
+            }
+            let payload_raw = payload_buf.view_of()
+            if payload_raw.len == 0u64 { continue }
+            if row_type == "turn_context" || row_type == "session_meta" {
+                let pp = std.json.Pull.new(payload_raw)
+                pp.enter_object()?
+                while true {
+                    let .Some(pk) = pp.next_field_key()? else { break }
+                    if std.json.key_eq(pk, "model") && pp.peek_kind()? is .Str {
+                        cur_model = pp.read_str()?
+                    } else {
+                        pp.skip_value()?
+                    }
+                }
+            } else if row_type == "response_item" {
+                let pt = ""
+                let tname = ""
+                let pp = std.json.Pull.new(payload_raw)
+                pp.enter_object()?
+                while true {
+                    let .Some(pk) = pp.next_field_key()? else { break }
+                    if std.json.key_eq(pk, "type") && pp.peek_kind()? is .Str {
+                        pt = pp.read_str()?
+                    } else if std.json.key_eq(pk, "name") && pp.peek_kind()? is .Str {
+                        tname = pp.read_str()?
+                    } else {
+                        pp.skip_value()?
+                    }
+                }
+                if (pt == "function_call" || pt == "custom_tool_call") && tname.len() > 0u64 {
+                    match mcp_server_from_tool_name(tname) {
+                        .Some(srv) => {
+                            let ix = ensure_item(mut acc.mcps, mut acc.mcp_idx, srv, "mcp")
+                            note_item_call(mut acc.mcps[ix], session_tag)
+                        },
+                        .None => {
+                            let ix = ensure_item(mut acc.builtins, mut acc.builtin_idx, tname, "builtin")
+                            note_item_call(mut acc.builtins[ix], session_tag)
+                        },
+                    }
+                }
+            } else if row_type == "event_msg" && cur_model.len() > 0u64 {
+                let ev_type = ""
+                let last_in: u64 = 0u64
+                let last_cr: u64 = 0u64
+                let last_out: u64 = 0u64
+                let has_last: bool = false
+                let tot_in: u64 = 0u64
+                let tot_cr: u64 = 0u64
+                let tot_out: u64 = 0u64
+                let has_tot: bool = false
+                let pp = std.json.Pull.new(payload_raw)
+                pp.enter_object()?
+                while true {
+                    let .Some(pk) = pp.next_field_key()? else { break }
+                    if std.json.key_eq(pk, "type") && pp.peek_kind()? is .Str {
+                        ev_type = pp.read_str()?
+                    } else if std.json.key_eq(pk, "info") && pp.peek_kind()? is .Object {
+                        pp.enter_object()?
+                        while true {
+                            let .Some(ik) = pp.next_field_key()? else { break }
+                            if std.json.key_eq(ik, "last_token_usage") && pp.peek_kind()? is .Object {
+                                has_last = true
+                                pp.enter_object()?
+                                while true {
+                                    let .Some(lk) = pp.next_field_key()? else { break }
+                                    if std.json.key_eq(lk, "input_tokens") && pp.peek_kind()? is .Number { last_in = pp.read_u64()? }
+                                    else if std.json.key_eq(lk, "cached_input_tokens") && pp.peek_kind()? is .Number { last_cr = pp.read_u64()? }
+                                    else if std.json.key_eq(lk, "output_tokens") && pp.peek_kind()? is .Number { last_out = pp.read_u64()? }
+                                    else { pp.skip_value()? }
+                                }
+                            } else if std.json.key_eq(ik, "total_token_usage") && pp.peek_kind()? is .Object {
+                                has_tot = true
+                                pp.enter_object()?
+                                while true {
+                                    let .Some(tk) = pp.next_field_key()? else { break }
+                                    if std.json.key_eq(tk, "input_tokens") && pp.peek_kind()? is .Number { tot_in = pp.read_u64()? }
+                                    else if std.json.key_eq(tk, "cached_input_tokens") && pp.peek_kind()? is .Number { tot_cr = pp.read_u64()? }
+                                    else if std.json.key_eq(tk, "output_tokens") && pp.peek_kind()? is .Number { tot_out = pp.read_u64()? }
+                                    else { pp.skip_value()? }
+                                }
+                            } else {
+                                pp.skip_value()?
+                            }
+                        }
+                    } else {
+                        pp.skip_value()?
+                    }
+                }
+                if ev_type == "token_count" && has_last {
+                    if has_tot && has_prev_tot && tot_in == prev_tot_in && tot_cr == prev_tot_cr && tot_out == prev_tot_out {
+                        continue
+                    }
+                    if has_tot {
+                        prev_tot_in = tot_in
+                        prev_tot_cr = tot_cr
+                        prev_tot_out = tot_out
+                        has_prev_tot = true
+                    }
+                    let uncached = last_in.saturating_sub(last_cr)
+                    let u = UsageTokens { input: uncached, cache_read: last_cr, output: last_out }
+                    let cost = compute_cost_usd(RouteKind.OpenAiResponses, 200u16, cur_model, u)
+                    if cost > 0.0 {
+                        acc.requests += 1u64
+                        acc.total_usd += cost
+                        let .Some(pr) = lookup_request_pricing(cur_model, u) else { continue }
+                        if sess_reqs == 0u64 {
+                            acc.startup_usd_per_1k_acc += pr.input_per_mtok / 1000.0
+                        } else {
+                            acc.startup_usd_per_1k_acc += pr.cache_read_per_mtok / 1000.0
+                        }
+                        sess_reqs += 1u64
+                    }
+                }
+            }
+            true
+        } catch { std.json.Bad { .. } => false }
+    }
+    if sess_reqs > 0u64 { acc.sessions += 1u64 }
+}
+
+priv fn finalize_codex_summary(acc: CodexAcc) -> LeanAgentSummary {
+    let per_1k = acc.startup_usd_per_1k_acc
+    let mcps: Vec<LeanItem> = []
+    let unused_tok: u64 = 0u64
+    let unused_usd: f64 = 0.0
+    for m in acc.mcps.view_of() {
+        let tok = bytes_to_tokens(m.sum_eager_bytes + m.sum_instr_bytes)
+        let usd = tok.to_f64() * per_1k / 1000.0
+        let st = lean_item_status(m.calls, m.sessions_used, acc.sessions)
+        if st == "unused" { unused_tok += tok; unused_usd += usd }
+        mcps.push(LeanItem {
+            name: m.name.clone(),
+            kind: "mcp",
+            eager_bytes: m.sum_eager_bytes,
+            instr_bytes: m.sum_instr_bytes,
+            calls: m.calls,
+            sessions_used: m.sessions_used,
+            sessions_present: acc.sessions,
+            est_tokens: tok,
+            est_usd: usd,
+            status: st,
+        })
+    }
+    mcps.sort_by { a, b => b.calls.cmp(a.calls) }
+
+    let skills_total: u64 = 0u64
+    let skills_used: u64 = 0u64
+    let skills_unused_tok: u64 = 0u64
+    let skills_unused_usd: f64 = 0.0
+    let unused_skills: Vec<LeanItem> = []
+    for sk in acc.skills.view_of() {
+        skills_total += 1u64
+        let tok = bytes_to_tokens(sk.sum_instr_bytes)
+        let usd = tok.to_f64() * per_1k / 1000.0
+        if sk.calls > 0u64 {
+            skills_used += 1u64
+        } else {
+            skills_unused_tok += tok
+            skills_unused_usd += usd
+            unused_tok += tok
+            unused_usd += usd
+            unused_skills.push(LeanItem {
+                name: sk.name.clone(),
+                kind: "skill",
+                instr_bytes: sk.sum_instr_bytes,
+                sessions_present: acc.sessions,
+                est_tokens: tok,
+                est_usd: usd,
+                status: "unused",
+            })
+        }
+    }
+    unused_skills.sort_by { a, b => b.est_tokens.cmp(a.est_tokens) }
+
+    let builtins: Vec<LeanItem> = []
+    for bi in acc.builtins.view_of() {
+        builtins.push(LeanItem {
+            name: bi.name.clone(),
+            kind: "builtin",
+            calls: bi.calls,
+            sessions_used: bi.sessions_used,
+            status: lean_item_status(bi.calls, bi.sessions_used, acc.sessions),
+        })
+    }
+    builtins.sort_by { a, b => b.calls.cmp(a.calls) }
+
+    LeanAgentSummary {
+        agent: "Codex",
+        sessions: acc.sessions,
+        requests: acc.requests,
+        total_usd: acc.total_usd,
+        usd_per_1k_startup_tokens: per_1k,
+        mcps,
+        skills_total,
+        skills_used,
+        skills_unused_tokens: skills_unused_tok,
+        skills_unused_usd,
+        unused_skills,
+        builtins,
+        unused_total_tokens: unused_tok,
+        unused_total_usd: unused_usd,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem scanner (read-only)
+// ---------------------------------------------------------------------------
+
+priv fn collect_jsonl_files(dir: str, skip_tmp_projects: bool, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 5u64 || out.len() >= LEAN_MAX_FILES_PER_AGENT { return }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries.view_of() {
+        if out.len() >= LEAN_MAX_FILES_PER_AGENT { return }
+        if skip_tmp_projects && depth == 0u64 && e.name.starts_with("-tmp-") { continue }
+        let full = std.path.join(dir, e.name)
+        if e.kind == std.sys.FileKind.Dir {
+            collect_jsonl_files(full, skip_tmp_projects, depth + 1u64, mut out)
+        } else if e.kind == std.sys.FileKind.File && e.name.ends_with(".jsonl") {
+            out.push(full)
+        }
+    }
+}
+
+priv fn skill_listing_bytes_from_md(skill_name: str, md: str) -> u64 {
+    let desc_len: u64 = 120u64
+    for line in md.lines() {
+        let t = line.trim()
+        if t.starts_with("description:") {
+            let v = std.text.from_utf8_lossy(std.bytes.of_str(t).view_of()[12..t.len()]).trim()
+            if v.len() > 8u64 { desc_len = v.len() }
+            break
+        }
+    }
+    skill_name.len() + desc_len + 6u64
+}
+
+priv fn read_bounded_text_opt(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    let opt: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, max_bytes)?
+        Option.Some(std.text.from_utf8_lossy(bytes.view_of()))
+    } catch { std.sys.IoError { .. } => Option.None }
+    opt
+}
+
+priv fn scan_skill_dir(dir: str, mut items: Vec<ItemAcc>, mut idx_map: std.Map<str, u64>) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries.view_of() {
+        if e.name.starts_with(".") { continue }
+        if e.kind != std.sys.FileKind.Dir { continue }
+        let md_path = std.path.join(std.path.join(dir, e.name), "SKILL.md")
+        let md_text = read_bounded_text_opt(md_path, LEAN_MAX_SKILL_FILE_BYTES) ?? ""
+        let est_b = skill_listing_bytes_from_md(e.name, md_text)
+        let ix = ensure_item(mut items, mut idx_map, e.name, "skill")
+        if est_b > items[ix].sum_instr_bytes { items[ix].sum_instr_bytes = est_b }
+    }
+}
+
+pub fn scan_lean_report(claude_dir: str, codex_dir: str, agents_skills_dir: str) -> LeanReport needs { std.sys.Fs } {
+    // 1. Claude Code (strictly per-session attribution from actual Turn-1 shapes & blobs)
+    let c_acc = ClaudeAcc {}
+    let c_files: Vec<str> = []
+    if claude_dir.len() > 0u64 {
+        collect_jsonl_files(std.path.join(claude_dir, "projects"), true, 0u64, mut c_files)
+    }
+    for i in 0..c_files.len() {
+        let .Some(text) = read_bounded_text_opt(c_files[i], LEAN_MAX_FILE_BYTES) else { continue }
+        fold_claude_session_jsonl(text, i + 1u64, mut c_acc)
+    }
+
+    // 2. Codex (config.toml MCPs + installed skills + session logs)
+    let x_acc = CodexAcc {}
+    if codex_dir.len() > 0u64 {
+        let toml = read_bounded_text_opt(std.path.join(codex_dir, "config.toml"), 262_144u64) ?? ""
+        for srv in parse_codex_mcp_servers(toml).view_of() {
+            let _ = ensure_item(mut x_acc.mcps, mut x_acc.mcp_idx, srv, "mcp")
+        }
+        scan_skill_dir(std.path.join(codex_dir, "skills"), mut x_acc.skills, mut x_acc.skill_idx)
+    }
+    if agents_skills_dir.len() > 0u64 {
+        scan_skill_dir(agents_skills_dir, mut x_acc.skills, mut x_acc.skill_idx)
+    }
+    let x_files: Vec<str> = []
+    if codex_dir.len() > 0u64 {
+        collect_jsonl_files(std.path.join(codex_dir, "sessions"), false, 0u64, mut x_files)
+    }
+    for i in 0..x_files.len() {
+        let .Some(text) = read_bounded_text_opt(x_files[i], LEAN_MAX_FILE_BYTES) else { continue }
+        fold_codex_session_jsonl(text, i + 1u64, mut x_acc)
+    }
+
+    LeanReport {
+        claude: finalize_claude_summary(c_acc),
+        codex: finalize_codex_summary(x_acc),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering (human-readable text + JSON)
+// ---------------------------------------------------------------------------
+
+priv fn lean_pct(part: f64, total: f64) -> str {
+    if total <= 0.0 || part <= 0.0 { return "0.0%" }
+    let tenths: u64 = ((part * 1000.0 / total) + 0.5).to_u64()
+    let whole: u64 = tenths / 10u64
+    let frac: u64 = tenths % 10u64
+    "$whole.$frac%"
+}
+
+priv fn push_agent_text(mut b: std.text.Builder, s: LeanAgentSummary) {
+    b.push_str("=== ${s.agent} ===\n")
+    if s.sessions == 0u64 && s.mcps.len() == 0u64 && s.skills_total == 0u64 {
+        b.push_str("  No recorded sessions or configs found.\n\n")
+        return
+    }
+    if s.sessions > 0u64 {
+        b.push_str("  Sessions: ${s.sessions} · Requests: ${s.requests} · Billed (list rates): ${warn_format_usd_short(s.total_usd)}\n")
+        b.push_str("  Cost of 1,000 startup tokens across all sessions: ${warn_format_usd_short(s.usd_per_1k_startup_tokens)}\n")
+    } else {
+        b.push_str("  No recorded sessions yet (showing configured MCP servers and installed skills).\n")
+    }
+
+    if s.mcps.len() > 0u64 {
+        b.push_str("\n  MCP Servers (user-configurable; USD billed only for sessions where loaded):\n")
+        let shown_m: u64 = 0u64
+        for m in s.mcps.view_of() {
+            if s.sessions > 0u64 && m.est_usd < 0.05 && m.calls == 0u64 && m.est_tokens > 0u64 && shown_m >= 12u64 { continue }
+            shown_m += 1u64
+            let name_c = pad_cell(truncate_visible(sanitize_single_line(m.name), 24u64), 24u64)
+            let tok_s = if m.est_tokens > 0u64 { "~${format_tokens_short(m.est_tokens)} tok (${m.sessions_present}/${s.sessions})" } else { "configured" }
+            let usd_s = if m.est_usd > 0.0 { warn_format_usd_short(m.est_usd) } else { "-" }
+            let pct_s = if m.est_usd > 0.0 && s.total_usd > 0.0 { " (${lean_pct(m.est_usd, s.total_usd)})" } else { "" }
+            let tag = if m.status == "unused" { "UNUSED" } else if m.status == "rare" { "RARE  " } else { "active" }
+            b.push_str("    [$tag] $name_c  ${pad_cell(tok_s, 22u64)}  calls=${m.calls} (${m.sessions_used} sess)  $usd_s$pct_s\n")
+        }
+    }
+
+    if s.skills_total > 0u64 {
+        let unused_n = s.skills_total.saturating_sub(s.skills_used)
+        b.push_str("\n  Skills: ${s.skills_used}/${s.skills_total} used · $unused_n unused (~${format_tokens_short(s.skills_unused_tokens)} avg tok/turn, ~${warn_format_usd_short(s.skills_unused_usd)}, ${lean_pct(s.skills_unused_usd, s.total_usd)})\n")
+        let shown: u64 = 0u64
+        for sk in s.unused_skills.view_of() {
+            if shown >= 8u64 { break }
+            b.push_str("    [UNUSED] ${pad_cell(truncate_visible(sanitize_single_line(sk.name), 32u64), 32u64)}  ~${sk.est_tokens} tok  ${warn_format_usd_short(sk.est_usd)}\n")
+            shown += 1u64
+        }
+        if s.unused_skills.len() > 8u64 {
+            b.push_str("    ... and ${s.unused_skills.len() - 8u64} more unused skills\n")
+        }
+    }
+
+    if s.agent == "Claude Code" && s.builtins.len() > 0u64 {
+        let shown_b: u64 = 0u64
+        for bi in s.builtins.view_of() {
+            if bi.status != "unused" && bi.status != "rare" { continue }
+            if bi.est_usd < 0.50 { continue }
+            if shown_b == 0u64 {
+                b.push_str("\n  Heaviest unused/rare built-in tools (for short local jobs: transfusion run --local-tools -- claude -p ...):\n")
+            }
+            if shown_b >= 6u64 { break }
+            let tag = if bi.status == "unused" { "UNUSED" } else { "RARE  " }
+            b.push_str("    [$tag] ${pad_cell(truncate_visible(sanitize_single_line(bi.name), 24u64), 24u64)}  ~${bi.est_tokens} tok (${bi.sessions_present}/${s.sessions})  calls=${bi.calls}  ${warn_format_usd_short(bi.est_usd)}\n")
+            shown_b += 1u64
+        }
+    }
+
+    if s.unused_total_usd > 0.0 || s.rare_total_usd > 0.0 {
+        b.push_str("\n  Recoverable startup spend (per-session exact attribution) if you turn off:\n")
+        if s.unused_total_usd > 0.0 {
+            b.push_str("    Unused MCPs + skills:        ~${format_tokens_short(s.unused_total_tokens)} avg tok/turn (~${warn_format_usd_short(s.unused_total_usd)}, ${lean_pct(s.unused_total_usd, s.total_usd)})\n")
+        }
+        if s.rare_total_usd > 0.0 {
+            let comb_tok = s.unused_total_tokens + s.rare_total_tokens
+            let comb_usd = s.unused_total_usd + s.rare_total_usd
+            b.push_str("    Plus rarely-used MCPs (<5%): ~${format_tokens_short(comb_tok)} avg tok/turn (~${warn_format_usd_short(comb_usd)}, ${lean_pct(comb_usd, s.total_usd)})\n")
+        }
+    }
+    b.push_str("\n")
+}
+
+pub fn render_lean_text(rep: LeanReport) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("Transfusion Lean Start Audit (read-only)\n")
+    b.push_str("Shows what each MCP server, skill, and tool costs and whether it was used.\n")
+    b.push_str("Transfusion never disables tools or skills silently — you choose what to turn off.\n\n")
+    push_agent_text(mut b, rep.claude)
+    push_agent_text(mut b, rep.codex)
+    b.push_str("How to turn off items you do not need:\n")
+    b.push_str("  Claude MCPs:   claude mcp remove <name>  (or edit ~/.claude.json)\n")
+    b.push_str("  Claude skills: remove unused folders from ~/.claude/skills/\n")
+    b.push_str("  Codex MCPs:    remove unused [mcp_servers.<name>] blocks from ~/.codex/config.toml\n")
+    b.push_str("  Codex skills:  remove unused folders from ~/.codex/skills/ or ~/.agents/skills/\n")
+    b.push_str("  Short Claude:  transfusion run --mode=safe --local-tools -- claude -p \"...\"\n")
+    b.finish()
+}
+
+priv fn push_lean_item_json(mut out: std.bytes.Bytes, item: LeanItem) {
+    out.push_str("{\"name\":")
+    std.json.push_str(mut out, item.name)
+    out.push_str(",\"kind\":")
+    std.json.push_str(mut out, item.kind)
+    out.push_str(",\"eager_bytes\":")
+    out.push_u64(item.eager_bytes)
+    out.push_str(",\"instr_bytes\":")
+    out.push_u64(item.instr_bytes)
+    out.push_str(",\"deferred_bytes\":")
+    out.push_u64(item.deferred_bytes)
+    out.push_str(",\"est_tokens\":")
+    out.push_u64(item.est_tokens)
+    out.push_str(",\"sessions_present\":")
+    out.push_u64(item.sessions_present)
+    out.push_str(",\"calls\":")
+    out.push_u64(item.calls)
+    out.push_str(",\"sessions_used\":")
+    out.push_u64(item.sessions_used)
+    out.push_str(",\"est_usd\":")
+    out.push_str(format_f64_fixed(item.est_usd, 4u64))
+    out.push_str(",\"status\":")
+    std.json.push_str(mut out, item.status)
+    out.push_str("}")
+}
+
+priv fn push_agent_json(mut out: std.bytes.Bytes, s: LeanAgentSummary) {
+    out.push_str("{\"agent\":")
+    std.json.push_str(mut out, s.agent)
+    out.push_str(",\"sessions\":")
+    out.push_u64(s.sessions)
+    out.push_str(",\"requests\":")
+    out.push_u64(s.requests)
+    out.push_str(",\"total_usd\":")
+    out.push_str(format_f64_fixed(s.total_usd, 4u64))
+    out.push_str(",\"usd_per_1k_startup_tokens\":")
+    out.push_str(format_f64_fixed(s.usd_per_1k_startup_tokens, 4u64))
+    out.push_str(",\"skills_total\":")
+    out.push_u64(s.skills_total)
+    out.push_str(",\"skills_used\":")
+    out.push_u64(s.skills_used)
+    out.push_str(",\"skills_unused_tokens\":")
+    out.push_u64(s.skills_unused_tokens)
+    out.push_str(",\"skills_unused_usd\":")
+    out.push_str(format_f64_fixed(s.skills_unused_usd, 4u64))
+    out.push_str(",\"unused_total_tokens\":")
+    out.push_u64(s.unused_total_tokens)
+    out.push_str(",\"unused_total_usd\":")
+    out.push_str(format_f64_fixed(s.unused_total_usd, 4u64))
+    out.push_str(",\"rare_total_tokens\":")
+    out.push_u64(s.rare_total_tokens)
+    out.push_str(",\"rare_total_usd\":")
+    out.push_str(format_f64_fixed(s.rare_total_usd, 4u64))
+    out.push_str(",\"mcps\":[")
+    for i in 0..s.mcps.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_lean_item_json(mut out, s.mcps[i])
+    }
+    out.push_str("],\"unused_skills\":[")
+    for i in 0..s.unused_skills.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_lean_item_json(mut out, s.unused_skills[i])
+    }
+    out.push_str("],\"builtins\":[")
+    for i in 0..s.builtins.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_lean_item_json(mut out, s.builtins[i])
+    }
+    out.push_str("]}")
+}
+
+priv fn format_f64_fixed(v: f64, decimals: u64) -> str {
+    if std.f64.is_nan(v) || std.f64.is_infinite(v) || v <= 0.0 { return "0.0000" }
+    let scale: f64 = if decimals == 4u64 { 10_000.0 } else { 100.0 }
+    let scaled: u64 = (v * scale + 0.5).to_u64()
+    let div: u64 = if decimals == 4u64 { 10_000u64 } else { 100u64 }
+    let whole: u64 = scaled / div
+    let frac: u64 = scaled % div
+    let out = std.bytes.Bytes.with_capacity(20)
+    out.push_u64(whole)
+    out.push_byte(46u8)
+    if decimals == 4u64 {
+        if frac < 1000u64 { out.push_byte(48u8) }
+        if frac < 100u64 { out.push_byte(48u8) }
+    }
+    if frac < 10u64 { out.push_byte(48u8) }
+    out.push_u64(frac)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn render_lean_json(rep: LeanReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"claude\":")
+    push_agent_json(mut out, rep.claude)
+    out.push_str(",\"codex\":")
+    push_agent_json(mut out, rep.codex)
+    out.push_str("}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn run_lean_command(args: LeanArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    let claude_dir = if args.claude_dir.len() > 0u64 {
+        args.claude_dir.clone()
+    } else {
+        std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? "$home/.claude"
+    }
+    let codex_dir = if args.codex_dir.len() > 0u64 {
+        args.codex_dir.clone()
+    } else {
+        std.sys.Env.var_non_empty("CODEX_HOME") ?? "$home/.codex"
+    }
+    let agents_dir = if args.agents_skills_dir.len() > 0u64 {
+        args.agents_skills_dir.clone()
+    } else {
+        "$home/.agents/skills"
+    }
+    let rep = scan_lean_report(claude_dir, codex_dir, agents_dir)
+    let body = if args.opts.json { render_lean_json(rep) } else { render_lean_text(rep) }
+    cli_output(body)
+}

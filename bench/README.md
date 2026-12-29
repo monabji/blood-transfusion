@@ -13,6 +13,7 @@ All visualization and reporting scripts use **Python 3 stdlib only** (no `matplo
 | :--- | :--- |
 | `generate_corpus.py` | Generates the 500-payload synthetic/realistic corpus (`10 KB` → `2 MB`) across logs, dedup, junk, slicer, tools, mixed, and passthrough categories. |
 | `generate_trajectory_15turn.py` | Generates the deterministic 15-turn Anthropic `cache_control` trajectory fixture. |
+| `generate_trajectory_adaptive.py` | Generates the 8-turn repair session for the offline adaptive replay. `--min-bytes` grows it for latency runs. |
 | `verify_parity.py` | Verifies byte-identical compression output parity across Blood, Node.js, and Python. |
 | `run_microbench.py` | **Benchmark 1:** Compares Blood vs. Node.js vs. Python (`p50`/`p95`/`p99` µs, Peak RSS via `VmHWM` + `wait4`, binary/runtime sizes, pass attribution). |
 | `run_cache_audit.py` | **Benchmark 2:** Part A deterministic 15-turn prefix audit (with turn-8 SQLite restart & naive baseline contrast) + Part B live server-side KV cache audit. With `--driver claude` it loads tools normally, adds a no-proxy `direct` arm and primes every arm first. |
@@ -163,3 +164,23 @@ python3 bench/run_agent_eval.py --driver claude --concurrency 3 \
 ```
 
 Use `passthrough-5m` as a control for the lifetime change alone. On builds from `87c651b` onward, SSE timing starts at the proxy after request reception and ends at arrival of the chunk completing the first nonempty generated fragment, including reasoning or tool calls. The older metric was time to first body chunk. Compare only like builds. The harness now reports request-weighted p95, median streaming TTFT, and the number of timed streams alongside the historical task-weighted summaries. Missing or zero TTFT samples are counted separately from positive observations.
+
+## Offline adaptive-compression replay
+
+Compares Balanced with and without keeping the file named by a `Fix` prompt whole. It is a separate
+program: the shipped `transfusion` binary cannot select this policy.
+
+```bash
+blood run --release transfusion.adaptive_bench.main -- bench/fixtures/trajectory_adaptive_anthropic.jsonl
+python3 bench/generate_trajectory_adaptive.py --min-bytes 200000 --out /tmp/adaptive-200k.jsonl
+blood run --release transfusion.adaptive_bench.main -- /tmp/adaptive-200k.jsonl 200
+```
+
+Each arm fixes its policy and owns a private, never-evicting in-memory cache from turn one. The report lists
+what each arm sent for every tool result and compares the literal prefix at every earlier breakpoint. The pair
+is invalid (exit 1, no timings) if either arm fails open, fills its cache, loses a memo, breaks a prefix or
+rewrites an explicit range. The result says nothing about tool calls, accuracy, cost or completion time.
+
+## Pre-launch live study
+
+[PRELAUNCH.md](PRELAUNCH.md) has the matched before and after results, including where Balanced does not help.

@@ -1,0 +1,146 @@
+diff --git a/src/cli.blood b/src/cli.blood
+index 2a1bcd0..7901dd1 100644
+--- a/src/cli.blood
++++ b/src/cli.blood
+@@ -146,6 +146,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
+     let ro = ReceiptOptions {}
+     let short_cache = false
+     let no_title = false
++    let warm_connection = false
+     let local_tools = false
+     let context_file = ""
+     let context_start = 0u64
+@@ -171,6 +172,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
+         if arg == "--no-color" { cfg.color_choice = .Never; continue }
+         if (proxy || receipt) && arg == "--copy" { copy = true; continue }
+         if run && arg == "--codex-chatgpt" { codex_chatgpt = true; continue }
++        if run && arg == "--warm-connection" { warm_connection = true; continue }
+         if run && arg == "--no-title" { no_title = true; continue }
+         if run && arg == "--short-cache" { short_cache = true; continue }
+         if run && arg == "--local-tools" { local_tools = true; continue }
+@@ -308,6 +310,16 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
+             cfg.openai_upstream = CHATGPT_CODEX_UPSTREAM
+         }
+         let cmd: Vec<str> = []
++        if warm_connection {
++            let program = std.path.file_name(args[i]) ?? ""
++            if cfg.force_upstream is .Some(_) || cfg.anthropic_upstream != DEFAULT_ANTHROPIC_UPSTREAM
++                || (!codex_chatgpt && cfg.openai_upstream != DEFAULT_OPENAI_UPSTREAM) {
++                return .Err("--warm-connection cannot be combined with an upstream override")
++            }
++            cfg.warm_origin = if program == "claude" { DEFAULT_ANTHROPIC_UPSTREAM }
++                else if program == "codex" && codex_chatgpt { "https://chatgpt.com" }
++                else { return .Err("--warm-connection requires claude or --codex-chatgpt with codex") }
++        }
+         if context_start != 0 && context_file.len() == 0 { return .Err("--context-start requires --context-file") }
+         if context_start == 0 { context_start = 1 }
+         if no_title && ((std.path.file_name(args[i]) ?? "") != "claude" || i + 1 >= args.len
+diff --git a/src/cli_tests.blood b/src/cli_tests.blood
+index 96161c8..ca1c1a3 100644
+--- a/src/cli_tests.blood
++++ b/src/cli_tests.blood
+@@ -425,3 +425,15 @@ test "title suppression belongs to the print child only and preserves tools" {
+     assert parse_cli_args(["run", "--no-title", "codex", "exec", "task"]) is .Err(_)
+     assert parse_cli_args(["--no-title"]) is .Err(_)
+ }
++
++test "connection warming is opt-in and only uses the selected official origin" {
++    let .Ok(.Run(a)) = parse_cli_args(["run", "--warm-connection", "claude", "-p", "task"]) else { assert false; return }
++    assert a.cfg.warm_origin == DEFAULT_ANTHROPIC_UPSTREAM
++    let .Ok(.Run(b)) = parse_cli_args(["run", "--warm-connection", "--codex-chatgpt", "codex", "exec", "task"]) else { assert false; return }
++    assert b.cfg.warm_origin == "https://chatgpt.com"
++    let .Ok(.Run(c)) = parse_cli_args(["run", "claude"]) else { assert false; return }
++    assert c.cfg.warm_origin == ""
++    assert parse_cli_args(["run", "--warm-connection", "codex", "exec", "task"]) is .Err(_)
++    assert parse_cli_args(["run", "--warm-connection", "--upstream", "https://example.org", "claude"]) is .Err(_)
++    assert parse_cli_args(["--warm-connection"]) is .Err(_)
++}
+diff --git a/src/main.blood b/src/main.blood
+index 4d28d51..8a0a95f 100644
+--- a/src/main.blood
++++ b/src/main.blood
+@@ -471,6 +471,7 @@ Proxy options
+   --compact                 Single-line status for small terminals
+   --no-hud                  Plain request logs instead of the status box
+   --codex-chatgpt           Run Codex via its ChatGPT login and the local Responses proxy.
++  --warm-connection         Start one unauthenticated HEAD to Claude or ChatGPT during CLI startup.
+   --no-title                Claude -p only. Skip automatic title requests and terminal status updates.
+   --short-cache             Run only. Request a 5m Claude Code cache for short, continuous jobs.
+   --compact-reply          Request concise reporting for fresh claude -p, codex exec or opencode run jobs ending in -- TASK.
+diff --git a/src/proxy/protocol.blood b/src/proxy/protocol.blood
+index 290f9e2..2251db2 100644
+--- a/src/proxy/protocol.blood
++++ b/src/proxy/protocol.blood
+@@ -37,6 +37,7 @@ pub struct ProxyConfig {
+     pub cache_max_entries: u64 = DEFAULT_LRU_MAX_ENTRIES,
+     pub cache_max_bytes: u64 = DEFAULT_LRU_MAX_BYTES,
+     pub warm_load_limit: u64 = 4096,
++    pub warm_origin: str = "",
+     pub mode: transfusion.compress.CompressionMode = transfusion.compress.CompressionMode.Safe,
+     /// Set for the background service: the file its mode follows, and the name its status page gives.
+     pub control_path: str = "",
+diff --git a/src/proxy/server.blood b/src/proxy/server.blood
+index ac8e546..420c9bc 100644
+--- a/src/proxy/server.blood
++++ b/src/proxy/server.blood
+@@ -1207,6 +1207,19 @@ priv fn serve_connections(
+     }
+     scope {
+         let startup: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
++        // Share the reactor with real requests. A cold or failed probe never
++        // gates child startup and carries no incoming headers, body or credentials.
++        if cfg.warm_origin.len() > 0 {
++            let task = fork {
++                let request = http.ClientRequest.head("${cfg.warm_origin}/")
++                    .with_timeout(http.ClientTimeout { connect_ms: 650, headers_ms: 650, total_ms: 900, idle_ms: 650 })
++                let result: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(request)? }
++                if result is .Err(_) && !resolved.quiet {
++                    std.sys.Stdio.eprintln("[transfusion] connection warmup failed")
++                }
++            }
++            startup.push_linear(move task)
++        }
+         if tools.len > 0 && resolved.copied_export_tool.len() == 0 {
+             pending += 1
+             let task = fork {
+diff --git a/src/proxy/server_tests.blood b/src/proxy/server_tests.blood
+index dac045a..edf696e 100644
+--- a/src/proxy/server_tests.blood
++++ b/src/proxy/server_tests.blood
+@@ -1061,11 +1061,16 @@ priv fn pool_sse_abandon(port: u16) needs { std.sys.Net } fails { std.sys.IoErro
+ }
+ 
+ @derive(std.Eq, Copy)
+-priv enum PoolCase { Reuse, Sse, CloseHeader, IdleDrop, NoReplay, Abandon, Blocked }
++priv enum PoolCase { Warm, Reuse, Sse, CloseHeader, IdleDrop, NoReplay, Abandon, Blocked }
+ 
+ /// Drives one scenario through the proxy at `pp`; returns what went wrong, or `""`.
+ priv fn run_pool_case(case: PoolCase, pp: u16, m: PoolMock) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+     match case {
++        .Warm => {
++            if !wait_for_count(m.requests, 1u64) { return "no warmup request" }
++            std.time.sleep(std.time.millis(30))
++            if !pool_ok(pp, "after=1")? { return "first POST failed" }
++        },
+         .Reuse => {
+             let i: u64 = 0
+             while i < 5u64 {
+@@ -1121,7 +1126,9 @@ priv fn pool_scenario(case: PoolCase, allow_http: bool, allow_private_ips: bool)
+         let mock = fork {
+             let _ = try { run_pool_mock(m)?; true } catch { std.sys.IoError { .. } => false }
+         }
+-        cfg.force_upstream = Option.Some("http://127.0.0.1:${wait_for_port(m.port)}")
++        let origin = "http://127.0.0.1:${wait_for_port(m.port)}"
++        if case is .Warm { cfg.warm_origin = origin.clone() }
++        cfg.force_upstream = Option.Some(origin)
+         let proxy = fork {
+             proxy_ok.store(try { run_proxy_server_controlled(cfg, proxy_stop, proxy_port)?; true } catch { std.sys.IoError { .. } => false }, .Release)
+         }
+@@ -1148,6 +1155,7 @@ priv fn pool_scenario(case: PoolCase, allow_http: bool, allow_private_ips: bool)
+ 
+ test "pooled upstream: 5 sequential POSTs share one connection and shutdown closes it" {
+     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
++        assert pool_scenario(.Warm, true, true) == ("", 1u64, 2u64)
+         assert pool_scenario(.Reuse, true, true) == ("", 1u64, 5u64)
+     }
+ }

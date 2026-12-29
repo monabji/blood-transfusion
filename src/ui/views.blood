@@ -1,0 +1,893 @@
+namespace transfusion
+
+pub const UI_CANVAS_LOGO: u32 = 1
+pub const UI_CANVAS_SWITCH: u32 = 2
+pub const UI_CANVAS_BAG: u32 = 3
+pub const UI_CANVAS_ECG: u32 = 4
+pub const UI_CANVAS_CHART: u32 = 5
+pub const UI_CANVAS_HERO: u32 = 6
+
+/// Below this size the app asks for a bigger window instead of drawing a broken layout.
+pub const UI_MIN_WIDTH: u16 = 60
+pub const UI_MIN_HEIGHT: u16 = 18
+
+pub fn ui_logo_size(w: u16, h: u16) -> LogoSize {
+    if w < 78 || h < 24 { .Text } else if h < 33 { .Small } else if h < 38 { .Line } else { .Stacked }
+}
+
+priv fn ui_hero_text(s: UiState) -> str {
+    let t = if s.screen is .Charts { s.report.window } else { s.report.today }
+    hud_saved(t.saved_usd, t.cost_usd, t.unpriced_requests)
+}
+
+pub fn ui_art_frame(s: UiState, w: u16, h: u16) -> ArtFrame {
+    let t = s.report.today
+    let prompt = t.api_input + t.api_cache_write + t.api_cache_read
+    ArtFrame {
+        skin: s.skin(),
+        t: s.clock(),
+        fill: s.power(),
+        logo: ui_logo_size(w, h),
+        hero: ui_hero_text(s),
+        bag_level: if prompt > 0 { t.api_cache_read.to_f64() / prompt.to_f64() } else { 0.0 },
+        bag_live: s.is_flowing(),
+        bag_value: if prompt > 0 { format_pct_tenths(t.api_cache_read, prompt) } else { "--" },
+        bag_type: "today",
+        beats: s.art_beats(),
+        bars: if s.screen is .Charts { ui_daily_bars(s.report, s.now_ms, s.range_days) } else { [] },
+        bar_sel: s.day_sel,
+    }
+}
+
+pub fn ui_paint(d: tui.engine.Decl, l: tui.engine.Laid, mut g: terminal.Grid, f: ArtFrame) {
+    tui.paint_each_canvas(d, l, mut g) { slot, area, mut g =>
+        match slot.tag {
+            1 => paint_logo(area, mut g, f),
+            2 => paint_switch(area, mut g, f),
+            3 => paint_bag(area, mut g, f),
+            4 => paint_ecg(area, mut g, f),
+            5 => paint_chart(area, mut g, f),
+            6 => paint_hero(area, mut g, f),
+            _ => (),
+        }
+    }
+}
+
+/// Declares the whole frame.
+pub fn ui_draw(mut s: UiState, mut v: tui.View<UiMsg>) {
+    let k = s.skin()
+    let w = v.width()
+    let h = v.height()
+    let root = v.open_col(.{ background: k.bg, width: .Fill, height: .Fill })
+    if w < UI_MIN_WIDTH || h < UI_MIN_HEIGHT {
+        let g = v.open_col(.{ width: .Fill, height: .Fill, align: .Center, justify: .Center })
+        ui_bold(mut v, "blood transfusion", k.accent)
+        ui_txt(mut v, "Make this window at least ${UI_MIN_WIDTH} by ${UI_MIN_HEIGHT}", k.muted)
+        ui_txt(mut v, "It is ${w} by ${h} now", k.faint)
+        v.end(move g)
+        v.end(move root)
+        return
+    }
+    draw_top(mut v, s, k, w)
+    match s.screen {
+        .Home => draw_home(mut v, s, k, w, h),
+        .Vitals => draw_vitals(mut v, s, k, w, h),
+        .Requests => { if s.detail { draw_diff(mut v, mut s, k, w, h) } else { draw_requests(mut v, mut s, k, w, h) } },
+        .Charts => draw_charts(mut v, s, k, w, h),
+    }
+    draw_footer(mut v, s, k, w)
+    v.end(move root)
+    draw_overlay(mut v, mut s, k, w, h)
+    if s.toast.len() > 0 && s.now_ns < s.toast_until {
+        let edge = if s.toast_warn { k.warn } else { k.good }
+        let g = v.open_overlay("toast", .{
+            background: k.raised, border: .LeftThick, border_color: edge, padding: .{ top: 1, bottom: 1, left: 2, right: 2 },
+            anchor: .TopRight, offset_x: -2, offset_y: 2, max_width: 56, backdrop: false, trap_focus: false,
+        })
+        v.text_untrusted(s.toast, .{ foreground: k.text, wrap: true })
+        v.end(move g)
+    }
+}
+
+priv fn draw_top(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16) {
+    let bar = v.open_row(.{ width: .Fill, height: .Fixed(3), padding: .{ left: 2, right: 2, top: 1, bottom: 1 }, gap: 1 })
+    if w >= 88 {
+        ui_bold(mut v, "blood", k.accent)
+        ui_bold(mut v, "transfusion", k.text)
+        v.spacer(.Fixed(3), .Fixed(1))
+    }
+    let names: [str; 4] = ["Home", "Vitals", "Requests", "Charts"]
+    for i in 0..4 {
+        ui_pill(mut v, k, names[i], ui_screen_index(s.screen) == i, .Go(ui_screen_at(i)))
+    }
+    ui_gap_w(mut v)
+    let st = v.open_row(.{ gap: 1, height: .Fixed(1) })
+    if s.busy { ui_txt(mut v, "◌ working", k.muted) }
+    else if !s.on { ui_txt(mut v, "○ off", k.muted) }
+    else if !s.up { ui_bold(mut v, "● not answering", k.warn) }
+    else { ui_txt(mut v, "● on", k.good); if w >= 76 { ui_txt(mut v, ui_mode_name(s.mode_ix), k.faint) } }
+    v.end(move st)
+    v.on_click(.Go(.Home))
+    if s.demo {
+        let g = v.open_row(.{ background: k.warn, padding: .{ left: 1, right: 1 } })
+        ui_bold(mut v, if w >= 76 { "DEMO DATA" } else { "DEMO" }, k.bg)
+        v.end(move g)
+    }
+    v.end(move bar)
+}
+
+priv fn draw_footer(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16) {
+    let bar = v.open_row(.{ width: .Fill, height: .Fixed(2), padding: .{ left: 2, right: 2, bottom: 1 }, gap: if w >= 90 { 3 } else { 2 } })
+    match s.screen {
+        .Home => {
+            ui_hint(mut v, k, "↑↓", "choose", .Go(.Home))
+            ui_hint(mut v, k, "space", "change", ui_home_msg(s))
+            ui_hint(mut v, k, "←→", "screens", .Go(.Vitals))
+        },
+        .Vitals => { ui_hint(mut v, k, "←→", "screens", .Go(.Requests)); ui_hint(mut v, k, "r", "donor card", .Open(.Receipt)) },
+        .Requests => {
+            if s.detail {
+                ui_hint(mut v, k, "↑↓", "scroll", .Block(s.block_sel))
+                ui_hint(mut v, k, "tab", if w >= 90 { "next result" } else { "next" }, .Block((s.block_sel + 1) % std.num.max<u64>(s.blocks.len(), 1)))
+                ui_hint(mut v, k, "esc", "back", .Back)
+            } else {
+                ui_hint(mut v, k, "↑↓", "choose", .Row(s.row_sel + 1))
+                ui_hint(mut v, k, "enter", if w >= 90 { "before and after" } else { "compare" }, .Block(s.block_sel))
+            }
+        },
+        .Charts => {
+            ui_hint(mut v, k, "↑↓", "day", .Go(.Charts))
+            ui_hint(mut v, k, "tab", "range", .Range(if s.range_days == 7 { 30 } else if s.range_days == 30 { 90 } else { 7 }))
+        },
+    }
+    ui_gap_w(mut v)
+    ui_hint(mut v, k, "ctrl+p", "commands", .Open(.Palette))
+    if w >= 76 { ui_hint(mut v, k, "?", "help", .Open(.Help)) }
+    v.end(move bar)
+}
+
+// ---------------------------------------------------------------------------
+// Home: the switch, the mode, the agents
+// ---------------------------------------------------------------------------
+
+priv fn home_sentence(s: UiState, w: u16) -> str {
+    let who = s.covered()
+    if s.busy { return if s.on { "Pointing your agents back at their providers" } else { "Starting the proxy and checking that it answers" } }
+    if s.on && !s.up { return "The proxy stopped. Turn it off and on again." }
+    if who.len() == 0 { return if s.agents().len() == 0 { "No supported agent found on this computer" } else { "No agent is included. Pick one below." } }
+    if w < 76 { return if s.on { "Filtering $who" } else { "$who run as usual" } }
+    if s.on { "New $who sessions are filtered" } else { "$who will run as usual" }
+}
+
+priv fn draw_home(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16, h: u16) {
+    let size = ui_logo_size(w, h)
+    let roomy = h >= 30
+    let page = v.open_col(.{ width: .Fill, height: .Fill, align: .Center, justify: .Center })
+    v.canvas("logo", .{ tag: UI_CANVAS_LOGO, width: .Fixed(if size == .Text { 24 } else { 72 }), height: .Fixed(logo_canvas_rows(size).to_u16()) })
+    if (size == .Text && h >= 20) || roomy { ui_gap_h(mut v, 1) }
+    let box_w = std.num.min<u16>(w - 4, 82)
+
+    let pad: u8 = if roomy { 1 } else { 0 }
+    let card = v.open_row(.{
+        background: k.raised, border: .LeftThick, border_color: if s.on { k.accent } else { k.line },
+        padding: .{ top: pad, bottom: pad, left: 2, right: 2 }, width: .Fixed(box_w), gap: 3,
+    })
+    v.canvas("switch", .{ tag: UI_CANVAS_SWITCH, background: k.raised, width: .Fixed(ART_SWITCH_WIDTH.to_u16()), height: .Fixed(3) })
+    let words = v.open_col(.{ width: .Fill, clip: true })
+    let title = if s.busy { if s.on { "Turning off" } else { "Turning on" } } else if s.on { "Transfusion is on" } else { "Transfusion is off" }
+    ui_bold(mut v, title, k.text)
+    if s.problem.len() > 0 {
+        v.text_untrusted(s.problem, .{ foreground: k.warn, wrap: true, width: .Fill })
+    } else {
+        v.text_untrusted(home_sentence(s, w), .{ foreground: if s.on && !s.up && !s.busy { k.warn } else { k.muted }, width: .Fill })
+        if !s.busy {
+            let hint = v.open_row(.{ gap: 1, height: .Fixed(1) })
+            ui_txt(mut v, "space", if s.home_ix == 0 { k.accent_hi } else { k.faint })
+            ui_txt(mut v, if s.on { "turn off" } else { "turn on" }, k.faint)
+            v.end(move hint)
+        }
+    }
+    v.end(move words)
+    v.end(move card)
+    v.on_click(.Toggle)
+
+    ui_gap_h(mut v, 1)
+    let wide = box_w >= 72
+    let pair = v.open_row(.{ width: .Fixed(box_w), gap: 2 })
+    let inset: u8 = if roomy { 1 } else { 0 }
+    let modes = v.open_col(.{ background: k.panel, width: .Fill, padding: .{ top: 1, bottom: 1 } })
+    draw_home_title(mut v, k, "How much to filter", inset)
+    for i in 0..UI_MODES {
+        let on = i == s.mode_ix
+        draw_home_row(
+            mut v, k, if on { "●" } else { "○" }, ui_mode_name(i), if wide { ui_mode_about(i) } else { "" },
+            if on { k.accent } else { k.faint }, on, s.home_ix == 1 + i, .PickMode(i),
+        )
+    }
+    v.end(move modes)
+    let agents = v.open_col(.{ background: k.panel, width: .Fill, height: .Fill, padding: .{ top: 1, bottom: 1 } })
+    draw_home_title(mut v, k, "Agents", inset)
+    let list = s.agents()
+    for n in 0..list.len() {
+        let i = list[n]
+        let st = s.links[i]
+        let on = !s.skipped[i] && (st == .On || st == .Off)
+        let note = if st == .Custom { "own address" } else if st == .Unreadable { "can't edit config" }
+            else if s.skipped[i] { "skipped" } else if st == .On { "connected" } else if s.on { "not connected" } else { "ready" }
+        let shown = if i == 1 && s.codex_fast { "$note, Fast uses 2x" } else { note.clone() }
+        draw_home_row(
+            mut v, k, if on { "✓" } else { "·" }, link_name(i), if wide { shown } else { "" },
+            if on { k.good } else { k.faint }, on, s.home_ix == 1 + UI_MODES + n, .ToggleAgent(i),
+        )
+    }
+    if list.len() == 0 {
+        let none = v.open_row(.{ padding: .{ left: 2 } })
+        ui_txt(mut v, "None found", k.faint)
+        v.end(move none)
+    }
+    v.end(move agents)
+    v.end(move pair)
+
+    ui_gap_h(mut v, 1)
+    let line = v.open_row(.{ width: .Fixed(box_w), height: .Fixed(1), padding: .{ left: 2, right: 2 } })
+    if s.receipt.requests == 0 {
+        ui_txt(mut v, "Savings show up here after your first filtered session", k.faint)
+    } else {
+        let a = s.report.today
+        let b = s.report.last_7d
+        let c = s.report.all_time
+        draw_home_stat(mut v, k, hud_saved(a.saved_usd, a.cost_usd, a.unpriced_requests), if wide { "saved today" } else { "today" })
+        ui_gap_w(mut v)
+        draw_home_stat(mut v, k, hud_saved(b.saved_usd, b.cost_usd, b.unpriced_requests), if wide { "last 7 days" } else { "7 days" })
+        ui_gap_w(mut v)
+        draw_home_stat(mut v, k, hud_saved(c.saved_usd, c.cost_usd, c.unpriced_requests), "all time")
+    }
+    v.end(move line)
+    v.on_click(.Go(.Charts))
+    v.end(move page)
+}
+
+priv fn draw_home_title(mut v: tui.View<UiMsg>, k: UiSkin, title: str, gap: u8) {
+    let g = v.open_col(.{ padding: .{ left: 2, bottom: gap } })
+    ui_bold(mut v, title, k.text)
+    v.end(move g)
+}
+
+priv fn draw_home_stat(mut v: tui.View<UiMsg>, k: UiSkin, value: str, label: str) {
+    let g = v.open_row(.{ gap: 1, height: .Fixed(1) })
+    ui_bold(mut v, value, k.good)
+    ui_txt(mut v, label, k.faint)
+    v.end(move g)
+}
+
+/// One selectable line on Home. The highlighted one gets a bar on its left edge.
+priv fn draw_home_row(
+    mut v: tui.View<UiMsg>, k: UiSkin, mark: str, name: str, note: str, ink: tui.Color, on: bool, focus: bool, msg: UiMsg,
+) {
+    let g = v.open_row(.{
+        width: .Fill, height: .Fixed(1), gap: 1, padding: .{ right: 1 },
+        background: if focus { k.raised } else { k.panel }, hover_background: k.raised,
+    })
+    ui_txt(mut v, if focus { "▌" } else { " " }, k.accent)
+    ui_txt(mut v, mark, ink)
+    ui_cell(mut v, name, if on || focus { k.text } else { k.muted }, 11)
+    if note.len() > 0 { ui_txt(mut v, note, k.faint) }
+    v.end(move g)
+    v.on_click(msg)
+}
+
+// ---------------------------------------------------------------------------
+// Vitals
+// ---------------------------------------------------------------------------
+
+priv fn draw_reading(mut v: tui.View<UiMsg>, k: UiSkin, tall: bool, label: str, value: str, note: str, ink: tui.Color) {
+    let g = v.open_col(.{ width: .Fill, clip: true })
+    ui_txt(mut v, label, k.muted)
+    if tall { ui_gap_h(mut v, 2) }
+    ui_bold(mut v, value, ink)
+    ui_txt(mut v, note, k.faint)
+    v.end(move g)
+}
+
+/// The readings strip: money saved in large digits, then three supporting numbers.
+priv fn draw_strip(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16, h: u16, title: str, t: StatsTotals) {
+    let strip = v.open_row(.{ background: k.panel, width: .Fill, padding: .{ top: 1, bottom: 1, left: 2, right: 2 }, gap: 2 })
+    let hero = ui_hero_text(s)
+    let big = v.open_col(.{ width: .Fixed(if w >= 100 { 32 } else { 24 }), clip: true })
+    ui_txt(mut v, title, k.muted)
+    let tall = h >= 28
+    if tall { ui_gap_h(mut v, 1) }
+    if tall && big_fits(hero) {
+        v.canvas("hero", .{ tag: UI_CANVAS_HERO, background: k.panel, width: .Fill, height: .Fixed(3) })
+    } else {
+        if tall { ui_gap_h(mut v, 1) }
+        ui_bold(mut v, hero, k.good)
+        ui_txt(mut v, if big_fits(hero) { "estimated" } else { "no price for this model" }, k.faint)
+    }
+    v.end(move big)
+    let cut = (t.new_stripped_bytes + t.replayed_stripped_bytes) / 4
+    let prompt = t.api_input + t.api_cache_write + t.api_cache_read
+    draw_reading(mut v, k, tall, "Removed", if prompt > 0 { format_pct_tenths(cut, prompt + cut) } else { "--" }, "${format_tokens_short(cut)}${if w >= 76 { " tokens" } else { "" }}", k.text)
+    draw_reading(mut v, k, tall, "Cache hit", if prompt > 0 { format_pct_tenths(t.api_cache_read, prompt) } else { "--" }, "${format_tokens_short(t.api_cache_read)}${if w >= 76 { " reused" } else { "" }}", k.plasma)
+    if w >= 76 {
+        draw_reading(mut v, k, tall, "Billed", mark_unpriced(format_usd_compact(t.cost_usd), t.cost_usd, t.unpriced_requests), "at API rates", k.text)
+    }
+    if w >= 100 {
+        draw_reading(mut v, k, tall, "Added delay", if t.proxy_p95_us > 0 { format_latency_us(t.proxy_p95_us) } else { "--" }, "95% under", k.text)
+    }
+    v.end(move strip)
+}
+
+priv fn draw_vitals(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16, h: u16) {
+    let t = s.report.today
+    let page = v.open_row(.{ width: .Fill, height: .Fill, gap: 2, padding: .{ left: 2, right: 2, bottom: 1 } })
+    let bag = w >= 116 && h >= 24
+    if bag { v.canvas("bag", .{ tag: UI_CANVAS_BAG, width: .Fixed(ART_BAG_WIDTH.to_u16()), height: .Fill }) }
+    let main = v.open_col(.{ width: .Fill, height: .Fill, gap: 1 })
+    let inner = if bag { w - ART_BAG_WIDTH.to_u16() - 2 } else { w }
+    draw_strip(mut v, s, k, inner, h, "Saved today", t)
+
+    if s.warnings.len() > 0u64 && h >= 20 {
+        let bar = v.open_row(.{ background: k.raised, border: .LeftThick, border_color: k.warn, width: .Fill, padding: .{ left: 2, right: 2 }, gap: 1, clip: true })
+        ui_bold(mut v, "!", k.warn)
+        v.text_untrusted(format_warning_oneline(s.warnings[0]), .{ foreground: k.text, width: .Fill })
+        v.end(move bar)
+    }
+
+    // Short windows keep the numbers and the feed, and give up the trace.
+    if h >= 22 {
+        let pulse = v.open_col(ui_panel_box(k))
+        let note = if !s.on { "off" } else if s.is_flowing() { "filtering now" } else { "waiting for a request" }
+        ui_title(mut v, k, "Pulse", if inner >= 84 { "$note · each spike is a request, last 2 minutes" } else { note })
+        v.canvas("ecg", .{ tag: UI_CANVAS_ECG, background: k.panel, width: .Fill, height: .Fixed(if h >= 38 { 6 } else if h >= 30 { 4 } else { 3 }) })
+        v.end(move pulse)
+    }
+
+    let low = v.open_row(.{ width: .Fill, height: .Fill, gap: 2 })
+    if t.requests == 0 {
+        draw_empty_vitals(mut v, s, k)
+    } else {
+        if inner >= 90 {
+            let sources = v.open_col(.{ width: .Fixed(42), height: .Fill, clip: true, ..ui_panel_box(k) })
+            ui_title(mut v, k, "Filtered out", format_bytes_short(PassSavingsBytes.total(t.pass_savings)))
+            ui_gap_h(mut v, 1)
+            draw_passes(mut v, k, t.pass_savings, t.saved_cache_usd, h)
+            v.end(move sources)
+        }
+        draw_feed(mut v, s, k, inner, h)
+    }
+    v.end(move low)
+    v.end(move main)
+    v.end(move page)
+}
+
+priv fn draw_empty_vitals(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin) {
+    let g = v.open_col(.{ height: .Fill, align: .Center, justify: .Center, clip: true, ..ui_panel_box(k) })
+    if s.on {
+        ui_bold(mut v, "Nothing yet today", k.text)
+        ui_txt(mut v, "Start your agent the way you always do. Its requests appear here.", k.muted)
+    } else {
+        ui_bold(mut v, "Transfusion is off", k.text)
+        let row = v.open_row(.{ gap: 1, height: .Fixed(1) })
+        ui_hint(mut v, k, "o", "turn it on", .Toggle)
+        v.end(move row)
+    }
+    v.end(move g)
+}
+
+priv fn draw_passes(mut v: tui.View<UiMsg>, k: UiSkin, p: PassSavingsBytes, cache_usd: f64, h: u16) {
+    if cache_usd != 0.0 {
+        let row = v.open_row(.{ width: .Fill, height: .Fixed(1), gap: 1 })
+        ui_cell(mut v, "Cheaper cache writes", k.text, 24)
+        ui_cell(mut v, format_saved_usd(cache_usd), if cache_usd > 0.0 { k.good } else { k.muted }, 8, true)
+        v.end(move row)
+    }
+    let vals = pass_vals_array(p)
+    let total = PassSavingsBytes.total(p)
+    let names: [str; 6] = ["Logs", "Repeats", "Long code", "Junk files", "Tools", "System"]
+    if total == 0 { ui_txt(mut v, if cache_usd != 0.0 { "No text needed removing" } else { "Nothing needed filtering" }, k.faint); return }
+    let share = allocate_shares(vals, total, 100)
+    let peak = 0u64
+    for i in 0..6 { if vals[i] > peak { peak = vals[i] } }
+    let shown = 0u64
+    for i in 0..6 {
+        if vals[i] == 0 { continue }
+        if shown > 0 && h >= 38 { ui_gap_h(mut v, 1) }
+        shown += 1
+        let row = v.open_row(.{ width: .Fill, height: .Fixed(1), gap: 1 })
+        ui_cell(mut v, names[i], k.text, 10)
+        ui_bar(mut v, vals[i].to_f64() / peak.to_f64(), 13, art_mix(k.accent, k.accent_lo, i.to_f64() * 0.11), k.line)
+        ui_cell(mut v, format_bytes_short(vals[i]), k.muted, 8, true)
+        ui_cell(mut v, "${share[i]}%", k.faint, 4, true)
+        v.end(move row)
+    }
+}
+
+priv fn draw_feed(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16, h: u16) {
+    let g = v.open_col(.{ height: .Fill, clip: true, ..ui_panel_box(k) })
+    ui_title(mut v, k, "Latest", "${ui_plural(s.report.today.requests, "request")} today")
+    if h >= 26 { ui_gap_h(mut v, 1) }
+    for i in 0..std.num.min<u64>(s.rows.len(), 24) {
+        let r = s.rows[i].clone()
+        let row = v.open_row(.{ width: .Fill, height: .Fixed(1), gap: 2, hover_background: k.raised })
+        ui_cell(mut v, ui_age(s.now_ms, r.ts + r.total_ms), if i == 0 { k.accent_hi } else { k.faint }, 4, true)
+        ui_cell(mut v, ui_model(r.model), if i == 0 { k.text } else { k.muted }, 12)
+        if w >= 130 { draw_mix(mut v, k, r, 0, 16) }
+        ui_gap_w(mut v)
+        let cut = row_cut_tokens(r)
+        ui_cell(mut v, if cut > 0 { "−${format_tokens_short(cut)}" } else if r.saved_usd > 0.005 { "−${format_usd_compact(r.saved_usd)}" } else { "" }, k.good, 7, true)
+        ui_cell(mut v, format_usd_compact(r.cost_usd), k.muted, 8, true)
+        v.end(move row)
+        v.on_click(.Go(.Requests))
+    }
+    v.end(move g)
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+priv fn row_cut_tokens(r: RequestRow) -> u64 {
+    (clamp_pos_u64(r.new_stripped_bytes) + clamp_pos_u64(r.replayed_stripped_bytes)) / 4
+}
+
+priv fn row_prompt(r: RequestRow) -> u64 {
+    clamp_pos_u64(r.api_input) + clamp_pos_u64(r.api_cache_write) + clamp_pos_u64(r.api_cache_read)
+}
+
+/// One request's prompt as a bar: reused, new and removed. With `peak`, length shows its size.
+priv fn draw_mix(mut v: tui.View<UiMsg>, k: UiSkin, r: RequestRow, peak: u64, width: u64) {
+    let cut = row_cut_tokens(r)
+    let read = clamp_pos_u64(r.api_cache_read)
+    let total = row_prompt(r) + cut
+    let len = if peak > 0 { std.num.clamp<u64>((total * width + peak / 2) / peak, 1, width) } else { width }
+    let p = if total > 0 { allocate_shares([read, total - cut - read, cut, 0, 0, 0], total, len) } else { [0u64, 0, 0, 0, 0, 0] }
+    let g = v.open_rich(.{ width: .Fixed(width.to_u16()) })
+    v.span(std.text.repeat("━", p[0]), .{ foreground: k.plasma })
+    v.span(std.text.repeat("━", p[1]), .{ foreground: k.accent })
+    v.span(std.text.repeat("╌", p[2]), .{ foreground: k.muted })
+    v.span(std.text.repeat(" ", width - p[0] - p[1] - p[2]), .{ foreground: k.faint })
+    v.end_rich(move g)
+}
+
+priv fn draw_key(mut v: tui.View<UiMsg>, k: UiSkin, mark: str, ink: tui.Color, label: str) {
+    let g = v.open_row(.{ gap: 1, height: .Fixed(1) })
+    ui_txt(mut v, mark, ink)
+    ui_txt(mut v, label, k.faint)
+    v.end(move g)
+}
+
+priv fn draw_requests(mut v: tui.View<UiMsg>, mut s: UiState, k: UiSkin, w: u16, h: u16) {
+    let page = v.open_row(.{ width: .Fill, height: .Fill, gap: 2, padding: .{ left: 2, right: 2, bottom: 1 } })
+    if s.rows.len() == 0 {
+        let g = v.open_col(.{ height: .Fill, align: .Center, justify: .Center, ..ui_panel_box(k) })
+        ui_bold(mut v, "No requests recorded yet", k.text)
+        ui_txt(mut v, "Each filtered request lands here, with what was removed and why.", k.muted)
+        v.end(move g)
+        v.end(move page)
+        return
+    }
+    let side = w >= 116
+    let list_w = (if side { w - 4 - 2 - UI_DETAIL_WIDTH } else { w - 4 }).to_u64()
+    // Everything but the bar: edge, age, mark, model, removed, cost and their gaps.
+    let bar = if list_w >= 64 { std.num.min<u64>(list_w - 51, 60) } else { 0u64 }
+    // Top bar 3, footer 2, page gap 1, panel padding 2, header and gap 2.
+    let visible = std.num.max<u64>(h.to_u64().saturating_sub(10), 1)
+    s.list_rows = visible
+    let first = if s.row_sel >= visible { s.row_sel + 1 - visible } else { 0 }
+    let last = std.num.min<u64>(first + visible, s.rows.len())
+    let peak = 1u64
+    for i in first..last { let n = row_prompt(s.rows[i]) + row_cut_tokens(s.rows[i]); if n > peak { peak = n } }
+
+    let list = v.open_col(.{ background: k.panel, width: .Fill, height: .Fill, padding: .{ top: 1, bottom: 1 }, clip: true })
+    let head = v.open_row(.{ width: .Fill, height: .Fixed(1), gap: 1, padding: .{ right: 2 } })
+    ui_txt(mut v, " ", k.faint)
+    ui_cell(mut v, "When", k.faint, 4, true)
+    ui_txt(mut v, " ", k.faint)
+    ui_cell(mut v, "Model", k.faint, 14)
+    if bar > 0 {
+        let keys = v.open_row(.{ gap: 2, width: .Fixed(bar.to_u16()), height: .Fixed(1), clip: true })
+        draw_key(mut v, k, "━", k.plasma, "reused")
+        draw_key(mut v, k, "━", k.accent, "new")
+        if bar >= 28 { draw_key(mut v, k, "╌", k.muted, "removed") }
+        v.end(move keys)
+    }
+    ui_gap_w(mut v)
+    ui_cell(mut v, "Removed", k.faint, 8, true)
+    ui_cell(mut v, "Billed", k.faint, 8, true)
+    v.end(move head)
+    ui_gap_h(mut v, 1)
+    for i in first..last {
+        let r = s.rows[i].clone()
+        let on = i == s.row_sel
+        let g = v.open_row(.{
+            width: .Fill, height: .Fixed(1), gap: 1, padding: .{ right: 2 },
+            background: if on { k.raised } else { k.panel }, hover_background: k.raised,
+        })
+        ui_txt(mut v, if on { "▌" } else { " " }, k.accent)
+        ui_cell(mut v, ui_age(s.now_ms, r.ts), k.faint, 4, true)
+        ui_txt(mut v, if r.new_stripped_bytes > 0 { "•" } else { " " }, k.accent)
+        ui_cell(mut v, ui_model(r.model), if on { k.text } else { k.muted }, 14)
+        if bar > 0 { draw_mix(mut v, k, r, peak, bar) }
+        ui_gap_w(mut v)
+        let cut = row_cut_tokens(r)
+        ui_cell(mut v, if cut > 0 { "−${format_tokens_short(cut)}" } else { "" }, k.good, 8, true)
+        ui_cell(mut v, format_usd_compact(r.cost_usd), if on { k.text } else { k.muted }, 8, true)
+        v.end(move g)
+        v.on_click(.Row(i))
+    }
+    v.end(move list)
+    if side { draw_request_detail(mut v, s, k) }
+    v.end(move page)
+}
+
+/// Splits the prompt like a centrifuged sample: reused, new, and what was filtered out.
+priv fn draw_sample(mut v: tui.View<UiMsg>, k: UiSkin, reused: u64, fresh: u64, cut: u64, width: u64) {
+    let total = reused + fresh + cut
+    if total == 0 { return }
+    let parts = allocate_shares([reused, fresh, cut, 0, 0, 0], total, width)
+    let g = v.open_rich(.{ width: .Fixed(width.to_u16()) })
+    v.span(std.text.repeat("█", parts[0]), .{ foreground: k.plasma })
+    v.span(std.text.repeat("█", parts[1]), .{ foreground: k.accent })
+    v.span(std.text.repeat("░", parts[2]), .{ foreground: k.muted })
+    v.end_rich(move g)
+    ui_gap_h(mut v, 1)
+    legend(mut v, k, k.plasma, "■", "Reused from cache", reused, total)
+    legend(mut v, k, k.accent, "■", "New", fresh, total)
+    legend(mut v, k, k.muted, "░", "Removed", cut, total)
+}
+
+priv fn legend(mut v: tui.View<UiMsg>, k: UiSkin, ink: tui.Color, mark: str, label: str, tokens: u64, total: u64) {
+    let g = v.open_row(.{ width: .Fill, height: .Fixed(1), gap: 1 })
+    ui_txt(mut v, mark, ink)
+    ui_txt(mut v, label, k.muted)
+    ui_gap_w(mut v)
+    ui_cell(mut v, format_tokens_short(tokens), k.text, 7, true)
+    ui_cell(mut v, format_pct_tenths(tokens, total), k.faint, 7, true)
+    v.end(move g)
+}
+
+priv fn draw_fact_pair(mut v: tui.View<UiMsg>, k: UiSkin, a: str, av: str, b: str, bv: str) {
+    let g = v.open_row(.{ width: .Fill, height: .Fixed(2), gap: 2 })
+    for side in 0..2 {
+        let c = v.open_col(.{ width: .Fill, clip: true })
+        ui_txt(mut v, if side == 0 { a } else { b }, k.faint)
+        ui_bold(mut v, if side == 0 { av } else { bv }, k.text)
+        v.end(move c)
+    }
+    v.end(move g)
+    ui_gap_h(mut v, 1)
+}
+
+const UI_DETAIL_WIDTH: u16 = 42
+
+priv fn draw_request_detail(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin) {
+    let r = s.rows[s.row_sel].clone()
+    let g = v.open_col(.{ background: k.panel, padding: .{ top: 1, right: 2, bottom: 1, left: 2 }, width: .Fixed(UI_DETAIL_WIDTH), height: .Fill, clip: true })
+    ui_title(mut v, k, ui_model(r.model), ui_age_ago(s.now_ms, r.ts))
+    ui_gap_h(mut v, 1)
+    let fresh = clamp_pos_u64(r.api_input) + clamp_pos_u64(r.api_cache_write)
+    draw_sample(mut v, k, clamp_pos_u64(r.api_cache_read), fresh, row_cut_tokens(r), UI_DETAIL_WIDTH.to_u64() - 4)
+    ui_gap_h(mut v, 1)
+    let unpriced = if is_unpriced_row(r) { 1u64 } else { 0u64 }
+    draw_fact_pair(mut v, k, "Est. saved", mark_unpriced(format_saved_usd(r.saved_usd), r.cost_usd, unpriced), "Billed", mark_unpriced(format_usd(r.cost_usd), r.cost_usd, unpriced))
+    draw_fact_pair(mut v, k, "Added delay", format_latency_us(clamp_pos_u64(r.proxy_us)), "First token", format_duration_ms(clamp_pos_u64(r.ttft_ms)))
+    ui_title(mut v, k, "Newly filtered", if s.blocks.len() > 0 { "enter to compare" } else { "" })
+    if s.blocks.len() == 0 {
+        let note = if row_cut_tokens(r) > 0 {
+            "Everything removed here was filtered on an earlier turn and replayed unchanged, which keeps the cache valid."
+        } else if r.saved_cache_usd > 0.0 {
+            "Nothing was removed. The newest part of the prompt was cached for five minutes instead of an hour, which costs less to write."
+        } else if r.saved_cache_usd < 0.0 {
+            "The session paused for over five minutes, so part of its cache had to be written again. It keeps the longer cache from here on."
+        } else {
+            "Nothing in this request needed filtering."
+        }
+        v.text(note, .{ foreground: k.faint, wrap: true })
+    }
+    for i in 0..s.blocks.len() {
+        let b = s.blocks[i].clone()
+        let on = i == s.block_sel
+        let row = v.open_row(.{ width: .Fill, height: .Fixed(1), gap: 1, hover_background: k.raised })
+        ui_txt(mut v, if on { "▸" } else { " " }, k.accent)
+        ui_cell(mut v, if b.file_path.len() > 0 { b.file_path } else { "${b.tool_name} output" }, if on { k.text } else { k.muted }, 20)
+        ui_gap_w(mut v)
+        ui_txt(mut v, "${format_bytes_short(clamp_pos_u64(b.orig_bytes))} → ${format_bytes_short(clamp_pos_u64(b.comp_bytes))}", k.good)
+        v.end(move row)
+        v.on_click(.Block(i))
+    }
+    v.end(move g)
+}
+
+priv fn draw_diff_side(mut v: tui.View<UiMsg>, k: UiSkin, no: u64, text: str, changed: bool, before: bool) {
+    let tint = if before { k.accent_lo } else { k.good }
+    let bg = if changed && no > 0 { k.panel.tint(tint, if before { 110 } else { 34 }) } else { k.panel }
+    let g = v.open_row(.{ background: bg, width: .Fill, height: .Fixed(1), clip: true, gap: 1 })
+    ui_cell(mut v, if no > 0 { "$no" } else { "" }, k.faint, 5, true)
+    // Fill, not hug, so a long line can't squeeze the number column.
+    v.text_untrusted(text, .{ foreground: if changed { k.text } else { k.muted }, width: .Fill })
+    v.end(move g)
+}
+
+priv fn draw_diff(mut v: tui.View<UiMsg>, mut s: UiState, k: UiSkin, w: u16, h: u16) {
+    if s.block_sel >= s.blocks.len() { return }
+    let b = s.blocks[s.block_sel].clone()
+    let page = v.open_col(.{ width: .Fill, height: .Fill, padding: .{ left: 2, right: 2, bottom: 1 }, gap: 1 })
+    let head = v.open_row(.{ width: .Fill, height: .Fixed(1), gap: 2 })
+    ui_bold(mut v, if b.file_path.len() > 0 { b.file_path } else { "${b.tool_name} output" }, k.text)
+    ui_txt(mut v, b.pass_name, k.muted)
+    ui_gap_w(mut v)
+    let before = clamp_pos_u64(b.orig_bytes)
+    ui_txt(mut v, "${format_bytes_short(before)} → ${format_bytes_short(clamp_pos_u64(b.comp_bytes))}", k.good)
+    ui_bold(mut v, "−${format_pct_tenths(before.saturating_sub(clamp_pos_u64(b.comp_bytes)), before)}", k.good)
+    v.end(move head)
+    let visible = h.to_u64().saturating_sub(11)
+    s.list_rows = visible
+    let cols = v.open_col(.{ background: k.panel, width: .Fill, height: .Fill, padding: .{ top: 1, bottom: 1, right: 1 }, clip: true })
+    let names = v.open_row(.{ width: .Fill, height: .Fixed(1), gap: 2 })
+    let nl = v.open_row(.{ width: .Fill, padding: .{ left: 6 } })
+    ui_bold(mut v, if w >= 90 { "Before: what your agent sent" } else { "Before" }, k.muted)
+    v.end(move nl)
+    let nr = v.open_row(.{ width: .Fill, padding: .{ left: 6 } })
+    ui_bold(mut v, if w >= 90 { "After: what the model received" } else { "After" }, k.muted)
+    v.end(move nr)
+    v.end(move names)
+    for i in s.scroll..std.num.min<u64>(s.scroll + visible, s.diff.len()) {
+        let row = v.open_row(.{ width: .Fill, height: .Fixed(1), gap: 2 })
+        draw_diff_side(mut v, k, s.diff[i].before_no, s.diff[i].before, s.diff[i].changed, true)
+        draw_diff_side(mut v, k, s.diff[i].after_no, s.diff[i].after, s.diff[i].changed, false)
+        v.end(move row)
+    }
+    v.end(move cols)
+    v.end(move page)
+}
+
+// ---------------------------------------------------------------------------
+// Charts
+// ---------------------------------------------------------------------------
+
+priv fn draw_buckets(mut v: tui.View<UiMsg>, k: UiSkin, title: str, buckets: [StatsBucket], w: u16) {
+    let g = v.open_col(.{ height: .Fill, clip: true, ..ui_panel_box(k) })
+    ui_title(mut v, k, title, "est. saved")
+    ui_gap_h(mut v, 1)
+    let peak = 0.0
+    for b in buckets { if b.saved_usd > peak { peak = b.saved_usd } }
+    let bar = if w >= 120 { 20u64 } else if w >= 90 { 10u64 } else { 0u64 }
+    for i in 0..std.num.min<u64>(buckets.len, 8) {
+        let row = v.open_row(.{ width: .Fill, height: .Fixed(1), gap: 2 })
+        ui_cell(mut v, ui_model(buckets[i].label), k.text, 18)
+        if bar > 0 { ui_bar(mut v, if peak > 0.0 { buckets[i].saved_usd / peak } else { 0.0 }, bar, k.accent, k.line) }
+        ui_gap_w(mut v)
+        ui_cell(mut v, format_saved_usd(buckets[i].saved_usd), k.good, 8, true)
+        v.end(move row)
+    }
+    if buckets.len == 0 { ui_txt(mut v, "No data in this range", k.faint) }
+    v.end(move g)
+}
+
+priv fn draw_charts(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16, h: u16) {
+    let t = s.report.window.clone()
+    let page = v.open_col(.{ width: .Fill, height: .Fill, gap: 1, padding: .{ left: 2, right: 2, bottom: 1 } })
+    if h >= 22 { draw_strip(mut v, s, k, w, h, "Saved in ${s.range_days} days", t) }
+
+    let chart = v.open_col(.{ height: .Fill, ..ui_panel_box(k) })
+    let bars = ui_daily_bars(s.report, s.now_ms, s.range_days)
+    let head = v.open_row(.{ width: .Fill, height: .Fixed(1), gap: 1 })
+    ui_bold(mut v, "Saved per day", k.text)
+    if s.day_sel < bars.len() {
+        ui_txt(mut v, "  ${bars[s.day_sel].label}", k.muted)
+        ui_bold(mut v, format_usd_compact(bars[s.day_sel].value), k.good)
+    }
+    ui_gap_w(mut v)
+    let ranges: [u64; 3] = [7, 30, 90]
+    for d in ranges { ui_pill(mut v, k, "${d}d", s.range_days == d, .Range(d)) }
+    v.end(move head)
+    ui_gap_h(mut v, 1)
+    if t.requests == 0 {
+        let empty = v.open_col(.{ width: .Fill, height: .Fill, align: .Center, justify: .Center })
+        ui_txt(mut v, "Nothing in this range yet", k.faint)
+        v.end(move empty)
+    } else {
+        v.canvas("chart", .{ tag: UI_CANVAS_CHART, background: k.panel, width: .Fill, height: .Fill })
+        // The chart sits four cells in from both window edges.
+        let col = std.num.max<i16>(v.mouse_col(), 4).to_u64() - 4
+        v.on_click(.Day(chart_bar_at(w.to_u64() - 8, bars.len(), col)))
+    }
+    v.end(move chart)
+
+    if h >= 28 {
+        let low = v.open_row(.{ width: .Fill, height: .Fixed(if h >= 36 { 10 } else { 7 }), gap: 2 })
+        draw_buckets(mut v, k, "Models", s.report.by_model, w)
+        // The background proxy serves every project under one name, so the split only helps with several.
+        if s.report.by_project.len() > 1 {
+            draw_buckets(mut v, k, "Projects", s.report.by_project, w)
+        } else {
+            let g = v.open_col(.{ height: .Fill, clip: true, ..ui_panel_box(k) })
+            ui_title(mut v, k, "Filtered out", format_bytes_short(PassSavingsBytes.total(t.pass_savings)))
+            ui_gap_h(mut v, 1)
+            draw_passes(mut v, k, t.pass_savings, t.saved_cache_usd, 0)
+            v.end(move g)
+        }
+        v.end(move low)
+    }
+    v.end(move page)
+}
+
+// ---------------------------------------------------------------------------
+// Overlays
+// ---------------------------------------------------------------------------
+
+priv fn open_dialog(mut v: tui.View<UiMsg>, k: UiSkin, title: str, width: u16, w: u16) -> tui.Group {
+    let g = v.open_overlay("dialog", .{
+        background: k.panel, padding: .{ top: 1, bottom: 1 }, width: .Fixed(std.num.min<u16>(width, w - 4)),
+        anchor: .Center, backdrop_alpha: 150,
+    })
+    v.on_backdrop_click(.Close)
+    let head = v.open_row(.{ width: .Fill, height: .Fixed(1), padding: .{ left: 3, right: 3 } })
+    ui_bold(mut v, title, k.text)
+    ui_gap_w(mut v)
+    ui_hint(mut v, k, "", "esc", .Close)
+    v.end(move head)
+    ui_gap_h(mut v, 1)
+    move g
+}
+
+priv fn draw_choice(mut v: tui.View<UiMsg>, k: UiSkin, title: str, about: str, tail: str, on: bool, msg: UiMsg) {
+    let bg = if on { k.accent } else { k.panel }
+    let g = v.open_row(.{ background: bg, hover_background: if on { k.accent } else { k.raised }, width: .Fill, height: .Fixed(1), padding: .{ left: 3, right: 3 }, gap: 2 })
+    v.text_untrusted(title, .{ foreground: if on { k.on_accent } else { k.text }, bold: on, width: .Fixed(11) })
+    ui_txt(mut v, about, if on { k.on_accent } else { k.faint })
+    ui_gap_w(mut v)
+    ui_txt(mut v, tail, if on { k.on_accent } else { k.faint })
+    v.end(move g)
+    v.on_click(msg)
+}
+
+priv fn draw_overlay(mut v: tui.View<UiMsg>, mut s: UiState, k: UiSkin, w: u16, h: u16) {
+    match s.overlay {
+        .None => (),
+        .Palette => draw_palette(mut v, mut s, k, w, h),
+        .Skins => {
+            let g = open_dialog(mut v, k, "Theme", 60, w)
+            for i in 0..UI_SKIN_COUNT {
+                draw_choice(mut v, k, ui_skin_name(i), ui_skin_about(i), if i == s.saved_skin { "current" } else { "" }, i == s.sel, .PickSkin(i))
+            }
+            v.end(move g)
+        },
+        .Help => draw_help(mut v, k, w, h),
+        .Receipt => draw_receipt(mut v, s, k, w),
+    }
+}
+
+priv fn draw_palette(mut v: tui.View<UiMsg>, mut s: UiState, k: UiSkin, w: u16, h: u16) {
+    let g = open_dialog(mut v, k, "Commands", 68, w)
+    let field = v.open_row(.{ width: .Fill, padding: .{ left: 3, right: 3 } })
+    tui.text_input(mut v, "query", mut s.query, "Search", .{ foreground: k.text, background: k.panel, placeholder_color: k.faint })
+    v.end(move field)
+    ui_gap_h(mut v, 1)
+    let visible = std.num.clamp<u64>(h.to_u64().saturating_sub(12), 4, 16)
+    let first = if s.sel >= visible { s.sel + 1 - visible } else { 0 }
+    let grouped = s.query.is_empty()
+    for i in first..std.num.min<u64>(first + visible, s.hits.len()) {
+        let c = s.commands[s.hits[i]]
+        let new_group = grouped && (i == first || s.commands[s.hits[i - 1]].group != c.group)
+        let on = i == s.sel
+        let row = v.open_row(.{ background: if on { k.accent } else { k.panel }, hover_background: if on { k.accent } else { k.raised }, width: .Fill, height: .Fixed(1), padding: .{ left: 3, right: 3 }, gap: 2 })
+        ui_cell(mut v, if new_group || !grouped { c.group } else { "" }, if on { k.on_accent } else { k.accent }, 6)
+        if on { ui_bold(mut v, c.title, k.on_accent) } else { ui_txt(mut v, c.title, k.text) }
+        ui_txt(mut v, c.hint, if on { k.on_accent } else { k.faint })
+        ui_gap_w(mut v)
+        ui_txt(mut v, c.shortcut, if on { k.on_accent } else { k.faint })
+        v.end(move row)
+        v.on_click(.Hit(i))
+    }
+    if s.hits.len() == 0 {
+        let none = v.open_row(.{ padding: .{ left: 3 } })
+        ui_txt(mut v, "No matching commands", k.faint)
+        v.end(move none)
+    }
+    v.end(move g)
+}
+
+priv fn draw_help(mut v: tui.View<UiMsg>, k: UiSkin, w: u16, h: u16) {
+    let g = open_dialog(mut v, k, "Keyboard", 58, w)
+    let keys: [(str, str); 11] = [
+        ("space", "Change the highlighted item"),
+        ("↑ ↓", "Choose, or scroll"),
+        ("← →", "Move between screens"),
+        ("o", "Turn Transfusion on or off"),
+        ("m", "Next mode"),
+        ("enter", "Open the selection"),
+        ("esc", "Go back"),
+        ("r", "Show your donor card"),
+        ("t", "Change theme"),
+        ("ctrl+p", "Search every command"),
+        ("q", "Quit. Filtering keeps running"),
+    ]
+    for pair in keys {
+        let (key, about) = pair
+        let row = v.open_row(.{ padding: .{ left: 3, right: 3 }, width: .Fill, height: .Fixed(1) })
+        ui_cell(mut v, key, k.accent_hi, 12)
+        ui_txt(mut v, about, k.muted)
+        v.end(move row)
+    }
+    if h >= 23 {
+        ui_gap_h(mut v, 1)
+        let note = v.open_row(.{ padding: .{ left: 3, right: 3 }, width: .Fill })
+        v.text("Everything can be clicked too, and lists scroll with the wheel.", .{ foreground: k.faint, wrap: true, width: .Fill })
+        v.end(move note)
+    }
+    v.end(move g)
+}
+
+/// A barcode drawn from the card's own numbers. Decoration only.
+pub fn ui_barcode(seed: u64, width: u64) -> str {
+    let bars: [str; 8] = ["█", "▌", "▐", " ", "│", "█", "▌", "▎"]
+    let r = DemoRng.new(seed * 2_654_435_761 % 4_294_967_291 + 97)
+    let out = std.text.Builder.new()
+    for i in 0..width { out.push_str(if i == 0 || i + 1 == width { "█" } else { bars[r.below(8)] }) }
+    out.finish()
+}
+
+priv fn draw_receipt(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16) {
+    let r = s.receipt.clone()
+    let paper = if k.light { k.raised } else { k.text }
+    let pen = if k.light { k.text } else { k.bg }
+    let soft = art_mix(pen, paper, 0.4)
+    let red = if k.light { k.accent } else { k.accent_lo }
+    let g = v.open_overlay("receipt", .{
+        background: paper, width: .Fixed(std.num.min<u16>(54, w - 4)), anchor: .Center, backdrop_alpha: 150,
+    })
+    v.on_backdrop_click(.Close)
+    let band = v.open_row(.{ background: k.accent, width: .Fill, padding: .{ left: 3, right: 3, top: 1, bottom: 1 } })
+    ui_bold(mut v, "BLOOD TRANSFUSION", k.on_accent)
+    ui_gap_w(mut v)
+    ui_txt(mut v, if s.demo { "SAMPLE CARD" } else { "DONOR CARD" }, k.on_accent)
+    v.end(move band)
+    let body = v.open_col(.{ width: .Fill, padding: .{ left: 3, right: 3, top: 1, bottom: 1 } })
+    ui_txt(mut v, "Estimated saved, ${ascii_lower_first(r.period_label)}", soft)
+    ui_bold(mut v, hud_saved(r.saved_usd, r.cost_usd, r.unpriced_requests), red)
+    ui_gap_h(mut v, 1)
+    let prompt = r.api_input + r.api_cache_write + r.api_cache_read
+    let facts: [(str, str); 5] = [
+        ("Tokens removed", format_tokens_short(r.stripped_bytes / 4)),
+        ("Cache hit", if prompt > 0 { format_pct_tenths(r.api_cache_read, prompt) } else { "--" }),
+        ("Billed", mark_unpriced(format_usd_compact(r.cost_usd), r.cost_usd, r.unpriced_requests)),
+        ("Requests", "${r.requests} in ${ui_plural(r.sessions, "session")}"),
+        ("Added delay", if r.proxy_p95_us > 0 { "${format_latency_us(r.proxy_p95_us)} at p95" } else { "--" }),
+    ]
+    for pair in facts {
+        let (label, value) = pair
+        let row = v.open_row(.{ width: .Fill, height: .Fixed(1) })
+        ui_txt(mut v, label, soft)
+        ui_gap_w(mut v)
+        ui_bold(mut v, value, pen)
+        v.end(move row)
+    }
+    ui_gap_h(mut v, 1)
+    let code = ui_barcode(r.requests * 7919 + r.stripped_bytes, std.num.min<u64>(48, w.to_u64().saturating_sub(10)))
+    ui_txt(mut v, code, pen)
+    ui_txt(mut v, code, pen)
+    ui_gap_h(mut v, 1)
+    let foot = v.open_row(.{ width: .Fill, gap: 3 })
+    if s.demo {
+        ui_txt(mut v, "Demo numbers. Your own card can be copied.", soft)
+    } else {
+        ui_bold(mut v, "c", red)
+        ui_txt(mut v, "copy as Markdown", soft)
+        v.on_click(.CopyReceipt)
+    }
+    ui_gap_w(mut v)
+    ui_txt(mut v, "esc", soft)
+    v.end(move foot)
+    v.end(move body)
+    v.end(move g)
+}
+
+priv fn ascii_lower_first(s: str) -> str {
+    if s.len() == 0 || s.byte(0) < 65u8 || s.byte(0) > 90u8 { return s.clone() }
+    let out = std.bytes.of_str(s)
+    out[0] = out[0] + 32u8
+    std.text.from_utf8_lossy(out)
+}
+

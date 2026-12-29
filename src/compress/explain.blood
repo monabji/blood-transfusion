@@ -1,0 +1,67 @@
+namespace transfusion.compress
+
+/// Why one file read went through Balanced the way it did. Used by the offline repository scan only.
+pub struct SkipReport {
+    pub reason: str,
+    pub sent_bytes: u64 = 0,
+}
+
+/// Definitions the slicer sees, whether their nesting parsed, and the number of code lines.
+priv fn scan_symbols(lang: SliceLang, bytes: [u8]) -> (Vec<SymbolBlock>, bool, u64) {
+    let spans = split_line_spans(bytes)
+    let gutter = detect_gutter(bytes, spans.view_of())
+    let from: u64 = if gutter.has_gutter { gutter.first_code_idx } else { 0u64 }
+    let to: u64 = if gutter.has_gutter { gutter.code_end_idx } else { spans.len() }
+    let starts: Vec<u64> = Vec.with_capacity<u64>(spans.len())
+    let li: u64 = 0u64
+    while li < spans.len() {
+        let at: u64 = spans[li].start
+        if gutter.has_gutter && li >= from && li < to {
+            let (_, off) = strip_line_gutter(bytes[at..spans[li].content_end])
+            at += off
+        }
+        starts.push(at)
+        li += 1u64
+    }
+    let (symbols, parsed) = if lang == SliceLang.Python {
+        scan_python_symbols(bytes, spans.view_of(), from, to, starts.view_of())
+    } else {
+        scan_brace_symbols(lang, bytes, spans.view_of(), from, to, starts.view_of())
+    }
+    (symbols, parsed, to - from)
+}
+
+/// One `first-last kind container.name` line per definition the slicer sees.
+pub fn outline(inp: CompressInput) -> str {
+    let (symbols, parsed, lines) = scan_symbols(detect_slice_lang(inp.file_path, inp.content), inp.content)
+    let out = "parsed=$parsed lines=$lines symbols=${symbols.len()}\n"
+    for s in symbols.view_of() {
+        let box: str = if s.is_container { " (container)" } else { "" }
+        out.push("${s.sig_start + 1u64}-${s.sig_end + 1u64}-${s.body_end + 1u64} ${s.kind_label} ${s.container_name}.${s.name}$box\n")
+    }
+    out
+}
+
+/// Runs Balanced on a whole-file read and names the rule that stopped the slicer.
+pub fn explain_skip(inp: CompressInput) -> SkipReport {
+    let bytes: [u8] = inp.content
+    let whole: u64 = bytes.len
+    if contains_credential_pattern(bytes) {
+        return SkipReport { reason: "credential", sent_bytes: whole }
+    }
+    let out = run_compression_pipeline(.Aggressive, inp, .None, CompressContext {})
+    if out.changed {
+        let sent: u64 = out.comp_text.len()
+        if out.pass_name == "slicer" && whole - sent < BALANCED_MIN_SLICE_SAVINGS {
+            return SkipReport { reason: "below_floor", sent_bytes: whole }
+        }
+        return SkipReport { reason: out.pass_name, sent_bytes: sent }
+    }
+    let lang = detect_slice_lang(inp.file_path, bytes)
+    if lang == SliceLang.Unsupported { return SkipReport { reason: "unsupported", sent_bytes: whole } }
+    let (symbols, parsed, lines) = scan_symbols(lang, bytes)
+    if lines <= 250u64 { return SkipReport { reason: "short", sent_bytes: whole } }
+    if !parsed { return SkipReport { reason: "unbalanced", sent_bytes: whole } }
+    if symbols.len() < 3u64 { return SkipReport { reason: "few_symbols", sent_bytes: whole } }
+    SkipReport { reason: "small_cut", sent_bytes: whole }
+}

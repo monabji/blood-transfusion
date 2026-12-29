@@ -1,0 +1,295 @@
+namespace transfusion
+
+// Offline paired comparison of Balanced with and without `CompressContext.preserve_repair_targets`.
+// Each arm fixes its policy and owns a private MemoryOnly cache from turn one, so no other session, process or
+// store can change what it already sent. An arm that loses that guarantee invalidates the whole pair.
+
+pub struct BenchAdaptiveArgs {
+    pub trajectory: str = "",
+    pub iters: u64 = 0,
+    pub out: str = "",
+    pub max_entries: u64 = DEFAULT_LRU_MAX_ENTRIES,
+    pub max_bytes: u64 = DEFAULT_LRU_MAX_BYTES,
+}
+
+priv struct AdaptiveArm {
+    preserve: bool,
+    name: str,
+    invalid: str = "",
+    invalid_turn: u64 = 0,
+    // What this arm sent on its previous turn. Every breakpoint in it must survive literally.
+    sent: BenchPrompt = BenchPrompt { bytes: std.bytes.Bytes.new(), ends: [] },
+    replayable: u64 = 0,
+    checked: u64 = 0,
+    breaks: u64 = 0,
+    orig_bytes: u64 = 0,
+    sent_bytes: u64 = 0,
+    hits: u64 = 0,
+    misses: u64 = 0,
+    passes: PassSavingsBytes = PassSavingsBytes {},
+}
+
+/// One tool result as the agent's model receives it, read back from the outgoing body.
+priv struct AdaptiveBlock {
+    id: str,
+    file_path: str,
+    range: bool,
+    bytes: u64,
+    hash: str,
+    pass_name: str = "",
+}
+
+priv fn AdaptiveArm.invalidate(mut arm: AdaptiveArm, turn: u64, reason: str) {
+    if arm.invalid != "" { return }
+    arm.invalid = reason.clone()
+    arm.invalid_turn = turn
+}
+
+priv fn adaptive_run(row: BenchPayload, preserve: bool, cache: view std.sync.Mutex<PrefixCacheState>) -> PrefixProcessResult {
+    process_request_prefix_fixed_repair(row.route, row.body, "", row.session_id, .Balanced, .MemoryOnly, cache, .None, preserve)
+}
+
+priv fn adaptive_blocks(route: RouteKind, body: [u8], session_id: str) -> Vec<AdaptiveBlock> {
+    let scan = scan_llm_request(route, body, session_id)
+    let out: Vec<AdaptiveBlock> = []
+    for t in scan.targets.view_of() {
+        out.push(AdaptiveBlock {
+            id: t.tool_use_id.clone(),
+            file_path: t.file_path.clone(),
+            range: t.has_explicit_range,
+            bytes: t.orig_bytes,
+            hash: t.content_hash.clone(),
+        })
+    }
+    out
+}
+
+/// Number of breakpoints of `previous` whose literal prefix `now` does not start with.
+priv fn adaptive_breaks(previous: BenchPrompt, now: BenchPrompt) -> u64 {
+    let old = previous.bytes.view_of()
+    let new = now.bytes.view_of()
+    let broken: u64 = 0
+    for end in previous.ends.view_of() {
+        if end > new.len || !std.bytes.eq(old[0..end], new[0..end]) { broken += 1 }
+    }
+    broken
+}
+
+/// Sends one turn through `arm` and returns its tool results, or none once the arm is invalid.
+priv fn adaptive_turn(
+    mut arm: AdaptiveArm,
+    row: BenchPayload,
+    source: [AdaptiveBlock],
+    cache: view std.sync.Mutex<PrefixCacheState>,
+) -> Vec<AdaptiveBlock> {
+    let res = adaptive_run(row, arm.preserve, cache)
+    let body: Vec<u8> = match res.rewritten {
+        .Some(bytes) => bytes.clone(),
+        .None => std.bytes.of_str(row.body).view_of().to_vec(),
+    }
+    // Sending the same turn again must replay it from memory. What still misses now is content that is never
+    // memoized (credentials), so every hit seen here has to be a hit on the next turn as well.
+    let again = adaptive_run(row, arm.preserve, cache)
+    let same: bool = match again.rewritten {
+        .Some(bytes) => std.bytes.eq(bytes.view_of(), body.view_of()),
+        .None => std.bytes.eq(row.body, body.view_of()),
+    }
+    let (sealed, evicted) = cache.with { mut st =>
+        (st.blocks.sealed(), st.blocks.evictions() > 0u64 || st.snapshots.evictions() > 0u64)
+    }
+    if res.fail_open || again.fail_open { arm.invalidate(row.turn, "fail_open"); return [] }
+    if sealed { arm.invalidate(row.turn, "cache_sealed"); return [] }
+    if evicted { arm.invalidate(row.turn, "cache_evicted"); return [] }
+    if res.cache_hits < arm.replayable || !same { arm.invalidate(row.turn, "lost_history"); return [] }
+    arm.replayable = again.cache_hits
+
+    let now = try { bench_prompt(body.view_of(), row.route)? } catch {
+        std.json.Bad { .. } => { arm.invalidate(row.turn, "unreadable_output"); return [] }
+    }
+    arm.checked += arm.sent.ends.len()
+    let broken = adaptive_breaks(arm.sent, now)
+    arm.breaks += broken
+    arm.sent = move now
+    if broken > 0u64 { arm.invalidate(row.turn, "prefix_break"); return [] }
+
+    let blocks = adaptive_blocks(row.route, body.view_of(), row.session_id)
+    if blocks.len() != source.len { arm.invalidate(row.turn, "blocks_changed"); return [] }
+    let i: u64 = 0
+    while i < source.len {
+        if source[i].range && blocks[i].hash != source[i].hash {
+            arm.invalidate(row.turn, "explicit_range_rewritten")
+            return []
+        }
+        i += 1
+    }
+    for seen in res.inspections.view_of() {
+        let at: u64 = 0
+        while at < blocks.len() {
+            if blocks[at].id == seen.tool_use_id { blocks[at].pass_name = seen.pass_name.clone() }
+            at += 1
+        }
+    }
+    arm.orig_bytes += res.orig_bytes
+    arm.sent_bytes += res.sent_bytes
+    arm.hits += res.cache_hits
+    arm.misses += res.cache_misses
+    arm.passes = arm.passes.add(res.pass_savings)
+    blocks
+}
+
+priv fn adaptive_block_json(mut w: std.json.Writer, key: str, source: AdaptiveBlock, sent: AdaptiveBlock) {
+    w.key(key)
+    w.begin_object()
+    w.field_u64("sent_bytes", sent.bytes)
+    w.field_bool("literal", sent.hash == source.hash)
+    w.field_str("sha256", sent.hash)
+    w.field_str("pass", sent.pass_name)
+    w.end_object()
+}
+
+priv fn adaptive_arm_json(mut w: std.json.Writer, arm: AdaptiveArm) {
+    w.key(arm.name)
+    w.begin_object()
+    w.field_bool("preserve_repair_targets", arm.preserve)
+    w.field_bool("valid", arm.invalid == "")
+    w.field_str("invalid_reason", arm.invalid)
+    w.field_u64("invalid_turn", arm.invalid_turn)
+    w.field_u64("breakpoints_checked", arm.checked)
+    w.field_u64("prefix_breaks", arm.breaks)
+    w.field_u64("orig_bytes", arm.orig_bytes)
+    w.field_u64("sent_bytes", arm.sent_bytes)
+    w.field_u64("cache_hits", arm.hits)
+    w.field_u64("cache_misses", arm.misses)
+    bench_pass_bytes(mut w, arm.passes)
+    w.end_object()
+}
+
+/// Times the last turn alone: `cold` starts from an empty cache, `warm` replays it over the whole session.
+/// Arms alternate within each iteration and swap order between iterations.
+priv fn adaptive_latency(mut w: std.json.Writer, rows: [BenchPayload], iters: u64) {
+    let last = rows[rows.len - 1]
+    let cold: [Vec<u64>; 2] = [[], []]
+    let warm: [Vec<u64>; 2] = [[], []]
+    let i: u64 = 0
+    while i < iters + 1 {
+        let side: u64 = 0
+        while side < 2 {
+            let arm = (i + side) % 2
+            let cache = bench_cache()
+            let t0 = std.perf.now_ns()
+            let _ = adaptive_run(last, arm == 1, cache)
+            let t1 = std.perf.now_ns()
+            let _ = std.sync.Mutex.into_inner(move cache)
+            let session = bench_cache()
+            for row in rows { let _ = adaptive_run(row, arm == 1, session) }
+            let t2 = std.perf.now_ns()
+            let _ = adaptive_run(last, arm == 1, session)
+            let t3 = std.perf.now_ns()
+            let _ = std.sync.Mutex.into_inner(move session)
+            // The first iteration only warms the allocator and code pages.
+            if i > 0 {
+                cold[arm].push(t1 - t0)
+                warm[arm].push(t3 - t2)
+            }
+            side += 1
+        }
+        i += 1
+    }
+    w.key("last_turn_latency")
+    w.begin_object()
+    w.field_u64("body_bytes", last.body.len())
+    let names: [str; 2] = ["control", "preserve"]
+    let arm: u64 = 0
+    while arm < 2 {
+        w.key("${names[arm]}_cold")
+        w.begin_object()
+        bench_stats(mut w, mut cold[arm], "samples")
+        w.end_object()
+        w.key("${names[arm]}_warm")
+        w.begin_object()
+        bench_stats(mut w, mut warm[arm], "samples")
+        w.end_object()
+        arm += 1
+    }
+    w.end_object()
+}
+
+/// Replays one session through both arms and writes a paired report. Returns 1 unless both arms stay valid.
+pub fn bench_adaptive(args: BenchAdaptiveArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(rows) = bench_read(args.trajectory) else {
+        std.sys.Stdio.eprintln("adaptive bench: cannot read trajectory or invalid JSONL")
+        return 1
+    }
+    let n = rows.len()
+    if n == 0 { std.sys.Stdio.eprintln("adaptive bench: empty trajectory"); return 1 }
+    let r: u64 = 0
+    while r < n {
+        if rows[r].turn != r + 1 || rows[r].route != rows[0].route || rows[r].session_id != rows[0].session_id {
+            std.sys.Stdio.eprintln("adaptive bench: expected one session with consecutive turns starting at 1")
+            return 1
+        }
+        r += 1
+    }
+    let control = AdaptiveArm { preserve: false, name: "control" }
+    let preserve = AdaptiveArm { preserve: true, name: "preserve" }
+    let control_cache = std.sync.Mutex.new(PrefixCacheState.new(args.max_entries, args.max_bytes))
+    let preserve_cache = std.sync.Mutex.new(PrefixCacheState.new(args.max_entries, args.max_bytes))
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("mode", "balanced")
+    w.field_str("scope", "offline replay of a scripted session: no model, cost, accuracy or completion-time evidence")
+    w.field_u64("turns", n)
+    w.key("blocks")
+    w.begin_array()
+    // The client's own history must only grow, otherwise a later break would not be the arm's doing.
+    let client = BenchPrompt { bytes: std.bytes.Bytes.new(), ends: [] }
+    let seen: u64 = 0
+    let diverged: u64 = 0
+    for row in rows.view_of() {
+        let raw = try { bench_prompt(row.body, row.route)? } catch {
+            std.json.Bad { .. } => BenchPrompt { bytes: std.bytes.Bytes.new(), ends: [] }
+        }
+        let source = adaptive_blocks(row.route, row.body, row.session_id)
+        if adaptive_breaks(client, raw) > 0 || source.len() < seen {
+            control.invalidate(row.turn, "client_history_changed")
+            preserve.invalidate(row.turn, "client_history_changed")
+            break
+        }
+        client = move raw
+        let a = adaptive_turn(mut control, row, source.view_of(), control_cache)
+        let b = adaptive_turn(mut preserve, row, source.view_of(), preserve_cache)
+        if control.invalid != "" || preserve.invalid != "" { break }
+        while seen < source.len() {
+            let differs = a[seen].hash != b[seen].hash
+            if differs { diverged += 1 }
+            w.begin_object()
+            w.field_u64("turn", row.turn)
+            w.field_str("tool_use_id", source[seen].id)
+            w.field_str("file_path", source[seen].file_path)
+            w.field_bool("explicit_range", source[seen].range)
+            w.field_u64("source_bytes", source[seen].bytes)
+            w.field_bool("diverged", differs)
+            adaptive_block_json(mut w, "control", source[seen], a[seen])
+            adaptive_block_json(mut w, "preserve", source[seen], b[seen])
+            w.end_object()
+            seen += 1
+        }
+    }
+    w.end_array()
+    let valid = control.invalid == "" && preserve.invalid == ""
+    w.field_bool("valid", valid)
+    w.field_u64("diverged_blocks", diverged)
+    w.key("arms")
+    w.begin_object()
+    adaptive_arm_json(mut w, control)
+    adaptive_arm_json(mut w, preserve)
+    w.end_object()
+    let _ = std.sync.Mutex.into_inner(move control_cache)
+    let _ = std.sync.Mutex.into_inner(move preserve_cache)
+    if valid && args.iters > 0 { adaptive_latency(mut w, rows.view_of(), args.iters) }
+    w.end_object()
+    w.newline()
+    let code = bench_write(args.out, w.finish())
+    if !valid { return 1 }
+    code
+}

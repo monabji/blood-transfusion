@@ -1,0 +1,217 @@
+/// The aisle. A server room, two steel doors, and what is behind them.
+namespace bloodshot.shots
+
+pub struct Aisle {
+    rack: bloodshot.MeshId
+    bays: bloodshot.MeshId
+    leds: Vec<bloodshot.MeshId>
+    floor: bloodshot.MeshId
+    ceiling: bloodshot.MeshId
+    tray: bloodshot.MeshId
+    lamp: bloodshot.MeshId
+    door: bloodshot.MeshId
+    frame: bloodshot.MeshId
+    panel: bloodshot.MeshId
+    takes: Takes
+    lead: f32
+}
+
+priv const RACK_W: f32 = 0.62
+priv const DOOR_Z: f32 = -9.2
+
+/// Rack body, face at z = 0, looking toward +Z. 0.6 m wide, 2.1 m tall.
+priv fn rack_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    for sx in [-1.0f32, 1.0f32] {
+        m.push_beveled_box(v(0.045, 2.12, 0.05), 0.006, 2, bloodshot.Transform3D.at(v(sx * 0.285, 1.06, 0.0)))
+    }
+    m.push_beveled_box(v(0.61, 0.06, 0.05), 0.006, 2, bloodshot.Transform3D.at(v(0.0, 2.10, 0.0)))
+    m.push_beveled_box(v(0.61, 0.05, 0.05), 0.006, 2, bloodshot.Transform3D.at(v(0.0, 0.025, 0.0)))
+    m.push_box_unit_uv(v(-0.30, 0.0, -0.70), v(0.30, 2.12, -0.045))
+    m
+}
+
+/// Twenty chassis of twenty-four drive sleds each.
+priv fn bay_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    for u in 0..22 {
+        let y = 0.075 + u.to_f32() * 0.0915
+        let kind = u % 5
+        if kind == 3 {
+            // A switch: a flat face with two rows of ports.
+            m.push_beveled_box(v(0.52, 0.084, 0.03), 0.004, 1, bloodshot.Transform3D.at(v(0.0, y + 0.042, -0.02)))
+            for r in 0..2 { for c in 0..22 {
+                m.push_box_unit_uv(v(-0.235 + c.to_f32() * 0.0205, y + 0.016 + r.to_f32() * 0.028, -0.006), v(-0.221 + c.to_f32() * 0.0205, y + 0.032 + r.to_f32() * 0.028, 0.0015))
+            } }
+            continue
+        }
+        for c in 0..24 {
+            let x = -0.2495 + (c.to_f32() + 0.5) * 0.0208
+            m.push_beveled_box(v(0.0180, 0.080, 0.03), 0.0025, 1, bloodshot.Transform3D.at(v(x, y + 0.042, -0.022)))
+            // The latch.
+            m.push_beveled_box(v(0.0110, 0.052, 0.008), 0.002, 1, bloodshot.Transform3D.at(v(x, y + 0.036, -0.005)))
+        }
+        for sx in [-1.0f32, 1.0f32] {
+            m.push_beveled_box(v(0.010, 0.070, 0.022), 0.003, 1, bloodshot.Transform3D.at(v(sx * 0.2585, y + 0.042, 0.004)))
+        }
+    }
+    m
+}
+
+/// One of several activity patterns.
+priv fn led_mesh(k: u64) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    for u in 0..22 {
+        let y = 0.075 + u.to_f32() * 0.0915
+        for c in 0..24 {
+            let h = bloodshot.txkit.hash(u * 97 + c * 13 + k * 1009, 5)
+            if h > 0.30 { continue }
+            let x = -0.2495 + (c.to_f32() + 0.5) * 0.0208
+            m.push_box_unit_uv(v(x - 0.0032, y + 0.0665, -0.0065), v(x + 0.0032, y + 0.0715, -0.0045))
+        }
+    }
+    m
+}
+
+priv fn floor_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let s: f32 = 0.60
+    for i in 0..6 { for j in 0..24 {
+        let x = (i.to_f32() - 2.5) * s
+        let z = 1.8 - j.to_f32() * s
+        m.push_beveled_box(v(s - 0.006, 0.03, s - 0.006), 0.003, 1, bloodshot.Transform3D.at(v(x, -0.015, z)))
+    } }
+    m
+}
+
+pub fn Aisle.build(mut g: bloodshot.Geometry3D) -> Aisle needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    let tray = bloodshot.Mesh3D {}
+    for sx in [-1.0f32, 1.0f32] {
+        tray.push_box_unit_uv(v(sx * 0.42 - 0.005, 2.32, -9.2), v(sx * 0.42 + 0.005, 2.40, 2.0))
+        tray.push_box_unit_uv(v(sx * 0.62 - 0.005, 2.32, -9.2), v(sx * 0.62 + 0.005, 2.40, 2.0))
+        for k in 0..36 { tray.push_box_unit_uv(v(sx * 0.52 - 0.10, 2.32, -9.1 + k.to_f32() * 0.30), v(sx * 0.52 + 0.10, 2.335, -9.07 + k.to_f32() * 0.30)) }
+        for c in 0..7 {
+            let x = sx * 0.52 - 0.075 + c.to_f32() * 0.025
+            tray.push_tube(v(x, 2.35, -9.2), v(x, 2.35, 2.0), bloodshot.TubeOptions { r0: 0.010, r1: 0.010, segments: 8 })
+        }
+    }
+    let frame = bloodshot.Mesh3D {}
+    frame.push_beveled_box(v(1.60, 0.42, 0.16), 0.01, 2, bloodshot.Transform3D.at(v(0.0, 2.46, DOOR_Z)))
+    for sx in [-1.0f32, 1.0f32] { frame.push_beveled_box(v(0.09, 2.5, 0.16), 0.01, 2, bloodshot.Transform3D.at(v(sx * 0.77, 1.25, DOOR_Z))) }
+    let leds: Vec<bloodshot.MeshId> = []
+    for k in 0..6 { leds.push(g.add(led_mesh(k))) }
+    Aisle {
+        rack: g.add(rack_mesh()), bays: g.add(bay_mesh()), leds
+        floor: g.add(floor_mesh()), ceiling: g.add(bloodshot.Mesh3D.panel()), tray: g.add(tray)
+        lamp: g.add(bloodshot.Mesh3D.slab(v(0.16, 0.03, 1.10), 0.01))
+        door: g.add(bloodshot.Mesh3D.slab_segs(v(0.735, 2.26, 0.05), 0.008, 2))
+        frame: g.add(frame), panel: g.add(bloodshot.Mesh3D.panel())
+        takes: Takes.load(mut g, 400)?, lead: env_u64("TX_LEAD", 0).to_f32() / 30.0
+    }
+}
+
+/// The room without its liquid. `t` drives the lights, `gap` the doors, `tint` the LEDs.
+pub fn Aisle.draw(a: Aisle, mut s: bloodshot.Scene3D, t: f32, gap: f32, tint: bloodshot.V3, lamps: f32, front: f32, power: f32) {
+    let steel = bloodshot.Material3D { albedo: grey(0.45), metallic: 1.0, roughness: 0.32, anisotropy: 0.6 }
+    let black = bloodshot.Material3D { albedo: v(0.018, 0.019, 0.022), roughness: 0.42, clearcoat: 0.25, coat_roughness: 0.25 }
+    let sled = bloodshot.Material3D { albedo: v(0.040, 0.043, 0.050), metallic: 0.6, roughness: 0.38 }
+    s.instance(a.floor, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.055, 0.060, 0.068), roughness: 0.22, clearcoat: 0.6, coat_roughness: 0.10 })
+    s.instance(a.ceiling, bloodshot.Transform3D { origin: v(0.0, 2.62, -4.0), x: v(1.6, 0.0, 0.0), y: v(0.0, 0.0, 6.5), z: v(0.0, -1.0, 0.0) }, bloodshot.Material3D { albedo: grey(0.03), roughness: 0.8 })
+    s.instance(a.tray, bloodshot.Transform3D {}, black.clone())
+    for i in 0..17 {
+        let z = 1.2 - i.to_f32() * RACK_W
+        for side in 0..2 {
+            let sx: f32 = if side == 0 { -1.0 } else { 1.0 }
+            let at = bloodshot.Transform3D.at(v(sx * 0.765, 0.0, z)).yaw(-sx * std.f32.PI * 0.5)
+            s.instance(a.rack, at, black.clone())
+            s.instance(a.bays, at, sled.clone())
+            // Racks wake as the current reaches them, with a surge.
+            let lag = z - power
+            let live = bloodshot.txkit.smooth(lag, -0.1, 0.35) * (1.0 + 1.6 * std.f32.exp(-std.f32.max(lag, 0.0) * 1.1))
+            if live < 0.004 { continue }
+            let slot = i * 2 + side
+            // Where the blood has been, the lights run red.
+            let sick = bloodshot.txkit.smooth(front - z, -0.5, 0.4)
+            let hue = tint.lerp(v(1.0, 0.030, 0.012), sick)
+            for q in 0..2 {
+                let tick = std.f32.floor(t * (5.0 + 4.0 * bloodshot.txkit.hash(slot, q)) + 7.0 * bloodshot.txkit.hash(slot, 3 + q)).to_u64()
+                let k = (tick * 7 + slot * 3 + q * 5) % 6
+                s.instance(a.leds[k], at, bloodshot.Material3D { albedo: grey(0.02), emission: hue.mul((if q == 0 { 26.0 } else { 9.0 }) * live) })
+            }
+        }
+    }
+    // Doors slide into the walls.
+    for sx in [-1.0f32, 1.0f32] {
+        s.instance(a.door, bloodshot.Transform3D.at(v(sx * (0.37 + gap), 1.13, DOOR_Z)), steel.clone())
+    }
+    s.instance(a.frame, bloodshot.Transform3D {}, black.clone())
+    for k in 0..6 {
+        let z = 0.6 - k.to_f32() * 1.8
+        let on = lamps * (if k == 3 { 0.15 + 0.85 * (if std.f32.sin(t * 41.0) + std.f32.sin(t * 27.0) > 0.4 { 1.0 } else { 0.1 }) } else { 1.0 })
+        s.instance(a.lamp, bloodshot.Transform3D.at(v(0.0, 2.56, z)), black.clone())
+        let here = on * bloodshot.txkit.smooth(z - power, -0.1, 0.3) * (1.0 + 0.8 * std.f32.exp(-std.f32.max(z - power, 0.0) * 1.2))
+        if here < 0.004 { continue }
+        s.softbox(a.panel, v(0.0, 2.535, z), v(0.07, 0.0, 0.0), v(0.0, 0.0, 0.52), v(20.0, 27.0, 31.0).mul(here))
+    }
+}
+
+impl bloodshot.Painter for Aisle {
+    fn draw(r: Aisle, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("s", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let clock = bloodshot.secs(sample.t_ns)
+        // The room holds its breath, then the doors go.
+        let t = clock - r.lead
+        let wet = t > -0.01
+        let f = if wet { (t * 30.0 + 0.5).to_u64() } else { 0 }
+        let shake = 0.012 * bloodshot.txkit.smooth(t, 1.0, 3.6)
+        let eye = v(shake * std.f32.sin(clock * 47.0), 0.78 + shake * std.f32.sin(clock * 59.0 + 1.0), 0.9 - clock * 0.10)
+        let cam = bloodshot.Camera3D.photograph(eye, v(0.0, 0.92, -9.0), 5.0, 0.024, 0.024, 2.8)
+        stage.scene3d.begin(cam, bloodshot.Trace3D {
+            spp: 20u32, bounces: 5u32, exposure: 1.0, environment: v(0.0, 0.0, 0.0), coverage_filter: 0.5, firefly_limit: 6.0
+        })
+        r.draw(mut stage.scene3d, clock, bloodshot.txkit.smooth(t, 0.1, 1.2) * 0.70, v(0.10, 0.75, 1.0), 1.0, if wet { r.takes.reach(f) } else { -100.0 }, -40.0)
+        // A soft source behind the lens models the face of the wave.
+        stage.scene3d.area_light(r.panel, v(0.0, 2.35, 1.3), v(0.0, 0.5, -3.0), v(0.0, 1.0, 0.0), 1.1, 0.5, v(38.0, 36.0, 34.0))
+        if wet && r.takes.at(f) is .Some(id) { stage.scene3d.instance(id, bloodshot.Transform3D {}, blood()) }
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { bloom_threshold: 1.3, bloom_intensity: 0.09, bloom_radius_px: 30.0, vignette: 0.28 })
+    }
+}
+
+pub fn flood_scene() -> bloodshot.Scene<Aisle> needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let rig = Aisle.build(mut g)?
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Doors")
+    seq.seek(bloodshot.ms(6500))
+    bloodshot.Scene<Aisle> { title: "Flood", duration_ns: bloodshot.ms(6500), rig: move rig, geometry: move g, spec: spec(), tl: seq.compile_timeline()?, audio: [] }
+}
+
+// ---------------------------------------------------------------- power
+
+/// The same aisle, dark. Three surges bring it back, a third of the racks at a time.
+pub struct Power { room: Aisle }
+
+impl bloodshot.Painter for Power {
+    fn draw(r: Power, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("s", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let t = bloodshot.secs(sample.t_ns)
+        let power: f32 = 1.75
+        for q in [0.10f32, 1.74, 2.94] { power -= 3.75 * bloodshot.txkit.slam(t, q - 0.06, q + 0.16) }
+        let gap = bloodshot.txkit.smooth(t, 3.80, 4.75) * 0.70
+        let eye = v(0.0, 1.02, 1.2 - 0.36 * t - 0.08 * t * t)
+        let cam = bloodshot.Camera3D.photograph(eye, v(0.0, 1.10, -9.0), 5.0, 0.024, 0.022, 2.8)
+        stage.scene3d.begin(cam, bloodshot.Trace3D { spp: 40u32, bounces: 5u32, exposure: 1.0, environment: v(0.0, 0.0, 0.0), coverage_filter: 0.5, firefly_limit: 6.0 })
+        r.room.draw(mut stage.scene3d, t + 9.0, gap, v(0.10, 0.75, 1.0), 1.15, -40.0, power)
+        // Behind the doors, light.
+        if gap > 0.002 {
+            stage.scene3d.softbox(r.room.panel, v(0.0, 1.5, -11.5), v(2.4, 0.0, 0.0), v(0.0, 1.8, 0.0), v(9.0, 10.5, 11.5).mul(1.0 + 1.2 * bloodshot.txkit.smooth(t, 3.9, 4.8)))
+        }
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { bloom_threshold: 1.2, bloom_intensity: 0.11, bloom_radius_px: 36.0, vignette: 0.28 })
+    }
+}
+
+pub fn power_scene() -> bloodshot.Scene<Power> needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let rig = Power { room: Aisle.build(mut g)? }
+    reel("Power", 5000, move rig, move g)?
+}

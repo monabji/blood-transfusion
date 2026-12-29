@@ -1,0 +1,388 @@
+/// The operating studio: a press, a blade, a rack of vials, two columns, one frozen crown.
+namespace bloodshot.shots
+
+pub fn picture(mut g: bloodshot.Geometry3D, name: str) -> bloodshot.Map3D needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    let dir = std.sys.Env.var("TX_TEX") ?? "../tex"
+    let raw = try { std.sys.Fs.read("$dir/$name.png")? } catch { _ => fail bloodshot.Error { kind: bloodshot.ErrorKind.Host, detail: "no picture $name" } }
+    let map = g.encoded_image(raw.view_of())?
+    bloodshot.Map3D { wrap_u: .Clamp, wrap_v: .Clamp, ..map }
+}
+
+/// A card in the XY plane, facing +Z, showing rows v0 to v1 of a picture.
+pub fn card(w: f32, h: f32, v0: f32, v1: f32) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let n = v(0.0, 0.0, 1.0)
+    m.vertex(v(-w * 0.5, -h * 0.5, 0.0), n, 0.0, 1.0 - v1)
+    m.vertex(v(w * 0.5, -h * 0.5, 0.0), n, 1.0, 1.0 - v1)
+    m.vertex(v(w * 0.5, h * 0.5, 0.0), n, 1.0, 1.0 - v0)
+    m.vertex(v(-w * 0.5, h * 0.5, 0.0), n, 0.0, 1.0 - v0)
+    m.triangle(0, 1, 2)
+    m.triangle(0, 2, 3)
+    m
+}
+
+pub fn lit(map: bloodshot.Map3D, k: bloodshot.V3) -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: grey(0.012), roughness: 0.30, clearcoat: 0.5, coat_roughness: 0.12, emission: k, emissive_map: map }
+}
+
+/// One short film from one painter.
+pub fn reel<R>(title: str, ms: u64, move rig: R, move g: bloodshot.Geometry3D) -> bloodshot.Scene<R> fails { bloodshot.Error } {
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Take")
+    seq.seek(bloodshot.ms(ms))
+    bloodshot.Scene<R> { title: title.clone(), duration_ns: bloodshot.ms(ms), rig: move rig, geometry: move g, spec: spec(), tl: seq.compile_timeline()?, audio: [] }
+}
+
+pub fn grade() -> bloodshot.gpu.CinemaGrade {
+    bloodshot.gpu.CinemaGrade { bloom_threshold: 1.2, bloom_intensity: 0.08, bloom_radius_px: 32.0, vignette: 0.3 }
+}
+
+// ---------------------------------------------------------------- press
+
+pub struct Press { tiles: Vec<bloodshot.MeshId>, faces: Vec<bloodshot.MeshId>, map: bloodshot.Map3D, plate: bloodshot.MeshId, rod: bloodshot.MeshId, collar: bloodshot.MeshId, floor: bloodshot.MeshId, panel: bloodshot.MeshId }
+
+priv const TILES: u64 = 20
+pub const CRUSH: f32 = 1.50
+pub const GONE: f32 = 4.15
+
+impl bloodshot.Painter for Press {
+    fn draw(r: Press, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("s", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let t = bloodshot.secs(sample.t_ns)
+        // Two strokes. What is left stands at 18.3 percent of what went in.
+        let a = bloodshot.txkit.slam(t, CRUSH - 0.16, CRUSH)
+        let b = bloodshot.txkit.slam(t, GONE - 0.20, GONE)
+        let full: f32 = 3.0
+        let tall = full * (1.0 - 0.52 * a - 0.297 * b)
+        let jolt = 0.030 * bloodshot.txkit.ring(t, CRUSH, 13.0, 9.0) + 0.045 * bloodshot.txkit.ring(t, GONE, 12.0, 7.0)
+        let eye = v(-2.9 + 0.35 * t, 1.75 + jolt, 6.2 - 0.18 * t)
+        let cam = bloodshot.Camera3D.photograph(eye, v(0.0, 1.22 - 0.34 * a - 0.18 * b + jolt * 0.6, 0.0), eye.length() - 1.0, 0.024, 0.040, 0.55)
+        stage.scene3d.begin(cam, bloodshot.Trace3D { spp: 32u32, bounces: 6u32, exposure: 1.0, environment: v(0.002, 0.002, 0.003), coverage_filter: 0.5, firefly_limit: 5.0 })
+        let up = v(0.0, 1.0, 0.0)
+        stage.scene3d.area_light(r.panel, v(-4.5, 4.5, -2.5), v(0.0, 1.5, 0.0), up, 1.2, 4.0, v(330.0, 350.0, 380.0))
+        stage.scene3d.area_light(r.panel, v(4.8, 2.6, 1.0), v(0.0, 1.5, 0.0), up, 0.5, 3.4, v(100.0, 96.0, 90.0))
+        let steel = bloodshot.Material3D { albedo: v(0.56, 0.57, 0.59), metallic: 1.0, roughness: 0.26 }
+        stage.scene3d.instance(r.floor, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.015, 0.016, 0.018), roughness: 0.28, clearcoat: 0.4, coat_roughness: 0.12 })
+        stage.scene3d.instance(r.plate, bloodshot.Transform3D.at(v(0.0, 0.10, 0.0)), steel.clone())
+        let top = 0.20 + tall + 1.7 * (1.0 - bloodshot.txkit.slam(t, CRUSH - 0.36, CRUSH - 0.16)) + 0.05
+        stage.scene3d.instance(r.plate, bloodshot.Transform3D.at(v(0.0, top + 0.05, 0.0)), steel.clone())
+        stage.scene3d.instance(r.collar, bloodshot.Transform3D.at(v(0.0, top + 0.15, 0.0)), steel.clone())
+        stage.scene3d.instance(r.rod, bloodshot.Transform3D.at(v(0.0, top + 0.15, 0.0)), bloodshot.Material3D { albedo: grey(0.85), metallic: 1.0, roughness: 0.06 })
+        // The second stroke empties the repeats; the lines that matter keep burning.
+        let step = tall / TILES.to_f32()
+        for i in 0..TILES {
+            let y = 0.20 + (TILES - 1 - i).to_f32() * step
+            let keep = i == 2 || i == 10 || i == 1 || i == 5
+            let heat = 1.0 + 5.0 * bloodshot.txkit.slam(t, CRUSH - 0.16, CRUSH) * std.f32.exp(-std.f32.max(t - CRUSH, 0.0) * 4.0)
+            let out = if keep { 1.0 + 2.5 * b } else { 1.0 - 0.985 * bloodshot.txkit.smooth(t, GONE - 0.06, GONE + 0.10) }
+            let sq = step / (full / TILES.to_f32())
+            let off = 0.02 * (bloodshot.txkit.hash(i, 1) - 0.5) + a * 0.10 * (bloodshot.txkit.hash(i, 2) - 0.5)
+            let at = bloodshot.Transform3D.at(v(off, y + step * 0.47, 0.0)).yaw(0.05 * a * (bloodshot.txkit.hash(i, 3) - 0.5))
+            stage.scene3d.instance(r.tiles[0], at.scaled(1.0, sq, 1.0), bloodshot.Material3D { albedo: v(0.010, 0.010, 0.012), roughness: 0.22, clearcoat: 0.8, coat_roughness: 0.06 })
+            stage.scene3d.instance(r.faces[i], at.compose(bloodshot.Transform3D.at(v(0.0, 0.0, 0.803))).scaled(1.0, sq, 1.0), lit(r.map, v(1.5, 1.4, 1.35).mul(heat * out)))
+        }
+        stage.set_cinema_grade(grade())
+    }
+}
+
+pub fn press_scene() -> bloodshot.Scene<Press> needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let map = picture(mut g, "logs")?
+    let faces: Vec<bloodshot.MeshId> = []
+    for i in 0..TILES { faces.push(g.add(card(3.9, 0.1365, i.to_f32() / TILES.to_f32(), (i + 1).to_f32() / TILES.to_f32()))) }
+    let rig = Press {
+        tiles: [g.add(bloodshot.Mesh3D.slab_segs(v(4.0, 0.142, 1.6), 0.012, 2))], faces, map
+        plate: g.add(bloodshot.Mesh3D.slab_segs(v(4.7, 0.20, 2.3), 0.03, 4)), rod: g.add(bloodshot.Mesh3D.cylinder(0.34, 9.0, 96, false))
+        collar: g.add(bloodshot.Mesh3D.lathe([bloodshot.profile3d(0.0, 0.0), bloodshot.profile3d(0.72, 0.0), bloodshot.profile3d(0.74, 0.02), bloodshot.profile3d(0.74, 0.20), bloodshot.profile3d(0.70, 0.24), bloodshot.profile3d(0.46, 0.26), bloodshot.profile3d(0.44, 0.50), bloodshot.profile3d(0.0, 0.50)], 96))
+        floor: g.add(bloodshot.Mesh3D.cyclorama(60.0, 20.0, -14.0, 4.0, 14.0)), panel: g.add(bloodshot.Mesh3D.panel())
+    }
+    reel("Press", 6000, move rig, move g)?
+}
+
+// ---------------------------------------------------------------- blade
+
+pub struct Blade { slab: bloodshot.MeshId, top: bloodshot.MeshId, mid: bloodshot.MeshId, low: bloodshot.MeshId, mark: bloodshot.MeshId, tmap: bloodshot.Map3D, mmap: bloodshot.Map3D, lmap: bloodshot.Map3D, kmap: bloodshot.Map3D, knife: bloodshot.MeshId, handle: bloodshot.MeshId, floor: bloodshot.MeshId, panel: bloodshot.MeshId }
+
+priv const LINE: f32 = 0.1
+pub const CUT1: f32 = 1.55
+pub const CUT2: f32 = 1.95
+
+/// A number 10 scalpel blade: flat steel, belly ground to an edge.
+priv fn knife_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let n: u64 = 60
+    for i in 0..(n + 1) {
+        let a = i.to_f32() / n.to_f32()
+        let x = a * 2.3
+        let spine = 0.20 - 0.10 * a * a
+        let belly = -0.22 + 0.32 * std.f32.pow(a, 3.4)
+        let grind = belly + 0.11
+        for q in 0..5 {
+            let y = [belly, std.f32.min(grind, spine - 0.01), spine, std.f32.min(grind, spine - 0.01), belly][q]
+            let z = [0.0f32, 0.022, 0.022, -0.022, 0.0][q]
+            m.vertex(v(x, y, z), v(0.0, 0.0, 1.0), a, q.to_f32())
+        }
+    }
+    for i in 0..n { for q in 0..4 {
+        let p = i * 5 + q
+        m.triangle(p, p + 5, p + 1)
+        m.triangle(p + 1, p + 5, p + 6)
+    } }
+    bloodshot.mesh_recompute_normals(mut m)
+    m.creased_normals(12.0)
+}
+
+impl bloodshot.Painter for Blade {
+    fn draw(r: Blade, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("s", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let t = bloodshot.secs(sample.t_ns)
+        // Lines 56 to 83 stay, 84 to 155 go, 156 to 186 rise to meet them.
+        let top_h = 28.0 * LINE
+        let mid_h = 72.0 * LINE
+        let low_h = 31.0 * LINE
+        let leave = bloodshot.txkit.smooth(t, 2.30, 3.30)
+        let close = bloodshot.txkit.snap(t, 2.95, 3.85)
+        let seam = 0.30
+        let y_top = top_h * 0.5 + seam * 0.5
+        let y_mid = -mid_h * 0.5 + 0.0
+        let y_low = -(low_h * 0.5) - seam * 0.5 - (mid_h - seam) * (1.0 - close)
+        let dolly = bloodshot.txkit.smooth(t, 2.5, 4.7)
+        let eye = v(3.4 - 2.75 * dolly, mixf(-9.2 + 0.25 * t, 0.12, dolly), mixf(8.2, 5.3, dolly) - 0.10 * t)
+        let aim = v(mixf(0.0, -0.32, dolly), mixf(-4.1, 0.05, dolly), 0.0)
+        let cam = bloodshot.Camera3D.photograph(eye, aim, eye.sub(aim).length(), 0.024, mixf(0.0265, 0.042, dolly), mixf(4.0, 1.1, dolly))
+        stage.scene3d.begin(cam, bloodshot.Trace3D { spp: 32u32, bounces: 5u32, exposure: 1.0, environment: v(0.002, 0.002, 0.003), coverage_filter: 0.5, firefly_limit: 5.0 })
+        let up = v(0.0, 1.0, 0.0)
+        stage.scene3d.area_light(r.panel, v(-6.5, 3.0, 3.0), v(0.0, -1.0, 0.0), up, 1.0, 9.0, v(420.0, 450.0, 500.0))
+        stage.scene3d.area_light(r.panel, v(6.0, 0.0, -2.5), v(0.0, -1.0, 0.0), up, 0.8, 12.0, v(620.0, 600.0, 580.0))
+        // A wall far behind takes a pool of light, so the slab stands against something.
+        stage.scene3d.instance(r.floor, bloodshot.Transform3D { origin: v(0.0, -3.0, -9.0), x: v(140.0, 0.0, 0.0), y: v(0.0, 140.0, 0.0), z: v(0.0, 0.0, 1.0) }, bloodshot.Material3D { albedo: v(0.030, 0.028, 0.029), roughness: 0.95 })
+        stage.scene3d.area_light(r.panel, v(0.0, mixf(-3.5, 0.0, dolly), -4.2), v(0.0, mixf(-2.0, 0.6, dolly), -9.0), up, 1.6, mixf(8.0, 2.0, dolly), v(150.0, 20.0, 18.0).mul(1.0 + 1.4 * dolly))
+        let stone = bloodshot.Material3D { albedo: v(0.012, 0.012, 0.014), roughness: 0.25, clearcoat: 0.7, coat_roughness: 0.08 }
+        let glow = v(1.35, 1.28, 1.25).mul(2.2 - 1.2 * dolly)
+        let parts = [(y_top, top_h, 0.0f32, 0.0f32, 0u64), (y_mid - 0.0, mid_h, leave, leave, 1), (y_low, low_h, 0.0f32, 0.0f32, 2)]
+        for p in parts {
+            if p.4 == 1 && leave >= 1.0 { continue }
+            let g = p.2
+            let at = bloodshot.Transform3D.at(v(-7.5 * g * g, p.0 - 0.6 * g, -5.0 * g)).yaw(-0.9 * g).rotated_about(v(0.0, 0.0, 1.0), 0.35 * g * g)
+            stage.scene3d.instance(r.slab, at.scaled(1.0, p.1 - 0.012, 1.0), stone.clone())
+            let id = if p.4 == 0 { r.top } else if p.4 == 1 { r.mid } else { r.low }
+            let map = if p.4 == 0 { r.tmap } else if p.4 == 1 { r.mmap } else { r.lmap }
+            stage.scene3d.instance(id, at.compose(bloodshot.Transform3D.at(v(0.0, 0.0, 0.152))), lit(map, glow.mul(if p.4 == 1 { 1.0 - 0.9 * g } else { 1.0 })))
+        }
+        // The note left in the seam.
+        let note = bloodshot.txkit.smooth(t, 3.55, 3.95)
+        if note > 0.0 {
+            stage.scene3d.instance(r.mark, bloodshot.Transform3D.at(v(0.0, 0.0, 0.158)), lit(r.kmap, v(5.0, 0.35, 0.30).mul(note)))
+        }
+        // Two passes of the blade.
+        for k in 0..2 {
+            let when = if k == 0 { CUT1 } else { CUT2 }
+            let y = if k == 0 { 0.0 } else { -mid_h }
+            let u = (t - when) / 0.26 + 0.5
+            if u > -0.6 && u < 1.9 {
+                let x = if k == 0 { -5.0 + 9.0 * u } else { 4.0 - 9.0 * u }
+                let face = bloodshot.Transform3D.at(v(x, y, 0.42)).yaw(if k == 0 { 0.25 } else { std.f32.PI - 0.25 }).rotated_about(v(1.0, 0.0, 0.0), 1.35).scaled(2.4, 2.4, 2.4)
+                let steel = bloodshot.Material3D { albedo: grey(0.78), metallic: 1.0, roughness: 0.12 }
+                stage.scene3d.instance(r.knife, face, steel.clone())
+                stage.scene3d.instance(r.handle, face, steel)
+            }
+            // The cut stays hot for a moment.
+            let hot = bloodshot.txkit.smooth(t, when - 0.05, when + 0.08) * std.f32.exp(-std.f32.max(t - when, 0.0) * 2.4)
+            if hot > 0.01 && t < 2.9 {
+                stage.scene3d.softbox(r.panel, v(0.0, y, 0.158), v(2.0, 0.0, 0.0), v(0.0, 0.010, 0.0), v(60.0, 3.0, 2.0).mul(hot))
+            }
+        }
+        stage.set_cinema_grade(grade())
+    }
+}
+
+priv fn mixf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+pub fn blade_scene() -> bloodshot.Scene<Blade> needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let w: f32 = 2400.0 / 56.0 * LINE
+    let rig = Blade {
+        slab: g.add(bloodshot.Mesh3D.slab_segs(v(w + 0.1, 1.0, 0.30), 0.004, 1))
+        top: g.add(card(w, 28.0 * LINE, 0.0, 1.0)), mid: g.add(card(w, 72.0 * LINE, 0.0, 1.0)), low: g.add(card(w, 31.0 * LINE, 0.0, 1.0)), mark: g.add(card(w, 0.268, 0.0, 1.0))
+        tmap: picture(mut g, "code_top")?, mmap: picture(mut g, "code_mid")?, lmap: picture(mut g, "code_low")?, kmap: picture(mut g, "marker")?
+        knife: g.add(knife_mesh()), handle: g.add(bloodshot.Mesh3D.slab_segs(v(0.01, 0.01, 0.01), 0.001, 1))
+        floor: g.add(bloodshot.Mesh3D.panel()), panel: g.add(bloodshot.Mesh3D.panel())
+    }
+    reel("Blade", 7500, move rig, move g)?
+}
+
+// ---------------------------------------------------------------- vials
+
+pub struct Vials { glass: bloodshot.MeshId, blood: bloodshot.MeshId, cap: bloodshot.MeshId, label: bloodshot.MeshId, art: bloodshot.Map3D, rack: bloodshot.MeshId, floor: bloodshot.MeshId, panel: bloodshot.MeshId }
+
+pub const VIALS: u64 = 37
+priv const GAP: f32 = 0.34
+
+priv fn p3(r: f32, h: f32) -> bloodshot.Profile3D { bloodshot.profile3d(r, h) }
+
+impl bloodshot.Painter for Vials {
+    fn draw(r: Vials, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("s", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let t = bloodshot.secs(sample.t_ns)
+        let len = (VIALS - 1).to_f32() * GAP
+        // A slow glide: bright labels may not pass any one spot more than about once a second.
+        let x = 1.10 + 0.36 * t
+        let eye = v(x - 0.9, 0.86, 2.05)
+        let aim = v(x + 1.15, 0.46, 0.0)
+        let cam = bloodshot.Camera3D.photograph(eye, aim, eye.sub(v(x + 0.30, 0.55, 0.1)).length(), 0.024, 0.040, 0.42)
+        stage.scene3d.begin(cam, bloodshot.Trace3D { spp: 22u32, bounces: 8u32, exposure: 1.0, environment: v(0.003, 0.003, 0.004), coverage_filter: 0.5, firefly_limit: 5.0 })
+        let up = v(0.0, 1.0, 0.0)
+        stage.scene3d.area_light(r.panel, v(x + 1.0, 2.6, -2.4), v(x + 1.0, 0.4, 0.0), up, 9.0, 0.5, v(300.0, 310.0, 330.0))
+        stage.scene3d.area_light(r.panel, v(x - 2.6, 1.6, 2.2), v(x, 0.4, 0.0), up, 0.5, 1.8, v(26.0, 25.0, 24.0))
+        // A bar of light runs the whole rack, three times.
+        for q in [3.05f32, 3.87, 5.00] {
+            let sx = -1.0 + (t - q + 0.35) * 11.0
+            if sx > -1.0 && sx < len + 2.0 { stage.scene3d.softbox(r.panel, v(sx, 1.75, 0.5), v(0.10, 0.0, 0.0), v(0.0, 0.0, 0.7), v(70.0, 64.0, 58.0)) }
+        }
+        stage.scene3d.instance(r.floor, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.014, 0.015, 0.017), roughness: 0.16, clearcoat: 0.6, coat_roughness: 0.05 })
+        stage.scene3d.instance(r.rack, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.60, 0.61, 0.63), metallic: 1.0, roughness: 0.20 })
+        let glass = bloodshot.Material3D { albedo: grey(0.98), ior: 1.47, thin_thickness: 0.006, transmission: 1.0, roughness: 0.02, transparent_shadows: true }
+        let red = bloodshot.Material3D { albedo: v(0.26, 0.0022, 0.0045), roughness: 0.14, base_ior: 1.37, clearcoat: 1.0, coat_roughness: 0.03 }
+        for i in 0..VIALS {
+            let at = bloodshot.Transform3D.at(v(i.to_f32() * GAP, 0.05, 0.0))
+            stage.scene3d.instance(r.blood, at, red.clone())
+            stage.scene3d.instance(r.glass, at, glass.clone())
+            stage.scene3d.instance(r.cap, at, bloodshot.Material3D { albedo: v(0.44, 0.006, 0.012), roughness: 0.42, clearcoat: 0.3, coat_roughness: 0.2 })
+            stage.scene3d.instance(r.label, at, bloodshot.Material3D { albedo: grey(0.95), roughness: 0.55, albedo_map: r.art })
+        }
+        stage.set_cinema_grade(grade())
+    }
+}
+
+pub fn vials_scene() -> bloodshot.Scene<Vials> needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let wrap = bloodshot.Mesh3D {}
+    for i in 0..41 {
+        let a = (i.to_f32() / 40.0 - 0.5) * 2.5
+        for e in 0..2 {
+            wrap.vertex(v(std.f32.sin(a) * 0.1145, 0.28 + 0.24 * e.to_f32(), std.f32.cos(a) * 0.1145), v(std.f32.sin(a), 0.0, std.f32.cos(a)), i.to_f32() / 40.0, e.to_f32())
+        }
+    }
+    for i in 0..40 {
+        let p = i * 2
+        wrap.triangle(p, p + 2, p + 1)
+        wrap.triangle(p + 1, p + 2, p + 3)
+    }
+    let len = (VIALS - 1).to_f32() * GAP
+    let rack = bloodshot.Mesh3D {}
+    for y in [0.16f32, 0.66] {
+        for sz in [-1.0f32, 1.0] { rack.push_beveled_box(v(len + 0.9, 0.022, 0.045), 0.006, 2, bloodshot.Transform3D.at(v(len * 0.5, y, sz * 0.150))) }
+        for i in 0..(VIALS + 1) { rack.push_beveled_box(v(0.028, 0.020, 0.30), 0.005, 1, bloodshot.Transform3D.at(v((i.to_f32() - 0.5) * GAP, y, 0.0))) }
+    }
+    for sx in 0..5 { for sz in [-1.0f32, 1.0] { rack.push_beveled_box(v(0.03, 0.68, 0.03), 0.005, 1, bloodshot.Transform3D.at(v(-0.5 * GAP + sx.to_f32() * 9.25 * GAP, 0.34, sz * 0.150))) } }
+    let rig = Vials {
+        glass: g.add(bloodshot.Mesh3D.lathe([p3(0.0, 0.0), p3(0.05, 0.006), p3(0.09, 0.035), p3(0.110, 0.10), p3(0.112, 0.16), p3(0.112, 0.95)], 64))
+        blood: g.add(bloodshot.Mesh3D.lathe([p3(0.0, 0.010), p3(0.045, 0.015), p3(0.083, 0.043), p3(0.102, 0.104), p3(0.105, 0.16), p3(0.105, 0.727), p3(0.100, 0.718), p3(0.085, 0.713), p3(0.0, 0.711)], 64))
+        cap: g.add(bloodshot.Mesh3D.lathe([p3(0.0, 0.86), p3(0.118, 0.86), p3(0.124, 0.866), p3(0.124, 1.02), p3(0.118, 1.03), p3(0.06, 1.034), p3(0.0, 1.030)], 64))
+        label: g.add(wrap), art: picture(mut g, "vial")?, rack: g.add(rack)
+        floor: g.add(bloodshot.Mesh3D.cyclorama(80.0, 20.0, -14.0, 4.0, 14.0)), panel: g.add(bloodshot.Mesh3D.panel())
+    }
+    reel("Vials", 7000, move rig, move g)?
+}
+
+// ---------------------------------------------------------------- columns
+
+pub struct Columns { glass: bloodshot.MeshId, blood: bloodshot.MeshId, tick: bloodshot.MeshId, floor: bloodshot.MeshId, panel: bloodshot.MeshId }
+
+/// Level one stands for one dollar. The first column fills, then the second.
+pub const FILL1: f32 = 0.35
+pub const FILL2: f32 = 4.05
+
+/// Dollars spent by run `k` at time `t`.
+pub fn spent(k: u64, t: f32) -> f32 {
+    if k == 0 { 3.31 * bloodshot.txkit.smooth(t, FILL1, FILL1 + 3.05) } else { 1.01 * bloodshot.txkit.smooth(t, FILL2, FILL2 + 1.35) }
+}
+
+impl bloodshot.Painter for Columns {
+    fn draw(r: Columns, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("s", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let t = bloodshot.secs(sample.t_ns)
+        let u = bloodshot.txkit.smooth(t, -2.0, 8.0)
+        let eye = v(-2.9 + 3.6 * u, 1.65, 12.9 - 1.4 * u)
+        let aim = v(0.0, 1.98, 0.0)
+        let cam = bloodshot.Camera3D.photograph(eye, aim, eye.sub(aim).length() - 0.5, 0.024, 0.044, 0.9)
+        stage.scene3d.begin(cam, bloodshot.Trace3D { spp: 32u32, bounces: 10u32, exposure: 1.0, environment: v(0.003, 0.003, 0.004), coverage_filter: 0.5, firefly_limit: 5.0 })
+        let up = v(0.0, 1.0, 0.0)
+        stage.scene3d.area_light(r.panel, v(-8.6, 3.0, -3.4), v(0.0, 1.8, 0.0), up, 1.6, 6.0, v(760.0, 790.0, 840.0))
+        stage.scene3d.area_light(r.panel, v(8.8, 3.0, -3.0), v(0.0, 1.8, 0.0), up, 1.6, 6.0, v(760.0, 740.0, 720.0))
+        stage.scene3d.area_light(r.panel, v(-5.0, 4.6, 7.0), v(0.0, 1.8, 0.0), up, 0.7, 3.2, v(260.0, 248.0, 236.0))
+        stage.scene3d.instance(r.floor, bloodshot.Transform3D.at(v(0.0, -0.012, 0.0)), bloodshot.Material3D { albedo: v(0.014, 0.015, 0.017), roughness: 0.14, clearcoat: 0.6, coat_roughness: 0.05 })
+        let glass = bloodshot.Material3D { albedo: grey(0.98), ior: 1.47, thin_thickness: 0.010, transmission: 1.0, roughness: 0.015, transparent_shadows: true }
+        let red = bloodshot.Material3D { albedo: v(0.34, 0.0028, 0.0055), roughness: 0.13, base_ior: 1.37, clearcoat: 1.0, coat_roughness: 0.03 }
+        for k in 0..2 {
+            let x: f32 = if k == 0 { -1.45 } else { 1.45 }
+            let h = std.f32.max(spent(k, t), 0.012)
+            let end = if k == 0 { FILL1 + 2.7 } else { FILL2 + 1.1 }
+            let base = bloodshot.Transform3D.at(v(x, 0.12, 0.0))
+            let slosh = 0.030 * bloodshot.txkit.ring(t, end, 2.3, 1.7)
+            stage.scene3d.instance(r.blood, base.scaled(1.0, h + slosh, 1.0), red.clone())
+            stage.scene3d.instance(r.glass, base, glass.clone())
+            for q in 1..4 {
+                stage.scene3d.instance(r.tick, bloodshot.Transform3D.at(v(x, 0.12 + q.to_f32(), 0.0)), bloodshot.Material3D { albedo: grey(0.7), roughness: 0.5, emission: grey(0.10) })
+            }
+        }
+        stage.set_cinema_grade(grade())
+    }
+}
+
+pub fn columns_scene() -> bloodshot.Scene<Columns> fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let tick = bloodshot.Mesh3D {}
+    for i in 0..24 {
+        let a = (i.to_f32() / 24.0 - 0.5) * 1.3
+        let b = ((i + 1).to_f32() / 24.0 - 0.5) * 1.3
+        let q: f32 = 0.803
+        tick.push_quad([v(std.f32.sin(a) * q, -0.007, std.f32.cos(a) * q), v(std.f32.sin(b) * q, -0.007, std.f32.cos(b) * q), v(std.f32.sin(b) * q, 0.007, std.f32.cos(b) * q), v(std.f32.sin(a) * q, 0.007, std.f32.cos(a) * q)], bloodshot.UV3D { u: 0.0, v: 0.0 }, bloodshot.UV3D { u: 1.0, v: 1.0 })
+    }
+    let rig = Columns {
+        glass: g.add(bloodshot.Mesh3D.lathe([p3(0.0, -0.12), p3(1.05, -0.12), p3(1.08, -0.09), p3(1.05, -0.05), p3(0.84, -0.01), p3(0.80, 0.06), p3(0.80, 3.62), p3(0.83, 3.68), p3(0.86, 3.70)], 128))
+        blood: g.add(bloodshot.Mesh3D.lathe([p3(0.0, 0.002), p3(0.785, 0.002), p3(0.785, 0.998), p3(0.77, 0.990), p3(0.73, 0.986), p3(0.0, 0.985)], 128))
+        tick: g.add(tick)
+        floor: g.add(bloodshot.Mesh3D.cylinder(40.0, 0.01, 64, true)), panel: g.add(bloodshot.Mesh3D.panel())
+    }
+    reel("Columns", 8000, move rig, move g)?
+}
+
+// ---------------------------------------------------------------- console
+
+pub struct Console { screen: bloodshot.MeshId, bezel: bloodshot.MeshId, desk: bloodshot.MeshId, panel: bloodshot.MeshId, off: bloodshot.Map3D, on: Vec<bloodshot.Map3D> }
+
+pub const PRESS: f32 = 0.55
+
+impl bloodshot.Painter for Console {
+    fn draw(r: Console, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("s", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let t = bloodshot.secs(sample.t_ns)
+        // Close on the switch. It throws, and the lens is pushed back off the glass.
+        let back = if t < PRESS { 0.0 } else { let u = ui.clamp01((t - PRESS) / 1.1); 1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u) }
+        let eye = v(mixf(-1.55, -0.95, back), mixf(0.62, 0.92, back), mixf(1.34, 2.75, back) - 0.05 * t)
+        let aim = v(mixf(-0.62, -0.06, back), mixf(0.86, 1.20, back), 0.0)
+        let cam = bloodshot.Camera3D.photograph(eye, aim, eye.sub(aim).length(), 0.024, 0.040, 1.1)
+        stage.scene3d.begin(cam, bloodshot.Trace3D { spp: 40u32, bounces: 5u32, exposure: 1.0, environment: v(0.001, 0.001, 0.0015), coverage_filter: 0.5, firefly_limit: 5.0 })
+        let up = v(0.0, 1.0, 0.0)
+        stage.scene3d.area_light(r.panel, v(2.8, 2.6, -1.4), v(0.0, 1.0, 0.0), up, 0.5, 2.0, v(60.0, 70.0, 84.0))
+        let alive = bloodshot.txkit.smooth(t, PRESS, PRESS + 0.12)
+        let map = if t < PRESS { r.off } else { let k = std.num.min(((t - PRESS) * 17.0).to_u64(), r.on.len() - 1); r.on[k] }
+        let flare = 1.0 + 0.8 * alive * std.f32.exp(-std.f32.max(t - PRESS, 0.0) * 3.2)
+        stage.scene3d.instance(r.screen, bloodshot.Transform3D.at(v(0.0, 1.08, 0.0)), bloodshot.Material3D { albedo: grey(0.006), roughness: 0.35, emission: v(1.7, 1.35, 1.35).mul(flare), emissive_map: map })
+        stage.scene3d.instance(r.bezel, bloodshot.Transform3D.at(v(0.0, 1.08, -0.035)), bloodshot.Material3D { albedo: grey(0.02), metallic: 0.8, roughness: 0.3 })
+        stage.scene3d.instance(r.desk, bloodshot.Transform3D.at(v(0.0, -0.01, 0.0)), bloodshot.Material3D { albedo: v(0.012, 0.012, 0.014), roughness: 0.16, clearcoat: 0.7, coat_roughness: 0.05 })
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { bloom_threshold: 0.9, bloom_intensity: 0.12, bloom_radius_px: 40.0, vignette: 0.3 })
+    }
+}
+
+pub fn console_scene() -> bloodshot.Scene<Console> needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let on: Vec<bloodshot.Map3D> = []
+    for k in 0..18 { on.push(picture(mut g, "ui$k")?) }
+    let rig = Console {
+        screen: g.add(card(3.2, 1.92, 0.0, 1.0)), bezel: g.add(bloodshot.Mesh3D.slab_segs(v(3.28, 2.0, 0.06), 0.02, 3)), desk: g.add(bloodshot.Mesh3D.cylinder(14.0, 0.01, 64, true))
+        panel: g.add(bloodshot.Mesh3D.panel()), off: picture(mut g, "uioff")?, on: move on
+    }
+    reel("Console", 4000, move rig, move g)?
+}

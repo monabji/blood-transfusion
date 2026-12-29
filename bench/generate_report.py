@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import bill_breakdown
+from benchmark_controls import attempt_cost as _attempt_cost
 
 BUCKET_ORDER = [
     "10kb-25kb",
@@ -214,11 +215,6 @@ def _audit_problem(part_b: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _attempt_cost(s: Dict[str, Any]) -> Optional[float]:
-    """Cost of every recorded attempt, including discarded transport retries."""
-    return safe_float(s.get("total_attempt_actual_billed_usd"), None)
-
-
 def _attempt_wall(s: Dict[str, Any]) -> Optional[float]:
     return safe_float(s.get("total_attempt_wall_s"), None)
 
@@ -236,17 +232,20 @@ def _cost_time_summary(
     rows: Dict[str, Dict[str, Any]],
     cost: Callable[[Dict[str, Any]], Optional[float]],
     wall: Callable[[Dict[str, Any]], Optional[float]],
+    *,
+    show_wall_without_cost: bool = False,
 ) -> str:
     base_name = _audit_base(rows)
     base = rows.get(base_name, {})
     out = {}
     for m, row in rows.items():
         c, w = cost(row), wall(row)
-        if c is None:
+        if c is None and not show_wall_without_cost:
             continue
         w_str = f"{w:.1f} s" if w is not None else "n/a"
         if m == base_name:
-            out[m] = f"**${c:.4f}** / {w_str}"
+            cost_str = f"${c:.4f}" if c is not None else "n/a"
+            out[m] = f"**{cost_str}** / {w_str}"
         else:
             out[m] = f"**{_change(c, cost(base))}** / {_change(w, wall(base))}"
     return _per_mode(out)
@@ -675,8 +674,14 @@ def build_report(
 
     b3_summary = bench3.get("summary", {}) if isinstance(bench3, dict) and isinstance(bench3.get("summary"), dict) else {}
     b3_modes = [m for m in ("passthrough", "safe", "balanced", "aggressive") if m in b3_summary and isinstance(b3_summary[m], dict)]
-    if not b3_modes:
-        b3_modes = [m for m, v in b3_summary.items() if isinstance(v, dict)]
+    b3_modes.extend(m for m, v in b3_summary.items() if m not in MODES and isinstance(v, dict))
+    b3_summary = {m: dict(b3_summary[m]) for m in b3_modes}
+    runs = bench3.get("runs", []) if b3_summary else []
+    if runs:
+        for mode, summary in b3_summary.items():
+            rows = [r for r in runs if isinstance(r, dict) and r.get("mode") == mode]
+            if len(rows) != summary.get("tasks_total") or any(_attempt_cost(r) is None for r in rows):
+                summary["attempt_usage_complete"] = False
     b3_cost_prov = _resolve_cost_provenance(bench3, b3_summary, b3_modes) if isinstance(bench3, dict) else "unpriced_or_free_tier"
     b3_is_proxy_priced = b3_cost_prov == "proxy_priced"
 
@@ -687,13 +692,10 @@ def build_report(
             for m, e in b3_rows.items()
         }
         lines.append(f"| Agent Pass@1 (single run per task and mode) | {_per_mode(passes)} | Benchmark 3 |")
-        if b3_is_proxy_priced:
-            lines.append(
-                f"| Agent eval cost / summed task wall, all attempts incl. retries (change vs `passthrough`) | "
-                f"{_cost_time_summary(b3_rows, _attempt_cost, _attempt_wall)} | Benchmark 3 |"
-            )
-        else:
-            lines.append("| Agent eval cost | unpriced / free-tier (not billed) | Benchmark 3 |")
+        lines.append(
+            "| Agent eval cost / summed task wall, all attempts incl. retries (change vs `passthrough`) | "
+            f"{_cost_time_summary(b3_rows, _attempt_cost, _attempt_wall, show_wall_without_cost=True)} | Benchmark 3 |"
+        )
 
     lines.extend([
         "",
@@ -963,7 +965,7 @@ def build_report(
                 meta_notes.append(f"**Planned Pass@1:** `{pp:.1f}%`")
         lines.extend(["> " + " · ".join(meta_notes), ""])
 
-        cost_col_hdr = "Usage-priced USD" if b3_is_proxy_priced else "Billing Status"
+        cost_col_hdr = "Observed final-attempt USD" if b3_is_proxy_priced else "Billing Status"
         lines.extend([
             "### Per-Mode Summary",
             "",
@@ -972,7 +974,8 @@ def build_report(
         ])
         for m in b3_modes:
             s = b3_summary[m]
-            cost_cell = f"${safe_float(s.get('actual_billed_usd'), 0.0):.4f}" if b3_is_proxy_priced else "unpriced / free-tier (not billed)"
+            final_cost = safe_float(s.get("actual_billed_usd"), None) if b3_is_proxy_priced else None
+            cost_cell = f"${final_cost:.4f}" if final_cost is not None else "unknown"
             lines.append(
                 f"| {md_cell(MODE_LABELS.get(m, m))} | {safe_float(s.get('pass_at_1_pct'), 0.0):.1f}% ({safe_int(s.get('tasks_passed'))}/{safe_int(s.get('tasks_total'))}) | "
                 f"{safe_float(s.get('avg_turns'), 0.0):.2f} | {fmt_int(s.get('avg_api_input'))} | {safe_float(s.get('cache_hit_pct'), 0.0):.1f}% | "
@@ -983,7 +986,27 @@ def build_report(
             )
         lines.append("")
 
-        if b3_is_proxy_priced:
+        if any("wall_s_per_solved_task" in b3_summary[m] for m in b3_modes):
+            lines.extend([
+                "### Cost and Time per Solved Task", "",
+                "Each numerator includes failed jobs and retries. Only solved tasks count in the denominator. "
+                "An unspecified cache lifetime or unequal starting warmth prevents isolating compression savings.",
+                "",
+                "| Mode | Requested cache lifetime | Solved | USD / solved | Wall seconds / solved |",
+                "| :--- | :--- | ---: | ---: | ---: |",
+            ])
+            for m in b3_modes:
+                s = b3_summary[m]
+                usd = safe_float(s.get("usd_per_solved_task"), None) if _attempt_cost(s) is not None else None
+                seconds = safe_float(s.get("wall_s_per_solved_task"), None)
+                lines.append(
+                    f"| {md_cell(MODE_LABELS.get(m, m))} | {md_cell(s.get('cache_ttl') or 'default')} | "
+                    f"{fmt_int(s.get('tasks_passed'))} | {'n/a' if usd is None else f'${usd:.8f}'} | "
+                    f"{'n/a' if seconds is None else f'{seconds:.3f}'} |"
+                )
+            lines.append("")
+
+        if b3_modes:
             lines.extend([
                 "### Cost and Time Including Retries",
                 "",
@@ -996,9 +1019,10 @@ def build_report(
                 cost, wall = _attempt_cost(s), _attempt_wall(s)
                 final = safe_float(s.get("actual_billed_usd"), None)
                 is_base = m == "passthrough"
+                cost_delta = "baseline" if is_base and cost is not None else _change(cost, _attempt_cost(pt_s))
                 lines.append(
                     f"| {md_cell(MODE_LABELS.get(m, m))} | {'n/a' if cost is None else f'${cost:.4f}'} | "
-                    f"{'baseline' if is_base else _change(cost, _attempt_cost(pt_s))} | "
+                    f"{cost_delta} | "
                     f"{'n/a' if cost is None or final is None else f'${cost - final:.4f}'} | {fmt_int(s.get('retries'))} | "
                     f"{'n/a' if wall is None else f'{wall:.1f} s'} | "
                     f"{'baseline' if is_base else _change(wall, _attempt_wall(pt_s))} |"
@@ -1006,10 +1030,16 @@ def build_report(
             lines.extend([
                 "",
                 "Retries are discarded transport attempts. Extra agent turns are ordinary requests and are already in the cost. "
+                "All-attempt USD requires a record of coverage under the rule that checks every inference request. "
+                "Observed final-attempt USD summarizes the priced usage recorded for evaluated jobs. "
                 "Summed task wall covers setup, agent, verification, cleanup and backoff for each task. "
                 "Tasks can overlap, so it is not elapsed suite time.",
                 "",
-                "### Cost by Token Type",
+            ])
+
+        if b3_is_proxy_priced:
+            lines.extend([
+                "### Observed Final-Attempt Cost by Token Type",
                 "",
                 *_eval_bill_table(eval_csv_path),
                 "",
@@ -1147,7 +1177,7 @@ def build_report(
         )
     else:
         limitations.append(
-            "**Proxy pricing and alternative models:** When `cost_provenance` is missing or `unpriced_or_free_tier`, runs are **unpriced / free-tier (not billed)** rather than verified zero-cost invoices. Synthetic `equiv_sonnet4_usd` and `equiv_gpt41_usd` values are computed solely from published list rates to allow apples-to-apples comparison across token shapes."
+            "**Proxy pricing and alternative models:** Missing pricing leaves provider charges unknown. Synthetic `equiv_sonnet4_usd` and `equiv_gpt41_usd` values apply published list rates to observed tokens."
         )
 
     if part_a_all:

@@ -326,8 +326,102 @@ test "Short cache applies only to the wrapped conversation and only on explicit 
     let .Ok(.Run(b)) = parse_cli_args(["run", "claude", "--short-cache"]) else { assert false; return }
     assert !b.short_cache && b.cmd[1] == "--short-cache"
     let vars: Vec<(str, str)> = [("CLAUDE_CODE_PROMPT_CACHE_TTL", "1h"), ("CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL", "1h")]
-    let env = child_env_with_cache(vars.view_of(), 4321, a.cfg, a.short_cache)
+    let env = child_env_with_cache(vars.view_of(), 4321, a.cfg, a.short_cache, a.no_title)
     assert env.len() == 6 && env[5] == "CLAUDE_CODE_PROMPT_CACHE_TTL=5m"
     assert env[0] == "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=1h"
     assert build_child_env(vars.view_of(), 4321, b.cfg)[0] == "CLAUDE_CODE_PROMPT_CACHE_TTL=1h"
+}
+
+test "proxy commands reject the unavailable repair-preservation flag" {
+    let .Err(serve) = parse_cli_args(["--preserve-repair-targets", "--mode=balanced"]) else { assert false; return }
+    let .Err(run) = parse_cli_args(["run", "--preserve-repair-targets", "--", "claude"]) else { assert false; return }
+    assert serve.contains("unavailable")
+    assert run == serve
+    assert parse_cli_args(["--mode=balanced"]) is .Ok(.Serve(_))
+}
+
+test "Codex ChatGPT mode pins the destination and passes child arguments without shell expansion" {
+    let .Ok(.Run(a)) = parse_cli_args(["run", "--codex-chatgpt", "--", "/usr/bin/codex", "exec", "two words"]) else { assert false; return }
+    assert a.cfg.openai_upstream == "https://chatgpt.com/backend-api/codex" && a.codex_chatgpt
+    let cmd = codex_command(a.cmd.view_of(), 4321)
+    assert cmd[0] == "/usr/bin/codex" && cmd[4].contains("http://127.0.0.1:4321/v1")
+    assert cmd[5] == "exec" && cmd[6] == "two words"
+    assert parse_cli_args(["run", "--codex-chatgpt", "--upstream", "https://example.org", "--", "codex"]) is .Err(_)
+    assert parse_cli_args(["run", "--codex-chatgpt", "--", "claude"]) is .Err(_)
+}
+
+test "local tool limits require a fresh Claude print job" {
+    let .Ok(.Run(b)) = parse_cli_args(["run", "--local-tools", "--", "/bin/claude", "-p", "--", "task"]) else { assert false; return }
+    assert b.cmd.len() == 7 && b.cmd[2] == "--strict-mcp-config" && b.cmd[3] == "--disable-slash-commands"
+    assert b.cmd[4] == "--tools=Bash,Read,Edit,Write,Glob,Grep" && b.cmd[6] == "task"
+    assert parse_cli_args(["run", "--local-tools", "codex", "exec"]) is .Err(_)
+    assert parse_cli_args(["run", "--local-tools", "claude", "-p", "--resume=x"]) is .Err(_)
+    assert parse_cli_args(["run", "--local-tools", "claude", "-p", "--tools", "Read"]) is .Err(_)
+}
+
+test "full tool jobs retain child flags and reject incompatible sessions" {
+    let .Ok(.Run(a)) = parse_cli_args(["run", "--context-file=f.py", "--stable-prompt", "--", "claude", "-p", "--mcp-config", "project.json", "--", "task"]) else { assert false; return }
+    assert a.context_file == "f.py" && a.cmd.len() == 7
+    assert a.cmd[2] == "--exclude-dynamic-system-prompt-sections" && a.cmd[3] == "--mcp-config" && a.cmd[6] == "task"
+    let .Ok(.Run(b)) = parse_cli_args(["run", "--context-file", "f.py", "codex", "exec", "task"]) else { assert false; return }
+    assert b.cmd.len() == 3 && b.cmd[2] == "task"
+    assert parse_cli_args(["run", "--context-file=x", "codex", "exec", "resume"]) is .Err(_)
+    assert parse_cli_args(["run", "--stable-prompt", "codex", "exec"]) is .Err(_)
+    assert parse_cli_args(["run", "--local-tools", "--stable-prompt", "claude", "-p"]) is .Err(_)
+}
+
+test "source excerpt preserves code, marks the tail and skips unsafe data" {
+    assert source_excerpt(".env", "sample", 1) == ""
+    assert source_excerpt("src.py", "a\x00b", 1) == ""
+    assert source_excerpt("src.py", "  x\r\ny", 1).contains("  x\r\ny")
+    let body = std.bytes.Bytes.with_capacity(500)
+    for _ in 0..82 { body.push_bytes("  x\n") }
+    let excerpt = source_excerpt("src.py", body.view_of(), 1)
+    assert excerpt.contains("lines 1-80") && excerpt.contains("[lines 81-82 omitted by transfusion]")
+}
+
+test "context start sends complete numbered lines or skips missing ranges" {
+    let .Ok(.Run(a)) = parse_cli_args(["run", "--context-file=x", "--context-start=3", "codex", "exec", "task"]) else { assert false; return }
+    assert a.context_start == 3
+    assert parse_cli_args(["run", "--context-start=1", "codex", "exec", "task"]) is .Err(_)
+    assert parse_cli_args(["run", "--context-start=0", "--context-file=x", "claude", "-p", "task"]) is .Err(_)
+    let body = std.bytes.Bytes.with_capacity(500)
+    body.push_bytes("skip\nsecond\n  third\r\n")
+    for _ in 0..80 { body.push_bytes("x\n") }
+    let part = source_excerpt("a.py", body.view_of(), 3)
+    assert part.contains("lines 3-82") && part.contains("[lines 1-2 omitted by transfusion]\n  third\r\n")
+    assert !part.contains("skip") && part.contains("[lines 83-83 omitted by transfusion]")
+    assert source_excerpt("a.py", "a\nb", 3) == ""
+    assert source_excerpt("a.py", "a\nb", 2).contains("]\nb\n")
+}
+
+test "compact reply targets only a delimited fresh task" {
+    let .Ok(.Run(a)) = parse_cli_args(["run", "--compact-reply", "--stable-prompt", "claude", "-p", "--model", "m", "--", "fix"]) else { assert false; return }
+    assert a.cmd[4] == "m" && a.cmd[5] == "--" && a.cmd[6].starts_with("fix\nSkip narration.")
+    let .Ok(.Run(b)) = parse_cli_args(["run", "--compact-reply", "codex", "exec", "--", "fix"]) else { assert false; return }
+    assert b.cmd[3] == a.cmd[6]
+    assert parse_cli_args(["run", "--compact-reply", "codex", "exec", "--model", "m"]) is .Err(_)
+    assert parse_cli_args(["run", "--compact-reply", "codex", "exec", "resume", "--", "x"]) is .Err(_)
+    assert parse_cli_args(["run", "--compact-reply", "claude", "-p", "--", "one", "--", "two"]) is .Err(_)
+}
+
+test "fresh OpenCode jobs allow excerpts and concise reporting, never resume" {
+    let .Ok(.Run(a)) = parse_cli_args(["run", "--compact-reply", "--context-file=x", "opencode", "run", "--standalone", "--", "fix"]) else { assert false; return }
+    assert a.context_file == "x" && a.cmd[2] == "--standalone" && a.cmd[4].starts_with("fix\nSkip narration.")
+    for option in ["-c", "--continue", "--session=old", "-s", "--fork"] {
+        assert parse_cli_args(["run", "--context-file=x", "opencode", "run", option.clone(), "task"]) is .Err(_)
+    }
+    assert parse_cli_args(["run", "--stable-prompt", "opencode", "run", "task"]) is .Err(_)
+}
+
+test "title suppression belongs to the print child only and preserves tools" {
+    let .Ok(.Run(a)) = parse_cli_args(["run", "--no-title", "--", "/bin/claude", "--print", "--mcp-config", "m.json", "--", "task"]) else { assert false; return }
+    assert a.no_title && a.cmd.len() == 6 && a.cmd[2] == "--mcp-config"
+    let vars: Vec<(str, str)> = [("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "0"), ("ENABLE_TOOL_SEARCH", "auto")]
+    let env = child_env_with_cache(vars.view_of(), 4321, a.cfg, false, true)
+    assert env.len() == 5 && env[0] == "ENABLE_TOOL_SEARCH=auto" && env[4] == "CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1"
+    assert build_child_env(vars.view_of(), 4321, a.cfg)[0] == "CLAUDE_CODE_DISABLE_TERMINAL_TITLE=0"
+    assert parse_cli_args(["run", "--no-title", "claude"]) is .Err(_)
+    assert parse_cli_args(["run", "--no-title", "codex", "exec", "task"]) is .Err(_)
+    assert parse_cli_args(["--no-title"]) is .Err(_)
 }

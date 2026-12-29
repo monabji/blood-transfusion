@@ -1,0 +1,52 @@
+/// One drop. The first image of the film, at two thousandths of a second per frame.
+namespace bloodshot.shots
+
+pub struct Drop { panel: bloodshot.MeshId, dish: bloodshot.MeshId, table: bloodshot.MeshId, takes: Takes, freeze: u64, near: bool }
+
+/// Scene units are 5 cm, so the 11 cm pool is 2.2 across.
+priv const K: f32 = 20.0
+
+impl bloodshot.Painter for Drop {
+    fn draw(r: Drop, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("s", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let t = bloodshot.secs(sample.t_ns)
+        let held = r.freeze > 0
+        let f = if held { r.freeze } else { (t * 30.0 + 0.5).to_u64() }
+        // Held: the splash hangs still and the lens walks around it.
+        let a = if held { -0.75 + t * 0.24 } else if r.near { -0.6 + t * 0.12 } else { 0.12 + t * 0.06 }
+        let far: f32 = if held { 5.0 - 0.16 * t } else if r.near { 2.55 } else { 4.1 - 0.10 * t }
+        let eye = v(std.f32.sin(a) * far, if held { 1.35 } else if r.near { 0.62 } else { 1.30 }, std.f32.cos(a) * far)
+        let cam = bloodshot.Camera3D.photograph(eye, v(0.0, if held { 0.66 } else if r.near { 0.36 } else { 0.40 }, 0.0), if r.near { far } else { far - 0.45 }, 0.024, 0.050, if r.near { 0.6 } else { 0.75 })
+        stage.scene3d.begin(cam, bloodshot.Trace3D {
+            spp: if held { 26u32 } else { 32u32 }, bounces: if held { 8u32 } else { 9u32 }, exposure: 1.0, environment: v(0.0, 0.0, 0.0), coverage_filter: 0.5, firefly_limit: 6.0
+        })
+        let up = v(0.0, 1.0, 0.0)
+        // Everything glows from behind. The front only gets a breath of fill.
+        stage.scene3d.area_light(r.panel, v(0.0, 2.6, -5.0), v(0.0, 0.3, 0.0), up, 5.0, 1.25, v(330.0, 312.0, 296.0))
+        stage.scene3d.area_light(r.panel, v(-3.4, 2.2, 1.0), v(0.0, 0.4, 0.0), up, 0.5, 2.4, v(26.0, 30.0, 36.0))
+        stage.scene3d.area_light(r.panel, v(0.6, 4.2, 0.6), v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 1.0, 1.0, v(26.0, 25.0, 24.0))
+        // A steel dish on dark cloth.
+        stage.scene3d.instance(r.dish, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.62, 0.63, 0.65), metallic: 1.0, roughness: 0.17 })
+        stage.scene3d.instance(r.table, bloodshot.Transform3D.at(v(0.0, -0.062, 0.0)), bloodshot.Material3D { albedo: v(0.008, 0.009, 0.011), roughness: 0.5, base_ior: 1.18 })
+        if r.takes.at(f) is .Some(id) {
+            stage.scene3d.instance(id, bloodshot.Transform3D {}.scaled(K, K, K), clear_blood())
+        }
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { bloom_threshold: 1.3, bloom_intensity: 0.06, bloom_radius_px: 30.0, vignette: 0.3 })
+    }
+}
+
+pub fn drop_scene(near: bool) -> bloodshot.Scene<Drop> needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let rig = Drop {
+        panel: g.add(bloodshot.Mesh3D.panel()), takes: Takes.load(mut g, 400)?, freeze: env_u64("TX_FREEZE", 0), near
+        dish: g.add(bloodshot.Mesh3D.lathe([
+            bloodshot.profile3d(0.0, -0.001), bloodshot.profile3d(1.000, -0.001), bloodshot.profile3d(1.004, 0.004), bloodshot.profile3d(1.004, 0.196), bloodshot.profile3d(1.012, 0.206)
+            bloodshot.profile3d(1.060, 0.212), bloodshot.profile3d(1.068, 0.205), bloodshot.profile3d(1.058, 0.198), bloodshot.profile3d(1.030, 0.180), bloodshot.profile3d(1.024, -0.030), bloodshot.profile3d(1.0, -0.045), bloodshot.profile3d(0.0, -0.045)
+        ], 192))
+        table: g.add(bloodshot.Mesh3D.cylinder(30.0, 0.01, 64, true))
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Fall")
+    seq.seek(bloodshot.ms(7500))
+    bloodshot.Scene<Drop> { title: "Drop", duration_ns: bloodshot.ms(7500), rig: move rig, geometry: move g, spec: spec(), tl: seq.compile_timeline()?, audio: [] }
+}

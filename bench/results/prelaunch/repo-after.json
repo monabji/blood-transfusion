@@ -1,0 +1,1628 @@
+{
+  "planned_tasks": 3,
+  "cost_provenance": "proxy_priced",
+  "pass_denominator_note": "pass_at_1_pct uses tasks_evaluated (non-transport rows) as denominator; pass_at_1_planned_pct uses tasks_total (all deduplicated rows for the mode, including transport_excluded). Token, edit, latency, and cost metrics aggregate over tasks_evaluated; total_attempt_* includes discarded retries.",
+  "latency_agg_note": "Legacy medians/p95 aggregate per-run percentiles. request_p95_proxy_us pools all measured requests. stream_median_ttft_ms pools streaming requests with positive timing and excludes non-streaming helpers.",
+  "pricing_note": "USD totals require complete priced usage for the requests they cover. proxy_priced indicates observed priced usage. equiv_sonnet4_usd and equiv_gpt41_usd are synthetic reference estimates at published list rates.",
+  "summary": {
+    "passthrough": {
+      "mode": "passthrough",
+      "request_samples": 27,
+      "request_p95_proxy_us": 548.8,
+      "stream_samples": 27,
+      "streams_timed": 27,
+      "stream_median_ttft_ms": 1346,
+      "planned_tasks": 3,
+      "tasks_total": 3,
+      "tasks_evaluated": 3,
+      "transport_excluded": 0,
+      "tasks_passed": 3,
+      "pass_at_1_pct": 100.0,
+      "pass_at_1_planned_pct": 100.0,
+      "avg_turns": 9.0,
+      "total_api_input": 54,
+      "avg_api_input": 18.0,
+      "total_api_cache_read": 989910,
+      "avg_api_cache_read": 329970.0,
+      "total_api_cache_write": 113876,
+      "total_api_output": 19666,
+      "avg_api_output": 6555.33,
+      "total_attempt_api_input": 54,
+      "total_attempt_api_cache_read": 989910,
+      "total_attempt_api_cache_write": 113876,
+      "total_attempt_wall_s": 118.005,
+      "retries": 0,
+      "total_attempt_api_output": 19666,
+      "attempt_usage_rule": "all_inference_requests_priced_v1",
+      "attempt_usage_complete": true,
+      "total_attempt_actual_billed_usd": 0.03397199,
+      "cache_hit_pct": 89.68,
+      "total_new_stripped_bytes": 0,
+      "total_replayed_stripped_bytes": 0,
+      "total_saved_logs_bytes": 0,
+      "total_saved_dedup_bytes": 0,
+      "total_saved_junk_bytes": 0,
+      "total_saved_slicer_bytes": 0,
+      "total_saved_tools_bytes": 0,
+      "total_saved_system_bytes": 0,
+      "edit_calls": 3,
+      "failed_edit_calls": 0,
+      "failed_edit_rate_pct": 0.0,
+      "median_proxy_us": 342.0,
+      "p95_proxy_us": 643.47,
+      "median_ttft_ms": 1062.0,
+      "avg_wall_time_s": 39.08,
+      "actual_billed_usd": 0.03397199,
+      "cost_provenance": "proxy_priced",
+      "equiv_sonnet4_usd": 1.01916,
+      "equiv_gpt41_usd": 0.652391,
+      "fail_open_count": 0,
+      "tap_ok_rate_pct": 100.0,
+      "cache_ttl": "5m",
+      "usd_per_solved_task": 0.011324,
+      "wall_s_per_solved_task": 39.335
+    },
+    "balanced": {
+      "mode": "balanced",
+      "request_samples": 28,
+      "request_p95_proxy_us": 777.1,
+      "stream_samples": 28,
+      "streams_timed": 28,
+      "stream_median_ttft_ms": 1098.5,
+      "planned_tasks": 3,
+      "tasks_total": 3,
+      "tasks_evaluated": 3,
+      "transport_excluded": 0,
+      "tasks_passed": 3,
+      "pass_at_1_pct": 100.0,
+      "pass_at_1_planned_pct": 100.0,
+      "avg_turns": 9.33,
+      "total_api_input": 56,
+      "avg_api_input": 18.67,
+      "total_api_cache_read": 1049911,
+      "avg_api_cache_read": 349970.33,
+      "total_api_cache_write": 119454,
+      "total_api_output": 22645,
+      "avg_api_output": 7548.33,
+      "total_attempt_api_input": 56,
+      "total_attempt_api_cache_read": 1049911,
+      "total_attempt_api_cache_write": 119454,
+      "total_attempt_wall_s": 128.12,
+      "retries": 0,
+      "total_attempt_api_output": 22645,
+      "attempt_usage_rule": "all_inference_requests_priced_v1",
+      "attempt_usage_complete": true,
+      "total_attempt_actual_billed_usd": 0.03675896,
+      "cache_hit_pct": 89.78,
+      "total_new_stripped_bytes": 4061,
+      "total_replayed_stripped_bytes": 12184,
+      "total_saved_logs_bytes": 4061,
+      "total_saved_dedup_bytes": 0,
+      "total_saved_junk_bytes": 0,
+      "total_saved_slicer_bytes": 0,
+      "total_saved_tools_bytes": 0,
+      "total_saved_system_bytes": 0,
+      "edit_calls": 4,
+      "failed_edit_calls": 0,
+      "failed_edit_rate_pct": 0.0,
+      "median_proxy_us": 442.0,
+      "p95_proxy_us": 806.37,
+      "median_ttft_ms": 1117.0,
+      "avg_wall_time_s": 42.45,
+      "actual_billed_usd": 0.03675896,
+      "cost_provenance": "proxy_priced",
+      "equiv_sonnet4_usd": 1.1027688,
+      "equiv_gpt41_usd": 0.7062275,
+      "fail_open_count": 0,
+      "tap_ok_rate_pct": 100.0,
+      "cache_ttl": "5m",
+      "usd_per_solved_task": 0.01225299,
+      "wall_s_per_solved_task": 42.707
+    }
+  },
+  "runs": [
+    {
+      "ts": 1798444374,
+      "task_id": "repo_debug_parity",
+      "language": "python",
+      "driver": "claude",
+      "model": "claude-haiku-5-5",
+      "mode": "balanced",
+      "attempt": 1,
+      "attempts": 1,
+      "agent_exit_code": 0,
+      "timed_out": false,
+      "transport_error": false,
+      "transport_reason": "",
+      "error_kind": "",
+      "visible_passed": true,
+      "hidden_passed": true,
+      "tampered_tests": false,
+      "tampered_paths": [],
+      "overlaid_files": [
+        "run_microbench.py"
+      ],
+      "passed": true,
+      "wall_time_s": 44.857,
+      "edit_calls": 3,
+      "failed_edit_calls": 0,
+      "request_trace": [
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 8946,
+          "api_cache_write": 20918,
+          "api_output": 190,
+          "ttft_ms": 872,
+          "total_ms": 1309,
+          "proxy_us": 342,
+          "cost_usd": 0.00279941,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 29864,
+          "api_cache_write": 372,
+          "api_output": 176,
+          "ttft_ms": 720,
+          "total_ms": 1197,
+          "proxy_us": 253,
+          "cost_usd": 0.00043334,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 30236,
+          "api_cache_write": 7143,
+          "api_output": 1066,
+          "ttft_ms": 4275,
+          "total_ms": 5058,
+          "proxy_us": 485,
+          "cost_usd": 0.001728435,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 37379,
+          "api_cache_write": 2623,
+          "api_output": 2660,
+          "ttft_ms": 8873,
+          "total_ms": 10828,
+          "proxy_us": 644,
+          "cost_usd": 0.002031865,
+          "new_stripped_bytes": 446,
+          "saved_slicer_bytes": 0,
+          "cuts": [
+            {
+              "file_path": "",
+              "pass_name": "logs",
+              "orig_bytes": 3887,
+              "comp_bytes": 3441
+            }
+          ]
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 40002,
+          "api_cache_write": 3174,
+          "api_output": 603,
+          "ttft_ms": 702,
+          "total_ms": 2501,
+          "proxy_us": 317,
+          "cost_usd": 0.00109847,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 43176,
+          "api_cache_write": 970,
+          "api_output": 1083,
+          "ttft_ms": 1095,
+          "total_ms": 4473,
+          "proxy_us": 428,
+          "cost_usd": 0.00109471,
+          "new_stripped_bytes": 518,
+          "saved_slicer_bytes": 0,
+          "cuts": [
+            {
+              "file_path": "",
+              "pass_name": "logs",
+              "orig_bytes": 850,
+              "comp_bytes": 332
+            }
+          ]
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 44146,
+          "api_cache_write": 1118,
+          "api_output": 1278,
+          "ttft_ms": 1307,
+          "total_ms": 4578,
+          "proxy_us": 440,
+          "cost_usd": 0.0012204100000000001,
+          "new_stripped_bytes": 784,
+          "saved_slicer_bytes": 0,
+          "cuts": [
+            {
+              "file_path": "",
+              "pass_name": "logs",
+              "orig_bytes": 853,
+              "comp_bytes": 69
+            }
+          ]
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 45264,
+          "api_cache_write": 1313,
+          "api_output": 210,
+          "ttft_ms": 1090,
+          "total_ms": 1438,
+          "proxy_us": 339,
+          "cost_usd": 0.0007219649999999999,
+          "new_stripped_bytes": 784,
+          "saved_slicer_bytes": 0,
+          "cuts": [
+            {
+              "file_path": "",
+              "pass_name": "logs",
+              "orig_bytes": 853,
+              "comp_bytes": 69
+            }
+          ]
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 46577,
+          "api_cache_write": 711,
+          "api_output": 277,
+          "ttft_ms": 934,
+          "total_ms": 1634,
+          "proxy_us": 341,
+          "cost_usd": 0.000693345,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 47288,
+          "api_cache_write": 1266,
+          "api_output": 630,
+          "ttft_ms": 752,
+          "total_ms": 3386,
+          "proxy_us": 955,
+          "cost_usd": 0.0009463299999999999,
+          "new_stripped_bytes": 518,
+          "saved_slicer_bytes": 0,
+          "cuts": [
+            {
+              "file_path": "",
+              "pass_name": "logs",
+              "orig_bytes": 2954,
+              "comp_bytes": 2436
+            }
+          ]
+        }
+      ],
+      "tool_trace": [
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Edit",
+          "file": "run_microbench.py"
+        },
+        {
+          "tool": "Edit",
+          "file": "run_microbench.py"
+        },
+        {
+          "tool": "Edit",
+          "file": "run_microbench.py"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        }
+      ],
+      "total_attempt_api_input": 20,
+      "total_attempt_api_cache_read": 372878,
+      "total_attempt_api_output": 8173,
+      "turns": 10,
+      "usage_complete": true,
+      "api_input": 20,
+      "api_cache_read": 372878,
+      "api_cache_write": 39608,
+      "api_output": 8173,
+      "orig_est_tokens": 302378,
+      "sent_est_tokens": 299414,
+      "new_stripped_bytes": 3050,
+      "replayed_stripped_bytes": 8668,
+      "saved_logs_bytes": 3050,
+      "saved_dedup_bytes": 0,
+      "saved_junk_bytes": 0,
+      "saved_slicer_bytes": 0,
+      "saved_tools_bytes": 0,
+      "saved_system_bytes": 0,
+      "request_proxy_us": [
+        342.0,
+        253.0,
+        485.0,
+        644.0,
+        317.0,
+        428.0,
+        440.0,
+        339.0,
+        341.0,
+        955.0
+      ],
+      "stream_ttft_ms": [
+        872,
+        720,
+        4275,
+        8873,
+        702,
+        1095,
+        1307,
+        1090,
+        934,
+        752
+      ],
+      "proxy_p50_us": 385.0,
+      "proxy_p95_us": 815.05,
+      "ttft_median_ms": 1012.0,
+      "actual_billed_usd": 0.01276828,
+      "cost_provenance": "proxy_priced",
+      "equiv_sonnet4_usd": 0.3830484,
+      "equiv_gpt41_usd": 0.251863,
+      "fail_open_count": 0,
+      "tap_ok_count": 10,
+      "attempt_usage_rule": "all_inference_requests_priced_v1",
+      "attempt_usage_complete": true,
+      "total_attempt_actual_billed_usd": 0.01276828,
+      "cache_ttl": "5m",
+      "total_attempt_wall_s": 45.04,
+      "total_attempt_api_cache_write": 39608
+    },
+    {
+      "ts": 1798444329,
+      "task_id": "repo_debug_parity",
+      "language": "python",
+      "driver": "claude",
+      "model": "claude-haiku-5-5",
+      "mode": "passthrough",
+      "attempt": 1,
+      "attempts": 1,
+      "agent_exit_code": 0,
+      "timed_out": false,
+      "transport_error": false,
+      "transport_reason": "",
+      "error_kind": "",
+      "visible_passed": true,
+      "hidden_passed": true,
+      "tampered_tests": false,
+      "tampered_paths": [],
+      "overlaid_files": [
+        "run_microbench.py"
+      ],
+      "passed": true,
+      "wall_time_s": 32.001,
+      "edit_calls": 2,
+      "failed_edit_calls": 0,
+      "request_trace": [
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 8946,
+          "api_cache_write": 20921,
+          "api_output": 194,
+          "ttft_ms": 743,
+          "total_ms": 1224,
+          "proxy_us": 305,
+          "cost_usd": 0.0028017849999999998,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 29867,
+          "api_cache_write": 6196,
+          "api_output": 174,
+          "ttft_ms": 700,
+          "total_ms": 1190,
+          "proxy_us": 229,
+          "cost_usd": 0.0011603700000000002,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 36063,
+          "api_cache_write": 1280,
+          "api_output": 460,
+          "ttft_ms": 1487,
+          "total_ms": 2375,
+          "proxy_us": 278,
+          "cost_usd": 0.00075083,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 37343,
+          "api_cache_write": 2383,
+          "api_output": 2759,
+          "ttft_ms": 6263,
+          "total_ms": 10478,
+          "proxy_us": 528,
+          "cost_usd": 0.0020510050000000003,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 39726,
+          "api_cache_write": 3637,
+          "api_output": 369,
+          "ttft_ms": 1346,
+          "total_ms": 2299,
+          "proxy_us": 345,
+          "cost_usd": 0.001036585,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 43363,
+          "api_cache_write": 933,
+          "api_output": 875,
+          "ttft_ms": 1062,
+          "total_ms": 3674,
+          "proxy_us": 342,
+          "cost_usd": 0.000987955,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 44296,
+          "api_cache_write": 1213,
+          "api_output": 492,
+          "ttft_ms": 656,
+          "total_ms": 2584,
+          "proxy_us": 546,
+          "cost_usd": 0.000840785,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        }
+      ],
+      "tool_trace": [
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Edit",
+          "file": "run_microbench.py"
+        },
+        {
+          "tool": "Edit",
+          "file": "run_microbench.py"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        }
+      ],
+      "total_attempt_api_input": 14,
+      "total_attempt_api_cache_read": 239604,
+      "total_attempt_api_output": 5323,
+      "turns": 7,
+      "usage_complete": true,
+      "api_input": 14,
+      "api_cache_read": 239604,
+      "api_cache_write": 36563,
+      "api_output": 5323,
+      "orig_est_tokens": 197904,
+      "sent_est_tokens": 197904,
+      "new_stripped_bytes": 0,
+      "replayed_stripped_bytes": 0,
+      "saved_logs_bytes": 0,
+      "saved_dedup_bytes": 0,
+      "saved_junk_bytes": 0,
+      "saved_slicer_bytes": 0,
+      "saved_tools_bytes": 0,
+      "saved_system_bytes": 0,
+      "request_proxy_us": [
+        305.0,
+        229.0,
+        278.0,
+        528.0,
+        345.0,
+        342.0,
+        546.0
+      ],
+      "stream_ttft_ms": [
+        743,
+        700,
+        1487,
+        6263,
+        1346,
+        1062,
+        656
+      ],
+      "proxy_p50_us": 342.0,
+      "proxy_p95_us": 540.6,
+      "ttft_median_ms": 1062.0,
+      "actual_billed_usd": 0.00962931,
+      "cost_provenance": "proxy_priced",
+      "equiv_sonnet4_usd": 0.28887945,
+      "equiv_gpt41_usd": 0.162414,
+      "fail_open_count": 0,
+      "tap_ok_count": 7,
+      "attempt_usage_rule": "all_inference_requests_priced_v1",
+      "attempt_usage_complete": true,
+      "total_attempt_actual_billed_usd": 0.00962931,
+      "cache_ttl": "5m",
+      "total_attempt_wall_s": 32.173,
+      "total_attempt_api_cache_write": 36563
+    },
+    {
+      "ts": 1798444414,
+      "task_id": "repo_implement_categories",
+      "language": "python",
+      "driver": "claude",
+      "model": "claude-haiku-5-5",
+      "mode": "balanced",
+      "attempt": 1,
+      "attempts": 1,
+      "agent_exit_code": 0,
+      "timed_out": false,
+      "transport_error": false,
+      "transport_reason": "",
+      "error_kind": "",
+      "visible_passed": true,
+      "hidden_passed": true,
+      "tampered_tests": false,
+      "tampered_paths": [],
+      "overlaid_files": [
+        "category_report.py"
+      ],
+      "passed": true,
+      "wall_time_s": 39.5,
+      "edit_calls": 1,
+      "failed_edit_calls": 0,
+      "request_trace": [
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 8946,
+          "api_cache_write": 20952,
+          "api_output": 255,
+          "ttft_ms": 1194,
+          "total_ms": 1694,
+          "proxy_us": 363,
+          "cost_usd": 0.00283616,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 29898,
+          "api_cache_write": 1318,
+          "api_output": 359,
+          "ttft_ms": 769,
+          "total_ms": 1819,
+          "proxy_us": 333,
+          "cost_usd": 0.0006434300000000001,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 31216,
+          "api_cache_write": 8993,
+          "api_output": 1724,
+          "ttft_ms": 6581,
+          "total_ms": 7750,
+          "proxy_us": 666,
+          "cost_usd": 0.0022984850000000003,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 40209,
+          "api_cache_write": 4223,
+          "api_output": 3082,
+          "ttft_ms": 9159,
+          "total_ms": 12669,
+          "proxy_us": 550,
+          "cost_usd": 0.002471165,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 44432,
+          "api_cache_write": 3590,
+          "api_output": 261,
+          "ttft_ms": 717,
+          "total_ms": 1510,
+          "proxy_us": 221,
+          "cost_usd": 0.00102377,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 48022,
+          "api_cache_write": 893,
+          "api_output": 741,
+          "ttft_ms": 1452,
+          "total_ms": 3243,
+          "proxy_us": 520,
+          "cost_usd": 0.0009625450000000001,
+          "new_stripped_bytes": 510,
+          "saved_slicer_bytes": 0,
+          "cuts": [
+            {
+              "file_path": "",
+              "pass_name": "logs",
+              "orig_bytes": 1795,
+              "comp_bytes": 1285
+            }
+          ]
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 48915,
+          "api_cache_write": 786,
+          "api_output": 464,
+          "ttft_ms": 709,
+          "total_ms": 2419,
+          "proxy_us": 755,
+          "cost_usd": 0.0008196,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        }
+      ],
+      "tool_trace": [
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Write",
+          "file": "category_report.py"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        }
+      ],
+      "total_attempt_api_input": 14,
+      "total_attempt_api_cache_read": 251638,
+      "total_attempt_api_output": 6886,
+      "turns": 7,
+      "usage_complete": true,
+      "api_input": 14,
+      "api_cache_read": 251638,
+      "api_cache_write": 40755,
+      "api_output": 6886,
+      "orig_est_tokens": 206642,
+      "sent_est_tokens": 206385,
+      "new_stripped_bytes": 510,
+      "replayed_stripped_bytes": 510,
+      "saved_logs_bytes": 510,
+      "saved_dedup_bytes": 0,
+      "saved_junk_bytes": 0,
+      "saved_slicer_bytes": 0,
+      "saved_tools_bytes": 0,
+      "saved_system_bytes": 0,
+      "request_proxy_us": [
+        363.0,
+        333.0,
+        666.0,
+        550.0,
+        221.0,
+        520.0,
+        755.0
+      ],
+      "stream_ttft_ms": [
+        1194,
+        769,
+        6581,
+        9159,
+        717,
+        1452,
+        709
+      ],
+      "proxy_p50_us": 520.0,
+      "proxy_p95_us": 728.3,
+      "ttft_median_ms": 1194.0,
+      "actual_billed_usd": 0.01105516,
+      "cost_provenance": "proxy_priced",
+      "equiv_sonnet4_usd": 0.33165465,
+      "equiv_gpt41_usd": 0.180935,
+      "fail_open_count": 0,
+      "tap_ok_count": 7,
+      "attempt_usage_rule": "all_inference_requests_priced_v1",
+      "attempt_usage_complete": true,
+      "total_attempt_actual_billed_usd": 0.01105516,
+      "cache_ttl": "5m",
+      "total_attempt_wall_s": 39.914,
+      "total_attempt_api_cache_write": 40755
+    },
+    {
+      "ts": 1798444448,
+      "task_id": "repo_implement_categories",
+      "language": "python",
+      "driver": "claude",
+      "model": "claude-haiku-5-5",
+      "mode": "passthrough",
+      "attempt": 1,
+      "attempts": 1,
+      "agent_exit_code": 0,
+      "timed_out": false,
+      "transport_error": false,
+      "transport_reason": "",
+      "error_kind": "",
+      "visible_passed": true,
+      "hidden_passed": true,
+      "tampered_tests": false,
+      "tampered_paths": [],
+      "overlaid_files": [
+        "category_report.py"
+      ],
+      "passed": true,
+      "wall_time_s": 33.623,
+      "edit_calls": 1,
+      "failed_edit_calls": 0,
+      "request_trace": [
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 8946,
+          "api_cache_write": 20948,
+          "api_output": 201,
+          "ttft_ms": 911,
+          "total_ms": 1389,
+          "proxy_us": 314,
+          "cost_usd": 0.0028086599999999997,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 29894,
+          "api_cache_write": 342,
+          "api_output": 175,
+          "ttft_ms": 753,
+          "total_ms": 1204,
+          "proxy_us": 212,
+          "cost_usd": 0.00042939,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 30236,
+          "api_cache_write": 7139,
+          "api_output": 753,
+          "ttft_ms": 2138,
+          "total_ms": 3368,
+          "proxy_us": 317,
+          "cost_usd": 0.001571435,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 37375,
+          "api_cache_write": 4083,
+          "api_output": 2588,
+          "ttft_ms": 6532,
+          "total_ms": 10449,
+          "proxy_us": 508,
+          "cost_usd": 0.0021783249999999996,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 41458,
+          "api_cache_write": 3096,
+          "api_output": 230,
+          "ttft_ms": 740,
+          "total_ms": 1387,
+          "proxy_us": 232,
+          "cost_usd": 0.00091678,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 44554,
+          "api_cache_write": 1008,
+          "api_output": 662,
+          "ttft_ms": 1204,
+          "total_ms": 2869,
+          "proxy_us": 349,
+          "cost_usd": 0.00090274,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 45562,
+          "api_cache_write": 783,
+          "api_output": 212,
+          "ttft_ms": 941,
+          "total_ms": 1313,
+          "proxy_us": 406,
+          "cost_usd": 0.0006596950000000001,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 46345,
+          "api_cache_write": 224,
+          "api_output": 646,
+          "ttft_ms": 557,
+          "total_ms": 3125,
+          "proxy_us": 734,
+          "cost_usd": 0.00081465,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        }
+      ],
+      "tool_trace": [
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Write",
+          "file": "category_report.py"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        }
+      ],
+      "total_attempt_api_input": 16,
+      "total_attempt_api_cache_read": 284370,
+      "total_attempt_api_output": 5467,
+      "turns": 8,
+      "usage_complete": true,
+      "api_input": 16,
+      "api_cache_read": 284370,
+      "api_cache_write": 37623,
+      "api_output": 5467,
+      "orig_est_tokens": 230112,
+      "sent_est_tokens": 230112,
+      "new_stripped_bytes": 0,
+      "replayed_stripped_bytes": 0,
+      "saved_logs_bytes": 0,
+      "saved_dedup_bytes": 0,
+      "saved_junk_bytes": 0,
+      "saved_slicer_bytes": 0,
+      "saved_tools_bytes": 0,
+      "saved_system_bytes": 0,
+      "request_proxy_us": [
+        314.0,
+        212.0,
+        317.0,
+        508.0,
+        232.0,
+        349.0,
+        406.0,
+        734.0
+      ],
+      "stream_ttft_ms": [
+        911,
+        753,
+        2138,
+        6532,
+        740,
+        1204,
+        941,
+        557
+      ],
+      "proxy_p50_us": 333.0,
+      "proxy_p95_us": 654.9,
+      "ttft_median_ms": 926.0,
+      "actual_billed_usd": 0.01028167,
+      "cost_provenance": "proxy_priced",
+      "equiv_sonnet4_usd": 0.30845025,
+      "equiv_gpt41_usd": 0.185953,
+      "fail_open_count": 0,
+      "tap_ok_count": 8,
+      "attempt_usage_rule": "all_inference_requests_priced_v1",
+      "attempt_usage_complete": true,
+      "total_attempt_actual_billed_usd": 0.01028167,
+      "cache_ttl": "5m",
+      "total_attempt_wall_s": 34.044,
+      "total_attempt_api_cache_write": 37623
+    },
+    {
+      "ts": 1798444543,
+      "task_id": "repo_refactor_csv",
+      "language": "python",
+      "driver": "claude",
+      "model": "claude-haiku-5-5",
+      "mode": "balanced",
+      "attempt": 1,
+      "attempts": 1,
+      "agent_exit_code": 0,
+      "timed_out": false,
+      "transport_error": false,
+      "transport_reason": "",
+      "error_kind": "",
+      "visible_passed": true,
+      "hidden_passed": true,
+      "tampered_tests": false,
+      "tampered_paths": [],
+      "overlaid_files": [
+        "run_microbench.py"
+      ],
+      "passed": true,
+      "wall_time_s": 43.004,
+      "edit_calls": 0,
+      "failed_edit_calls": 0,
+      "request_trace": [
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 8946,
+          "api_cache_write": 20915,
+          "api_output": 211,
+          "ttft_ms": 1125,
+          "total_ms": 1580,
+          "proxy_us": 435,
+          "cost_usd": 0.0028095349999999997,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 29861,
+          "api_cache_write": 7441,
+          "api_output": 147,
+          "ttft_ms": 883,
+          "total_ms": 1291,
+          "proxy_us": 355,
+          "cost_usd": 0.001302435,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 37302,
+          "api_cache_write": 1308,
+          "api_output": 714,
+          "ttft_ms": 3058,
+          "total_ms": 3602,
+          "proxy_us": 483,
+          "cost_usd": 0.00089372,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 38610,
+          "api_cache_write": 1829,
+          "api_output": 1598,
+          "ttft_ms": 1117,
+          "total_ms": 5508,
+          "proxy_us": 497,
+          "cost_usd": 0.001413925,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 40439,
+          "api_cache_write": 1654,
+          "api_output": 696,
+          "ttft_ms": 1102,
+          "total_ms": 3091,
+          "proxy_us": 633,
+          "cost_usd": 0.0009593399999999999,
+          "new_stripped_bytes": 501,
+          "saved_slicer_bytes": 0,
+          "cuts": [
+            {
+              "file_path": "",
+              "pass_name": "logs",
+              "orig_bytes": 646,
+              "comp_bytes": 145
+            }
+          ]
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 42093,
+          "api_cache_write": 1389,
+          "api_output": 678,
+          "ttft_ms": 1666,
+          "total_ms": 3421,
+          "proxy_us": 420,
+          "cost_usd": 0.000933755,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 43482,
+          "api_cache_write": 1219,
+          "api_output": 954,
+          "ttft_ms": 1882,
+          "total_ms": 4316,
+          "proxy_us": 618,
+          "cost_usd": 0.0010643949999999999,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 44701,
+          "api_cache_write": 1130,
+          "api_output": 687,
+          "ttft_ms": 776,
+          "total_ms": 2686,
+          "proxy_us": 252,
+          "cost_usd": 0.00093196,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 45831,
+          "api_cache_write": 829,
+          "api_output": 738,
+          "ttft_ms": 712,
+          "total_ms": 2688,
+          "proxy_us": 278,
+          "cost_usd": 0.000931135,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 46660,
+          "api_cache_write": 810,
+          "api_output": 522,
+          "ttft_ms": 2008,
+          "total_ms": 3025,
+          "proxy_us": 442,
+          "cost_usd": 0.0008290500000000001,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 47470,
+          "api_cache_write": 567,
+          "api_output": 641,
+          "ttft_ms": 660,
+          "total_ms": 3294,
+          "proxy_us": 789,
+          "cost_usd": 0.000866275,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        }
+      ],
+      "tool_trace": [
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        }
+      ],
+      "total_attempt_api_input": 22,
+      "total_attempt_api_cache_read": 425395,
+      "total_attempt_api_output": 7586,
+      "turns": 11,
+      "usage_complete": true,
+      "api_input": 22,
+      "api_cache_read": 425395,
+      "api_cache_write": 39091,
+      "api_output": 7586,
+      "orig_est_tokens": 335647,
+      "sent_est_tokens": 334765,
+      "new_stripped_bytes": 501,
+      "replayed_stripped_bytes": 3006,
+      "saved_logs_bytes": 501,
+      "saved_dedup_bytes": 0,
+      "saved_junk_bytes": 0,
+      "saved_slicer_bytes": 0,
+      "saved_tools_bytes": 0,
+      "saved_system_bytes": 0,
+      "request_proxy_us": [
+        435.0,
+        355.0,
+        483.0,
+        497.0,
+        633.0,
+        420.0,
+        618.0,
+        252.0,
+        278.0,
+        442.0,
+        789.0
+      ],
+      "stream_ttft_ms": [
+        1125,
+        883,
+        3058,
+        1117,
+        1102,
+        1666,
+        1882,
+        776,
+        712,
+        2008,
+        660
+      ],
+      "proxy_p50_us": 442.0,
+      "proxy_p95_us": 711.0,
+      "ttft_median_ms": 1117.0,
+      "actual_billed_usd": 0.01293552,
+      "cost_provenance": "proxy_priced",
+      "equiv_sonnet4_usd": 0.38806575,
+      "equiv_gpt41_usd": 0.2734295,
+      "fail_open_count": 0,
+      "tap_ok_count": 11,
+      "attempt_usage_rule": "all_inference_requests_priced_v1",
+      "attempt_usage_complete": true,
+      "total_attempt_actual_billed_usd": 0.01293552,
+      "cache_ttl": "5m",
+      "total_attempt_wall_s": 43.166,
+      "total_attempt_api_cache_write": 39091
+    },
+    {
+      "ts": 1798444499,
+      "task_id": "repo_refactor_csv",
+      "language": "python",
+      "driver": "claude",
+      "model": "claude-haiku-5-5",
+      "mode": "passthrough",
+      "attempt": 1,
+      "attempts": 1,
+      "agent_exit_code": 0,
+      "timed_out": false,
+      "transport_error": false,
+      "transport_reason": "",
+      "error_kind": "",
+      "visible_passed": true,
+      "hidden_passed": true,
+      "tampered_tests": false,
+      "tampered_paths": [],
+      "overlaid_files": [
+        "run_microbench.py"
+      ],
+      "passed": true,
+      "wall_time_s": 51.622,
+      "edit_calls": 0,
+      "failed_edit_calls": 0,
+      "request_trace": [
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 8946,
+          "api_cache_write": 20922,
+          "api_output": 199,
+          "ttft_ms": 1086,
+          "total_ms": 1522,
+          "proxy_us": 342,
+          "cost_usd": 0.00280441,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 29868,
+          "api_cache_write": 6201,
+          "api_output": 167,
+          "ttft_ms": 650,
+          "total_ms": 1143,
+          "proxy_us": 242,
+          "cost_usd": 0.001157505,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 36069,
+          "api_cache_write": 1140,
+          "api_output": 566,
+          "ttft_ms": 2567,
+          "total_ms": 3129,
+          "proxy_us": 285,
+          "cost_usd": 0.00078639,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 37209,
+          "api_cache_write": 1613,
+          "api_output": 2212,
+          "ttft_ms": 4167,
+          "total_ms": 8473,
+          "proxy_us": 514,
+          "cost_usd": 0.001679915,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 38822,
+          "api_cache_write": 3031,
+          "api_output": 824,
+          "ttft_ms": 1559,
+          "total_ms": 3652,
+          "proxy_us": 373,
+          "cost_usd": 0.0011792950000000001,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 41853,
+          "api_cache_write": 995,
+          "api_output": 1051,
+          "ttft_ms": 1551,
+          "total_ms": 4629,
+          "proxy_us": 550,
+          "cost_usd": 0.001068605,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 42848,
+          "api_cache_write": 1372,
+          "api_output": 477,
+          "ttft_ms": 1940,
+          "total_ms": 2920,
+          "proxy_us": 290,
+          "cost_usd": 0.0008386800000000001,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 44220,
+          "api_cache_write": 584,
+          "api_output": 743,
+          "ttft_ms": 2309,
+          "total_ms": 3663,
+          "proxy_us": 278,
+          "cost_usd": 0.0008868999999999999,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 44804,
+          "api_cache_write": 1386,
+          "api_output": 524,
+          "ttft_ms": 1934,
+          "total_ms": 2773,
+          "proxy_us": 308,
+          "cost_usd": 0.00088349,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 46190,
+          "api_cache_write": 885,
+          "api_output": 830,
+          "ttft_ms": 3247,
+          "total_ms": 4155,
+          "proxy_us": 471,
+          "cost_usd": 0.000987725,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 47075,
+          "api_cache_write": 957,
+          "api_output": 562,
+          "ttft_ms": 2402,
+          "total_ms": 3081,
+          "proxy_us": 402,
+          "cost_usd": 0.0008715750000000001,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        },
+        {
+          "status": 200,
+          "api_input": 2,
+          "api_cache_read": 48032,
+          "api_cache_write": 604,
+          "api_output": 721,
+          "ttft_ms": 880,
+          "total_ms": 3881,
+          "proxy_us": 482,
+          "cost_usd": 0.00091652,
+          "new_stripped_bytes": 0,
+          "saved_slicer_bytes": 0,
+          "cuts": []
+        }
+      ],
+      "tool_trace": [
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        },
+        {
+          "tool": "Bash"
+        }
+      ],
+      "total_attempt_api_input": 24,
+      "total_attempt_api_cache_read": 465936,
+      "total_attempt_api_output": 8876,
+      "turns": 12,
+      "usage_complete": true,
+      "api_input": 24,
+      "api_cache_read": 465936,
+      "api_cache_write": 39690,
+      "api_output": 8876,
+      "orig_est_tokens": 369213,
+      "sent_est_tokens": 369213,
+      "new_stripped_bytes": 0,
+      "replayed_stripped_bytes": 0,
+      "saved_logs_bytes": 0,
+      "saved_dedup_bytes": 0,
+      "saved_junk_bytes": 0,
+      "saved_slicer_bytes": 0,
+      "saved_tools_bytes": 0,
+      "saved_system_bytes": 0,
+      "request_proxy_us": [
+        342.0,
+        242.0,
+        285.0,
+        514.0,
+        373.0,
+        550.0,
+        290.0,
+        278.0,
+        308.0,
+        471.0,
+        402.0,
+        482.0
+      ],
+      "stream_ttft_ms": [
+        1086,
+        650,
+        2567,
+        4167,
+        1559,
+        1551,
+        1940,
+        2309,
+        1934,
+        3247,
+        2402,
+        880
+      ],
+      "proxy_p50_us": 357.5,
+      "proxy_p95_us": 530.2,
+      "ttft_median_ms": 1937.0,
+      "actual_billed_usd": 0.01406101,
+      "cost_provenance": "proxy_priced",
+      "equiv_sonnet4_usd": 0.4218303,
+      "equiv_gpt41_usd": 0.304024,
+      "fail_open_count": 0,
+      "tap_ok_count": 12,
+      "attempt_usage_rule": "all_inference_requests_priced_v1",
+      "attempt_usage_complete": true,
+      "total_attempt_actual_billed_usd": 0.01406101,
+      "cache_ttl": "5m",
+      "total_attempt_wall_s": 51.788,
+      "total_attempt_api_cache_write": 39690
+    }
+  ]
+}

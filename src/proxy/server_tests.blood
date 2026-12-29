@@ -155,7 +155,7 @@ priv fn mock_handle_conn(move fd: std.os.Fd, client_closed: std.sync.Atomic<bool
 
     if path == "/v1/responses" {
         let sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-4.1\",\"usage\":{\"input_tokens\":1000,\"input_tokens_details\":{\"cached_tokens\":600},\"output_tokens\":200}}}\n\n"
-        let head_str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        let head_str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
         let _ = try { std.sys.Net.send(fd, head_str)?; true } catch { std.sys.IoError { .. } => false }
         let w = std.bytes.Bytes.new()
         encode_http_chunk(mut w, sse)
@@ -357,8 +357,18 @@ priv fn run_e2e_requests(proxy_port: u16) -> str needs { http.Tls, http.HostLook
         let (st9, _) = fetch_stream_all(r9, client_cfg)?
         if st9 != 200 { return "r9 status=$st9" }
 
-        // 9. Request > 20 MiB rejected with 413
-        let big_req = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 20971521\r\nConnection: close\r\n\r\n"
+        // 9. Codex resends every screenshot, so a request over 20 MiB still reaches the upstream
+        let shots = std.bytes.Bytes.with_capacity(22_000_000)
+        shots.push_str("{\"model\":\"claude-sonnet-4-20250514\",\"pad\":\"")
+        while shots.len() < 21_500_000 { shots.push_str("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0NTY3ODkrLw") }
+        shots.push_str("\"}")
+        let r10 = http.ClientRequest.post("http://127.0.0.1:$proxy_port/v1/messages?big=1")
+            .with_json_body(shots.to_str() ?? "")
+        let (st10, _) = fetch_stream_all(r10, client_cfg)?
+        if st10 != 200 { return "r10 status=$st10" }
+
+        // 10. Request > 512 MiB rejected with 413
+        let big_req = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 536870913\r\nConnection: close\r\n\r\n"
         let resp_413 = send_raw_http(proxy_port, big_req)?
         if !resp_413.starts_with("HTTP/1.1 413") {
             return "r8 expected 413, got $resp_413"

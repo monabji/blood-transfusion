@@ -54,6 +54,13 @@ pub struct TelemetryEvent {
     pub saved_tools_bytes: u64 = 0,
     pub saved_system_bytes: u64 = 0,
     pub inspections: Vec<BlockInspection> = [],
+    /// Time before the request went upstream, and the part of it spent waiting for SQLite.
+    pub prep_us: u64 = 0,
+    pub store_wait_us: u64 = 0,
+    /// Part of `saved_usd` that comes from cheaper cache writes. Negative when a pause cost more than they saved.
+    pub saved_cache_usd: f64 = 0.0,
+    /// Optional single-line cost advisory (never persisted to SQLite; shown in live HUD only).
+    pub warning: str = "",
 }
 
 /// Typed row mapping for `requests` queries.
@@ -95,6 +102,7 @@ pub struct RequestRow {
     pub saved_slicer_bytes: i64 = 0,
     pub saved_tools_bytes: i64 = 0,
     pub saved_system_bytes: i64 = 0,
+    pub saved_cache_usd: f64 = 0.0,
 }
 
 @derive(sql.Row, std.Eq, std.Show)
@@ -285,7 +293,10 @@ pub fn init_telemetry_schema() needs { sql.Db } fails { sql.Error } {
             saved_junk_bytes INTEGER NOT NULL DEFAULT 0,
             saved_slicer_bytes INTEGER NOT NULL DEFAULT 0,
             saved_tools_bytes INTEGER NOT NULL DEFAULT 0,
-            saved_system_bytes INTEGER NOT NULL DEFAULT 0
+            saved_system_bytes INTEGER NOT NULL DEFAULT 0,
+            prep_us INTEGER NOT NULL DEFAULT 0,
+            store_wait_us INTEGER NOT NULL DEFAULT 0,
+            saved_cache_usd REAL NOT NULL DEFAULT 0.0
         );
         CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);
         CREATE INDEX IF NOT EXISTS idx_requests_provider_model ON requests(provider, model);
@@ -355,11 +366,11 @@ pub fn init_telemetry_schema() needs { sql.Db } fails { sql.Error } {
         CREATE INDEX IF NOT EXISTS idx_file_snapshots_session_path ON file_snapshots(session_id, file_path, turn_seen);
     """)?
 
-    // Probe the current schema once on restart. Avoid ten prepared statements
+    // Probe the current schema once on restart. Avoid a dozen prepared statements
     // before the first time-bounded cache read on an already upgraded database.
     let current = try {
         let _ = sql.query_as<StoreCountRow>(
-            "SELECT 1 AS n FROM requests WHERE project IS NULL OR mode IS NULL OR new_stripped_bytes IS NULL OR replayed_stripped_bytes IS NULL OR saved_logs_bytes IS NULL OR saved_dedup_bytes IS NULL OR saved_junk_bytes IS NULL OR saved_slicer_bytes IS NULL OR saved_tools_bytes IS NULL OR saved_system_bytes IS NULL LIMIT 0", [],
+            "SELECT 1 AS n FROM requests WHERE project IS NULL OR mode IS NULL OR new_stripped_bytes IS NULL OR replayed_stripped_bytes IS NULL OR saved_logs_bytes IS NULL OR saved_dedup_bytes IS NULL OR saved_junk_bytes IS NULL OR saved_slicer_bytes IS NULL OR saved_tools_bytes IS NULL OR saved_system_bytes IS NULL OR prep_us IS NULL OR store_wait_us IS NULL OR saved_cache_usd IS NULL LIMIT 0", [],
         )?
         true
     } catch {
@@ -394,7 +405,7 @@ pub fn init_telemetry_schema() needs { sql.Db } fails { sql.Error } {
 
 priv fn migrate_request_columns() needs { sql.Db } fails { sql.Error } {
     // Only migrate absent columns. Propagate failures on a required ALTER.
-    let columns: [(str, str); 10] = [
+    let columns: [(str, str); 13] = [
         ("project", "project TEXT NOT NULL DEFAULT ''"),
         ("mode", "mode TEXT NOT NULL DEFAULT ''"),
         ("new_stripped_bytes", "new_stripped_bytes INTEGER NOT NULL DEFAULT 0"),
@@ -405,6 +416,9 @@ priv fn migrate_request_columns() needs { sql.Db } fails { sql.Error } {
         ("saved_slicer_bytes", "saved_slicer_bytes INTEGER NOT NULL DEFAULT 0"),
         ("saved_tools_bytes", "saved_tools_bytes INTEGER NOT NULL DEFAULT 0"),
         ("saved_system_bytes", "saved_system_bytes INTEGER NOT NULL DEFAULT 0"),
+        ("prep_us", "prep_us INTEGER NOT NULL DEFAULT 0"),
+        ("store_wait_us", "store_wait_us INTEGER NOT NULL DEFAULT 0"),
+        ("saved_cache_usd", "saved_cache_usd REAL NOT NULL DEFAULT 0.0"),
     ]
     let i = 0u64
     while i < columns.len {
@@ -472,7 +486,7 @@ pub fn insert_telemetry_event(ev: TelemetryEvent) needs { sql.Db } fails { sql.E
 
 priv fn insert_request_and_trace(ev: TelemetryEvent) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec(
-        "INSERT OR REPLACE INTO requests(id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open, project, mode, new_stripped_bytes, replayed_stripped_bytes, saved_logs_bytes, saved_dedup_bytes, saved_junk_bytes, saved_slicer_bytes, saved_tools_bytes, saved_system_bytes) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO requests(id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open, project, mode, new_stripped_bytes, replayed_stripped_bytes, saved_logs_bytes, saved_dedup_bytes, saved_junk_bytes, saved_slicer_bytes, saved_tools_bytes, saved_system_bytes, prep_us, store_wait_us, saved_cache_usd) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             sql.text(ev.id),
             sql.int(ev.ts_ms),
@@ -510,6 +524,9 @@ priv fn insert_request_and_trace(ev: TelemetryEvent) needs { sql.Db } fails { sq
             sql.int(u64_to_i64_clamped(ev.saved_slicer_bytes)),
             sql.int(u64_to_i64_clamped(ev.saved_tools_bytes)),
             sql.int(u64_to_i64_clamped(ev.saved_system_bytes)),
+            sql.int(u64_to_i64_clamped(ev.prep_us)),
+            sql.int(u64_to_i64_clamped(ev.store_wait_us)),
+            sql.real(ev.saved_cache_usd),
         ],
     )?
 
@@ -850,6 +867,7 @@ pub fn default_db_path() -> str needs { std.sys.Env } {
             return p
         }
     }
+    if std.sys.Env.var_non_empty("TRANSFUSION_HOME") is .Some(dir) { return std.path.join(dir, "transfusion.sqlite") }
     if std.sys.Env.var("HOME") is .Some(home) {
         if home.len() > 0 {
             return "$home/.transfusion/transfusion.sqlite"
@@ -864,9 +882,13 @@ pub linear enum StoreCommand {
     Telemetry(TelemetryEvent),
     PutBlock(CompressedBlockRow),
     PutSnapshot(FileSnapshotRow),
+    /// Saves one request's new blocks in a single transaction, then answers with the stored row of each block
+    /// in order. An empty answer means nothing was saved.
     PutBatch {
         blocks: Vec<CompressedBlockRow>,
         snapshots: Vec<FileSnapshotRow>,
+        claim: std.sync.Shared<std.sync.Atomic<u32>>,
+        reply: std.sync.Sink<Vec<CompressedBlockRow>>,
     },
     GetBlocks {
         keys: Vec<BlockLookupKey>,
@@ -883,10 +905,58 @@ pub linear enum StoreCommand {
     },
 }
 
+priv const BATCH_OPEN: u32 = 0u32
+priv const BATCH_COMMITTING: u32 = 1u32
+priv const BATCH_ABANDONED: u32 = 2u32
+/// How long a request waits for its new blocks to be saved before it sends them whole.
+priv const BATCH_WAIT_NS: u64 = 50_000_000u64
+/// Extra wait once the commit itself has started and can no longer be withdrawn.
+priv const BATCH_COMMIT_WAIT_NS: u64 = 1_000_000_000u64
+
+/// Moves an open batch to `state`. Only the first of the writer and the sender succeeds.
+priv fn BatchClaim.take(c: std.sync.Atomic<u32>, state: u32) -> bool {
+    let (_, won) = c.compare_exchange(BATCH_OPEN, state, .AcqRel, .Acquire)
+    won
+}
+
+/// Saves new blocks and waits until SQLite has committed them. Returns the stored row of each block, or `None`
+/// when they are certain not to be saved, or when a started commit has not finished in time.
+priv fn save_blocks(
+    ch: std.sync.Channel<StoreCommand>,
+    move blocks: Vec<CompressedBlockRow>,
+    move snapshots: Vec<FileSnapshotRow>,
+) -> Option<Vec<CompressedBlockRow>> {
+    let want: u64 = blocks.len()
+    let claim = std.sync.Shared.new_atomic<u32>(BATCH_OPEN)
+    let reply_ch: std.sync.Channel<Vec<CompressedBlockRow>> = std.sync.Channel.new<Vec<CompressedBlockRow>>(1)
+    let sent = send_store_command_nonblocking(
+        ch, StoreCommand.PutBatch { blocks, snapshots, claim: claim.share(), reply: reply_ch.sink() },
+    )
+    let rows: Vec<CompressedBlockRow> = []
+    if sent && want > 0u64 {
+        match reply_ch.recv_timeout(BATCH_WAIT_NS) {
+            .Ok(got) => { rows = got },
+            .Err(_) => {
+                if !std.sync.Shared.with(claim, |c| BatchClaim.take(c, BATCH_ABANDONED)) {
+                    if reply_ch.recv_timeout(BATCH_COMMIT_WAIT_NS) is .Ok(got) { rows = got }
+                }
+            },
+        }
+    }
+    std.sync.Shared.release_atomic(move claim)
+    std.sync.Channel.release(move reply_ch)
+    if sent && rows.len() == want { .Some(rows) } else { .None }
+}
+
 /// Safely disposes a `StoreCommand`, waking any waiting read-through caller with an empty/None reply.
 pub fn release_store_command(move cmd: StoreCommand) {
     match move cmd {
-        .Telemetry(_) | .PutBlock(_) | .PutSnapshot(_) | .PutBatch { blocks: _, snapshots: _ } => (),
+        .Telemetry(_) | .PutBlock(_) | .PutSnapshot(_) => (),
+        .PutBatch { blocks: _, snapshots: _, claim, reply } => {
+            std.sync.Shared.release_atomic(move claim)
+            let _ = reply.try_send([])
+            std.sync.Sink.release(move reply)
+        },
         .GetBlocks { keys: _, reply } => {
             let empty: Vec<BlockLookupOutcome> = []
             let _ = reply.try_send(move empty)
@@ -936,6 +1006,17 @@ priv fn drain_store_channel_on_db_error(ch: std.sync.Channel<StoreCommand>) {
     }
 }
 
+/// Makes the first commit of this process now. SQLite creates its write-ahead log on that commit and waits for the
+/// disk, about 70 ms here. Without this, the first request of every session would wait for it.
+priv fn warm_write_log() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql.exec("INSERT INTO file_snapshots(session_id, file_path, content_hash, turn_seen, content) VALUES('', '', 'warm-up', 0, '')", [])?
+            let _ = sql.exec("DELETE FROM file_snapshots WHERE session_id = '' AND content_hash = 'warm-up'", [])?
+        }
+    }?
+}
+
 /// Background single-writer SQLite store actor handling telemetry, prefix blocks, snapshots,
 /// and FIFO batched read-through queries. Sets `store_healthy` false if the DB fails to open.
 pub fn run_store_worker(
@@ -948,6 +1029,7 @@ pub fn run_store_worker(
     let opened_ok: bool = try {
         provide { sql.sqlite.Open(db_path, .{}) } {
             init_telemetry_schema()?
+            warm_write_log()?
             store_healthy.store(true, .Release)
             while true {
                 let cmd_opt: Option<StoreCommand> = try {
@@ -977,9 +1059,8 @@ pub fn run_store_worker(
                             true
                         } catch {
                             e => {
-                                store_healthy.store(false, .Release)
                                 if !quiet {
-                                    std.sys.Stdio.eprintln("[transfusion] block write failed (store disabled): $e")
+                                    std.sys.Stdio.eprintln("[transfusion] block write failed: $e")
                                 }
                                 false
                             }
@@ -992,42 +1073,54 @@ pub fn run_store_worker(
                             true
                         } catch {
                             e => {
-                                store_healthy.store(false, .Release)
                                 if !quiet {
-                                    std.sys.Stdio.eprintln("[transfusion] snapshot write failed (store disabled): $e")
+                                    std.sys.Stdio.eprintln("[transfusion] snapshot write failed: $e")
                                 }
                                 false
                             }
                         }
                         if !ok { continue }
                     },
-                    .PutBatch { blocks, snapshots } => {
-                        let ok: bool = try {
+                    .PutBatch { blocks, snapshots, claim, reply } => {
+                        let winners: Vec<CompressedBlockRow> = Vec.with_capacity<CompressedBlockRow>(blocks.len())
+                        let abandoned: bool = false
+                        try {
                             sql.tx_write { mut tx =>
                                 provide { sql.InTx(tx.id()) } {
-                                    let bi: u64 = 0u64
-                                    while bi < blocks.len() {
-                                        let _ = insert_compressed_block(blocks[bi])?
-                                        bi += 1u64
+                                    for row in blocks.view_of() {
+                                        if insert_compressed_block(row)? {
+                                            winners.push(row.clone())
+                                        } else {
+                                            // An earlier writer, possibly another process, already fixed this block.
+                                            let .Some(saved) = lookup_compressed_block(row.session_id, row.tool_use_id, row.content_hash)? else {
+                                                // IGNORE may suppress an insert without a conflicting row.
+                                                fail sql.Error.Transaction
+                                            }
+                                            winners.push(move saved)
+                                        }
                                     }
-                                    let si: u64 = 0u64
-                                    while si < snapshots.len() {
-                                        let _ = insert_file_snapshot(snapshots[si])?
-                                        si += 1u64
+                                    for row in snapshots.view_of() {
+                                        let _ = insert_file_snapshot(row)?
+                                    }
+                                    // Past this point the sender must wait for the result. A sender that gave up
+                                    // first has sent the text whole, so the compressed row must not be saved.
+                                    if !std.sync.Shared.with(claim, |c| BatchClaim.take(c, BATCH_COMMITTING)) {
+                                        abandoned = true
+                                        fail sql.Error.Transaction
                                     }
                                 }
                             }?
-                            true
                         } catch {
                             e => {
-                                store_healthy.store(false, .Release)
-                                if !quiet {
-                                    std.sys.Stdio.eprintln("[transfusion] batch write failed (store disabled): $e")
+                                winners.clear()
+                                if !quiet && !abandoned {
+                                    std.sys.Stdio.eprintln("[transfusion] batch write failed, sending new text uncompressed: $e")
                                 }
-                                false
                             }
                         }
-                        if !ok { continue }
+                        std.sync.Shared.release_atomic(move claim)
+                        let _ = reply.try_send(move winners)
+                        std.sync.Sink.release(move reply)
                     },
                     .GetBlocks { keys, reply } => {
                         let outcomes: Vec<BlockLookupOutcome> = Vec.with_capacity<BlockLookupOutcome>(keys.len())
@@ -1249,6 +1342,8 @@ priv fn ro_requests_select_sql(cols: std.Map<str, bool>) -> str {
     b.push_str(ro_col_expr(cols, "saved_tools_bytes", "0"))
     b.push_str(", ")
     b.push_str(ro_col_expr(cols, "saved_system_bytes", "0"))
+    b.push_str(", ")
+    b.push_str(ro_col_expr(cols, "saved_cache_usd", "0.0"))
     b.push_str(" FROM requests")
     std.text.from_utf8_lossy(b.view_of())
 }
@@ -1291,6 +1386,7 @@ priv fn ro_decode_request_row(rows: bsqlite.RowSet, row: u64) -> RequestRow {
         saved_slicer_bytes: ro_val_i64(rows, row, 33u64),
         saved_tools_bytes: ro_val_i64(rows, row, 34u64),
         saved_system_bytes: ro_val_i64(rows, row, 35u64),
+        saved_cache_usd: ro_val_f64(rows, row, 36u64),
     }
 }
 

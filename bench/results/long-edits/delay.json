@@ -1,0 +1,376 @@
+{
+ "python": "3.14.8",
+ "sessions": 5,
+ "requests": 100,
+ "limit": 900000,
+ "modes": {
+  "passthrough": {
+   "all_requests": {
+    "prep_us": {
+     "p50": 45,
+     "p95": 235,
+     "p99": 458,
+     "max": 906
+    },
+    "store_wait_us": {
+     "p50": 0,
+     "p95": 0,
+     "p99": 0,
+     "max": 0
+    },
+    "without_store_us": {
+     "p50": 45,
+     "p95": 235,
+     "p99": 458,
+     "max": 906
+    },
+    "proxy_us": {
+     "p50": 65,
+     "p95": 251,
+     "p99": 470,
+     "max": 915
+    },
+    "requests": 500,
+    "over_1ms": 0,
+    "fail_open": 0
+   },
+   "near_200kb": {
+    "prep_us": {
+     "p50": 105,
+     "p95": 359,
+     "p99": 359,
+     "max": 359
+    },
+    "store_wait_us": {
+     "p50": 0,
+     "p95": 0,
+     "p99": 0,
+     "max": 0
+    },
+    "without_store_us": {
+     "p50": 105,
+     "p95": 359,
+     "p99": 359,
+     "max": 359
+    },
+    "proxy_us": {
+     "p50": 121,
+     "p95": 382,
+     "p99": 382,
+     "max": 382
+    },
+    "requests": 9,
+    "over_1ms": 0,
+    "fail_open": 0
+   },
+   "near_200kb_with_store": {
+    "prep_us": {
+     "p50": null,
+     "p95": null,
+     "p99": null,
+     "max": null
+    },
+    "store_wait_us": {
+     "p50": null,
+     "p95": null,
+     "p99": null,
+     "max": null
+    },
+    "without_store_us": {
+     "p50": null,
+     "p95": null,
+     "p99": null,
+     "max": null
+    },
+    "proxy_us": {
+     "p50": null,
+     "p95": null,
+     "p99": null,
+     "max": null
+    },
+    "requests": 0,
+    "over_1ms": 0,
+    "fail_open": 0
+   },
+   "all_but_first": {
+    "prep_us": {
+     "p50": 45,
+     "p95": 237,
+     "p99": 476,
+     "max": 906
+    },
+    "store_wait_us": {
+     "p50": 0,
+     "p95": 0,
+     "p99": 0,
+     "max": 0
+    },
+    "without_store_us": {
+     "p50": 45,
+     "p95": 237,
+     "p99": 476,
+     "max": 906
+    },
+    "proxy_us": {
+     "p50": 65,
+     "p95": 265,
+     "p99": 496,
+     "max": 915
+    },
+    "requests": 495,
+    "over_1ms": 0,
+    "fail_open": 0
+   },
+   "first_of_session_us": [
+    170,
+    199,
+    117,
+    220,
+    189
+   ],
+   "with_new_text": {
+    "prep_us": {
+     "p50": null,
+     "p95": null,
+     "p99": null,
+     "max": null
+    },
+    "store_wait_us": {
+     "p50": null,
+     "p95": null,
+     "p99": null,
+     "max": null
+    },
+    "without_store_us": {
+     "p50": null,
+     "p95": null,
+     "p99": null,
+     "max": null
+    },
+    "proxy_us": {
+     "p50": null,
+     "p95": null,
+     "p99": null,
+     "max": null
+    },
+    "requests": 0,
+    "over_1ms": 0,
+    "fail_open": 0
+   },
+   "over_500kb": {
+    "prep_us": {
+     "p50": 41,
+     "p95": 175,
+     "p99": 458,
+     "max": 906
+    },
+    "store_wait_us": {
+     "p50": 0,
+     "p95": 0,
+     "p99": 0,
+     "max": 0
+    },
+    "without_store_us": {
+     "p50": 41,
+     "p95": 175,
+     "p99": 458,
+     "max": 906
+    },
+    "proxy_us": {
+     "p50": 60,
+     "p95": 192,
+     "p99": 470,
+     "max": 915
+    },
+    "requests": 440,
+    "over_1ms": 0,
+    "fail_open": 0
+   },
+   "largest_request": 951310
+  },
+  "balanced": {
+   "all_requests": {
+    "prep_us": {
+     "p50": 102,
+     "p95": 990,
+     "p99": 1433,
+     "max": 1944
+    },
+    "store_wait_us": {
+     "p50": 0,
+     "p95": 302,
+     "p99": 683,
+     "max": 1001
+    },
+    "without_store_us": {
+     "p50": 101,
+     "p95": 689,
+     "p99": 1127,
+     "max": 1829
+    },
+    "proxy_us": {
+     "p50": 122,
+     "p95": 1019,
+     "p99": 1456,
+     "max": 1980
+    },
+    "requests": 500,
+    "over_1ms": 23,
+    "fail_open": 0
+   },
+   "near_200kb": {
+    "prep_us": {
+     "p50": 491,
+     "p95": 1476,
+     "p99": 1476,
+     "max": 1476
+    },
+    "store_wait_us": {
+     "p50": 180,
+     "p95": 628,
+     "p99": 628,
+     "max": 628
+    },
+    "without_store_us": {
+     "p50": 277,
+     "p95": 885,
+     "p99": 885,
+     "max": 885
+    },
+    "proxy_us": {
+     "p50": 500,
+     "p95": 1510,
+     "p99": 1510,
+     "max": 1510
+    },
+    "requests": 9,
+    "over_1ms": 2,
+    "fail_open": 0
+   },
+   "near_200kb_with_store": {
+    "prep_us": {
+     "p50": 491,
+     "p95": 1476,
+     "p99": 1476,
+     "max": 1476
+    },
+    "store_wait_us": {
+     "p50": 180,
+     "p95": 628,
+     "p99": 628,
+     "max": 628
+    },
+    "without_store_us": {
+     "p50": 277,
+     "p95": 885,
+     "p99": 885,
+     "max": 885
+    },
+    "proxy_us": {
+     "p50": 500,
+     "p95": 1510,
+     "p99": 1510,
+     "max": 1510
+    },
+    "requests": 9,
+    "over_1ms": 2,
+    "fail_open": 0
+   },
+   "all_but_first": {
+    "prep_us": {
+     "p50": 101,
+     "p95": 979,
+     "p99": 1433,
+     "max": 1944
+    },
+    "store_wait_us": {
+     "p50": 0,
+     "p95": 286,
+     "p99": 628,
+     "max": 729
+    },
+    "without_store_us": {
+     "p50": 100,
+     "p95": 689,
+     "p99": 1182,
+     "max": 1829
+    },
+    "proxy_us": {
+     "p50": 122,
+     "p95": 1003,
+     "p99": 1456,
+     "max": 1980
+    },
+    "requests": 495,
+    "over_1ms": 20,
+    "fail_open": 0
+   },
+   "first_of_session_us": [
+    455,
+    1287,
+    875,
+    1569,
+    1084
+   ],
+   "with_new_text": {
+    "prep_us": {
+     "p50": 631,
+     "p95": 1407,
+     "p99": 1695,
+     "max": 1944
+    },
+    "store_wait_us": {
+     "p50": 180,
+     "p95": 585,
+     "p99": 696,
+     "max": 729
+    },
+    "without_store_us": {
+     "p50": 367,
+     "p95": 1127,
+     "p99": 1586,
+     "max": 1829
+    },
+    "proxy_us": {
+     "p50": 655,
+     "p95": 1417,
+     "p99": 1705,
+     "max": 1980
+    },
+    "requests": 101,
+    "over_1ms": 20,
+    "fail_open": 0
+   },
+   "over_500kb": {
+    "prep_us": {
+     "p50": 94,
+     "p95": 708,
+     "p99": 1372,
+     "max": 1944
+    },
+    "store_wait_us": {
+     "p50": 0,
+     "p95": 177,
+     "p99": 417,
+     "max": 729
+    },
+    "without_store_us": {
+     "p50": 94,
+     "p95": 420,
+     "p99": 1127,
+     "max": 1829
+    },
+    "proxy_us": {
+     "p50": 113,
+     "p95": 724,
+     "p99": 1398,
+     "max": 1980
+    },
+    "requests": 440,
+    "over_1ms": 9,
+    "fail_open": 0
+   },
+   "largest_request": 951310
+  }
+ }
+}

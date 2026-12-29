@@ -228,3 +228,18 @@ Package {
 - **Bench 1 (500 payloads, `balanced`, `session_replay`):** `73.5%` reduction (`safe`: `64.2%`), Blood `8.16 MiB` (`p50=918 µs`, `p95=9,165 µs`, `277.8 MiB` `VmHWM` RSS; `6.1×` faster p95 than Node.js `v26.12.0` `62.86 MiB`, `15.8×` faster than Python `3.14.8` `71.9 KiB` stub+ref excluding `libpython`/stdlib). Buckets: `10–25 KiB` `271 µs`, `25–100 KiB` `898 µs`, `100–250 KiB` `2,413 µs` (`2.41 ms`, exceeds `1 ms` on battery `power-saver`/`powersave` governor).
 - **Bench 2A/2B/2C:** Deterministic 15-turn Anthropic audit: `0` breaks across `37` breakpoints (vs. `9` naive stateless in `balanced`/`aggressive`). Live `opencode-nvidia`: `balanced` `94.4%` hit rate (`$0.0000`). Live Anthropic `claude`: `balanced` `99.0%` hit rate. **Withdrawn 2026-12-28:** the cost and cache-write savings once listed here came from a `--tools Read` run with an inflated baseline and ignored Haiku 5.5's price above 100,000 prompt tokens. Do not quote them.
 - **Bench 3 (24 tasks × 3 modes, `proxy_priced`):** `passthrough` `95.8%` (`23/24`, `$0.2448`), `safe` `95.8%` (`23/24`, `$0.2453`), `balanced` `91.7%` (`22/24`, `$0.2459`), `0` failed edits in all modes (`js_07_template_engine` regressed in `balanced`; `js_01_event_emitter` failed in all 3 modes). See `bench/RESULTS.md` for full per-task, per-pass, and caveat tables.
+
+### Full-screen app (`src/ui/`)
+- Built on the official `tui` package over `terminal`. It needs `allow_ffi` grants in `package.blood`, and `main` must provide `std.os.Libc`, `std.os.ExitCleanup`, `terminal.HostSys` and `terminal.TermWakeCtlSys`.
+- The app runs its own loop instead of `tui.run`, because canvases need `render_with_canvas`. When one read returns several events, repaint between them with `paint_with_canvas`. `render` also encodes, and a frame that is encoded but never flushed leaves stale cells on screen.
+- A `.{ field: x, ..base }` spread must come last. A capturing closure cannot be stored in a `let`. `terminal.put_char` takes a checked `std.text.Char`.
+- `tui.TestApp` drives layout and event routing without a terminal. See `src/ui/ui_tests.blood`.
+- Release binary is about 10 MB with the app.
+
+### The switch (`src/service/`)
+- The app carries no traffic. It installs and controls a systemd user service, follows the telemetry database, and stores the switch in `~/.transfusion/control`. The service rereads that file at most every 200 ms, so a mode change needs no restart.
+- Agent configs are edited as text (`edit.blood`), never parsed and rewritten, so turning on and off restores the original bytes. `control.blood` decides which files qualify.
+- `TRANSFUSION_HOME` moves the state directory and gives the service its own name. Tests must also set `HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `XDG_CONFIG_HOME`. An existing tmux server ignores those variables, so export them inside the tmux command or the test edits your real configs.
+- Verified with real clients on 2026-12-28: Claude Code 2.1.358, Codex 0.180.0 and OpenCode 2.6.7 all follow the edited files. Codex tries a WebSocket first and falls back to HTTP after a `426`. Codex signed in with ChatGPT sends `chatgpt-account-id`, and the proxy routes it to `https://chatgpt.com/backend-api/codex`.
+- Claude Code reloads `settings.json` while it runs. Attaching a live session cost one full cache write (117,796 tokens, 0 read) although the proxy changed no bytes, because the client rebuilds its tool list for a custom address.
+- `systemctl --user disable` also unlinks a unit enabled by path, and systemd does not restart a crashed service whose unit is gone. `off` links it again so open sessions keep a supervised proxy.

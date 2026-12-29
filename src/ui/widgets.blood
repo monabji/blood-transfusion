@@ -1,0 +1,88 @@
+namespace transfusion
+
+// Small building blocks shared by every screen. Groups are opened and closed by hand because the
+// screens borrow app state between the two calls.
+
+priv fn ui_txt(mut v: tui.View<UiMsg>, s: str, fg: tui.Color) {
+    v.text_untrusted(s, .{ foreground: fg })
+}
+
+priv fn ui_bold(mut v: tui.View<UiMsg>, s: str, fg: tui.Color) {
+    v.text_untrusted(s, .{ foreground: fg, bold: true })
+}
+
+/// Text cut to a fixed column width, for table cells.
+priv fn ui_cell(mut v: tui.View<UiMsg>, s: str, fg: tui.Color, width: u16, right: bool = false) {
+    let align: tui.TextAlign = if right { .End } else { .Start }
+    v.text_untrusted(s, .{ foreground: fg, width: .Fixed(width), align })
+}
+
+priv fn ui_gap_w(mut v: tui.View<UiMsg>) { v.spacer(.Fill, .Fixed(1)) }
+
+priv fn ui_gap_h(mut v: tui.View<UiMsg>, rows: u16) { v.spacer(.Fixed(1), .Fixed(rows)) }
+
+/// A titled panel body: filled, borderless, with a quiet note on the right of its title.
+priv fn ui_panel_box(k: UiSkin) -> tui.Box {
+    tui.Box { background: k.panel, padding: .{ top: 1, right: 2, bottom: 1, left: 2 }, width: .Fill }
+}
+
+priv fn ui_title(mut v: tui.View<UiMsg>, k: UiSkin, title: str, note: str) {
+    let g = v.open_row(.{ width: .Fill, height: .Fixed(1) })
+    ui_bold(mut v, title, k.text)
+    ui_gap_w(mut v)
+    ui_txt(mut v, note, k.faint)
+    v.end(move g)
+}
+
+/// A clickable `key label` hint.
+priv fn ui_hint(mut v: tui.View<UiMsg>, k: UiSkin, key: str, label: str, msg: UiMsg) {
+    let g = v.open_row(.{ gap: 1, height: .Fixed(1) })
+    ui_txt(mut v, key, k.text)
+    ui_txt(mut v, label, k.faint)
+    v.end(move g)
+    v.on_click(msg)
+}
+
+/// A solid pill, used for the active tab and choices.
+priv fn ui_pill(mut v: tui.View<UiMsg>, k: UiSkin, label: str, on: bool, msg: UiMsg) {
+    let bg = if on { k.accent } else { tui.Color {} }
+    let hover = if on { k.accent } else { k.raised }
+    let g = v.open_row(.{ background: bg, hover_background: hover, padding: .{ left: 1, right: 1 }, height: .Fixed(1) })
+    if on { ui_bold(mut v, label, k.on_accent) } else { ui_txt(mut v, label, k.muted) }
+    v.end(move g)
+    v.on_click(msg)
+}
+
+/// A slim horizontal bar with half-cell precision. Slim, so stacked rows stay separate.
+priv fn ui_bar(mut v: tui.View<UiMsg>, part: f64, width: u64, ink: tui.Color, track: tui.Color) {
+    let halves = (art_unit(part) * (width * 2).to_f64() + 0.5).to_u64()
+    if part > 0.0 && halves == 0 { halves = 1 }
+    let full = halves / 2
+    let half = halves % 2
+    let g = v.open_rich(.{ width: .Fixed(width.to_u16()) })
+    v.span(std.text.repeat("━", full), .{ foreground: ink })
+    if half == 1 { v.span("╸", .{ foreground: ink }) }
+    v.span(std.text.repeat("─", width - full - half), .{ foreground: track })
+    v.end_rich(move g)
+}
+
+pub fn ui_age(now_ms: i64, ts_ms: i64) -> str {
+    let s = if now_ms > ts_ms { (now_ms - ts_ms) / 1000 } else { 0 }
+    if s < 5 { return "now" }
+    if s < 60 { return "${s}s" }
+    if s < 3_600 { return "${s / 60}m" }
+    if s < 172_800 { return "${s / 3_600}h" }
+    "${s / 86_400}d"
+}
+
+priv fn ui_age_ago(now_ms: i64, ts_ms: i64) -> str {
+    let age = ui_age(now_ms, ts_ms)
+    if age == "now" { "just now" } else { "$age ago" }
+}
+
+/// `claude-sonnet-5-6` reads as `sonnet-5-6` where space is tight.
+pub fn ui_model(model: str) -> str {
+    if model.starts_with("claude-") { model[7..model.len()].clone() } else if model.len() == 0 { "unknown" } else { model.clone() }
+}
+
+priv fn ui_plural(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }

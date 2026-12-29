@@ -1,0 +1,59 @@
+/// The last shot. The name rises out of a black pool, and the pool comes for the lens.
+namespace bloodshot.shots
+
+pub struct Pool { panel: bloodshot.MeshId, soft: bloodshot.Map3D, name: Takes, skin: Takes }
+
+pub const HEARTS: [f32; 5] = [2.75, 3.75, 4.75, 5.75, 6.75]
+pub const LUNGE: f32 = 7.72
+
+impl bloodshot.Painter for Pool {
+    fn draw(r: Pool, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("s", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let t = bloodshot.secs(sample.t_ns)
+        let f = (t * 60.0 + 0.5).to_u64()
+        // Low over the surface, then up with the letters, and still.
+        let k = bloodshot.txkit.smooth(t, 0.2, 3.4)
+        let hold = std.f32.max(t - 2.2, 0.0)
+        let eye = v(-1.5 + 1.5 * k + 0.018 * hold, 0.62 + 1.15 * k, 5.6 + 2.95 * k - 0.055 * hold)
+        let aim = v(-0.1 * (1.0 - k), 0.10 + 0.22 * k, 0.0)
+        let shake = 0.02 * bloodshot.txkit.smooth(t, LUNGE, LUNGE + 0.1) * std.f32.sin(t * 90.0)
+        let cam = bloodshot.Camera3D.photograph(eye.add(v(shake, shake * 0.7, 0.0)), aim, eye.sub(aim).length() - 0.1 - 5.2 * bloodshot.txkit.smooth(t, LUNGE, LUNGE + 0.22), 0.024, 0.036, bloodshot.txkit.mix(1.8, 4.0, k))
+        stage.scene3d.begin(bloodshot.Camera3D { roll_deg: -3.5 * (1.0 - k), ..cam }, bloodshot.Trace3D {
+            spp: 28u32, bounces: 5u32, exposure: 1.0, environment: v(0.0, 0.0, 0.0), coverage_filter: 0.5, firefly_limit: 5.0
+        })
+        let o = v(0.0, 1.0, 0.0)
+        let up = v(0.0, 1.0, 0.0)
+        let deep = v(0.0, 0.0, 1.0)
+        let lit = bloodshot.txkit.smooth(t, -0.1, 0.9)
+        let beat: f32 = 1.0
+        for h in HEARTS { let q = t - h; if q > 0.0 { beat += 0.65 * std.f32.exp(-q * 5.0) * ui.clamp01(q / 0.05) } }
+        // Lamps for the body of the red, all out of the lens.
+        stage.scene3d.area_light(r.panel, v(0.0, 7.4, 1.6), o, deep, 9.0, 0.4, v(350.0, 340.0, 327.0).mul(lit * beat))
+        stage.scene3d.area_light(r.panel, v(-8.8, 3.6, 3.4), o, up, 0.4, 5.0, v(310.0, 330.0, 375.0).mul(lit))
+        stage.scene3d.area_light(r.panel, v(9.4, 3.0, 1.2), o, up, 1.0, 5.0, v(390.0, 35.0, 30.0).mul(lit * beat))
+        // Silks for the wet edges, and one far behind that the surface carries to the lens.
+        silk(mut stage.scene3d, r.panel, r.soft, v(-2.0, 6.0, 3.2), o, deep, 10.0, 2.2, v(9.0, 8.8, 8.6).mul(lit * beat))
+        silk(mut stage.scene3d, r.panel, r.soft, v(-6.4, 1.8, 2.4), o, up, 2.2, 6.0, v(8.0, 8.6, 9.6).mul(lit))
+        silk(mut stage.scene3d, r.panel, r.soft, v(6.6, 1.4, 2.8), o, up, 2.2, 6.0, v(15.0, 1.9, 1.6).mul(lit * beat))
+        // As the second word clears the surface the glow sinks to a line on the horizon, and leaves the pool black behind it.
+        let sink = bloodshot.txkit.smooth(t, 1.5, 2.8)
+        silk(mut stage.scene3d, r.panel, r.soft, v(0.0, 2.3, -15.0), v(0.0, 2.3, 0.0), up, 34.0, 4.0, v(0.62, 0.034, 0.030).mul(lit * beat * (1.0 - 0.86 * sink)))
+        if sink > 0.0 { silk(mut stage.scene3d, r.panel, r.soft, v(0.0, 0.22, -14.9), v(0.0, 0.22, 0.0), up, 34.0, 0.44, v(1.15, 0.050, 0.044).mul(sink * beat)) }
+        // The lens sees what is coming only when it is close.
+        if t > LUNGE - 0.05 { silk(mut stage.scene3d, r.panel, r.soft, v(1.5, 5.0, 10.5), v(0.0, 1.0, 5.0), up, 5.0, 3.0, v(12.0, 9.0, 8.6)) }
+        if r.skin.at(f) is .Some(id) {
+            stage.scene3d.instance(id, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.050, 0.0006, 0.0012), roughness: 0.10, base_ior: 1.40, clearcoat: 1.0, coat_roughness: 0.02, coat_ior: 1.45, reflection_set: 1u32 })
+        }
+        if r.name.at(f) is .Some(id) { stage.scene3d.instance(id, bloodshot.Transform3D {}, dark_blood(1.0 - 0.45 * bloodshot.txkit.smooth(t, LUNGE, LUNGE + 0.2))) }
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { bloom_threshold: 1.0, bloom_intensity: 0.16, bloom_radius_px: 34.0, star_intensity: 0.0, vignette: 0.3 })
+    }
+}
+
+pub fn pool_scene() -> bloodshot.Scene<Pool> needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let rig = Pool { panel: g.add(bloodshot.Mesh3D.panel()), soft: g.softbox_map(128u32, 0.45)?, name: Takes.load(mut g, 520)?, skin: Takes.load_part(mut g, 520, "_p")? }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Pool")
+    seq.seek(bloodshot.ms(8700))
+    bloodshot.Scene<Pool> { title: "Pool", duration_ns: bloodshot.ms(8700), rig: move rig, geometry: move g, spec: fast_spec(), tl: seq.compile_timeline()?, audio: [] }
+}

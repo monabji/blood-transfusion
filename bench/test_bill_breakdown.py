@@ -1,4 +1,5 @@
 import contextlib
+import csv
 import io
 import json
 import tempfile
@@ -6,6 +7,7 @@ import unittest
 from pathlib import Path
 
 import bill_breakdown as bb
+from benchmark_controls import ATTEMPT_USAGE_RULE
 
 RESULTS = Path(__file__).resolve().parent / "results"
 TURNS = RESULTS / "bench2_cache_turns_anthropic.csv"
@@ -46,6 +48,7 @@ def eval_mode(**changes):
             "avg_wall_time_s": "16", "median_ttft_ms": "600", "retries": "0",
             "total_attempt_wall_s": "400", "actual_billed_usd": "0.81",
             "total_attempt_actual_billed_usd": "0.81",
+            "attempt_usage_rule": ATTEMPT_USAGE_RULE, "attempt_usage_complete": "True",
             **{f"total_api_{k}": "1000000" for k in kinds},
             **{f"total_attempt_api_{k}": "1000000" for k in kinds}, **changes}
 
@@ -154,6 +157,27 @@ class BreakdownTest(unittest.TestCase):
         self.assertEqual(mode["total"], 0.81)
         self.assertEqual(mode["attempt_total"], 0.95)
 
+    def test_mixed_csv_reports_only_versioned_complete_attempts(self):
+        rows = [
+            eval_mode(total_attempt_actual_billed_usd="0.95"),
+            eval_mode(mode="safe", attempt_usage_rule="", total_attempt_actual_billed_usd="19"),
+            eval_mode(mode="balanced", attempt_usage_rule="unknown"),
+            eval_mode(mode="aggressive", attempt_usage_complete="False",
+                      total_attempt_actual_billed_usd=""),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mixed.csv"
+            with path.open("w", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+            code, output, errors = self.run_cli("--eval", str(path))
+        self.assertEqual((code, errors), (0, ""))
+        self.assertIn("| passthrough | 22/24 | 5.00 | 16.00 s | 600 ms | 0.950000 | 0.140000 |", output)
+        for mode in ("safe", "balanced", "aggressive"):
+            self.assertIn(f"| {mode} | 22/24 | 5.00 | 16.00 s | 600 ms | n/a | n/a | 0 | 400.0 s |", output)
+        self.assertEqual(output.count("| 0.810000 | 100.0% |"), len(rows))
+
     def test_retry_and_wall_columns_are_optional(self):
         old = self.turns([turn()])
         self.assertIsNone(old["safe"]["wall_ms"])
@@ -198,6 +222,7 @@ class BreakdownTest(unittest.TestCase):
                     if cost is None:  # stored at one flat rate, so only "untiered" matches it
                         self.assertAlmostEqual(mode["untiered"], want["cost_usd"], places=9)
                         continue
+                    self.assertIsNone(mode["attempt_total"])
                     self.assertAlmostEqual(mode["total"], want[cost], places=9)
                     self.assertAlmostEqual(sum(mode["usd"].values()), want[cost], places=9)
                     self.assertAlmostEqual(
@@ -210,6 +235,8 @@ class BreakdownTest(unittest.TestCase):
                     self.assertAlmostEqual(cost, t["claude_reported_usd"], places=9)
         first = self.run_cli()
         self.assertEqual(first[0], 0)
+        self.assertIn("observed final-attempt cost", first[1])
+        self.assertEqual(first[1].count("| n/a | n/a | 0 |"), len(summary))
         self.assertEqual(first, self.run_cli())
 
 

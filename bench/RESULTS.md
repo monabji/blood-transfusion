@@ -1,6 +1,6 @@
 # TRANSFUSION — Phase 5 Benchmark Report
 
-> **Generated:** 2026-12-27 UTC · **Generator:** `bench/generate_report.py` (100% computed from raw JSON/CSV artifacts, zero hardcoded numbers)
+> **Generated:** 2026-12-28 UTC · **Generator:** `bench/generate_report.py` (100% computed from raw JSON/CSV artifacts, zero hardcoded numbers)
 
 > [!WARNING]
 > **Do not quote the Benchmark 2C cost results as savings.** The run is not a fair comparison: it ran Claude Code with `--tools Read`. That removes ToolSearch, so every request carried all MCP tool schemas, which a normal session defers. The baseline is inflated, and most of what `aggressive` removed was schemas that normal users never send.
@@ -18,7 +18,7 @@
 | Live Anthropic prompt-cache hit rate (`claude`, inflated tool prefix) | `passthrough` **98.8%** · `safe` **99.0%** · `balanced` **99.0%** · `aggressive` **96.6%** | Benchmark 2C |
 | Live Anthropic session cost and time | **No valid result.** See the warning above. | Benchmark 2C |
 | Agent Pass@1 (single run per task and mode) | `passthrough` **22/24** · `safe` **23/24** · `balanced` **23/24** · `aggressive` **22/24** | Benchmark 3 |
-| Agent eval cost / summed task wall, all attempts incl. retries (change vs `passthrough`) | `passthrough` **$0.2458** / 388.8 s · `safe` **+0.7%** / +2.0% · `balanced` **+0.8%** / +11.4% · `aggressive` **-3.6%** / +10.4% | Benchmark 3 |
+| Agent eval cost / summed task wall, all attempts incl. retries (change vs `passthrough`) | `passthrough` **n/a** / 388.8 s · `safe` **n/a** / +2.0% · `balanced` **n/a** / +11.4% · `aggressive` **n/a** / +10.4% | Benchmark 3 |
 
 ![Latency Comparison](charts/latency_comparison.svg)
 ![Cache Integrity](charts/cache_integrity.svg)
@@ -36,9 +36,9 @@ Met or missed describes these recorded runs only. The live comparisons are singl
 | Compression p95 below 1 ms on `100kb-250kb` (`balanced`) | 519 µs | met |
 | No prefix breaks or fail-open events in the deterministic audit | 0 breaks, 0 fail-open | met |
 | Live session cost and wall below baseline | no valid run | n/a |
-| Agent eval all-attempt cost below passthrough (`safe`) | +0.7% | **missed** |
-| Agent eval all-attempt cost below passthrough (`balanced`) | +0.8% | **missed** |
-| Agent eval all-attempt cost below passthrough (`aggressive`) | -3.6% | met |
+| Agent eval all-attempt cost below passthrough (`safe`) | n/a | n/a |
+| Agent eval all-attempt cost below passthrough (`balanced`) | n/a | n/a |
+| Agent eval all-attempt cost below passthrough (`aggressive`) | n/a | n/a |
 | Agent eval all-attempt wall below passthrough (`safe`) | +2.0% | **missed** |
 | Agent eval all-attempt wall below passthrough (`balanced`) | +11.4% | **missed** |
 | Agent eval all-attempt wall below passthrough (`aggressive`) | +10.4% | **missed** |
@@ -227,7 +227,7 @@ Prompts over 100,000 tokens pay the higher rate on every token of that request. 
 
 ### Per-Mode Summary
 
-| Mode | Pass@1 | Avg Turns | Avg Uncached In | Cache Hit % | Failed Edit Rate | Median TTFT | Avg Wall Time | Proxy p50 / p95 (µs) | Usage-priced USD | Equiv. Sonnet 4 USD | Equiv. GPT-4.1 USD |
+| Mode | Pass@1 | Avg Turns | Avg Uncached In | Cache Hit % | Failed Edit Rate | Median TTFT | Avg Wall Time | Proxy p50 / p95 (µs) | Observed final-attempt USD | Equiv. Sonnet 4 USD | Equiv. GPT-4.1 USD |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Passthrough | 91.7% (22/24) | 5.58 | 1,380 | 79.3% | 0.0% (0/37) | 572 ms | 16.1 s | 405 / 1,096 | $0.2458 | $5.4054 | $2.3300 |
 | Safe | 95.8% (23/24) | 5.92 | 1,380 | 81.0% | 0.0% (0/37) | 615 ms | 16.4 s | 422 / 1,306 | $0.2475 | $5.4802 | $2.5065 |
@@ -238,14 +238,14 @@ Prompts over 100,000 tokens pay the higher rate on every token of that request. 
 
 | Mode | All-attempt USD | Cost vs passthrough | Discarded-attempt USD | Retries | Summed task wall | Wall vs passthrough |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Passthrough | $0.2458 | baseline | $0.0000 | 0 | 388.8 s | baseline |
-| Safe | $0.2475 | +0.7% | $0.0000 | 0 | 396.8 s | +2.0% |
-| Balanced | $0.2477 | +0.8% | $0.0000 | 0 | 433.2 s | +11.4% |
-| Aggressive | $0.2369 | -3.6% | $0.0000 | 0 | 429.4 s | +10.4% |
+| Passthrough | n/a | n/a | n/a | 0 | 388.8 s | baseline |
+| Safe | n/a | n/a | n/a | 0 | 396.8 s | +2.0% |
+| Balanced | n/a | n/a | n/a | 0 | 433.2 s | +11.4% |
+| Aggressive | n/a | n/a | n/a | 0 | 429.4 s | +10.4% |
 
-Retries are discarded transport attempts. Extra agent turns are ordinary requests and are already in the cost. Summed task wall covers setup, agent, verification, cleanup and backoff for each task. Tasks can overlap, so it is not elapsed suite time.
+Retries are discarded transport attempts. Extra agent turns are ordinary requests and are already in the cost. All-attempt USD requires a record of coverage under the rule that checks every inference request. Observed final-attempt USD summarizes the priced usage recorded for evaluated jobs. Summed task wall covers setup, agent, verification, cleanup and backoff for each task. Tasks can overlap, so it is not elapsed suite time.
 
-### Cost by Token Type
+### Observed Final-Attempt Cost by Token Type
 
 | Mode | Input | Read | Write | Output | Total USD | Writes at 1h |
 |:--|--:|--:|--:|--:|--:|--:|

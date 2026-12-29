@@ -1,0 +1,58 @@
+/// The clock of the film, in seconds. Picture and sound both read it.
+namespace bloodshot.txkit
+
+pub const DROP: f64 = 2.00
+pub const FLOOD: f64 = 4.20
+pub const SICK: f64 = 10.20
+pub const PAY: f64 = 15.90
+pub const NEAR: f64 = 17.55
+pub const FLAT: f64 = 19.75
+pub const BAG: f64 = 22.90
+pub const TITLE: f64 = 26.80
+pub const VEIN: f64 = 34.00
+pub const PRESS: f64 = 40.30
+pub const BLADE: f64 = 45.55
+pub const VIALS: f64 = 52.80
+pub const TWICE: f64 = 59.00
+pub const COLUMNS: f64 = 62.20
+pub const SHARP: f64 = 69.10
+pub const BULLET: f64 = 73.20
+pub const CONSOLE: f64 = 79.90
+pub const POWER: f64 = 81.55
+pub const END: f64 = 86.20
+pub const TOTAL: f64 = 95.00
+
+/// Moments inside the shots.
+pub const IMPACT: f64 = 2.80
+pub const DOORS: f64 = 5.90
+pub const AGAIN: [f64; 3] = [12.50, 13.62, 14.72]
+pub const LAST_DROP: f64 = 18.35
+pub const CRUSH: f64 = 41.80
+pub const GONE: f64 = 44.45
+pub const CUTS: [f64; 2] = [47.10, 47.50]
+pub const SEAM: f64 = 49.35
+/// The title tears open. The tower: first cut, last cut, the slide, the break. The end: the lunge, and black.
+pub const BURST: f64 = 30.10
+pub const FLURRY: [f64; 8] = [46.95, 47.02, 47.09, 47.16, 47.23, 47.30, 47.37, 47.50]
+pub const SLIDE: f64 = 47.97
+pub const SHATTER: f64 = 48.41
+pub const LUNGE: f64 = 93.92
+pub const SWALLOW: f64 = 94.33
+pub const SWEEPS: [f64; 3] = [55.95, 56.75, 57.88]
+pub const FULL: f64 = 65.45
+pub const LEVEL: f64 = 67.55
+pub const SWITCH: f64 = 80.45
+pub const SURGE: [f64; 3] = [81.65, 83.29, 84.49]
+
+/// One line of narration: which file, and when it starts.
+pub struct Line { pub file: str, pub at: f64 }
+
+pub fn lines() -> Vec<Line> {
+    [
+        Line { file: "vb_01_3", at: 0.45 }, Line { file: "vb_02_3", at: 4.05 }, Line { file: "vb_03_5", at: 9.90 }, Line { file: "vb_04_3", at: 15.30 }
+        Line { file: "vb_05_5", at: 20.00 }, Line { file: "vb_06_1", at: 22.60 }, Line { file: "vb_07_5", at: 33.80 }, Line { file: "vb_08_5", at: 39.75 }
+        Line { file: "vb_09_3", at: 45.15 }, Line { file: "vb_10_5", at: 52.42 }, Line { file: "vb_11_3", at: 58.70 }, Line { file: "vb_12_3", at: 62.26 }
+        Line { file: "vb_13_5", at: 65.40 }, Line { file: "vb_14_3", at: 68.40 }, Line { file: "vb_15_1", at: 72.90 }, Line { file: "vb_16_5", at: 79.48 }
+        Line { file: "vb_17_1", at: 86.30 }
+    ]
+}

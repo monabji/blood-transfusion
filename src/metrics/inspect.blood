@@ -143,7 +143,8 @@ pub fn render_inspect_report(req: RequestRow, blocks: [InspectionRow], note: str
     out.push_line(inspect_clean("Mode ${req.mode}  ${req.route}  HTTP ${req.status}  proxy ${req.proxy_us} µs  TTFT ${req.ttft_ms} ms"))
     out.push_line("Est. tokens ${req.orig_est_tokens} → ${req.sent_est_tokens} (${inspect_delta(req.orig_est_tokens, req.sent_est_tokens)})")
     let unpriced = if is_unpriced_row(req) { 1u64 } else { 0u64 }
-    out.push_line("Billed ${mark_unpriced(format_usd(req.cost_usd), req.cost_usd, unpriced)}  Estimated savings ${mark_unpriced(format_usd(req.saved_usd), req.cost_usd, unpriced)}")
+    out.push_line("Billed ${mark_unpriced(format_usd(req.cost_usd), req.cost_usd, unpriced)}  Estimated savings ${mark_unpriced(if req.saved_usd < 0.0 { format_saved_usd(req.saved_usd) } else { format_usd(req.saved_usd) }, req.cost_usd, unpriced)}")
+    if req.saved_cache_usd != 0.0 { out.push_line("Of that, ${format_saved_usd(req.saved_cache_usd)} from cheaper cache writes") }
     if note.len() > 0u64 { out.push_line("Info  ${inspect_clean(note)}") }
     let layout = opts
     layout.unified = opts.unified || opts.width < 88

@@ -1,7 +1,7 @@
 namespace transfusion.compress
 
 test "pipeline respects mode gating, pass priority, edit-safety, and explicit ranges" {
-    let rust = make_rust_file(true, false)
+    let rust = make_rust_file_sized(40u64, true, false)
     let read_inp = CompressInput {
         tool_name: "Read",
         file_path: "src/parser.rs",
@@ -143,4 +143,79 @@ test "redact_credentials_in_text bounds PEM redaction and respects JSON quote bo
     assert r_hdr_prose.contains("<redacted-private-key>")
     assert r_hdr_prose.contains("Note: not a key, keep me!")
     assert r_hdr_prose.contains("-----END RSA PRIVATE KEY-----")
+}
+
+test "opt-in repair targets retain exact code while lookups and unrelated reads still slice" {
+    let inp = CompressInput {
+        tool_name: "Read",
+        file_path: "/work/src/parser.rs",
+        meta_known: true,
+        content: make_rust_file_sized(40u64, true, false),
+    }
+    let prompt = "Fix `validate_sig` in `src/parser.rs`"
+    let normal = CompressContext { latest_user_prompt: prompt.clone() }
+    let repair = CompressContext { latest_user_prompt: prompt, preserve_repair_targets: true }
+    let mode = CompressionMode.Balanced
+    assert run_compression_pipeline(mode, inp, Option.None, normal).pass_name == "slicer"
+    let kept = run_compression_pipeline(mode, inp, Option.None, repair)
+    assert !kept.changed
+    assert kept.comp_text == inp.content
+    assert kept == run_compression_pipeline(mode, inp, Option.None, repair)
+
+    let lookup = CompressContext {
+        latest_user_prompt: "Read `validate_sig` in `src/parser.rs`",
+        preserve_repair_targets: true,
+    }
+    assert run_compression_pipeline(mode, inp, Option.None, lookup).pass_name == "slicer"
+    let other = CompressContext {
+        latest_user_prompt: "Fix `validate_sig` in `rc/parser.rs`",
+        recent_tool_args: "Fix `src/parser.rs`",
+        preserve_repair_targets: true,
+    }
+    assert run_compression_pipeline(mode, inp, Option.None, other).pass_name == "slicer"
+    assert !named_repair_target("Fix `parser.rs", inp.file_path)
+    assert !named_repair_target("Fixture `parser.rs`", inp.file_path)
+    assert named_repair_target("  FIX `parser.rs`", inp.file_path)
+}
+
+test "prose after the word basic is not a credential while real Basic tokens still are" {
+    for prose in [
+        "Basic statistics module.", "unlike the basic reader, we prefer", "basic Windows code",
+        "the basic picture is:", "test basic SamplesRead merging", "basic flag_value types", "basic DSN-based connection",
+        "password=None)", "password=password, realm=realm", "password=self.password,", "secret=_secret()", "HTTPAdapter(password=force_bytes(password), salt=salt)",
+        "return Authorization::from_header(value)", "Bearer tokens are opaque.", "<label for=sk-toggleable__label-content>", "# create basic member (possibly isolate value)",
+    ] {
+        assert !contains_credential_pattern(prose)
+    }
+    for secret in [
+        "Basic dXNlcjpwYXNz", "basic dXNlcjpwYXNzd29yZA==", "curl -H 'Basic abc123def'", "Basic YWRtaW46c3VwZXJzZWNyZXQ=",
+        "Authorization: Basic statistics", "\"authorization\": \"basic lettersonly\"", "Bearer lettersonly",
+        "password=correcthorse", "password=hunter22,", "password=\"None-of-it\"", "secret=passw0rd)", "Bearer secret",
+    ] {
+        assert contains_credential_pattern(secret)
+    }
+}
+
+test "Balanced leaves source whole unless the cut clears its savings floor and Aggressive always slices" {
+    let ctx = CompressContext { latest_user_prompt: "Fix validate_sig" }
+    let small = CompressInput { tool_name: "Read", file_path: "src/parser.rs", meta_known: true, content: make_rust_file(true, false) }
+    let large = CompressInput { tool_name: "Read", file_path: "src/parser.rs", meta_known: true, content: make_rust_file_sized(40u64, true, false) }
+    let whole = run_compression_pipeline(CompressionMode.Balanced, small, Option.None, ctx)
+    assert !whole.changed && whole.comp_text == small.content
+    assert run_compression_pipeline(CompressionMode.Aggressive, small, Option.None, ctx).pass_name == "slicer"
+    let cut = run_compression_pipeline(CompressionMode.Balanced, large, Option.None, ctx)
+    assert cut.pass_name == "slicer" && large.content.len() - cut.comp_text.len() >= BALANCED_MIN_SLICE_SAVINGS
+    // On the way to a long-prompt price a smaller cut is enough.
+    let near = CompressContext { latest_user_prompt: "Fix validate_sig", min_slice_savings: balanced_slice_floor(60_000u64, 100_000u64) }
+    assert run_compression_pipeline(CompressionMode.Balanced, small, Option.None, near).pass_name == "slicer"
+}
+
+test "the slicing floor drops only between half of a long-prompt price and that price" {
+    for (prompt, tier, floor) in [
+        (0u64, 0u64, BALANCED_MIN_SLICE_SAVINGS), (90_000u64, 0u64, BALANCED_MIN_SLICE_SAVINGS),
+        (49_999u64, 100_000u64, BALANCED_MIN_SLICE_SAVINGS), (50_000u64, 100_000u64, NEAR_TIER_MIN_SLICE_SAVINGS),
+        (99_999u64, 100_000u64, NEAR_TIER_MIN_SLICE_SAVINGS), (100_000u64, 100_000u64, BALANCED_MIN_SLICE_SAVINGS),
+    ] {
+        assert balanced_slice_floor(prompt, tier) == floor
+    }
 }

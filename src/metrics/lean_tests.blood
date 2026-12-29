@@ -1,0 +1,147 @@
+namespace transfusion
+
+test "lean: parses Claude eager tools, MCP instructions, skills, and usage costs" {
+    let jsonl = std.text.Builder.new()
+    jsonl.push_str(r#"{"type":"api-request-shape","shape":{"tools":[{"name":"Bash","description":"Run shell"},{"name":"mcp__unused_srv__big_tool","description":"A very large unused MCP tool schema description padded for size verification"}]}}"#)
+    jsonl.push_str("\n")
+    jsonl.push_str(r##"{"type":"api-request-blob","message":{"role":"user","content":[{"type":"text","text":"# MCP Server Instructions\n## unused_srv\nHuge instruction body for unused server.\n# Environment\nThe following skills are available:\n- used-skill: Used in sessions\n- aws-unused: Never invoked skill\n"}]}}"##)
+    jsonl.push_str("\n")
+    jsonl.push_str(r#"{"type":"assistant","message":{"id":"m1","model":"claude-opus-5-6","usage":{"input_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":40000,"cache_creation":{"ephemeral_1h_input_tokens":40000,"ephemeral_5m_input_tokens":0},"output_tokens":100},"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}},{"type":"tool_use","id":"t2","name":"Skill","input":{"skill":"used-skill"}}]}}"#)
+    jsonl.push_str("\n")
+    // Duplicate streaming chunk with same message id and tool_use id must not double count!
+    jsonl.push_str(r#"{"type":"assistant","message":{"id":"m1","model":"claude-opus-5-6","usage":{"input_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":40000,"cache_creation":{"ephemeral_1h_input_tokens":40000,"ephemeral_5m_input_tokens":0},"output_tokens":150},"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}},{"type":"tool_use","id":"t2","name":"Skill","input":{"skill":"used-skill"}}]}}"#)
+    jsonl.push_str("\n")
+    jsonl.push_str(r#"{"type":"assistant","message":{"id":"m2","model":"claude-opus-5-6","usage":{"input_tokens":2,"cache_read_input_tokens":40000,"cache_creation_input_tokens":1000,"cache_creation":{"ephemeral_1h_input_tokens":1000,"ephemeral_5m_input_tokens":0},"output_tokens":50},"content":[]}}"#)
+    jsonl.push_str("\n")
+
+    let acc = ClaudeAcc {}
+    fold_claude_session_jsonl(jsonl.finish(), 1u64, mut acc)
+    let sum = finalize_claude_summary(acc)
+
+    assert sum.sessions == 1u64
+    assert sum.requests == 2u64
+    assert sum.mcps.len() == 1u64
+    assert sum.mcps[0].name == "unused_srv"
+    assert sum.mcps[0].calls == 0u64
+    assert sum.mcps[0].status == "unused"
+    assert sum.mcps[0].eager_bytes > 0u64
+    assert sum.mcps[0].instr_bytes > 0u64
+    assert sum.skills_total == 2u64
+    assert sum.skills_used == 1u64
+    assert sum.unused_skills.len() == 1u64
+    assert sum.unused_skills[0].name == "aws-unused"
+    // Startup 1K rate on Opus = 1 cold 1h write ($8/1000 = $0.008) + 1 cache read ($0.20/1000 = $0.0002) = $0.0082
+    assert sum.usd_per_1k_startup_tokens > 0.0081 && sum.usd_per_1k_startup_tokens < 0.0083
+}
+
+test "lean: parses Codex config.toml MCP servers and session JSONL" {
+    let toml = """
+model = "gpt-6.3-astra"
+
+[mcp_servers.blender]
+command = "uvx"
+
+[mcp_servers.aws-mcp]
+command = "npx"
+
+[mcp_servers.aws-mcp.env]
+AWS_REGION = "us-east-1"
+"""
+    let srvs = parse_codex_mcp_servers(toml)
+    assert srvs.len() == 2u64
+    assert srvs[0] == "blender"
+    assert srvs[1] == "aws-mcp"
+
+    let jsonl = std.text.Builder.new()
+    jsonl.push_str(r#"{"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}"#)
+    jsonl.push_str("\n")
+    jsonl.push_str(r#"{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec"}}"#)
+    jsonl.push_str("\n")
+    jsonl.push_str(r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":20000,"cached_input_tokens":0,"output_tokens":500},"total_token_usage":{"input_tokens":20000,"cached_input_tokens":0,"output_tokens":500}}}}"#)
+    jsonl.push_str("\n")
+    // Duplicate total_token_usage snapshot must be deduplicated
+    jsonl.push_str(r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":20000,"cached_input_tokens":0,"output_tokens":500},"total_token_usage":{"input_tokens":20000,"cached_input_tokens":0,"output_tokens":500}}}}"#)
+    jsonl.push_str("\n")
+
+    let xacc = CodexAcc {}
+    for srv in srvs.view_of() { let _ = ensure_item(mut xacc.mcps, mut xacc.mcp_idx, srv, "mcp") }
+    fold_codex_session_jsonl(jsonl.finish(), 1u64, mut xacc)
+    let xsum = finalize_codex_summary(xacc)
+
+    assert xsum.sessions == 1u64
+    assert xsum.requests == 1u64
+    assert xsum.mcps.len() == 2u64
+    assert xsum.mcps[0].calls == 0u64
+    assert xsum.mcps[0].status == "unused"
+    assert xsum.builtins.len() == 1u64
+    assert xsum.builtins[0].name == "exec"
+    assert xsum.builtins[0].calls == 1u64
+}
+
+test "lean: end-to-end TempDir scan and deterministic text + JSON rendering" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close(move dir)?
+    let claude_proj = dir.join("claude/projects/demo")?
+    let codex_sess = dir.join("codex/sessions/2026")?
+    let skills_dir = dir.join("agents_skills/unused-skill")?
+    std.sys.Fs.make_dir_all(claude_proj)?
+    std.sys.Fs.make_dir_all(codex_sess)?
+    std.sys.Fs.make_dir_all(skills_dir)?
+
+    let c_sample = r#"{"type":"api-request-shape","shape":{"tools":[{"name":"mcp__demo__ping","description":"Ping tool"}]}}
+{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-5-6","usage":{"input_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":10000,"cache_creation":{"ephemeral_1h_input_tokens":10000,"ephemeral_5m_input_tokens":0},"output_tokens":20},"content":[]}}
+"#
+    std.sys.Fs.write_atomic(std.path.join(claude_proj, "s1.jsonl"), c_sample)?
+    std.sys.Fs.write_atomic(dir.join("codex/config.toml")?, "[mcp_servers.unused_mcp]\ncommand = \"echo\"\n")?
+    std.sys.Fs.write_atomic(std.path.join(skills_dir, "SKILL.md"), "---\nname: unused-skill\ndescription: A test unused skill\n---\n")?
+
+    let r1 = scan_lean_report(dir.join("claude")?, dir.join("codex")?, dir.join("agents_skills")?)
+    let r2 = scan_lean_report(dir.join("claude")?, dir.join("codex")?, dir.join("agents_skills")?)
+    assert r1 == r2
+
+    let txt = render_lean_text(r1)
+    assert txt.contains("Transfusion Lean Start Audit")
+    assert txt.contains("demo")
+    assert txt.contains("unused_mcp")
+    assert txt.contains("never disables tools or skills silently")
+
+    let js = render_lean_json(r1)
+    assert js.contains("\"claude\":")
+    assert js.contains("\"codex\":")
+    assert js.contains("\"unused_mcp\"")
+    }
+}
+
+test "lean: CLI parses transfusion lean options" {
+    let args: [str; 4] = ["lean", "--json", "--claude-dir", "/tmp/c"]
+    let parsed = parse_cli_args(args)
+    assert parsed is .Ok(.Lean(_))
+    if parsed is .Ok(.Lean(la)) {
+        assert la.opts.json
+        assert la.claude_dir == "/tmp/c"
+    }
+}
+
+test "lean: per-session attribution never extrapolates a 1-session MCP across other sessions" {
+    let s1 = r#"{"type":"api-request-shape","shape":{"tools":[{"name":"mcp__only_s1__huge","description":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}]}}
+{"type":"assistant","message":{"id":"m1","model":"claude-opus-5-6","usage":{"input_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":40000,"cache_creation":{"ephemeral_1h_input_tokens":40000,"ephemeral_5m_input_tokens":0},"output_tokens":10},"content":[]}}
+"#
+    let s2 = r#"{"type":"api-request-shape","shape":{"tools":[{"name":"Bash","description":"shell"}]}}
+{"type":"assistant","message":{"id":"m2","model":"claude-opus-5-6","usage":{"input_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":40000,"cache_creation":{"ephemeral_1h_input_tokens":40000,"ephemeral_5m_input_tokens":0},"output_tokens":10},"content":[]}}
+"#
+    let acc1 = ClaudeAcc {}
+    fold_claude_session_jsonl(s1, 1u64, mut acc1)
+    let only1 = finalize_claude_summary(acc1)
+
+    let acc12 = ClaudeAcc {}
+    fold_claude_session_jsonl(s1, 1u64, mut acc12)
+    fold_claude_session_jsonl(s2, 2u64, mut acc12)
+    let both = finalize_claude_summary(acc12)
+
+    assert both.mcps.len() == 1u64
+    assert both.mcps[0].sessions_present == 1u64
+    // USD for `only_s1` must be identical whether s2 ran or not!
+    let diff = both.mcps[0].est_usd - only1.mcps[0].est_usd
+    assert diff > -0.000001 && diff < 0.000001
+}

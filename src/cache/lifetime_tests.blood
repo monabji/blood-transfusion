@@ -1,0 +1,160 @@
+namespace transfusion
+
+priv const LT_HOUR: str = ",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}"
+
+/// A Claude Code style body: hour markers on `system` and, when `marker` holds one, on the newest message.
+priv fn lt_body(turns: u64, marker: str, extra: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"model\":\"claude-opus-5-6\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"fix the parser\"}]}")
+    for t in 0..turns {
+        b.push_str(",{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_$t\",\"name\":\"Bash\",\"input\":{\"command\":\"make $t\"}}]}")
+        b.push_str(",{\"role\":\"user\",\"content\":[{\"tool_use_id\":\"toolu_$t\",\"type\":\"tool_result\",\"content\":\"ok $t\"")
+        if t + 1u64 == turns { b.push_str(marker) }
+        b.push_str("}]}")
+    }
+    b.push_str("],\"system\":[{\"type\":\"text\",\"text\":\"You are an agent.\"$LT_HOUR}],\"tools\":[]$extra,\"stream\":true}")
+    b.finish()
+}
+
+priv fn lt_send(mu: view std.sync.Mutex<PrefixCacheState>, body: str, mode: transfusion.compress.CompressionMode = transfusion.compress.CompressionMode.Balanced) -> (PrefixProcessResult, str) {
+    let r = process_request_prefix_mode_with_policy(RouteKind.AnthropicMessages, body, "", "", mode, StorePolicy.MemoryOnly, mu, Option.None)
+    let sent = if r.rewritten is .Some(nb) { std.text.from_utf8_lossy(nb.view_of()) } else { body.clone() }
+    (r, sent)
+}
+
+priv fn lt_cache() -> std.sync.Mutex<PrefixCacheState> {
+    std.sync.Mutex.new(PrefixCacheState.new(256u64, DEFAULT_LRU_MAX_BYTES))
+}
+
+test "lifetime: only the marker of the conversation tail is shortened, on cold and resumed turns" {
+    let mu = lt_cache()
+    for turns in 1..14 {
+        let body = lt_body(turns, LT_HOUR, "")
+        let (r, sent) = lt_send(mu, body)
+        assert r.short_cache && !r.fail_open
+        // The system marker keeps its hour and nothing but the one `ttl` differs.
+        assert sent.contains("You are an agent.\"$LT_HOUR")
+        assert std.text.replace(sent, "\"5m\"", "\"1h\"") == body
+        assert count_hour_ttls(sent) == 1u64
+        let (_, again) = lt_send(mu, body)
+        assert again == sent
+    }
+    let _ = std.sync.Mutex.into_inner(move mu)
+}
+
+test "lifetime: other requests go out untouched" {
+    let mu = lt_cache()
+    let plain: Vec<str> = [
+        lt_body(3u64, "", ""),
+        lt_body(3u64, ",\"cache_control\":{\"type\":\"ephemeral\"}", ""),
+        lt_body(3u64, ",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"5m\"}", ""),
+        // A top-level marker follows every other breakpoint, so its hour rules out a shorter one before it.
+        lt_body(3u64, LT_HOUR, LT_HOUR),
+        // A marker in a place this proxy does not edit.
+        lt_body(3u64, "$LT_HOUR,\"x\":[{\"y\":1$LT_HOUR}]", ""),
+    ]
+    for body in plain.view_of() {
+        let (r, sent) = lt_send(mu, body)
+        assert !r.short_cache && sent == body
+    }
+    let (r, sent) = lt_send(mu, lt_body(3u64, LT_HOUR, ""), .Passthrough)
+    assert !r.short_cache && sent == lt_body(3u64, LT_HOUR, "")
+    let _ = std.sync.Mutex.into_inner(move mu)
+}
+
+test "lifetime: marker text inside a tool result is content, not a marker" {
+    let mu = lt_cache()
+    let quoted = std.text.replace(lt_body(2u64, LT_HOUR, ""), "ok 1", "see {\\\"type\\\":\\\"ephemeral\\\",\\\"ttl\\\":\\\"1h\\\"}")
+    let (r, sent) = lt_send(mu, quoted)
+    assert r.short_cache && sent.contains("\\\"ttl\\\":\\\"1h\\\"")
+    assert std.text.replace(sent, "\"5m\"", "\"1h\"") == quoted
+    let _ = std.sync.Mutex.into_inner(move mu)
+}
+
+priv fn lt_choose(mut t: LifetimeTable, id: str, now_ms: i64) -> LifetimeChoice {
+    t.now_ms = now_ms
+    t.choose(id)
+}
+
+test "lifetime: a session that pauses gets its hour back" {
+    let t = LifetimeTable {}
+    assert lt_choose(mut t, "a", 0) == LifetimeChoice { short: true }
+    t.note("a", 0, 50_000u64, true)
+    assert lt_choose(mut t, "a", 200_000) == LifetimeChoice { short: true }
+    t.note("a", 200_000, 60_000u64, true)
+    // 6 minutes: the tail may be gone, so it is written for an hour now and from here on.
+    assert lt_choose(mut t, "a", 560_000) == LifetimeChoice { short: false, lapsed_tokens: 60_000u64 }
+    t.note("a", 560_000, 61_000u64, false)
+    assert lt_choose(mut t, "a", 561_000) == LifetimeChoice { short: false }
+    assert lt_choose(mut t, "a", 1_000_000) == LifetimeChoice { short: false }
+    // Other sessions are unaffected, and after an hour nothing would have survived either way.
+    assert lt_choose(mut t, "b", 561_000) == LifetimeChoice { short: true }
+    t.note("b", 0, 9u64, true)
+    assert lt_choose(mut t, "b", 3_700_000) == LifetimeChoice { short: true }
+    // A late answer to an older request never moves the clock back, and the table stays bounded.
+    t.note("b", 5_000, 70u64, true)
+    t.note("b", 1_000, 90u64, true)
+    assert lt_choose(mut t, "b", 300_000) == LifetimeChoice { short: false, lapsed_tokens: 70u64 }
+    for i in 0..600 { t.note("s$i", 10_000_000 + i.to_i64(), 5u64, true) }
+    assert t.rows.len() == LIFETIME_MAX_SESSIONS && lifetime_row(t, "a") is .None && lifetime_row(t, "s599") is .Some(_)
+}
+
+test "lifetime: savings follow the billed cache writes and count what a pause cost" {
+    let u = UsageTokens { input: 2, cache_write: 10_000, cache_write_1h: 0, cache_read: 90_000, output: 5 }
+    let m = "claude-opus-5-6"
+    let won = compute_lifetime_saved_usd(.AnthropicMessages, 200u16, m, u, true, 0u64)
+    assert won > 0.02999 && won < 0.03001
+    assert compute_lifetime_saved_usd(.AnthropicMessages, 200u16, m, u, false, 0u64) == 0.0
+    assert compute_lifetime_saved_usd(.AnthropicMessages, 429u16, m, u, true, 0u64) == 0.0
+    // The provider ignored the shorter lifetime: nothing was saved.
+    let hour = UsageTokens { cache_write: 10_000, cache_write_1h: 10_000 }
+    assert compute_lifetime_saved_usd(.AnthropicMessages, 200u16, m, hour, true, 0u64) == 0.0
+    // 100K tokens lapsed and 20K of them were read back, so 80K were written at $8 where a read costs $0.20.
+    let after = UsageTokens { cache_write: 85_000, cache_write_1h: 85_000, cache_read: 20_000 }
+    let lost = compute_lifetime_saved_usd(.AnthropicMessages, 200u16, m, after, false, 100_000u64)
+    assert lost < -0.62399 && lost > -0.62401
+    assert format_saved_usd(lost) == "-$0.62" && format_saved_usd(won) == "$0.03"
+    // The cache survived after all.
+    assert compute_lifetime_saved_usd(.AnthropicMessages, 200u16, m, u, false, 90_000u64) == 0.0
+}
+
+test "zstd request bodies are read, and a broken one is left alone" {
+    let plain = lt_body(2u64, LT_HOUR, "")
+    let packed = std.compress.zstd.compress(plain)
+    let .Ok(back) = decode_zstd_request(packed.view_of()) else { assert false; return }
+    assert back == std.bytes.of_str(plain)
+    assert decode_zstd_request("{broken") is .Err(_)
+    assert decode_zstd_request(packed.view_of()[0..packed.len() / 2u64]) is .Err(_)
+}
+
+test "Codex exec output is compacted like other command output, except for ranges and scripts that cut it" {
+    assert codex_runs_commands("const a = await tools.exec_command({cmd:\"pytest -v\",yield_time_ms:1000});\ntext(a.output);")
+    assert codex_runs_commands("text((await tools.exec_command({ cmd: 'make', workdir: '/x' })).output); text((await tools.exec_command({cmd:`ls`})).output)")
+    let kept: Vec<str> = [
+        "text('hi')",
+        "tools.exec_command({cmd:\"cd x && cat a.rs b.rs\"})",
+        "tools.exec_command({cmd:\"git diff\"})",
+        "tools.exec_command({cmd:\"sed -n 1,80p a.rs\"})",
+        "tools.exec_command({cmd:\"make\"}); tools.exec_command({cmd:\"cd x\\nhead -40 a.rs\"})",
+        "tools.exec_command({cmd:\"make\"}); tools.exec_command({cmd:command})",
+        "tools.exec_command({cmd:`tail $$r a.rs`})",
+        "const r = await tools.exec_command({cmd:\"make\"}); text(r.output.slice(0, 500))",
+        "tools.exec_command({cmd:\"make",
+        "tools.exec_command(",
+    ]
+    for input in kept.view_of() { assert !codex_runs_commands(input) }
+
+    let log = std.text.Builder.new()
+    for i in 0..60 { log.push_str("tests/test_a.py::test_$i PASSED\\n") }
+    log.push_str("tests/test_a.py::test_bad FAILED\\n")
+    let items = "{\"role\":\"user\",\"content\":\"run the tests\"},{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"input\":\"text((await tools.exec_command({cmd:'pytest -v'})).output)\",\"call_id\":\"c\"},{\"type\":\"custom_tool_call_output\",\"call_id\":\"c\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\"},{\"type\":\"input_text\",\"text\":\"${log.finish()}\"}]}"
+    let body = "{\"model\":\"gpt-6-luna\",\"input\":[$items]}"
+    let mu = lt_cache()
+    let first = process_request_prefix_mode_with_policy(.OpenAiResponses, body, "", "", .Safe, .MemoryOnly, mu, Option.None)
+    let next = process_request_prefix_mode_with_policy(.OpenAiResponses, body, "", "", .Safe, .MemoryOnly, mu, Option.None)
+    let _ = std.sync.Mutex.into_inner(move mu)
+    let .Some(sent) = first.rewritten else { assert false; return }
+    let text = std.text.from_utf8_lossy(sent.view_of())
+    assert first.new_stripped_bytes > 1_000u64 && text.contains("test_bad FAILED") && !text.contains("test_30 PASSED")
+    assert next.rewritten == Option.Some(sent)
+}

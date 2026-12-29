@@ -438,7 +438,7 @@ test("Slicer keeps called helpers and the footer, and groups adjacent omissions"
   assert.ok(out.includes(block("function sharedHelper()", 12).join("\n")), "callee kept whole");
   assert.ok(out.includes("export { parseHeaders };"));
   assert.equal(out.split("omitted by transfusion: function unrelated0").length, 2);
-  assert.match(out, /lines 42-220 omitted by transfusion: function unrelated0, .*\+7 more\]/);
+  assert.match(out, /lines 42-220 omitted by transfusion: function unrelated0 42-55, unrelated1 57-70, .*, unrelated11 \d+-220\]/);
   for (const line of out.split("\n")) {
     assert.ok(line.startsWith("// ") || lines.includes(line), `edited line: ${line}`);
   }
@@ -450,7 +450,7 @@ test("Slicer scores JS test titles as labels", () => {
   const out = slice(lines, "expired handling", "a.test.mjs").compText;
   assert.ok(out.includes('test("rejects expired tokens", () => {\n  const v0 = 0;'));
   assert.ok(!out.includes('test("case 19"'));
-  assert.ok(out.includes("test case_21"));
+  assert.match(out, /omitted by transfusion: test (?:case_\d+ [\d-]+, )*case_21 /);
 });
 
 const bigTool = (name) => ({
@@ -530,7 +530,7 @@ test("A sliced read never becomes the base of a later unchanged marker", () => {
     { role: "user", content: [{ type: "tool_result", tool_use_id: id, content }] },
   ];
   const body = { messages: [{ role: "user", content: "look at fn12" }, ...read("a"), ...read("b")] };
-  const out = processRequest("anthropic.messages", JSON.stringify(body), "balanced", new PrefixLru());
+  const out = processRequest("anthropic.messages", JSON.stringify(body), "aggressive", new PrefixLru());
   assert.deepEqual(out.passes, ["slicer"]);
   assert.ok(!out.outStr.includes("unchanged since turn"));
 });
@@ -546,7 +546,7 @@ test("Query context skips reminders, joins text blocks and ignores tool argument
     { role: "assistant", content: [{ type: "tool_use", id: "a", name: "Read", input: { path: "src/a.ts" } }] },
     { role: "user", content: [{ type: "tool_result", tool_use_id: "a", content }] },
   ] };
-  const out = processRequest("anthropic.messages", JSON.stringify(body), "balanced", new PrefixLru());
+  const out = processRequest("anthropic.messages", JSON.stringify(body), "aggressive", new PrefixLru());
   const sent = JSON.parse(out.outStr).messages[2].content[0].content;
   for (const name of ["retryUpload", "fn25"]) assert.ok(sent.includes(`function ${name}() {`), name);
   for (const name of ["fn9", "path"]) assert.ok(!sent.includes(`function ${name}() {`), name);

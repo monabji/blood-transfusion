@@ -1,0 +1,172 @@
+namespace transfusion
+
+// Cache lifetimes. Claude Code can ask for one-hour cache entries. Writing one costs 2x the input price, against
+// 1.25x for a five-minute entry, and both are refreshed for free whenever they are read. In a working agent loop the
+// next request nearly always comes within seconds, so the longer life of the conversation tail is paid for and
+// never used. The proxy asks for five minutes there instead, until a session shows that it does pause.
+//
+// Only the `ttl` of a `cache_control` marker changes, never prompt content. Breakpoints in `system` and `tools`
+// keep their hour: they are small, other sessions share them, and the API wants longer lifetimes first.
+
+/// A gap from here on may have outlived a five-minute entry. A little early, since both ends are measured here.
+priv const SHORT_CACHE_MS: i64 = 285_000i64
+priv const LONG_CACHE_MS: i64 = 3_600_000i64
+priv const LIFETIME_MAX_SESSIONS: u64 = 256
+/// Newest messages searched for breakpoints. An older one left at an hour is still valid ahead of a shorter one.
+priv const LIFETIME_TAIL_MESSAGES: u64 = 8
+priv const HOUR_TTL: [u8] = b"\"ttl\":\"1h\""
+priv const SHORT_MARKER: str = "{\"type\":\"ephemeral\",\"ttl\":\"5m\"}"
+
+priv struct SessionLifetime {
+    session_id: str,
+    /// Start of the newest answered request, in wall time so that a suspended machine counts as a pause.
+    last_ms: i64,
+    /// Prompt tokens cached by then.
+    cached_tokens: u64,
+    /// The tail of those tokens was cached for five minutes at the proxy's request.
+    short: bool,
+    /// The session once waited longer than five minutes, so it keeps the lifetime its client asks for.
+    paused: bool = false,
+}
+
+/// What the proxy knows about the prompt cache of recent sessions. Memory only: a forgotten session starts over.
+pub struct LifetimeTable {
+    /// Wall time of the newest request, set by the server because the request path itself reads no clock.
+    pub now_ms: i64 = 0,
+    priv rows: Vec<SessionLifetime> = [],
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct LifetimeChoice {
+    pub short: bool,
+    /// Tokens that an hour would have kept and five minutes may have lost before this request.
+    pub lapsed_tokens: u64 = 0,
+}
+
+priv fn lifetime_row(t: LifetimeTable, session_id: str) -> Option<u64> {
+    for i in 0..t.rows.len() { if t.rows[i].session_id == session_id { return .Some(i) } }
+    .None
+}
+
+/// Chooses the lifetime for the tail of a request that asks for an hour.
+pub fn LifetimeTable.choose(mut t: LifetimeTable, session_id: str) -> LifetimeChoice {
+    let .Some(i) = lifetime_row(t, session_id) else { return LifetimeChoice { short: true } }
+    let gap = t.now_ms - t.rows[i].last_ms
+    if gap < SHORT_CACHE_MS || gap >= LONG_CACHE_MS { return LifetimeChoice { short: !t.rows[i].paused } }
+    t.rows[i].paused = true
+    LifetimeChoice { short: false, lapsed_tokens: if t.rows[i].short { t.rows[i].cached_tokens } else { 0u64 } }
+}
+
+/// Previous `(last_ms, cached_tokens)` recorded for `session_id`, if any.
+pub fn LifetimeTable.peek_prev(t: LifetimeTable, session_id: str) -> Option<(i64, u64)> {
+    let .Some(i) = lifetime_row(t, session_id) else { return .None }
+    .Some((t.rows[i].last_ms, t.rows[i].cached_tokens))
+}
+
+/// Records an answered request that started at `started_ms` and left `cached_tokens` in the cache.
+pub fn LifetimeTable.note(mut t: LifetimeTable, session_id: str, started_ms: i64, cached_tokens: u64, short: bool) {
+    if session_id.len() == 0u64 || cached_tokens == 0u64 { return }
+    if lifetime_row(t, session_id) is .Some(i) {
+        if started_ms < t.rows[i].last_ms { return }
+        t.rows[i].last_ms = started_ms
+        t.rows[i].cached_tokens = cached_tokens
+        t.rows[i].short = short
+        return
+    }
+    let row = SessionLifetime { session_id: session_id.clone(), last_ms: started_ms, cached_tokens, short }
+    if t.rows.len() < LIFETIME_MAX_SESSIONS {
+        t.rows.push(row)
+        return
+    }
+    let oldest: u64 = 0u64
+    for i in 1..t.rows.len() { if t.rows[i].last_ms < t.rows[oldest].last_ms { oldest = i } }
+    t.rows[oldest] = row
+}
+
+/// Consumes a `cache_control` value at `p` and records its span when it is an ephemeral one-hour marker with
+/// nothing else in it. `base` is the offset of the text `p` parses.
+priv fn read_hour_marker(mut p: std.json.Pull, base: u64, raw: [u8], mut spans: Vec<(u64, u64)>) fails { std.json.Bad } {
+    let start = skip_json_ws(raw, p.offset())
+    p.skip_value()?
+    let marker = raw[start..p.offset()]
+    if marker == b"{\"type\":\"ephemeral\",\"ttl\":\"1h\"}" || marker == b"{\"ttl\":\"1h\",\"type\":\"ephemeral\"}" {
+        spans.push((base + start, base + p.offset()))
+    }
+}
+
+/// Records the one-hour markers of one message and of its content blocks.
+priv fn message_hour_markers(base: u64, raw: [u8], mut spans: Vec<(u64, u64)>) fails { std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(raw, std.json.Surrogates.Reject)
+    if !(p.peek_kind()? is .Object) { return }
+    p.enter_object()?
+    while true {
+        let .Some(k) = p.next_field_key()? else { break }
+        if std.json.key_eq(k, "cache_control") {
+            read_hour_marker(mut p, base, raw, mut spans)?
+        } else if std.json.key_eq(k, "content") && p.peek_kind()? is .Array {
+            p.enter_array()?
+            while true {
+                let .Some(kind) = p.next_elem_kind()? else { break }
+                if !(kind is .Object) { p.skip_value()?; continue }
+                p.enter_object()?
+                while true {
+                    let .Some(field) = p.next_field_key()? else { break }
+                    if std.json.key_eq(field, "cache_control") { read_hour_marker(mut p, base, raw, mut spans)? }
+                    else { p.skip_value()? }
+                }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+}
+
+priv fn count_hour_ttls(raw: [u8]) -> u64 {
+    let n: u64 = 0u64
+    let at: u64 = 0u64
+    while at < raw.len {
+        let hit: u64 = std.bytes.find(raw, at, raw.len, HOUR_TTL)
+        if hit == raw.len { break }
+        n += 1u64
+        at = hit + HOUR_TTL.len
+    }
+    n
+}
+
+/// Spans of the one-hour `cache_control` values in the newest messages. `ends` holds the end offset of every
+/// message. Empty unless every one-hour marker there was understood, because the API rejects a request whose
+/// longer lifetimes follow shorter ones.
+priv fn tail_hour_markers(body: [u8], items_start: u64, ends: [u64]) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    let n: u64 = ends.len
+    if n == 0u64 { return spans }
+    let first: u64 = n.saturating_sub(LIFETIME_TAIL_MESSAGES)
+    let from: u64 = if first == 0u64 { items_start + 1u64 } else { ends[first - 1u64] }
+    if from >= ends[n - 1u64] || ends[n - 1u64] > body.len { return spans }
+    let expected = count_hour_ttls(body[from..ends[n - 1u64]])
+    if expected == 0u64 { return spans }
+    let ok: bool = try {
+        let at: u64 = from
+        for i in first..n {
+            // The first mark can cover several messages, so read whole messages until it is reached.
+            while at < ends[i] {
+                let start = skip_json_ws(body, at)
+                if start < ends[i] && body[start] == 44u8 { start = skip_json_ws(body, start + 1u64) }
+                if start >= ends[i] { break }
+                let rest = body[start..ends[i]]
+                let p = std.json.Pull.with_surrogates(rest, std.json.Surrogates.Reject)
+                p.skip_value()?
+                let len = p.offset()
+                if len == 0u64 { return [] }
+                message_hour_markers(start, rest[0..len], mut spans)?
+                at = start + len
+            }
+            at = ends[i]
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok || spans.len() != expected { return [] }
+    spans
+}
