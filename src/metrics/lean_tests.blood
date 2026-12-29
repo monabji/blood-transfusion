@@ -365,3 +365,140 @@ test "lean: archived Codex threads count like any other" {
         assert scan_lean_report(LeanDirs { codex }).codex.sessions == 2u64
     }
 }
+
+test "lean: Sonnet 5.6 is totalled apart from other models, and repeated images are counted" {
+    let shot = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"DATA"}}]}]}}"#
+    let pdf = r#"{"type":"user","message":{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AAAA"}}]}}"#
+    let image = lean_t_image(shot, "AAAA")
+    let log = std.text.join([
+        image.clone(), lean_t_image(shot, "BBBB"), pdf, lean_t_turn(1, "claude-sonnet-5-6", 0, 40000, 0).trim(),
+        // Sent again, then once more for another model, which isn't Sonnet's.
+        image.clone(), lean_t_turn(2, "claude-sonnet-5-6", 40000, 10000, 1).trim(),
+        image, lean_t_turn(3, "claude-opus-5-6", 0, 210000, 2).trim(),
+        lean_t_turn(4, "claude-sonnet-5-6", 200000, 10000, 3).trim(),
+    ], "\n")
+    let acc = ClaudeAcc {}
+    fold_claude_session_jsonl(log, 1u64, mut acc)
+    let sum = finalize_claude_summary(acc)
+    assert sum.requests == 4u64 && sum.models.len() == 1u64
+    let m = sum.models[0]
+    assert m.kind == .Sonnet && m.requests == 3u64 && m.images == 3u64 && m.repeat_images == 1u64
+    assert m.peak_prompt == 210_000u64 && m.over_200k == 1u64
+    assert m.usage.cache_write == 60_000u64 && m.usage.cache_read == 240_000u64
+    // 60K tokens written at $4 and 240K read at $0.10 per million.
+    assert m.usd > 0.2639 && m.usd < 0.2641
+    // Both later writes could have been five-minute ones: 20K tokens at $2.50 instead of $4.
+    assert m.hour_write_usd > 0.0299 && m.hour_write_usd < 0.0301
+}
+
+priv fn lean_t_image(line: str, data: str) -> str { std.text.replace(line, "DATA", data) }
+
+test "lean: OpenCode highlights read the nested model, variant and provider" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let data = dir.join("data")?
+        std.sys.Fs.make_dir_all(data)?
+        let row = r#"INSERT INTO session_message VALUES ('ID','s1','assistant','{"model":{"id":"MODEL","providerID":"PROV","variant":"VAR"},"modelID":"muse-ember-1.1-free","variant":"high","cost":COST,"tokens":{"input":1000,"output":100,"reasoning":300,"cache":{"read":READ,"write":0}}}')"#
+        let script: Vec<str> = [
+            "CREATE TABLE session_message (id text PRIMARY KEY, session_id text, type text, data text)",
+            "CREATE TABLE message (id text PRIMARY KEY, session_id text, data text)",
+            r#"INSERT INTO message VALUES ('o1','s0','{"role":"assistant","modelID":"deepseek-v4.1-flash-free","providerID":"opencode","variant":"high","cost":0,"tokens":{"input":500,"output":20,"reasoning":60,"cache":{"read":0,"write":0}}}')"#,
+        ]
+        let rows: [(str, str, str, str, str); 7] = [
+            ("deepseek-v4.1-flash", "opencode-go", "max", "0.5", "800000"),
+            ("deepseek-v4.1-flash-ultra-fast", "opencode", "high", "1.5", "9000"),
+            ("deepseek-v4.1-flash-free", "opencode", "max", "0", "160000"),
+            ("muse-ember-1.1-free", "opencode", "max", "0", "199000"),
+            ("muse-ember-1.1-free", "opencode-go", "default", "0", "198999"),
+            ("gemini-helium", "google", "default", "0.25", "1000"),
+            ("glm-5.3", "opencode-go", "max", "0.1", "1000"),
+        ]
+        for i in 0..rows.len {
+            let (model, provider, variant, cost, read) = rows[i]
+            let sql = std.text.replace(std.text.replace(std.text.replace(row, "ID'", "m$i'"), "MODEL", model), "PROV", provider)
+            script.push(std.text.replace(std.text.replace(std.text.replace(sql, "VAR", variant), "COST", cost), "READ", read))
+        }
+        lean_t_db("$data/opencode.db", script.view_of())?
+        let s = scan_opencode("", data)
+        assert s.note == "" && s.requests == 8u64
+        assert s == scan_opencode("", data)
+        let seen = s.models.map { m => "${lean_model_name(m.kind)}|${m.requests}|${m.unpriced_requests}|${std.text.join(m.providers, "+")}|max ${m.max_requests}/${m.max_reasoning}|high ${m.high_requests}/${m.high_reasoning}|fast ${m.fast_requests}|200K ${m.over_200k}|${m.peak_prompt}" }
+        seen.sort()
+        assert seen == [
+            "DeepSeek v4.1 Flash Free|2|2|opencode|max 1/300|high 1/60|fast 0|200K 0|161000",
+            "DeepSeek v4.1 Flash|2|0|opencode-go+opencode|max 1/300|high 1/300|fast 1|200K 1|801000",
+            "Gemini Helium / 4|1|0|google|max 0/0|high 0/0|fast 0|200K 0|2000",
+            "Muse Ember|2|2|opencode+opencode-go|max 1/300|high 0/0|fast 0|200K 1|200000",
+        ]
+    }
+}
+
+priv fn lean_t_highlights() -> LeanReport {
+    let r = lean_t_report()
+    r.claude.models = [LeanModel {
+        kind: .Sonnet, requests: 40, usd: 50.0, usage: LeanUsage { input: 10, cache_read: 900, cache_write: 90 },
+        peak_prompt: 300_000, hour_write_usd: 5.0, compact_usd: 10.0, images: 12, repeat_images: 3,
+    }]
+    r.codex.models = [LeanModel { kind: .Astra, requests: 50, usd: 60.0, fast_requests: 4 }]
+    r.opencode.models = [
+        LeanModel { kind: .Gemini, requests: 9, usd: 1.0, usage: LeanUsage { input: 600, cache_read: 400 } },
+        LeanModel { kind: .MuseEmber, requests: 100, unpriced_requests: 100, over_200k: 7, max_requests: 50, max_reasoning: 20_000, high_requests: 25, high_reasoning: 5_000, usage: LeanUsage { cache_read: 10, output: 25_000, reasoning: 25_000 } },
+        LeanModel { kind: .DeepSeekFlashFree, requests: 3, peak_prompt: 171_000, max_requests: 3, max_reasoning: 9, high_requests: 2, high_reasoning: 1 },
+        LeanModel { kind: .DeepSeekFlash, requests: 200, usd: 4.0, fast_requests: 2, providers: ["opencode-go", "x\u{1b}[31m"] },
+    ]
+    r
+}
+
+test "audit: per-model highlights show what the logs hold, in a fixed order" {
+    let r = build_audit_report(lean_t_highlights(), "{\"env\":{\"TOKEN\":\"sk-secret\"}}", "", "{}")
+    let text = render_audit_text(r, false)
+    let at: u64 = std.text.find(text, "PER-MODEL OPTIMIZATION HIGHLIGHTS") ?? 0u64
+    assert at > 0u64
+    for name in ["Sonnet 5.6 (Claude Code)", "GPT-6.3 Astra (Codex)", "DeepSeek v4.1 Flash (OpenCode)", "DeepSeek v4.1 Flash Free (OpenCode)", "Muse Ember (OpenCode)", "Gemini Helium / 4 (OpenCode)"] {
+        let next: u64 = std.text.find_from(text, name, at) ?? 0u64
+        assert next > at
+        at = next
+    }
+    // 50 * (1 - 0.9 * 0.8): the two fixes overlap.
+    assert text.contains("up to $14.00 less (28.0%): 5m cache ~$5.00, 160K window ~$10.00")
+    assert text.contains("3 of 12 images already in the same session")
+    assert text.contains("4 requests in Fast mode at 2x (8.0%)")
+    assert text.contains("! 2 requests on a fast tier (5x-10x the rate, 2x on OpenCode Go)")
+    assert text.contains("reasoning is 50.0% of output tokens") && text.contains("variant max on 50.0% of requests: 2.0x the reasoning of high here")
+    // Too few requests to compare the variants.
+    assert text.contains("variant max on 100.0% of requests\n")
+    assert text.contains("! 7 requests past 200K") && text.contains("! close to its 200K context cap") && text.contains("! low cache hit")
+    let start: u64 = std.text.find(text, "PER-MODEL") ?? 0u64
+    let end: u64 = std.text.find_from(text, "\nAUTO", start) ?? 0u64
+    for line in text[start..end].lines() { assert visible_width(line) <= AUDIT_WIDTH }
+    assert !contains_byte(text, 27u8) && strip_ansi(render_audit_text(r, true)) == text
+
+    let again = build_audit_report(lean_t_highlights(), "{\"env\":{\"TOKEN\":\"sk-secret\"}}", "", "{}")
+    assert text == render_audit_text(again, false) && render_audit_json(r) == render_audit_json(again)
+    assert !text.contains("sk-secret") && !render_audit_json(r).contains("sk-secret")
+    let doc = std.json.Cursor.new(render_audit_json(r))
+    assert doc.field("models")?.index(0)?.field("model")?.as_str()? == "Sonnet 5.6"
+    assert doc.field("models")?.index(0)?.field("repeat_images")?.as_u64()? == 3u64
+    assert doc.field("models")?.index(2)?.field("providers")?.index(0)?.as_str()? == "opencode-go"
+    assert doc.field("models")?.index(4)?.field("requests_over_200k")?.as_u64()? == 7u64
+    // Highlights explain spend. They never change the totals.
+    assert r.after_usd == build_audit_report(lean_t_report(), "{}", "", "{}").after_usd
+}
+
+test "audit: a Sonnet saving disappears once its fix is in place" {
+    let window = build_audit_report(lean_t_highlights(), "{\"modelSettings\":{\"claude-sonnet-5-6\":{\"autoCompactWindow\":160000}},\"autoCompactWindow\":200000}", "", "{}")
+    assert window.models[0].compact_usd == 0.0 && window.models[0].hour_write_usd == 5.0
+    let general = build_audit_report(lean_t_highlights(), "{\"autoCompactWindow\":200000}", "", "{}")
+    assert general.models[0].compact_usd == 10.0
+    let off = build_audit_report(lean_t_highlights(), "{\"autoCompactEnabled\":false,\"autoCompactWindow\":160000}", "", "{}")
+    assert off.models[0].compact_usd == 10.0
+    let linked = build_audit_report(lean_t_highlights(), "{\"env\":{\"ANTHROPIC_BASE_URL\":\"http://127.0.0.1:7777\"}}", "", "{}")
+    assert linked.models[0].hour_write_usd == 0.0
+    assert !render_audit_text(build_audit_report(lean_t_report(), "{}", "", "{}"), false).contains("PER-MODEL")
+}
+
+test "audit: prune is for the user to remove, because tune no longer sets it" {
+    let r = build_audit_report(LeanReport { claude: LeanAgentSummary { agent: "Claude Code" }, codex: LeanAgentSummary { agent: "Codex" } }, "", "", "{\"compaction\":{\"prune\":true}}")
+    assert r.leaks.len() == 1u64 && r.leaks[0].fix == .Manual && r.next_command == ""
+}

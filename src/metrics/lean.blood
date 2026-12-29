@@ -23,6 +23,8 @@ pub const COMPACT_CODEX_TOKENS: u64 = 130_000u64
 // Codex compactions. The rest is written again at the full write price, which is why compacting too early costs more.
 priv const COMPACT_CLAUDE_LEFT: u64 = 62_000u64
 priv const COMPACT_CLAUDE_KEPT: u64 = 24_000u64
+/// Sonnet 5.6's own window in the balanced profile of `transfusion tune`.
+pub const COMPACT_SONNET_TOKENS: u64 = 160_000u64
 priv const COMPACT_CODEX_LEFT: u64 = 45_000u64
 priv const COMPACT_CODEX_KEPT: u64 = 12_000u64
 priv const COMPACT_SUMMARY_TOKENS: u64 = 8_000u64
@@ -88,6 +90,40 @@ pub struct LeanLeaks {
     pub unpriced_requests: u64 = 0,
 }
 
+/// Models the audit reports on by name.
+@derive(std.Eq, std.Show, Copy)
+pub enum LeanModelKind { Sonnet, Astra, DeepSeekFlash, DeepSeekFlashFree, MuseEmber, Gemini }
+
+/// What the logs of one agent say about one of those models.
+@derive(std.Eq, std.Show)
+pub struct LeanModel {
+    pub kind: LeanModelKind,
+    /// OpenCode providers that served it, in the order they were first used.
+    pub providers: Vec<str> = [],
+    pub requests: u64 = 0,
+    /// Requests recorded without a cost.
+    pub unpriced_requests: u64 = 0,
+    pub usd: f64 = 0.0,
+    pub usage: LeanUsage = LeanUsage {},
+    /// Largest prompt of a single request.
+    pub peak_prompt: u64 = 0,
+    /// Requests with a prompt of at least 200,000 tokens.
+    pub over_200k: u64 = 0,
+    /// Requests on a faster tier that costs more.
+    pub fast_requests: u64 = 0,
+    /// Requests with OpenCode's `max` and `high` variants, and their reasoning tokens.
+    pub max_requests: u64 = 0,
+    pub max_reasoning: u64 = 0,
+    pub high_requests: u64 = 0,
+    pub high_reasoning: u64 = 0,
+    /// The same replays as in `LeanLeaks`, for this model alone and at its own window.
+    pub hour_write_usd: f64 = 0.0,
+    pub compact_usd: f64 = 0.0,
+    pub images: u64 = 0,
+    /// Images that were already in the same session, byte for byte.
+    pub repeat_images: u64 = 0,
+}
+
 @derive(std.Eq, std.Show)
 pub struct LeanAgentSummary {
     pub agent: str,
@@ -108,6 +144,7 @@ pub struct LeanAgentSummary {
     pub rare_total_usd: f64 = 0.0,
     pub usage: LeanUsage = LeanUsage {},
     pub leaks: LeanLeaks = LeanLeaks {},
+    pub models: Vec<LeanModel> = [],
     /// What couldn't be read, in one sentence.
     pub note: str = "",
 }
@@ -167,6 +204,7 @@ priv struct ClaudeAcc {
     pub seen_tool_ids: std.Map<str, bool> = std.Map.new(),
     pub usage: LeanUsage = LeanUsage {},
     pub leaks: LeanLeaks = LeanLeaks {},
+    pub models: Vec<LeanModel> = [],
 }
 
 priv fn LeanUsage.note(mut t: LeanUsage, u: UsageTokens) {
@@ -174,6 +212,34 @@ priv fn LeanUsage.note(mut t: LeanUsage, u: UsageTokens) {
     t.cache_read += u.cache_read
     t.cache_write += u.cache_write
     t.output += u.output
+}
+
+/// Index of the entry for `kind`, added when it is new.
+priv fn lean_model_at(mut models: Vec<LeanModel>, kind: LeanModelKind) -> u64 {
+    for i in 0..models.len() { if models[i].kind == kind { return i } }
+    models.push(LeanModel { kind })
+    models.len() - 1u64
+}
+
+priv fn LeanModel.note(mut m: LeanModel, u: UsageTokens, usd: f64) {
+    let prompt = u.input + u.cache_read + u.cache_write
+    m.requests += 1u64
+    m.usage.note(u)
+    if usd > 0.0 { m.usd += usd } else { m.unpriced_requests += 1u64 }
+    if prompt > m.peak_prompt { m.peak_prompt = prompt }
+    if prompt >= WARN_TIER_200K_TOKENS { m.over_200k += 1u64 }
+}
+
+priv fn is_sonnet_5_6(model: str) -> bool { ascii_to_lower(model).contains("sonnet-5-6") }
+
+/// Which highlighted model an OpenCode model ID belongs to. Any provider may serve it.
+priv fn opencode_model_kind(model: str) -> Option<LeanModelKind> {
+    let m = ascii_to_lower(model)
+    if m.contains("deepseek-v4.1-flash-free") { return .Some(.DeepSeekFlashFree) }
+    if m.contains("deepseek-v4.1-flash") { return .Some(.DeepSeekFlash) }
+    if m.contains("muse-ember") { return .Some(.MuseEmber) }
+    if m.contains("gemini-helium") || m.contains("gemini-4") { return .Some(.Gemini) }
+    .None
 }
 
 /// Replays one session as if it compacted at `target` tokens, paying for each of those compactions and not for the
@@ -652,6 +718,64 @@ priv fn parse_claude_assistant_line(
     out
 }
 
+/// Images in one user message: how many, and how many were already seen in this session.
+priv struct ClaudeImages {
+    seen: std.Map<str, bool> = std.Map.new(),
+    total: u64 = 0,
+    repeats: u64 = 0,
+}
+
+/// Reads the images of a content array, including those inside tool results.
+priv fn note_claude_images(mut p: std.json.Pull, mut out: ClaudeImages) fails { std.json.Bad } {
+    if !(p.peek_kind()? is .Array) { p.skip_value()?; return }
+    p.enter_array()?
+    while true {
+        let .Some(kind) = p.next_elem_kind()? else { break }
+        if !(kind is .Object) { p.skip_value()?; continue }
+        let kind_name = ""
+        let data = ""
+        p.enter_object()?
+        while true {
+            let .Some(k) = p.next_field_key()? else { break }
+            if std.json.key_eq(k, "type") && p.peek_kind()? is .Str {
+                kind_name = p.read_str()?
+            } else if std.json.key_eq(k, "content") {
+                note_claude_images(mut p, mut out)?
+            } else if std.json.key_eq(k, "source") && p.peek_kind()? is .Object {
+                p.enter_object()?
+                while true {
+                    let .Some(sk) = p.next_field_key()? else { break }
+                    if std.json.key_eq(sk, "data") && p.peek_kind()? is .Str { data = p.read_str()? } else { p.skip_value()? }
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+        // PDFs are stored the same way under another type.
+        if kind_name != "image" || data.len() == 0u64 { continue }
+        out.total += 1u64
+        if out.seen.contains_str(data) { out.repeats += 1u64 } else { out.seen.insert(data, true) }
+    }
+}
+
+priv fn parse_claude_image_line(line: [u8], mut out: ClaudeImages) {
+    let _ = try {
+        let p = std.json.Pull.new(line)
+        if !(p.peek_kind()? is .Object) { return }
+        p.enter_object()?
+        while true {
+            let .Some(k) = p.next_field_key()? else { break }
+            if !std.json.key_eq(k, "message") || !(p.peek_kind()? is .Object) { p.skip_value()?; continue }
+            p.enter_object()?
+            while true {
+                let .Some(mk) = p.next_field_key()? else { break }
+                if std.json.key_eq(mk, "content") { note_claude_images(mut p, mut out)? } else { p.skip_value()? }
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
 priv fn merge_session_items(
     sess_items: [SessItemBytes],
     sess_usd_per_1k: f64,
@@ -679,6 +803,7 @@ pub fn fold_claude_session_jsonl(content: str, session_tag: u64, mut acc: Claude
     let msg_idx = std.Map.new<str, u64>()
     let sess = ClaudeSessAcc {}
     let line_no: u64 = 0u64
+    let images = ClaudeImages {}
 
     for line in content.lines() {
         line_no += 1u64
@@ -688,8 +813,20 @@ pub fn fold_claude_session_jsonl(content: str, session_tag: u64, mut acc: Claude
             parse_claude_shape_line(raw, mut sess)
         } else if std.bytes.find(raw, 0u64, raw.len, b"\"api-request-blob\"") < raw.len {
             parse_claude_blob_line(raw, mut sess)
+        } else if std.bytes.find(raw, 0u64, raw.len, b"\"type\":\"user\"") < raw.len && std.bytes.find(raw, 0u64, raw.len, b"\"base64\"") < raw.len {
+            parse_claude_image_line(raw, mut images)
         } else if std.bytes.find(raw, 0u64, raw.len, b"\"assistant\"") < raw.len {
             let ul = parse_claude_assistant_line(raw, session_tag, mut acc)
+            if ul.model.len() > 0u64 && images.total > 0u64 {
+                // New images go to the model that answers next.
+                if is_sonnet_5_6(ul.model) {
+                    let ix = lean_model_at(mut acc.models, .Sonnet)
+                    acc.models[ix].images += images.total
+                    acc.models[ix].repeat_images += images.repeats
+                }
+                images.total = 0u64
+                images.repeats = 0u64
+            }
             if ul.has_usage && ul.model.len() > 0u64 {
                 let key = if ul.mid.len() > 0u64 { ul.mid.clone() } else { "L$line_no" }
                 match msg_idx.lookup_str(key) {
@@ -710,6 +847,9 @@ pub fn fold_claude_session_jsonl(content: str, session_tag: u64, mut acc: Claude
     let prev_cached: u64 = 0u64
     let hour = HourReplay {}
     let compact = CompactReplay { target: COMPACT_CLAUDE_TOKENS, left: COMPACT_CLAUDE_LEFT, kept: COMPACT_CLAUDE_KEPT }
+    let sonnet_seen = false
+    let sonnet_hour = HourReplay {}
+    let sonnet_compact = CompactReplay { target: COMPACT_SONNET_TOKENS, left: COMPACT_CLAUDE_LEFT, kept: COMPACT_CLAUDE_KEPT }
     for i in 0..msgs.len() {
         let m = msgs[i]
         let u = UsageTokens {
@@ -729,6 +869,14 @@ pub fn fold_claude_session_jsonl(content: str, session_tag: u64, mut acc: Claude
         let prompt = u.input + u.cache_write + u.cache_read
         hour.step(i == 0u64, m.at_ms, u, p)
         compact.step(prompt, p)
+        if is_sonnet_5_6(m.model) {
+            // Each model has a cache of its own, so its requests are replayed apart from the others.
+            let ix = lean_model_at(mut acc.models, .Sonnet)
+            acc.models[ix].note(u, cost)
+            sonnet_hour.step(!sonnet_seen, m.at_ms, u, p)
+            sonnet_compact.step(prompt, p)
+            sonnet_seen = true
+        }
         if warn_is_haiku_5_5(m.model) && prompt > WARN_HAIKU_CLIFF_TOKENS {
             // Every rate is five times higher above the step.
             acc.leaks.haiku_requests += 1u64
@@ -747,6 +895,11 @@ pub fn fold_claude_session_jsonl(content: str, session_tag: u64, mut acc: Claude
     acc.leaks.hour_write_usd += hour.usd
     acc.leaks.compact_usd += compact.usd
     acc.leaks.compact_requests += compact.over
+    if sonnet_seen {
+        let ix = lean_model_at(mut acc.models, .Sonnet)
+        acc.models[ix].hour_write_usd += sonnet_hour.usd
+        acc.models[ix].compact_usd += sonnet_compact.usd
+    }
 
     // Attribute ONLY items present in THIS session against THIS session's actual USD-per-1K!
     merge_session_items(sess.mcps.view_of(), sess_usd_per_1k, "mcp", mut acc.mcps, mut acc.mcp_idx)
@@ -867,6 +1020,7 @@ priv fn finalize_claude_summary(acc: ClaudeAcc) -> LeanAgentSummary {
         rare_total_usd: rare_usd,
         usage: acc.usage,
         leaks: acc.leaks,
+        models: acc.models.clone(),
     }
 }
 
@@ -880,6 +1034,7 @@ priv struct CodexAcc {
     pub total_usd: f64 = 0.0,
     pub usage: LeanUsage = LeanUsage {},
     pub leaks: LeanLeaks = LeanLeaks {},
+    pub models: Vec<LeanModel> = [],
     /// What couldn't be read, in one sentence.
     pub note: str = "",
     pub startup_usd_per_1k_acc: f64 = 0.0,
@@ -1132,6 +1287,12 @@ pub fn fold_codex_session_jsonl(content: str, session_tag: u64, mut acc: CodexAc
                             acc.leaks.fast_requests += 1u64
                             if cur_model.contains("astra") { acc.leaks.fast_usd += cost }
                         }
+                        if cur_model.contains("gpt-6.3-astra") {
+                            let ix = lean_model_at(mut acc.models, .Astra)
+                            // Fast mode bills every token twice.
+                            acc.models[ix].note(u, if fast { cost * 2.0 } else { cost })
+                            if fast { acc.models[ix].fast_requests += 1u64 }
+                        }
                         let .Some(pr) = lookup_request_pricing(cur_model, u) else { continue }
                         if sess_reqs == 0u64 {
                             acc.startup_usd_per_1k_acc += pr.input_per_mtok / 1000.0
@@ -1238,6 +1399,7 @@ priv fn finalize_flat_summary(agent: str, acc: CodexAcc) -> LeanAgentSummary {
         unused_total_usd: unused_usd,
         usage: acc.usage,
         leaks: acc.leaks,
+        models: acc.models.clone(),
         note: acc.note.clone(),
     }
 }
@@ -1349,7 +1511,24 @@ priv fn note_opencode_call(mut acc: CodexAcc, c: OpencodeCall, tag: u64) {
     }
 }
 
-/// Adds one usage query's rows: session, model, cost, input, cache read, cache write, output, reasoning.
+/// Adds one OpenCode request to the highlights, if its model is one of them.
+priv fn note_opencode_model(mut acc: CodexAcc, model: str, variant: str, provider: str, u: UsageTokens, reasoning: u64, usd: f64) {
+    let .Some(kind) = opencode_model_kind(model) else { return }
+    let ix = lean_model_at(mut acc.models, kind)
+    acc.models[ix].note(u, usd)
+    acc.models[ix].usage.reasoning += reasoning
+    if provider.len() > 0u64 && !acc.models[ix].providers.contains(provider) { acc.models[ix].providers.push(provider.clone()) }
+    if is_deepseek_fast(model) { acc.models[ix].fast_requests += 1u64 }
+    if variant == "max" {
+        acc.models[ix].max_requests += 1u64
+        acc.models[ix].max_reasoning += reasoning
+    } else if variant == "high" {
+        acc.models[ix].high_requests += 1u64
+        acc.models[ix].high_reasoning += reasoning
+    }
+}
+
+/// Adds one usage query's rows: session, provider/model, cost, input, cache read, cache write, output, reasoning, variant, provider.
 priv fn read_opencode_usage(mut db: bsqlite.Database, sql: str, mut acc: CodexAcc, mut sessions: std.Map<str, bool>) needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query(sql)?
     for i in 0..rows.len() {
@@ -1362,6 +1541,8 @@ priv fn read_opencode_usage(mut db: bsqlite.Database, sql: str, mut acc: CodexAc
         let reasoning = clamp_pos_u64(ro_val_i64(rows, i, 7u64))
         if u.input + u.cache_read + u.cache_write + u.output + reasoning == 0u64 { continue }
         let cost = ro_val_f64(rows, i, 2u64)
+        let model = ro_val_str(rows, i, 1u64)
+        note_opencode_model(mut acc, model, ro_val_str(rows, i, 8u64), ro_val_str(rows, i, 9u64), u, reasoning, cost)
         let session = ro_val_str(rows, i, 0u64)
         let first = !sessions.contains_str(session)
         sessions.insert(session, true)
@@ -1370,7 +1551,7 @@ priv fn read_opencode_usage(mut db: bsqlite.Database, sql: str, mut acc: CodexAc
         acc.usage.reasoning += reasoning
         if cost > 0.0 { acc.total_usd += cost } else { acc.leaks.unpriced_requests += 1u64; continue }
         // Unlisted models have no known rate, so their startup tokens stay unpriced.
-        if lookup_request_pricing(ro_val_str(rows, i, 1u64), u) is .Some(p) {
+        if lookup_request_pricing(model, u) is .Some(p) {
             acc.startup_usd_per_1k_acc += (if first { p.input_per_mtok } else { p.cache_read_per_mtok }) / 1000.0
         }
     }
@@ -1416,7 +1597,7 @@ priv fn read_opencode_db(path: str, mut acc: CodexAcc) needs { std.sys.Fs } fail
     let v2 = ro_table_exists(mut db, "session_message")?
     let read = false
     if v2 {
-        let usage = r#"SELECT m.session_id, json_extract(DATA,'$.model.id'), json_extract(DATA,'$.cost'), json_extract(DATA,'$.tokens.input'), json_extract(DATA,'$.tokens.cache.read'), json_extract(DATA,'$.tokens.cache.write'), json_extract(DATA,'$.tokens.output'), json_extract(DATA,'$.tokens.reasoning') FROM session_message m WHERE m.type='assistant' ORDER BY m.rowid"#
+        let usage = r#"SELECT m.session_id, json_extract(DATA,'$.model.id'), json_extract(DATA,'$.cost'), json_extract(DATA,'$.tokens.input'), json_extract(DATA,'$.tokens.cache.read'), json_extract(DATA,'$.tokens.cache.write'), json_extract(DATA,'$.tokens.output'), json_extract(DATA,'$.tokens.reasoning'), json_extract(DATA,'$.model.variant'), json_extract(DATA,'$.model.providerID') FROM session_message m WHERE m.type='assistant' ORDER BY m.rowid"#
         read = try_opencode_usage(mut db, opencode_sql(usage, "m.data"), mut acc, mut sessions)
         let tools = r#"SELECT m.session_id, json_extract(c.value,'$.id'), json_extract(c.value,'$.name'), CASE WHEN json_extract(c.value,'$.name')='skill' THEN coalesce(json_extract(c.value,'$.state.input.id'), json_extract(c.value,'$.state.input.name'), json_extract(c.value,'$.state.metadata.name')) ELSE '' END FROM session_message m, json_each(DATA,'$.content') c WHERE m.type='assistant' AND c.type='object' AND json_extract(c.value,'$.type')='tool'"#
         if try_opencode_calls(mut db, opencode_sql(tools, "m.data"), mut calls) is .Err(why) { acc.note = why }
@@ -1433,7 +1614,7 @@ priv fn read_opencode_db(path: str, mut acc: CodexAcc) needs { std.sys.Fs } fail
     // OpenCode 1 tables. Sessions that were migrated are already counted above.
     if ro_table_exists(mut db, "message")? {
         let rest = if read { " AND m.session_id NOT IN (SELECT session_id FROM session_message)" } else { "" }
-        let usage = r#"SELECT m.session_id, json_extract(DATA,'$.modelID'), json_extract(DATA,'$.cost'), json_extract(DATA,'$.tokens.input'), json_extract(DATA,'$.tokens.cache.read'), json_extract(DATA,'$.tokens.cache.write'), json_extract(DATA,'$.tokens.output'), json_extract(DATA,'$.tokens.reasoning') FROM message m WHERE json_extract(DATA,'$.role')='assistant'"#
+        let usage = r#"SELECT m.session_id, json_extract(DATA,'$.modelID'), json_extract(DATA,'$.cost'), json_extract(DATA,'$.tokens.input'), json_extract(DATA,'$.tokens.cache.read'), json_extract(DATA,'$.tokens.cache.write'), json_extract(DATA,'$.tokens.output'), json_extract(DATA,'$.tokens.reasoning'), json_extract(DATA,'$.variant'), json_extract(DATA,'$.providerID') FROM message m WHERE json_extract(DATA,'$.role')='assistant'"#
         let _ = try_opencode_usage(mut db, "${opencode_sql(usage, "m.data")}$rest ORDER BY m.rowid", mut acc, mut sessions)
         if ro_table_exists(mut db, "part")? {
             let tools = r#"SELECT m.session_id, json_extract(DATA,'$.callID'), json_extract(DATA,'$.tool'), CASE WHEN json_extract(DATA,'$.tool')='skill' THEN json_extract(DATA,'$.state.input.name') ELSE '' END FROM part m WHERE json_extract(DATA,'$.type')='tool'"#
@@ -1883,6 +2064,8 @@ pub struct AuditReport {
     pub after_usd: f64,
     /// Command that applies every automatic fix found here, or `""` when there is none.
     pub next_command: str,
+    /// The focus models found in the logs. A saving is zero once its fix is in place.
+    pub models: Vec<LeanModel> = [],
     /// Records that couldn't be read, so the totals may be low.
     pub notes: Vec<str> = [],
 }
@@ -1999,12 +2182,29 @@ pub fn build_audit_report(lean: LeanReport, claude_settings_text: str, codex_con
 
     // OpenCode
     if json_get(opencode_config_text, ["compaction", "prune"]) == Option.Some("true") {
-        r.leak(open, "compaction.prune is on", "removing old tool output breaks the cached prefix (OpenCode 1)", 0.0, .Tune, "transfusion tune --apply")
+        r.leak(open, "compaction.prune is on", "removing old tool output breaks the cached prefix (OpenCode 1)", 0.0, .Manual, "remove \"prune\" from opencode.json")
     }
     if lean.opencode.requests >= 20u64 && open.hit_tenths < 800u64 {
         r.leak(open, "Low cache hit rate", "${show_tenths(open.hit_tenths)}% of prompt tokens came from cache", 0.0, .Manual, "prefer a provider with prompt caching")
     }
     audit_unused(mut r, open, lean.opencode, "remove it from opencode.json")
+
+    // The model's own window comes first in Claude Code too.
+    let sonnet_window = match json_get(claude_settings_text, ["modelSettings", "claude-sonnet-5-6", "autoCompactWindow"]) {
+        .Some(own) => Option.Some(own),
+        .None => json_get(claude_settings_text, ["autoCompactWindow"]),
+    }
+    for kind in [LeanModelKind.Sonnet, .Astra, .DeepSeekFlash, .DeepSeekFlashFree, .MuseEmber, .Gemini] {
+        for s in [lean.claude.models.clone(), lean.codex.models.clone(), lean.opencode.models.clone()] {
+            for m in s.view_of() {
+                if m.kind != kind || m.requests == 0u64 { continue }
+                let shown = m.clone()
+                if linked || shown.hour_write_usd < 0.0 { shown.hour_write_usd = 0.0 }
+                if (!claude_off && !config_over(sonnet_window, COMPACT_SONNET_TOKENS)) || shown.compact_usd < 0.0 { shown.compact_usd = 0.0 }
+                r.models.push(shown)
+            }
+        }
+    }
 
     for s in [lean.claude.note.clone(), lean.codex.note.clone(), lean.opencode.note.clone()] { if s.len() > 0u64 { r.notes.push(s.clone()) } }
     r.leaks.sort_by { a, b => b.est_usd.cmp(a.est_usd) }
@@ -2038,6 +2238,69 @@ priv fn audit_right(text: str, width: u64) -> str {
 }
 
 priv fn audit_usd(v: f64) -> str { if v > 0.0 { warn_format_usd_short(v) } else { "$0.00" } }
+
+priv fn lean_model_name(k: LeanModelKind) -> str {
+    match k {
+        .Sonnet => "Sonnet 5.6",
+        .Astra => "GPT-6.3 Astra",
+        .DeepSeekFlash => "DeepSeek v4.1 Flash",
+        .DeepSeekFlashFree => "DeepSeek v4.1 Flash Free",
+        .MuseEmber => "Muse Ember",
+        .Gemini => "Gemini Helium / 4",
+    }
+}
+
+priv fn lean_model_agent(k: LeanModelKind) -> str {
+    match k { .Sonnet => "Claude Code", .Astra => "Codex", _ => "OpenCode" }
+}
+
+/// What both Sonnet fixes save together. The second one works on what the first one left.
+priv fn LeanModel.saving(m: LeanModel) -> f64 {
+    if m.usd <= 0.0 { return 0.0 }
+    m.usd * (1.0 - (1.0 - std.num.min<f64>(m.hour_write_usd / m.usd, 1.0)) * (1.0 - std.num.min<f64>(m.compact_usd / m.usd, 1.0)))
+}
+
+priv fn lean_share(part: u64, whole: u64) -> str { lean_pct(part.to_f64(), whole.to_f64()) }
+
+/// Fewer requests than this say little about a variant's average.
+priv const VARIANT_MIN_REQUESTS: u64 = 20u64
+
+/// The findings for one model, one per line.
+priv fn lean_model_lines(m: LeanModel) -> Vec<str> {
+    let out: Vec<str> = []
+    let via = if m.providers.len() > 0u64 { " · via ${sanitize_single_line(std.text.join(m.providers, ", "))}" } else { "" }
+    out.push("peak ${format_tokens_short(m.peak_prompt)} tokens · cache hit ${lean_cache_hit(m.usage)}$via")
+    match m.kind {
+        .Sonnet => {
+            let saved = m.saving()
+            if saved > 0.0 {
+                out.push("up to ${warn_format_usd_short(saved)} less (${lean_pct(saved, m.usd)}): 5m cache ~${audit_usd(m.hour_write_usd)}, 160K window ~${audit_usd(m.compact_usd)}")
+            }
+            if m.repeat_images > 0u64 { out.push("${m.repeat_images} of ${audit_plural(m.images, "image")} already in the same session, byte for byte") }
+        },
+        .Astra => if m.fast_requests > 0u64 { out.push("${audit_plural(m.fast_requests, "request")} in Fast mode at 2x (${lean_share(m.fast_requests, m.requests)})") },
+        .DeepSeekFlash | .DeepSeekFlashFree | .MuseEmber => {
+            let all = m.usage.output + m.usage.reasoning
+            if all > 0u64 { out.push("reasoning is ${lean_share(m.usage.reasoning, all)} of output tokens") }
+            if m.max_requests > 0u64 {
+                let line = "variant max on ${lean_share(m.max_requests, m.requests)} of requests"
+                if m.max_requests >= VARIANT_MIN_REQUESTS && m.high_requests >= VARIANT_MIN_REQUESTS && m.high_reasoning > 0u64 {
+                    let max_each = m.max_reasoning.to_f64() / m.max_requests.to_f64()
+                    let high_each = m.high_reasoning.to_f64() / m.high_requests.to_f64()
+                    line = "$line: ${show_tenths((max_each * 10.0 / high_each + 0.5).to_u64())}x the reasoning of high here"
+                }
+                out.push(line)
+            }
+            if m.fast_requests > 0u64 { out.push("! ${audit_plural(m.fast_requests, "request")} on a fast tier (5x-10x the rate, 2x on OpenCode Go)") }
+            if m.kind == .DeepSeekFlashFree && m.peak_prompt >= WARN_DEEPSEEK_FREE_NEAR_TOKENS { out.push("! close to its 200K context cap: /compact before 150K") }
+            if m.kind == .MuseEmber && m.over_200k > 0u64 { out.push("! ${audit_plural(m.over_200k, "request")} past 200K, where the first token takes ~5x longer") }
+        },
+        .Gemini => if lean_hit_tenths(m.usage) < 700u64 {
+            out.push("! low cache hit: cached input costs 95% less ($1.50 → $0.075/M on Helium)")
+        },
+    }
+    out
+}
 
 pub fn render_audit_text(r: AuditReport, color: bool) -> str {
     let b = std.text.Builder.new()
@@ -2076,6 +2339,14 @@ pub fn render_audit_text(r: AuditReport, color: bool) -> str {
         b.push_str("    ${dim}fix:$off ${l.how}\n")
     }
 
+    if r.models.len() > 0u64 { b.push_str("\n${bold}PER-MODEL OPTIMIZATION HIGHLIGHTS$off\n$dim$rule$off\n") }
+    for m in r.models.view_of() {
+        let usd = if m.usd > 0.0 { audit_usd(m.usd) } else { "no recorded cost" }
+        let name = pad_cell("${lean_model_name(m.kind)} (${lean_model_agent(m.kind)})", 40u64)
+        b.push_str("$bold$name$off${audit_right(audit_plural(m.requests, "request"), 18u64)}${audit_right(usd, AUDIT_WIDTH - 58u64)}\n")
+        for line in lean_model_lines(m).view_of() { b.push_str("    ${truncate_visible(line, AUDIT_WIDTH - 4u64)}\n") }
+    }
+
     b.push_str("\n$dim$rule$off\n")
     let manual_usd: f64 = 0.0
     for l in r.leaks.view_of() {
@@ -2102,6 +2373,40 @@ pub fn render_audit_text(r: AuditReport, color: bool) -> str {
     b.push_str("Percentages are of that agent's spend. Leaks overlap, so AFTER is not a plain sum.\n")
     b.push_str("Auto-compact is an upper bound: re-reading files after a compaction isn't counted.$off\n")
     b.finish()
+}
+
+priv fn push_lean_model_json(mut out: std.bytes.Bytes, m: LeanModel) {
+    out.push_str("{\"model\":")
+    std.json.push_str(mut out, lean_model_name(m.kind))
+    out.push_str(",\"agent\":")
+    std.json.push_str(mut out, lean_model_agent(m.kind))
+    out.push_str(",\"providers\":[")
+    for i in 0..m.providers.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        std.json.push_str(mut out, m.providers[i])
+    }
+    out.push_str("]")
+    let counts: [(str, u64); 16] = [
+        ("requests", m.requests), ("unpriced_requests", m.unpriced_requests), ("peak_prompt_tokens", m.peak_prompt),
+        ("requests_over_200k", m.over_200k), ("fast_requests", m.fast_requests),
+        ("max_variant_requests", m.max_requests), ("max_variant_reasoning_tokens", m.max_reasoning),
+        ("high_variant_requests", m.high_requests), ("high_variant_reasoning_tokens", m.high_reasoning),
+        ("images", m.images), ("repeat_images", m.repeat_images),
+        ("input_tokens", m.usage.input), ("cache_read_tokens", m.usage.cache_read), ("cache_write_tokens", m.usage.cache_write),
+        ("output_tokens", m.usage.output), ("reasoning_tokens", m.usage.reasoning),
+    ]
+    for c in counts {
+        let (key, n) = c
+        out.push_str(",\"$key\":")
+        out.push_u64(n)
+    }
+    out.push_str(",\"cache_hit_pct\":${show_tenths(lean_hit_tenths(m.usage))}")
+    let amounts: [(str, f64); 4] = [("usd", m.usd), ("hour_write_usd", m.hour_write_usd), ("compact_usd", m.compact_usd), ("est_saving_usd", m.saving())]
+    for a in amounts {
+        let (key, v) = a
+        out.push_str(",\"$key\":${format_f64_fixed(v, 4u64)}")
+    }
+    out.push_str("}")
 }
 
 pub fn render_audit_json(r: AuditReport) -> str {
@@ -2149,6 +2454,11 @@ pub fn render_audit_json(r: AuditReport) -> str {
         out.push_str(",\"how\":")
         std.json.push_str(mut out, l.how)
         out.push_str("}")
+    }
+    out.push_str("],\"models\":[")
+    for i in 0..r.models.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_lean_model_json(mut out, r.models[i])
     }
     out.push_str("],\"notes\":[")
     for i in 0..r.notes.len() {
