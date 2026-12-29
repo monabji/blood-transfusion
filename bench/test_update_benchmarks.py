@@ -8,6 +8,7 @@ import re
 import sqlite3
 import stat
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -354,6 +355,9 @@ class TestRunV3ABHelpers(unittest.TestCase):
 
         for bad_argv in (
             ["--limit", "0"],
+            ["--reps", "0"],
+            ["--concurrency", "0"],
+            ["--all-tasks", "--tasks", run_v3_ab.DEFAULT_TASKS[0]],
             ["--timeout", "0"],
             ["--max-usd", "0"],
             ["--max-usd", "-0.5"],
@@ -583,10 +587,10 @@ class TestRunV3ABHelpers(unittest.TestCase):
 
     def test_format_summary_backward_compatible_with_missing_new_fields(self):
         done = {
-            ("t1", "vanilla"): _job("sonnet", "t1", "vanilla", True, 10.0, True, [_req(cost_usd=0.10)]),
-            ("t1", "transfusion"): _job("sonnet", "t1", "transfusion", True, 9.0, True, [_req(cost_usd=0.08)]),
+            ("t1", 0, "vanilla"): _job("sonnet", "t1", "vanilla", True, 10.0, True, [_req(cost_usd=0.10)]),
+            ("t1", 0, "transfusion"): _job("sonnet", "t1", "transfusion", True, 9.0, True, [_req(cost_usd=0.08)]),
         }
-        summary = run_v3_ab.format_summary("sonnet", done, ["t1"])
+        summary = run_v3_ab.format_summary("sonnet", done, [("t1", 0)])
         self.assertIn("Summary (sonnet): 1/1 pairs", summary)
         self.assertIn("savings 20.0%", summary)
         self.assertIn(f"prep p95 {run_v3_ab.DASH} → {run_v3_ab.DASH}", summary)
@@ -637,6 +641,153 @@ class TestRunV3ABHelpers(unittest.TestCase):
                 ])
             self.assertEqual(len(free_calls), 4)
             self.assertNotIn("Stopping before", stdout.getvalue())
+
+    def test_all_tasks_reps_and_limit_expand_to_pairs(self):
+        args = run_v3_ab.parse_args(["--all-tasks", "--reps", "3", "--limit", "50"])
+        self.assertEqual(len(args.pairs), 50)
+        self.assertEqual(len(set(args.pairs)), 50)
+        self.assertEqual([rep for _, rep in args.pairs], [0] * 24 + [1] * 24 + [2] * 2)
+        first = [task_id for task_id, _ in args.pairs[:24]]
+        self.assertEqual([t[:5] for t in first],
+                         [f"{lang}_{n:02d}" for n in range(1, 13) for lang in ("py", "js")])
+        self.assertEqual(set(first), {t.task_id for t in run_v3_ab.TASKS})
+        self.assertEqual([t for t, _ in args.pairs[24:48]], first)
+        self.assertEqual([t for t, _ in args.pairs[48:]], first[:2])
+
+        # Without the new flags the schedule is unchanged.
+        default = run_v3_ab.parse_args([])
+        self.assertEqual(default.pairs, [(t, 0) for t in run_v3_ab.DEFAULT_TASKS])
+        self.assertEqual(default.concurrency, 1)
+        limited = run_v3_ab.parse_args(["--limit", "3"])
+        self.assertEqual(limited.pairs, [(t, 0) for t in run_v3_ab.DEFAULT_TASKS[:3]])
+
+    def test_resume_treats_legacy_rows_as_rep_zero(self):
+        tasks = run_v3_ab.DEFAULT_TASKS[:2]
+        calls = []
+
+        def fake_attempt(args, task, arm):
+            calls.append((task.task_id, arm))
+            return _job(model=args.model, task=task.task_id, arm=arm)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "ab.jsonl"
+            # Task 0 is complete; task 1 has only one arm. Neither row carries "rep".
+            legacy = [_job(task=tasks[0], arm="vanilla"), _job(task=tasks[0], arm="transfusion"),
+                      _job(task=tasks[1], arm="transfusion")]
+            out_path.write_text("".join(json.dumps(r) + "\n" for r in legacy))
+            argv = ["--tasks", *tasks, "--reps", "2", "--resume", "--out", str(out_path)]
+            stdout = io.StringIO()
+            with mock.patch.object(run_v3_ab, "attempt", side_effect=fake_attempt), redirect_stdout(stdout):
+                run_v3_ab.main(argv)
+            self.assertEqual(calls, [
+                (tasks[1], "vanilla"),
+                (tasks[0], "vanilla"), (tasks[0], "transfusion"),
+                (tasks[1], "transfusion"), (tasks[1], "vanilla"),
+            ])
+            rows = [json.loads(line) for line in out_path.read_text().splitlines()]
+            self.assertEqual(rows[:3], legacy)
+            self.assertEqual([r["rep"] for r in rows[3:]], [0, 1, 1, 1, 1])
+            self.assertIn("Summary (sonnet): 4/4 pairs", stdout.getvalue())
+            matched, unmatched = ub.paired(rows)
+            self.assertEqual((len(matched[0]), unmatched), (4, 0))
+
+            calls.clear()
+            with mock.patch.object(run_v3_ab, "attempt", side_effect=fake_attempt), redirect_stdout(io.StringIO()):
+                run_v3_ab.main(argv)
+            self.assertEqual(calls, [])
+
+    def _run_concurrent(self, extra_argv, tasks):
+        """Run with --concurrency 3; the barrier only opens if three pairs are really in flight."""
+        barrier = threading.Barrier(3)
+        guard = threading.Lock()
+        started, active, overlaps = {}, set(), []
+
+        def fake_attempt(args, task, arm):
+            with guard:
+                if task.task_id in active:
+                    overlaps.append(task.task_id)
+                active.add(task.task_id)
+                arms = started.setdefault(task.task_id, [])
+                arms.append(arm)
+                first = len(arms) == 1
+            if first:
+                barrier.wait(timeout=10)
+            with guard:
+                active.remove(task.task_id)
+            return _job(model=args.model, task=task.task_id, arm=arm, note="x" * 50_000,
+                        requests=[_req(cost_usd=0.5)])
+
+        stdout = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "ab.jsonl"
+            with mock.patch.object(run_v3_ab, "attempt", side_effect=fake_attempt), redirect_stdout(stdout):
+                run_v3_ab.main(["--tasks", *tasks, "--concurrency", "3", "--out", str(out_path), *extra_argv])
+            text = out_path.read_text()
+        self.assertTrue(text.endswith("\n"))
+        self.assertEqual(overlaps, [])
+        for task_id, arms in started.items():
+            self.assertEqual(tuple(arms), run_v3_ab.pair_order(tasks.index(task_id)))
+        return [json.loads(line) for line in text.splitlines()], stdout.getvalue()
+
+    def test_concurrency_runs_pairs_in_parallel_with_intact_jsonl(self):
+        tasks = run_v3_ab.DEFAULT_TASKS[:6]
+        rows, output = self._run_concurrent([], tasks)
+        self.assertEqual({run_v3_ab.row_key(r) for r in rows},
+                         {(t, 0, arm) for t in tasks for arm in run_v3_ab.ARMS})
+        self.assertEqual(len(rows), 12)
+        self.assertEqual(sorted(line.split()[0] for line in output.splitlines()[:6]),
+                         [f"{n}/6" for n in range(1, 7)])
+        self.assertIn("Summary (sonnet): 6/6 pairs", output)
+
+    def test_concurrency_max_usd_finishes_in_flight_pairs_and_starts_no_more(self):
+        tasks = run_v3_ab.DEFAULT_TASKS[:9]
+        rows, output = self._run_concurrent(["--max-usd", "0.9"], tasks)
+        self.assertEqual({run_v3_ab.row_key(r) for r in rows},
+                         {(t, 0, arm) for t in tasks[:3] for arm in run_v3_ab.ARMS})
+        self.assertEqual(output.count("Stopping before"), 1)
+        self.assertIn("Summary (sonnet): 3/9 pairs", output)
+
+    def test_attempt_error_stops_new_pairs_and_propagates(self):
+        tasks = run_v3_ab.DEFAULT_TASKS[:6]
+        for concurrency in ("1", "2"):
+            barrier = threading.Barrier(int(concurrency))
+            calls = []
+
+            def fake_attempt(args, task, arm):
+                calls.append((task.task_id, arm))
+                if task.task_id == tasks[0]:
+                    barrier.wait(timeout=10)
+                    raise RuntimeError("proxy failed")
+                if len([c for c in calls if c[0] == task.task_id]) == 1:
+                    barrier.wait(timeout=10)
+                    # Let the failing pair raise before this one frees its worker.
+                    threading.Event().wait(0.2)
+                return _job(model=args.model, task=task.task_id, arm=arm)
+
+            with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+                out_path = Path(tmp) / "ab.jsonl"
+                with mock.patch.object(run_v3_ab, "attempt", side_effect=fake_attempt), \
+                        self.assertRaisesRegex(RuntimeError, "proxy failed"):
+                    run_v3_ab.main(["--tasks", *tasks, "--concurrency", concurrency, "--out", str(out_path)])
+                rows = [json.loads(line) for line in out_path.read_text().splitlines()]
+            in_flight = [] if concurrency == "1" else [tasks[1]] * 2
+            self.assertEqual([r["task"] for r in rows], in_flight)
+            self.assertEqual({c[0] for c in calls}, set(tasks[:int(concurrency)]))
+
+    def test_format_summary_aggregates_reps(self):
+        pairs = [(t, rep) for rep in range(3) for t in ("t1", "t2")]
+        done = {}
+        for i, (task, rep) in enumerate(pairs[:5]):  # the sixth pair is only half done
+            for arm, cost in (("vanilla", 0.10 * (i + 1)), ("transfusion", 0.05 * (i + 1))):
+                extra = {"rep": rep} if rep else {}
+                row = _job("sonnet", task, arm, solved=arm == "vanilla" or rep != 1,
+                           requests=[_req(cost_usd=cost)], **extra)
+                done[run_v3_ab.row_key(row)] = row
+        half = _job("sonnet", "t2", "vanilla", rep=2, requests=[_req(cost_usd=99.0)])
+        done[run_v3_ab.row_key(half)] = half
+        summary = run_v3_ab.format_summary("sonnet", done, pairs)
+        self.assertIn("Summary (sonnet): 5/6 pairs | solved 5/5 → 3/5", summary)
+        self.assertIn("total USD $2.25000 ($1.50000 → $0.75000, savings 50.0%)", summary)
 
     def test_stderr_secret_redaction(self):
         samples = [
