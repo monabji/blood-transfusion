@@ -11,6 +11,10 @@ priv const PAPER: ui.Color = ui.Color.srgb(240u8, 234u8, 228u8, 1.0)
 priv const RED: ui.Color = ui.Color.srgb(214u8, 26u8, 34u8, 1.0)
 priv const HOT: ui.Color = ui.Color.srgb(255u8, 72u8, 66u8, 1.0)
 priv const DIM: ui.Color = ui.Color.srgb(150u8, 142u8, 138u8, 1.0)
+/// Type on black burns: it strikes white-hot and cools to blood.
+priv const FLASH: ui.Color = ui.Color.srgb(255u8, 238u8, 222u8, 1.0)
+priv const EMBER: ui.Color = ui.Color.srgb(232u8, 22u8, 30u8, 1.0)
+priv const COAL: ui.Color = ui.Color.srgb(150u8, 6u8, 14u8, 1.0)
 
 /// Digits shaped once. A figure is set from them, so nothing shifts as it counts.
 struct Figures { marks: Vec<bloodshot.DisplayLine>, pitch: f32 }
@@ -87,19 +91,22 @@ priv const L_REPO: u64 = 26
 priv const L_WITHIN: u64 = 27
 priv const L_COST: u64 = 28
 priv const L_WRITTEN: u64 = 29
+priv const L_TENTEN: u64 = 30
+priv const L_WHOLE: u64 = 31
 
 priv fn copy_deck() -> Vec<(str, u8, f32, f32)> {
     [
         ("Every log.", SERIF, 150.0, -0.01), ("Every lockfile.", SERIF, 150.0, -0.01), ("Every 10,000-line file.", SERIF, 150.0, -0.01)
-        ("TOKENS OF CONTEXT  ·  PER CODE REVIEW", MONOB, 30.0, 0.16), ("And you pay", SERIF, 190.0, -0.01), ("It doesn't need more context.", SERIF, 84.0, 0.0)
+        ("TOKENS OF CONTEXT PER CODE REVIEW", MONOB, 30.0, 0.16), ("And you pay", SERIF, 190.0, -0.01), ("It doesn't need more context.", SERIF, 84.0, 0.0)
         ("THE CONTEXT FILTER FOR CODING AGENTS", MONO, 32.0, 0.30), ("127.0.0.1", MONOB, 76.0, 0.02), ("YOUR AGENT   →   BLOOD TRANSFUSION   →   THE MODEL", MONOB, 32.0, 0.12)
         ("LESS PAYLOAD", MONOB, 34.0, 0.22), ("0", SERIF, 330.0, 0.0), ("PREFIX BREAKS", MONOB, 36.0, 0.18), ("ACROSS 37 CACHE BREAKPOINTS", MONO, 27.0, 0.14)
-        ("THE SAME 14-TURN CODE REVIEWS  ·  CLAUDE HAIKU 5.5", MONO, 31.0, 0.14), ("WITHOUT", MONOB, 30.0, 0.20), ("WITH BLOOD TRANSFUSION", MONOB, 30.0, 0.12)
-        ("cheaper.", SERIF, 190.0, -0.01), ("Every bit as sharp.", SERIF, 170.0, -0.01), ("111 OF 112 CORRECT  ·  BOTH TIMES", MONOB, 34.0, 0.18)
-        ("µs", SERIF, 210.0, 0.0), ("MEDIAN COMPRESSION TIME", MONOB, 32.0, 0.20), ("P95: 18.7× FASTER THAN NODE.JS  ·  42.6× FASTER THAN PYTHON", MONO, 26.0, 0.10)
+        ("THE SAME 14-TURN CODE REVIEWS ON CLAUDE HAIKU 5.5", MONO, 31.0, 0.14), ("WITHOUT", MONOB, 30.0, 0.20), ("WITH BLOOD TRANSFUSION", MONOB, 30.0, 0.12)
+        ("cheaper.", SERIF, 190.0, -0.01), ("Every bit as sharp.", SERIF, 170.0, -0.01), ("111 OF 112 CORRECT, BOTH TIMES", MONOB, 34.0, 0.18)
+        ("µs", SERIF, 210.0, 0.0), ("MEDIAN COMPRESSION TIME", MONOB, 32.0, 0.20), ("P95: 18.7× FASTER THAN NODE.JS, 42.6× FASTER THAN PYTHON", MONO, 26.0, 0.10)
         ("Claude Code", SERIF, 210.0, -0.01), ("Codex", SERIF, 210.0, -0.01), ("OpenCode", SERIF, 210.0, -0.01)
         ("Keep your agent alive.", SERIF, 96.0, 0.0), ("github.com/monabji/blood-transfusion", MONO, 33.0, 0.04), ("RUNS ON YOUR MACHINE", MONOB, 32.0, 0.24)
         ("$3.31  →  $1.01", MONO, 40.0, 0.10), ("WRITTEN IN BLOOD", MONO, 32.0, 0.30)
+        ("10 of 10", SERIF, 190.0, -0.01), ("REQUESTED FUNCTIONS KEPT WHOLE", MONOB, 27.0, 0.14)
     ]
 }
 
@@ -130,6 +137,84 @@ priv fn Film.strike(r: Film, mut st: bloodshot.Stage, k: u64, t: f64, a: f64, b:
     let scale = 1.0 + 0.16 * std.f32.exp(-s * 13.0) + 0.012 * s
     let c = bloodshot.mix_color(ink, ui.Color.srgb(255u8, 255u8, 255u8, 1.0), std.f32.exp(-s * 9.0) * 0.8)
     r.lines[k].draw(mut st, bloodshot.DisplaySpot { x, y, align, ink: c, alpha: out * ui.clamp01(s / 0.03), scale })
+}
+
+/// How hard the light in the letters is beating.
+priv fn throb(t: f64) -> f32 {
+    let x: f32 = 1.0 + 0.05 * std.f32.sin((t * 5.1).to_f32())
+    for b in [16.30f64, 17.05, 21.40, 22.20, 82.5, 88.95, 89.95, 90.95, 91.95, 92.95] { if t > b { x += 0.42 * std.f32.exp(-(t - b).to_f32() * 6.0) } }
+    x
+}
+
+/// Letters that catch fire one after another. `glow` is zero for the ink itself, or the strength of its light.
+priv fn Film.burn(r: Film, mut st: bloodshot.Stage, k: u64, t: f64, a: f64, b: f64, x: f32, y: f32, align: f32, glow: f32) {
+    if t < a || t > b { return }
+    let out = 1.0 - ease(t, b - 0.18, b)
+    let since = (t - a).to_f32()
+    let size = r.lines[k].face.size_pt
+    let gap: f32 = 0.42 / r.lines[k].len().to_f32()
+    let drift = 1.0 + 0.012 * since
+    let small = size < 60.0
+    let body = bloodshot.DisplaySpot { x, y, align, ink: if small { HOT } else { EMBER }, top_ink: .Some(if small { HOT } else { HOT }), alpha: out * (if glow > 0.0 { glow * throb(t) * (if small { 0.55 } else { 1.0 }) } else { 1.0 }), scale: drift }
+    r.lines[k].draw_with(mut st, body) { i, n =>
+        let _ = n
+        let u = ui.clamp01((since - i.to_f32() * gap) / 0.30)
+        let e = 1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u)
+        bloodshot.GlyphPose { alpha: e, dy: (1.0 - e) * size * 0.10 }
+    }
+    if since > 2.2 { return }
+    r.lines[k].draw_with(mut st, bloodshot.DisplaySpot { x, y, align, ink: FLASH, alpha: out * (if glow > 0.0 { glow * 1.3 } else { 1.0 }), scale: drift }) { i, n =>
+        let _ = n
+        let own = since - i.to_f32() * gap
+        let u = ui.clamp01(own / 0.30)
+        let e = 1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u)
+        bloodshot.GlyphPose { alpha: e * std.f32.exp(-std.f32.max(own, 0.0) * 4.6), dy: (1.0 - e) * size * 0.10 }
+    }
+}
+
+/// Colour of a thing struck `s` seconds ago.
+priv fn cool(s: f32) -> ui.Color {
+    let hot = bloodshot.mix_color(FLASH, HOT, bloodshot.txkit.smooth(s, 0.0, 0.30))
+    bloodshot.mix_color(hot, EMBER, bloodshot.txkit.smooth(s, 0.20, 1.10))
+}
+
+/// A burning line that lands whole.
+priv fn Film.brand(r: Film, mut st: bloodshot.Stage, k: u64, t: f64, a: f64, b: f64, x: f32, y: f32, align: f32, glow: f32) {
+    if t < a || t > b { return }
+    let s = (t - a).to_f32()
+    let out = 1.0 - ease(t, b - 0.14, b)
+    let scale = 1.0 + 0.16 * std.f32.exp(-s * 13.0) + 0.012 * s
+    let lamp = if glow > 0.0 { glow * throb(t) * (1.0 + 0.9 * std.f32.exp(-s * 5.0)) } else { 1.0 }
+    r.lines[k].draw(mut st, bloodshot.DisplaySpot { x, y, align, ink: cool(s), top_ink: .Some(bloodshot.mix_color(cool(s), HOT, 0.7)), alpha: out * ui.clamp01(s / 0.03) * lamp, scale })
+    if glow > 0.0 { streak(mut st, s, x, y - r.lines[k].face.size_pt * 0.32, 900.0, out * glow) }
+}
+
+/// The lens smears a hard light sideways.
+priv fn streak(mut st: bloodshot.Stage, s: f32, x: f32, y: f32, long: f32, a: f32) {
+    let k = std.f32.exp(-s * 5.5) * a
+    if k < 0.01 { return }
+    let w = long * (0.35 + 0.65 * (1.0 - std.f32.exp(-s * 16.0)))
+    for q in 0..6 {
+        let u = 1.0 - q.to_f32() / 6.0
+        bar(mut st, x - w * u, y, x + w * u, y, 3.0 + 7.0 * (1.0 - u), HOT, k * 0.30)
+    }
+}
+
+/// Sparks climbing off a burning line.
+priv fn embers(mut st: bloodshot.Stage, t: f64, a: f64, b: f64, x0: f32, x1: f32, y: f32, n: u64, key: u64, gain: f32) {
+    if t < a || t > b + 0.2 { return }
+    for i in 0..n {
+        let born = a + 0.08 + (b - a) * 0.9 * bloodshot.txkit.hash(i, key).to_f64()
+        let s = (t - born).to_f32()
+        let life = 0.55 + 0.9 * bloodshot.txkit.hash(i, key + 1)
+        if s < 0.0 || s > life { continue }
+        let u = s / life
+        let sway = std.f32.sin(s * (4.0 + 5.0 * bloodshot.txkit.hash(i, key + 2)) + i.to_f32())
+        let x = x0 + (x1 - x0) * bloodshot.txkit.hash(i, key + 3) + sway * 14.0 * u
+        let py = y - 30.0 * bloodshot.txkit.hash(i, key + 4) - (90.0 + 130.0 * bloodshot.txkit.hash(i, key + 5)) * (u * 0.6 + u * u * 0.4)
+        let d = (1.2 + 2.2 * bloodshot.txkit.hash(i, key + 6)) * (1.0 - 0.6 * u)
+        bar(mut st, x - d, py + d * 0.6, x + d, py - d * 0.6, d * 1.5, bloodshot.mix_color(FLASH, HOT, ui.clamp01(u * 2.4)), gain * (1.0 - u) * ui.clamp01(s / 0.06))
+    }
 }
 
 priv fn Film.shot(r: Film, mut st: bloodshot.Stage, k: bloodshot.txkit.Take, t: f64, from: f64, rate: f64, alpha: f32, push: f32) {
@@ -221,11 +306,22 @@ impl bloodshot.Painter for Film {
         let t = sample.t_ns.to_f64() / 1.0e9
         // One picture for the whole shutter: taps either side of a frame edge would print two over each other.
         r.picture(mut stage, sample.frame.to_f64() / 60.0)
-        // Type is a layer of its own, or the plate would cover it.
+        // Each layer uploads on its own, so the frame may hold more letters than one upload does.
+        stage.layered_tri_limit = .Some(32768)
+        // The light around the burning type: a wide breath of it, then a close one, then the ink.
+        for k in 0..3 {
+            let soft = bloodshot.gpu.LayerTransform { blur_px: [32.0f32, 18.0, 5.0][k], blend: .Add }
+            stage.layer_begin(v0, soft)
+            r.fire(mut stage, t, [0.66f32, 0.42, 0.26][k])
+            stage.layer_end(v0)
+        }
         stage.layer_begin(v0, bloodshot.gpu.LayerTransform.identity())
         r.type_over(mut stage, t)
+        r.fire(mut stage, t, 0.0)
         stage.layer_end(v0)
-        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { grain: 0.030, vignette: 0.10, ca_px: 0.5 })
+        // Alone on black, the letters light the lens as well.
+        let alone = if (t > 15.9 && t < 17.55) || (t > bloodshot.txkit.FLAT && t < bloodshot.txkit.BAG) || (t > bloodshot.txkit.TWICE && t < bloodshot.txkit.COLUMNS) { 1.0f32 } else { 0.0f32 }
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { grain: 0.030, vignette: 0.10, ca_px: 0.5 + 0.7 * alone, bloom_threshold: 0.42, bloom_intensity: 0.26 * alone, bloom_radius_px: 64.0 })
     }
 }
 
@@ -246,10 +342,10 @@ priv fn Film.picture(r: Film, mut st: bloodshot.Stage, t: f64) {
         monitor(mut st, none, t, bloodshot.txkit.FLAT, 1180.0 + 60.0 * (t - bloodshot.txkit.FLAT).to_f32(), 640.0, 210.0, 1.0 - ease(t, 22.55, 22.88))
     }
     else if t < bloodshot.txkit.TITLE { r.shot(mut st, bloodshot.txkit.R_BAG, t, bloodshot.txkit.BAG, 41.0, ease(t, 22.9, 23.5), 1.0) }
-    else if t < bloodshot.txkit.VEIN { r.shot(mut st, bloodshot.txkit.R_TITLE, t, bloodshot.txkit.TITLE, 30.0, 1.0, 1.0) }
+    else if t < bloodshot.txkit.VEIN { r.shot(mut st, bloodshot.txkit.R_TITLE, t, bloodshot.txkit.TITLE, 60.0, 1.0, 1.0) }
     else if t < bloodshot.txkit.PRESS { r.shot(mut st, bloodshot.txkit.R_VEIN, t, bloodshot.txkit.VEIN, 24.0, 1.0 - 0.45 * hold(t, 35.6, 37.8, 0.4, 0.25), 1.0) }
     else if t < bloodshot.txkit.BLADE { r.shot(mut st, bloodshot.txkit.R_PRESS, t, bloodshot.txkit.PRESS, 30.0, 1.0, 1.0) }
-    else if t < bloodshot.txkit.VIALS { r.shot(mut st, bloodshot.txkit.R_BLADE, t, bloodshot.txkit.BLADE, 30.0, 1.0, 1.0) }
+    else if t < bloodshot.txkit.VIALS { r.shot(mut st, bloodshot.txkit.R_BLADE, t, bloodshot.txkit.BLADE, 60.0, 1.0, 1.0) }
     else if t < bloodshot.txkit.TWICE { r.shot(mut st, bloodshot.txkit.R_VIALS, t, bloodshot.txkit.VIALS, 30.0, 1.0, 1.0) }
     else if t < bloodshot.txkit.COLUMNS { return }
     else if t < bloodshot.txkit.SHARP { r.shot(mut st, bloodshot.txkit.R_COLUMNS, t, bloodshot.txkit.COLUMNS, 30.0, ease(t, 62.2, 62.5), 1.0) }
@@ -260,7 +356,7 @@ priv fn Film.picture(r: Film, mut st: bloodshot.Stage, t: f64) {
     else if t < bloodshot.txkit.CONSOLE { r.shot(mut st, bloodshot.txkit.R_BULLET, t, bloodshot.txkit.BULLET, 30.0, 1.0, 1.0) }
     else if t < bloodshot.txkit.POWER { r.shot(mut st, bloodshot.txkit.R_CONSOLE, t, bloodshot.txkit.CONSOLE, 30.0, 1.0, 1.0) }
     else if t < bloodshot.txkit.END { r.shot(mut st, bloodshot.txkit.R_POWER, t, bloodshot.txkit.POWER, 30.0, 1.0, 1.0) }
-    else { r.shot(mut st, bloodshot.txkit.R_END, t, bloodshot.txkit.END, 30.0, 1.0 - ease(t, 94.1, 94.9), 1.0) }
+    else { if t < bloodshot.txkit.SWALLOW { r.shot(mut st, bloodshot.txkit.R_END, t, bloodshot.txkit.END, 60.0, 1.0, 1.0) } }
 }
 
 priv fn Film.type_over(r: Film, mut st: bloodshot.Stage, t: f64) {
@@ -279,30 +375,17 @@ priv fn Film.type_over(r: Film, mut st: bloodshot.Stage, t: f64) {
         r.big.draw(mut st, grouped(n), 960.0, 640.0, 0.5, PAPER, a, 1.0)
         r.say(mut st, L_PEAK, t, 10.6, bloodshot.txkit.PAY, 960.0, 730.0, 0.5, PAPER)
     }
-    r.say(mut st, L_PAY, t, 15.98, 17.50, 960.0, 600.0, 0.5, PAPER)
-    r.say(mut st, L_CONTEXT, t, 20.78, 22.80, 960.0, 500.0, 0.5, PAPER)
 
     // III. What it is.
-    r.say(mut st, L_FILTER, t, 30.6, 33.95, 960.0, 985.0, 0.5, PAPER)
     r.say(mut st, L_LOCAL, t, 35.75, 37.70, 960.0, 560.0, 0.5, PAPER)
     r.say(mut st, L_WITHIN, t, 35.90, 37.70, 960.0, 630.0, 0.5, PAPER)
     r.say(mut st, L_BETWEEN, t, 38.05, bloodshot.txkit.PRESS, 960.0, 985.0, 0.5, PAPER)
-
-    // IV. What it does.
-    if t >= bloodshot.txkit.GONE && t < 46.55 {
-        let s = (t - bloodshot.txkit.GONE).to_f32()
-        let a = ui.clamp01(s / 0.03) * (1.0 - ease(t, 46.35, 46.55))
-        r.mid.draw(mut st, "81.7%", 1540.0, 255.0, 0.5, PAPER, a, 1.0 + 0.16 * std.f32.exp(-s * 13.0) + 0.012 * s)
-    }
-    r.say(mut st, L_PAYLOAD, t, bloodshot.txkit.GONE + 0.08, 46.55, 1540.0, 322.0, 0.5, PAPER)
 
     // V. What it never touches.
     r.strike(mut st, L_ZERO, t, bloodshot.txkit.SWEEPS[0], bloodshot.txkit.TWICE, 1540.0, 905.0, 0.5, PAPER)
     r.say(mut st, L_BREAKS, t, bloodshot.txkit.SWEEPS[1], bloodshot.txkit.TWICE, 1540.0, 965.0, 0.5, PAPER)
     r.say(mut st, L_POINTS, t, bloodshot.txkit.SWEEPS[2], bloodshot.txkit.TWICE, 1540.0, 1010.0, 0.5, PAPER)
 
-    r.twice(mut st, t)
-    r.bill(mut st, t)
 
     if t >= bloodshot.txkit.SHARP - 0.05 && t < 71.28 {
         let s = (t - bloodshot.txkit.SHARP + 0.05).to_f32()
@@ -312,52 +395,82 @@ priv fn Film.type_over(r: Film, mut st: bloodshot.Stage, t: f64) {
     r.say(mut st, L_COST, t, 69.95, 71.28, 960.0, 760.0, 0.5, PAPER)
     r.strike(mut st, L_SHARP, t, 71.28, bloodshot.txkit.BULLET, 960.0, 590.0, 0.5, PAPER)
     r.say(mut st, L_CORRECT, t, 71.55, bloodshot.txkit.BULLET, 960.0, 690.0, 0.5, PAPER)
+}
 
-    // VI. One splash, held open.
-    r.say(mut st, L_WRITTEN, t, 73.50, 75.05, 960.0, 985.0, 0.5, PAPER)
+/// Everything that is set on black. Drawn once for its ink and again for its light.
+priv fn Film.fire(r: Film, mut st: bloodshot.Stage, t: f64, glow: f32) {
+    let lamp = if glow > 0.0 { glow } else { 1.0 }
+    r.burn(mut st, L_PAY, t, 15.98, 17.50, 960.0, 600.0, 0.5, glow)
+    embers(mut st, t, 16.1, 17.45, 560.0, 1360.0, 590.0, 46, 31, lamp)
+    r.burn(mut st, L_CONTEXT, t, 20.78, 22.80, 960.0, 500.0, 0.5, glow)
+    r.burn(mut st, L_FILTER, t, 31.0, 33.95, 960.0, 1000.0, 0.5, glow)
+
+    // Less payload, struck by the press.
+    if t >= bloodshot.txkit.GONE && t < 46.40 {
+        let s = (t - bloodshot.txkit.GONE).to_f32()
+        let a = ui.clamp01(s / 0.03) * (1.0 - ease(t, 46.22, 46.40))
+        r.mid.draw(mut st, "81.7%", 1540.0, 255.0, 0.5, cool(s), a * (if glow > 0.0 { glow * throb(t) } else { 1.0 }), 1.0 + 0.16 * std.f32.exp(-s * 13.0) + 0.012 * s)
+        if glow > 0.0 { streak(mut st, s, 1540.0, 190.0, 620.0, glow) }
+    }
+    r.burn(mut st, L_PAYLOAD, t, bloodshot.txkit.GONE + 0.08, 46.40, 1540.0, 322.0, 0.5, glow)
+
+    // What was asked for is still there.
+    r.brand(mut st, L_TENTEN, t, 50.55, bloodshot.txkit.VIALS, 1530.0, 560.0, 0.5, glow)
+    r.burn(mut st, L_WHOLE, t, 50.72, bloodshot.txkit.VIALS, 1530.0, 634.0, 0.5, glow)
+
+    r.twice(mut st, t, glow)
+    r.bill(mut st, t, glow)
+
+    // One splash, held open.
+    r.burn(mut st, L_WRITTEN, t, 73.50, 75.05, 960.0, 985.0, 0.5, glow)
     if t >= 77.05 && t < bloodshot.txkit.CONSOLE {
         let s = (t - 77.05).to_f32()
-        let a = ui.clamp01(s / 0.25) * (1.0 - ease(t, 79.75, 79.90))
+        let a = ui.clamp01(s / 0.25) * (1.0 - ease(t, 79.75, 79.90)) * (if glow > 0.0 { glow * throb(t) } else { 1.0 })
         let n = (173.0 * (1.0 - std.f32.pow(1.0 - ui.clamp01(s / 0.9), 3.0)) + 0.5).to_u64()
-        r.big.draw(mut st, "$n", 900.0, 205.0, 0.5, PAPER, a, 0.62)
-        r.lines[L_MICRO].draw(mut st, bloodshot.DisplaySpot { x: 1052.0, y: 205.0, align: 0.0, ink: PAPER, alpha: a, scale: 0.86 })
+        r.big.draw(mut st, "$n", 900.0, 205.0, 0.5, cool(s), a, 0.62)
+        r.lines[L_MICRO].draw(mut st, bloodshot.DisplaySpot { x: 1052.0, y: 205.0, align: 0.0, ink: cool(s), alpha: a, scale: 0.86 })
     }
-    r.say(mut st, L_MEDIAN, t, 77.45, 79.90, 960.0, 984.0, 0.5, PAPER)
-    r.say(mut st, L_NODE, t, 78.00, 79.90, 960.0, 1032.0, 0.5, PAPER)
+    r.burn(mut st, L_MEDIAN, t, 77.45, 79.90, 960.0, 984.0, 0.5, glow)
+    r.burn(mut st, L_NODE, t, 78.00, 79.90, 960.0, 1032.0, 0.5, glow)
 
-    // VII. Everywhere at once.
-    r.strike(mut st, L_CLAUDE, t, bloodshot.txkit.SURGE[0], bloodshot.txkit.SURGE[1] - 0.03, 960.0, 610.0, 0.5, PAPER)
-    r.strike(mut st, L_CODEX, t, bloodshot.txkit.SURGE[1], bloodshot.txkit.SURGE[2] - 0.03, 960.0, 610.0, 0.5, PAPER)
-    r.strike(mut st, L_OPEN, t, bloodshot.txkit.SURGE[2], 85.62, 960.0, 610.0, 0.5, PAPER)
+    // Everywhere at once.
+    r.brand(mut st, L_CLAUDE, t, bloodshot.txkit.SURGE[0], bloodshot.txkit.SURGE[1] - 0.03, 960.0, 610.0, 0.5, glow)
+    r.brand(mut st, L_CODEX, t, bloodshot.txkit.SURGE[1], bloodshot.txkit.SURGE[2] - 0.03, 960.0, 610.0, 0.5, glow)
+    r.brand(mut st, L_OPEN, t, bloodshot.txkit.SURGE[2], 85.62, 960.0, 610.0, 0.5, glow)
 
-    // VIII.
-    r.say(mut st, L_ALIVE, t, 89.15, 94.8, 960.0, 850.0, 0.5, PAPER)
-    r.say(mut st, L_REPO, t, 90.9, 94.8, 960.0, 945.0, 0.5, PAPER)
+    // The last word.
+    r.burn(mut st, L_ALIVE, t, 89.15, 94.06, 960.0, 868.0, 0.5, glow)
+    r.burn(mut st, L_REPO, t, 90.9, 94.06, 960.0, 962.0, 0.5, glow)
 }
 
 /// Two runs of one review, turn by turn.
-priv fn Film.twice(r: Film, mut st: bloodshot.Stage, t: f64) {
+priv fn Film.twice(r: Film, mut st: bloodshot.Stage, t: f64, glow: f32) {
     if t < bloodshot.txkit.TWICE || t >= bloodshot.txkit.COLUMNS + 0.1 { return }
     let gone = 1.0 - ease(t, 62.95, 63.10)
     let end = bloodshot.txkit.COLUMNS + 0.1
-    r.say(mut st, L_REVIEW, t, 59.05, end, 960.0, 330.0, 0.5, PAPER)
+    r.burn(mut st, L_REVIEW, t, 59.05, end, 960.0, 330.0, 0.5, glow)
     for lane in 0..2 {
         let from: f64 = if lane == 0 { 59.55 } else { 60.35 }
         if t < from { continue }
         let y: f32 = if lane == 0 { 520.0 } else { 700.0 }
-        let ink = if lane == 0 { PAPER } else { HOT }
-        r.say(mut st, if lane == 0 { L_WITHOUT } else { L_WITH }, t, from, end, 402.0, y - 46.0, 0.0, ink)
+        // The run without is bone. The run with it is alive.
+        let ink = if lane == 0 { PAPER } else { EMBER }
+        if lane == 0 { if glow == 0.0 { r.say(mut st, L_WITHOUT, t, from, end, 402.0, y - 46.0, 0.0, ink) } }
+        else { r.burn(mut st, L_WITH, t, from, end, 402.0, y - 46.0, 0.0, glow) }
         for k in 0..14 {
             let on = ease(t, from + 0.10 + k.to_f64() * 0.085, from + 0.20 + k.to_f64() * 0.085)
             let x = 402.0 + k.to_f32() * 80.0
-            bar(mut st, x, y, x + 68.0, y, 26.0, DIM, 0.16 * gone)
-            if on > 0.0 { bar(mut st, x, y, x + 68.0 * on, y, 26.0, ink, on * gone) }
+            if glow == 0.0 { bar(mut st, x, y, x + 68.0, y, 26.0, DIM, 0.16 * gone) }
+            if on > 0.0 && (glow == 0.0 || lane == 1) {
+                let own = (t - from - 0.20 - k.to_f64() * 0.085).to_f32()
+                bar(mut st, x, y, x + 68.0 * on, y, 26.0, if lane == 0 { ink } else { cool(own) }, on * gone * (if glow > 0.0 { glow * 0.9 } else { 1.0 }))
+            }
         }
     }
 }
 
 /// Dollars, set above the glass.
-priv fn Film.bill(r: Film, mut st: bloodshot.Stage, t: f64) {
+priv fn Film.bill(r: Film, mut st: bloodshot.Stage, t: f64, glow: f32) {
     let from = bloodshot.txkit.COLUMNS + 0.25
     if t < from || t >= bloodshot.txkit.SHARP { return }
     let q = (t - bloodshot.txkit.COLUMNS).to_f32()
@@ -367,9 +480,10 @@ priv fn Film.bill(r: Film, mut st: bloodshot.Stage, t: f64) {
         let x: f32 = if k == 0 { -1.45 } else { 1.45 }
         let (sx, sy) = seen(bloodshot.v3(x, 3.95, 0.0), q)
         let spent = if k == 0 { 3.31 * bloodshot.txkit.smooth(q, 0.35, 3.40) } else { 1.01 * bloodshot.txkit.smooth(q, 4.05, 5.40) }
-        r.mid.draw(mut st, money(spent), sx, sy - 38.0, 0.5, PAPER, ease(t, a, a + 0.3), 0.78)
+        r.mid.draw(mut st, money(spent), sx, sy - 38.0, 0.5, cool((t - a).to_f32()), ease(t, a, a + 0.3) * (if glow > 0.0 { glow * throb(t) } else { 1.0 }), 0.78)
         let (bx, by) = seen(bloodshot.v3(x, -0.42, 0.9), q)
-        r.say(mut st, if k == 0 { L_WITHOUT } else { L_WITH }, t, a + 0.1, bloodshot.txkit.SHARP + 0.2, bx, by + 26.0, 0.5, if k == 0 { PAPER } else { HOT })
+        if k == 0 { if glow == 0.0 { r.say(mut st, L_WITHOUT, t, a + 0.1, bloodshot.txkit.SHARP + 0.2, bx, by + 26.0, 0.5, PAPER) } }
+        else { r.burn(mut st, L_WITH, t, a + 0.1, bloodshot.txkit.SHARP + 0.2, bx, by + 26.0, 0.5, glow) }
     }
 }
 

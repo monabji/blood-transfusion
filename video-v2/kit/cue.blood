@@ -31,6 +31,13 @@ pub const CRUSH: f64 = 41.80
 pub const GONE: f64 = 44.45
 pub const CUTS: [f64; 2] = [47.10, 47.50]
 pub const SEAM: f64 = 49.35
+/// The title tears open. The tower: first cut, last cut, the slide, the break. The end: the lunge, and black.
+pub const BURST: f64 = 30.10
+pub const FLURRY: [f64; 8] = [46.95, 47.02, 47.09, 47.16, 47.23, 47.30, 47.37, 47.50]
+pub const SLIDE: f64 = 47.97
+pub const SHATTER: f64 = 48.41
+pub const LUNGE: f64 = 93.92
+pub const SWALLOW: f64 = 94.33
 pub const SWEEPS: [f64; 3] = [55.95, 56.75, 57.88]
 pub const FULL: f64 = 65.45
 pub const LEVEL: f64 = 67.55

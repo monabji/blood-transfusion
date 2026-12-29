@@ -115,23 +115,23 @@ class Pool:
         for k,(l,r_,m,n_) in enumerate(ap): PP+=[[l,0,m],[l,0,n_],[r_,0,n_],[r_,0,m]]; FF+=[[b+4*k,b+4*k+1,b+4*k+2],[b+4*k,b+4*k+2,b+4*k+3]]
         return torch.cat([P,T(PP)]),torch.cat([N,T([[0,1,0]]*16)]),torch.cat([F,torch.as_tensor(FF,device=D)])
 # ---------------------------------------------------------------- the lunge
-EYE=np.array([.10,1.72,7.55])
+EYE=np.array([.10,1.72,8.12])
 def bez(p,s): a,b,c,d=(np.asarray(q,np.float64)[None] for q in p); s=s[:,None]; return a*(1-s)**3+3*b*s*(1-s)**2+3*c*s*s*(1-s)+d*s**3
 def lunge(t):
     u=t-LUNGE; L=[]
     if u<=0: return L
     r=np.random.default_rng(21)
-    for i in range(20):
-        a=(i%10-4.5)*.44+r.uniform(-.15,.15); late=.09*(i>=10)+r.uniform(0,.07); h=1-np.exp(-max(u-late,0)*8.0); 
+    for i in range(28):
+        a=(i%14-6.5)*.31+r.uniform(-.15,.15); late=.07*(i>=14)+r.uniform(0,.05); h=1-np.exp(-max(u-late,0)*12.0); 
         if h<.03: continue
         zb=r.uniform(3.2,4.9); th=i*2.39996; rr=.20+.42*r.uniform(0,1); end=EYE+np.array([np.cos(th)*rr*1.7,np.sin(th)*rr,-.34])
-        P0=(a*1.25,-.15,zb); P1=(a*1.35,.9+r.uniform(-.2,.6),zb-.35); P2=(a*.8+end[0]*.3,end[1]+r.uniform(-.1,.8),zb+1.1); n=46; s=np.linspace(0,h,n); C=bez((P0,P1,P2,end),s); q=s/h
+        P0=(a*1.9,-.15,zb); P1=(a*2.1,.7+r.uniform(-.2,.7),zb-.2); P2=(a*.8+end[0]*.3,end[1]+r.uniform(-.1,.8),zb+1.1); n=46; s=np.linspace(0,h,n); C=bez((P0,P1,P2,end),s); q=s/h
         d=np.gradient(C,axis=0); d/=np.linalg.norm(d,axis=1,keepdims=True)+1e-9; A=np.cross(d,[.13,.27,.95]); A/=np.linalg.norm(A,axis=1,keepdims=True)+1e-9; B=np.cross(d,A)
-        R=(.17+.09*r.uniform(0,1))*(.16+.84*(1-q)**.5)*(1+.9*smooth(u,.22,.42)); L.append(strand(C,R*.66))
+        R=(.085+.075*r.uniform(0,1))*(.22+.78*(1-q)**.5)*(1+2.2*smooth(u,.20,.42)); L.append(strand(C,R*.66))
         for j in range(3): f=j*2.094+s*8; L.append(strand(C+A*(np.cos(f)*R*.62)[:,None]+B*(np.sin(f)*R*.62)[:,None],R*.45))
         for j in range(4):
-            f=j*np.pi/2+i; e=A[-1]*np.cos(f)+B[-1]*np.sin(f); w=np.linspace(0,1,9); l=.42*min(h*1.3,1)
-            L.append(strand(C[-1]+d[-1]*(w*l*.5)[:,None]+e*(np.sin(w*2.2)*l*.7)[:,None],R[-3]*.8*(1-w)**.8+.007))
+            f=j*np.pi/2+i; e=A[-1]*np.cos(f)+B[-1]*np.sin(f); w=np.linspace(0,1,14); l=(.85+.35*np.sin(i*5+j*3))*min(h*1.3,1)
+            L.append(strand(C[-1]+d[-1]*(w*l)[:,None]+e*(np.sin(w*2.7)*l*.46)[:,None],R[-3]*.75*(1-w)**.7+.007))
     return L
 def swell(t):
     u=t-LUNGE
@@ -140,7 +140,7 @@ def swell(t):
     def f(p):
         q=(p-T(c))/T([1.45,.95,1.0]); d=q.norm(dim=1); return ((d-R-.10*noise(p*1.4,t*6))*.7).clamp_max(1.5)
     return f
-body=Goo((-3.35,-.45,-.75),(3.35,3.0,.75),.0125,k=.022); front=Goo((-3.6,-.35,2.2),(3.6,3.9,7.5),.026,k=.045)
+body=Goo((-3.35,-.45,-.75),(3.35,3.0,.75),.0125,k=.022); front=Goo((-4.2,-.35,2.2),(4.2,3.9,8.0),.026,k=.045)
 def build(f):
     t=f/60; S,_=streams(t); lf=letters(t); y=lift(t); M=body.mesh(S,lambda p:[lf(p)],2.2) if y+TOP>-.4 else None
     if t>LUNGE:
