@@ -437,7 +437,7 @@ test "run --lean picks model-specific Claude compaction windows for Sonnet and H
     let .Ok(.Run(s)) = parse_cli_args(["run", "--lean", "--", "claude", "--model", "claude-sonnet-5-6"]) else { assert false; return }
     assert s.cmd[1] == "--autocompact" && s.cmd[2] == "160000"
     let .Ok(.Run(h)) = parse_cli_args(["run", "--lean", "--", "claude", "--model=claude-haiku-5-5"]) else { assert false; return }
-    assert h.cmd[1] == "--autocompact" && h.cmd[2] == "90000"
+    assert h.cmd[1] == "--autocompact" && h.cmd[2] == "100000"
     let .Ok(.Run(o)) = parse_cli_args(["run", "--lean", "--", "claude", "--model", "claude-opus-5-6"]) else { assert false; return }
     assert o.cmd[1] == "--autocompact" && o.cmd[2] == "200000"
 }

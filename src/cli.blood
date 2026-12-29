@@ -425,7 +425,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
                     oi += 1
                 }
                 if !has_ac {
-                    let window = if lean_model.contains("haiku") { "90000" }
+                    let window = if lean_model.contains("haiku") { "100000" }
                         else if lean_model.contains("sonnet") { "160000" }
                         else { "200000" }
                     cmd.push(args[i].clone())
