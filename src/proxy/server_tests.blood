@@ -1003,6 +1003,10 @@ priv fn pool_mock_serve(move fd: std.os.Fd, m: PoolMock) needs { std.sys.Net, st
         let _ = m.requests.fetch_add(1u64, .AcqRel)
         let t_off: u64 = head.target.off.to_u64()
         let target = std.text.from_utf8_lossy(head_bytes.view_of()[t_off..t_off + head.target.len.to_u64()])
+        if target.contains("?ping=") {
+            if !ping_mock_reply(fd, m, target, copy_forward_headers(head_bytes.view_of(), head.headers), body.view_of()) { return }
+            continue
+        }
         if target.contains("vanish=1") { return }
         if target.contains("sse=1") {
             let first = std.bytes.Bytes.new()
@@ -1273,4 +1277,106 @@ test "standard tier is opt-in and only changes the top-level OpenAI service_tier
         "$head\"priority\",\"service_tier\":\"fast\"}", "$head{} }", "$head\"fast\","] {
         assert rewrite_service_tier_default(cfg, .OpenAiResponses, req) is .None
     }
+}
+
+priv fn ping_fixture(name: str, ping: bool) -> str {
+    let limit = if ping { "1" } else { "4096" }
+    let stream = if ping { "false" } else { "true" }
+    "{\"model\":\"claude-sonnet-4-20250514\",\"max_tokens\":$limit,\"stream\":$stream,\"messages\":[{\"role\":\"user\", \"content\":[{\"type\":\"text\",\"text\":\"$name\", \"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"5m\"}}]}]}"
+}
+
+priv fn ping_mock_reply(fd: std.os.Fd, m: PoolMock, target: str, headers: http.ClientHeaders, body: [u8]) -> bool needs { std.sys.Net } {
+    let name = if target.contains("=tool") { "tool" } else if target.contains("=end") { "end" }
+        else if target.contains("=fail") { "fail" } else { "cancel" }
+    let ping = std.bytes.eq(body, ping_fixture(name, true))
+    let packed = headers.contains("content-encoding")
+    let plain = if packed { decode_request_body(body, .Gzip, 4096) ?? [] } else { [] }
+    let live = if packed { std.bytes.eq(plain.view_of(), ping_fixture(name, false)) } else { std.bytes.eq(body, ping_fixture(name, false)) }
+    if (!ping && !live) || (ping && packed)
+        || (headers.get("x-api-key") ?? "") != "sk-pool-secret"
+    {
+        m.stalled.store(true, .Release)
+    }
+    if ping && name == "fail" {
+        return pool_mock_send(fd, "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n")
+    }
+    let sse = !ping && name == "tool"
+    let ct = if sse { "text/event-stream" } else { "application/json" }
+    let cache = if target.contains("=replace") { "0" } else { "500" }
+    let usage = "{\"input_tokens\":2,\"cache_read_input_tokens\":$cache,\"output_tokens\":1}"
+    let payload = if sse {
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":$usage}\n\n"
+    } else {
+        "{\"stop_reason\":\"end_turn\",\"usage\":$usage}"
+    }
+    pool_mock_send(fd, "HTTP/1.1 200 OK\r\nContent-Type: $ct\r\nContent-Length: ${payload.len()}\r\n\r\n$payload")
+}
+
+test "live keepalive preserves prefix, caps tool and end turns, cancels on replacement or failure and debits usage" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-ping-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("ping.sqlite")?
+        let m = PoolMock.new()
+        let stop = std.sync.Atomic.new<bool>(false)
+        let port = std.sync.Atomic.new<u64>(0)
+        let cfg = ProxyConfig {
+            port: 0, db_path: db_path.clone(), record: true, quiet: true, watch_signals: false,
+            allow_http: true, allow_private_ips: true,
+            keepalive: true, keepalive_interval_ms: 120, keepalive_min_tokens: 100,
+        }
+        let success = true
+        scope {
+            let mock = fork { run_pool_mock(m) ?? () }
+            cfg.force_upstream = Option.Some("http://127.0.0.1:${wait_for_port(m.port)}")
+            let proxy = fork { run_proxy_server_controlled(cfg, stop, port) ?? () }
+            let pp = wait_for_port(port)
+            for name in ["tool", "end", "cancel", "replace", "fail"] {
+                let body = ping_fixture(if name == "replace" { "cancel" } else { name }, false)
+                let response = if name == "end" {
+                    let gz = std.compress.gzip.compress(body)
+                    let request = std.bytes.Bytes.new()
+                    request.push_str("POST /v1/messages?ping=end HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nx-api-key: sk-pool-secret\r\nContent-Encoding: gzip\r\nContent-Length: ${gz.len()}\r\nConnection: close\r\n\r\n")
+                    request.push_bytes(gz.view_of())
+                    send_raw_http(pp, request.view_of()) ?? ""
+                } else { send_raw_http(pp, pool_post("ping=$name", body)) ?? "" }
+                if !response.contains("200 OK") { success = false }
+            }
+            let _ = wait_for_count(m.requests, 12)
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move proxy)
+            m.stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move mock)
+        }
+        assert success
+        assert !m.stalled.load(.Acquire)
+        assert m.requests.load(.Acquire) == 12
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            for name in ["tool", "end", "cancel", "fail"] {
+                let live = sql.query_one<RequestRow>("SELECT * FROM requests WHERE path = ?", [sql.text("/v1/messages?ping=$name")])?
+                let pings = sql.query_one<CountRow>(
+                    "SELECT COUNT(*) AS n FROM requests WHERE session_id = ? AND route = 'anthropic.keepalive' AND api_cache_read = 500 AND api_input = 2 AND api_output = 1 AND ABS(cost_usd - 0.000171) < 0.000000001 AND saved_usd = -cost_usd",
+                    [sql.text(live.session_id)],
+                )?
+                assert pings.n == (if name == "tool" { 4i64 } else if name == "end" { 2i64 } else { 0i64 })
+            }
+            let traces = sql.query_one<CountRow>("SELECT COUNT(*) AS n FROM traces", [])?
+            assert traces.n == 5
+        }
+        let bytes = std.sys.Fs.read(db_path)?
+        assert std.bytes.find(bytes.view_of(), 0, bytes.len(), b"sk-pool-secret") == bytes.len()
+    }
+}
+
+test "keepalive detects a JSON tool stop only at the Anthropic response root" {
+    let cfg = TapConfig {
+        route: .AnthropicMessages, status: 200, is_sse: false, is_json: true,
+        encoding: .Identity, record_body: false, record_max_bytes: 0,
+    }
+    let tap = ResponseTap.new(cfg)
+    tap.on_chunk(r#"{"stop_reason":"tool_use"}"#)
+    assert tap.finish().ended_with_tool_use
+    let nested = ResponseTap.new(cfg)
+    nested.on_chunk(r#"{"content":[{"stop_reason":"tool_use"}],"stop_reason":"end_turn"}"#)
+    assert !nested.finish().ended_with_tool_use
 }
