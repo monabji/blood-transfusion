@@ -92,3 +92,69 @@ test "warnings: ignores old >24h sessions and small sessions" {
     let ws = evaluate_active_session_warnings(rows.view_of(), now, false)
     assert ws.len() == 0u64
 }
+
+priv fn warn_t_kinds(model: str, prompt: u64) -> Vec<CostWarningKind> {
+    evaluate_request_warnings(model, prompt, 0u64, 0i64).map { w => w.kind }
+}
+
+test "warnings: each focus model has its own context size" {
+    for id in ["muse-ember-1.1-free", "meta/Muse-Ember-1.0"] {
+        assert warn_t_kinds(id, 159_999u64).len() == 0u64
+        assert evaluate_request_warnings(id, 160_000u64, 0u64, 0i64)[0].headline.contains("nearing 200K")
+        assert evaluate_request_warnings(id, 200_000u64, 0u64, 0i64)[0].headline.starts_with("Muse Ember crossed 200K (5x slower TTFT; 3x rate on 1.0)")
+        assert warn_t_kinds(id, 250_000u64) == [CostWarningKind.MuseOver200k]
+    }
+    assert warn_t_kinds("deepseek-v4.1-flash-free", 149_999u64).len() == 0u64
+    let free = evaluate_request_warnings("deepseek-v4.1-flash-free", 150_000u64, 0u64, 0i64)
+    assert free.len() == 1u64 && free[0].kind == .DeepSeekFreeNearCap && free[0].headline.starts_with("DeepSeek v4.1 Flash Free nearing 200K context cap")
+    assert free[0].advice.contains("/compact")
+
+    for id in ["gemini-3-pro", "google/gemini-3.1-pro-preview"] {
+        assert warn_t_kinds(id, 169_999u64).len() == 0u64
+        // The long-prompt rate starts above 200,000, not at it.
+        assert evaluate_request_warnings(id, 200_000u64, 0u64, 0i64)[0].headline.contains("nearing 200K")
+        assert evaluate_request_warnings(id, 200_001u64, 0u64, 0i64)[0].headline.contains("crossed 200K")
+        assert warn_t_kinds(id, 300_000u64) == [CostWarningKind.GeminiOver200k]
+    }
+    // Helium has one price at any size.
+    assert warn_t_kinds("gemini-helium", 175_000u64).len() == 0u64
+
+    for id in ["claude-sonnet-5-6", "anthropic/claude-sonnet-5.6"] {
+        assert warn_t_kinds(id, 159_999u64).len() == 0u64
+        assert warn_t_kinds(id, 160_000u64) == [CostWarningKind.SonnetLargeContext]
+        assert warn_t_kinds(id, 300_000u64) == [CostWarningKind.SonnetLargeContext]
+    }
+    assert warn_t_kinds("claude-sonnet-5-5", 170_000u64).len() == 0u64
+}
+
+test "warnings: DeepSeek fast tiers are named at any size and the standard one is not" {
+    assert warn_t_kinds("deepseek-v4.1-flash-fast", 1_000u64) == [CostWarningKind.DeepSeekFastTier]
+    assert warn_t_kinds("deepseek/deepseek-v4.1-flash-ultra-fast", 1_000u64) == [CostWarningKind.DeepSeekFastTier]
+    assert warn_t_kinds("deepseek-v4.1-flash", 1_000u64).len() == 0u64
+    assert warn_t_kinds("deepseek-v4.1-flash", 190_000u64) == [CostWarningKind.VeryLargeSession]
+    assert warn_t_kinds("deepseek-v4.1-flash-fast", 190_000u64) == [CostWarningKind.DeepSeekFastTier, CostWarningKind.VeryLargeSession]
+}
+
+test "warnings: active sessions get model advisories once per kind, most urgent first" {
+    let now: i64 = 1_798_500_000_000i64
+    let recent = now - 60_000i64
+    let rows: Vec<RequestRow> = [
+        warn_test_row("a", "claude-sonnet-5-6", recent, 165_000i64, 0i64),
+        warn_test_row("b", "claude-sonnet-5-6", recent, 175_000i64, 0i64),
+        warn_test_row("c", "muse-ember-1.1-free", recent, 210_000i64, 0i64),
+        warn_test_row("d", "deepseek-v4.1-flash-fast", recent, 5_000i64, 0i64),
+    ]
+    let ws = evaluate_active_session_warnings(rows.view_of(), now, true)
+    assert ws.map { w => w.kind } == [CostWarningKind.DeepSeekFastTier, CostWarningKind.MuseOver200k, CostWarningKind.SonnetLargeContext, CostWarningKind.CodexFastMode]
+    assert ws[2].prompt_tokens == 175_010u64
+
+    // At most four, and the older kinds keep their places in front.
+    rows.push(warn_test_row("e", "claude-haiku-5-5", recent, 120_000i64, 0i64))
+    rows.push(warn_test_row("f", "claude-opus-5-6", now - 7_200_000i64, 300_000i64, 0i64))
+    let full = evaluate_active_session_warnings(rows.view_of(), now, true)
+    assert full.map { w => w.kind } == [CostWarningKind.HaikuOver100k, CostWarningKind.ReturningAfterHour, CostWarningKind.DeepSeekFastTier, CostWarningKind.MuseOver200k]
+
+    // A session left alone for an hour is only stale.
+    let old = [warn_test_row("g", "muse-ember-1.1-free", now - 4_000_000i64, 210_000i64, 0i64)]
+    assert evaluate_active_session_warnings(old, now, false).map { w => w.kind } == [CostWarningKind.ReturningAfterHour]
+}

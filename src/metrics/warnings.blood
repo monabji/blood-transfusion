@@ -5,6 +5,8 @@ namespace transfusion
 // - Returning to a large session after an hour (cold cache rebuild)
 // - Very large sessions (>= 180K tokens; escalated near ~360K auto-compaction)
 // - Codex Fast mode (2x usage on GPT-6.3 Astra)
+// - Muse Ember, Gemini Pro, Sonnet 5.6 and DeepSeek Flash Free near the context size where they get slower or dearer
+// - DeepSeek's fast tiers
 //
 // Strictly advisory: never cuts context, never mutates prompts, never changes models or tools.
 
@@ -12,6 +14,12 @@ pub const WARN_HAIKU_NEAR_TOKENS: u64 = 80_000u64
 pub const WARN_HAIKU_CLIFF_TOKENS: u64 = 100_000u64
 pub const WARN_LARGE_SESSION_TOKENS: u64 = 180_000u64
 pub const WARN_HUGE_SESSION_TOKENS: u64 = 280_000u64
+pub const WARN_MUSE_NEAR_TOKENS: u64 = 160_000u64
+pub const WARN_DEEPSEEK_FREE_NEAR_TOKENS: u64 = 150_000u64
+pub const WARN_GEMINI_NEAR_TOKENS: u64 = 170_000u64
+pub const WARN_SONNET_LARGE_TOKENS: u64 = 160_000u64
+/// Where Muse Ember slows down, and above which Gemini Pro bills its long-prompt rate.
+pub const WARN_TIER_200K_TOKENS: u64 = 200_000u64
 pub const WARN_STALE_MIN_TOKENS: u64 = 50_000u64
 pub const WARN_STALE_IDLE_MS: i64 = 3_300_000i64 // 55 minutes (warn just before/after 1h cache expiry)
 pub const WARN_STALE_MAX_AGE_MS: i64 = 86_400_000i64 // 24 hours
@@ -26,6 +34,11 @@ pub enum CostWarningKind {
     ReturningAfterHour,
     VeryLargeSession,
     CodexFastMode,
+    MuseOver200k,
+    DeepSeekFastTier,
+    DeepSeekFreeNearCap,
+    GeminiOver200k,
+    SonnetLargeContext,
 }
 
 @derive(std.Eq, std.Show)
@@ -164,6 +177,57 @@ priv fn warn_codex_fast() -> CostWarning {
     }
 }
 
+/// DeepSeek V4.1 Flash served at a higher rate for speed. Covers `-fast` and `-ultra-fast`.
+priv fn is_deepseek_fast(model: str) -> bool {
+    let m = ascii_to_lower(model)
+    m.contains("deepseek-v4.1-flash-fast") || m.contains("deepseek-v4.1-flash-ultra-fast")
+}
+
+priv fn warn_deepseek_fast(model: str, prompt: u64) -> CostWarning {
+    CostWarning {
+        kind: .DeepSeekFastTier,
+        model: model.clone(),
+        prompt_tokens: prompt,
+        headline: "DeepSeek fast tier enabled (5x-10x standard rate)",
+        advice: "Switch to deepseek-v4.1-flash when speed isn't critical. On OpenCode Go the fast tier is 2x.",
+    }
+}
+
+/// The context advisory for a model with a size of its own, or `None` below it. It stands in for the general
+/// large-session one, so a session never gets both.
+priv fn warn_model_context(model: str, prompt: u64) -> Option<CostWarning> {
+    let m = ascii_to_lower(model)
+    let size = "${format_tokens_short(prompt)} tok"
+    let w = CostWarning { kind: .MuseOver200k, model: model.clone(), prompt_tokens: prompt, est_cost_usd: estimate_reread_usd(model, prompt) }
+    if m.contains("muse-ember") && prompt >= WARN_MUSE_NEAR_TOKENS {
+        w.headline = if prompt >= WARN_TIER_200K_TOKENS {
+            "Muse Ember crossed 200K (5x slower TTFT; 3x rate on 1.0), now $size"
+        } else {
+            "Muse Ember nearing 200K ($size; 5x slower TTFT past it)"
+        }
+        w.advice = "Run /compact or start a fresh session."
+    } else if m.contains("deepseek-v4.1-flash-free") && prompt >= WARN_DEEPSEEK_FREE_NEAR_TOKENS {
+        w.kind = .DeepSeekFreeNearCap
+        w.headline = "DeepSeek v4.1 Flash Free nearing 200K context cap ($size)"
+        w.advice = "Run /compact now to keep replies fast and avoid a forced compaction."
+    } else if (m.contains("gemini-3-pro") || m.contains("gemini-3.1-pro")) && prompt >= WARN_GEMINI_NEAR_TOKENS {
+        w.kind = .GeminiOver200k
+        w.headline = if prompt > WARN_TIER_200K_TOKENS {
+            "Gemini Pro crossed 200K ($size; input costs 2x)"
+        } else {
+            "Gemini Pro nearing 200K ($size; input costs 2x past it)"
+        }
+        w.advice = "Run /compact or start a fresh session to stay on the base rate."
+    } else if (m.contains("sonnet-5-6") || m.contains("sonnet-5.6")) && prompt >= WARN_SONNET_LARGE_TOKENS {
+        w.kind = .SonnetLargeContext
+        w.headline = "Sonnet 5.6 past 160K optimal window ($size)"
+        w.advice = "Run /compact, or set the window with transfusion tune --apply."
+    } else {
+        return .None
+    }
+    .Some(w)
+}
+
 /// Evaluates immediate advisories after one completed LLM request.
 /// Runs off the request-preparation hot path (after response streaming finishes).
 pub fn evaluate_request_warnings(
@@ -184,7 +248,10 @@ pub fn evaluate_request_warnings(
     if idle_ms >= WARN_STALE_IDLE_MS && prev_cached >= WARN_STALE_MIN_TOKENS {
         out.push(warn_stale_hour(model, prev_cached, idle_ms, true))
     }
-    if prompt_tokens >= WARN_LARGE_SESSION_TOKENS && !warn_is_haiku_5_5(model) {
+    if is_deepseek_fast(model) { out.push(warn_deepseek_fast(model, prompt_tokens)) }
+    if warn_model_context(model, prompt_tokens) is .Some(w) {
+        out.push(w)
+    } else if prompt_tokens >= WARN_LARGE_SESSION_TOKENS && !warn_is_haiku_5_5(model) {
         out.push(warn_large_session(model, prompt_tokens))
     }
     out
@@ -203,9 +270,24 @@ priv fn warn_priority(k: CostWarningKind) -> u64 {
         .HaikuOver100k => 0u64,
         .HaikuNear100k => 1u64,
         .ReturningAfterHour => 2u64,
-        .VeryLargeSession => 3u64,
-        .CodexFastMode => 4u64,
+        .DeepSeekFastTier => 3u64,
+        .MuseOver200k => 4u64,
+        .GeminiOver200k => 5u64,
+        .DeepSeekFreeNearCap => 6u64,
+        .SonnetLargeContext => 7u64,
+        .VeryLargeSession => 8u64,
+        .CodexFastMode => 9u64,
     }
+}
+
+/// Keeps one advisory per kind, the one with the largest prompt.
+priv fn warn_keep_largest(mut all: Vec<CostWarning>, move w: CostWarning) {
+    for i in 0..all.len() {
+        if all[i].kind != w.kind { continue }
+        if w.prompt_tokens > all[i].prompt_tokens { all[i] = move w }
+        return
+    }
+    all.push(move w)
 }
 
 /// Proactively evaluates active and stale sessions from recorded requests BEFORE the user sends
@@ -256,6 +338,7 @@ pub fn evaluate_active_session_warnings(
     let best_haiku_near: Option<CostWarning> = .None
     let best_stale: Option<CostWarning> = .None
     let best_large: Option<CostWarning> = .None
+    let by_model: Vec<CostWarning> = []
 
     for s in latest.view_of() {
         let idle: i64 = if ref_ms > s.last_ts { ref_ms - s.last_ts } else { 0i64 }
@@ -281,7 +364,11 @@ pub fn evaluate_active_session_warnings(
                 .None => { best_stale = .Some(w) },
             }
         }
-        if idle < WARN_STALE_IDLE_MS && s.prompt_tokens >= WARN_LARGE_SESSION_TOKENS && !warn_is_haiku_5_5(s.model) {
+        if idle >= WARN_STALE_IDLE_MS { continue }
+        if is_deepseek_fast(s.model) { warn_keep_largest(mut by_model, warn_deepseek_fast(s.model, s.prompt_tokens)) }
+        if warn_model_context(s.model, s.prompt_tokens) is .Some(w) {
+            warn_keep_largest(mut by_model, w)
+        } else if s.prompt_tokens >= WARN_LARGE_SESSION_TOKENS && !warn_is_haiku_5_5(s.model) {
             let w = warn_large_session(s.model, s.prompt_tokens)
             match best_large {
                 .Some(prev) => { if w.prompt_tokens > prev.prompt_tokens { best_large = .Some(w) } },
@@ -294,9 +381,10 @@ pub fn evaluate_active_session_warnings(
     else if best_haiku_near is .Some(w) { out.push(w) }
     if best_stale is .Some(w) { out.push(w) }
     if best_large is .Some(w) { out.push(w) }
-    if codex_fast && out.len() < WARN_MAX_OUTPUT { out.push(warn_codex_fast()) }
-
+    for w in by_model.view_of() { out.push(w.clone()) }
     out.sort_by { a, b => warn_priority(a.kind).cmp(warn_priority(b.kind)) }
+    if out.len() > WARN_MAX_OUTPUT { out.truncate(WARN_MAX_OUTPUT) }
+    if codex_fast && out.len() < WARN_MAX_OUTPUT { out.push(warn_codex_fast()) }
     out
 }
 
