@@ -1,18 +1,22 @@
 """Run matched coding tasks through an ephemeral v3 proxy. Uses live agent quota."""
 import argparse
+from contextlib import closing, contextmanager
+from functools import lru_cache
 import json
+import math
 import os
 from pathlib import Path
 import re
 import select
+import shutil
 import signal
 import sqlite3
+from statistics import median
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from contextlib import closing, contextmanager
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -21,17 +25,25 @@ from bench.tasks.catalog import TASKS, get_task, materialize_task
 
 MODELS = {
     "sonnet": "claude-sonnet-5-6",
+    "opus": "claude-opus-5-6",
+    "astra": "gpt-6.3-astra",
     "flash-free": "opencode/deepseek-v4.1-flash-free",
     "ember-free": "opencode/muse-ember-1.1-free",
+    "deepseek-go": "opencode/deepseek-v4.1-flash",
+    "ember-go": "opencode/muse-ember-1.1",
     "gemini-helium": "openrouter/google/gemini-helium",
 }
+CODEX_UPSTREAM = "https://chatgpt.com/backend-api/codex"
 DEFAULT_TASKS = [t.task_id for pair in zip(
     [t for t in TASKS if t.language == "python"][:6],
     [t for t in TASKS if t.language == "node"][:6]) for t in pair]
 ARMS = ("vanilla", "transfusion")
 FIELDS = """status api_input api_cache_read api_cache_write api_output cost_usd saved_usd
 ttft_ms total_ms proxy_us orig_est_tokens sent_est_tokens new_stripped_bytes
-replayed_stripped_bytes fail_open tap_ok""".split()
+replayed_stripped_bytes fail_open tap_ok
+saved_logs_bytes saved_dedup_bytes saved_junk_bytes saved_slicer_bytes
+saved_tools_bytes saved_system_bytes prep_us store_wait_us saved_cache_usd""".split()
+DASH = "—"
 
 
 def pair_order(index):
@@ -47,10 +59,16 @@ def parse_args(argv=None):
     parser.add_argument("--out", type=Path)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--max-usd", type=float,
+                        help="Stop cleanly before starting the next pair once cumulative billed USD reaches this cap")
+    parser.add_argument("--standard-tier", action="store_true",
+                        help="Pass --standard-tier to proxy in treatment arm (off by default for fair tier A/B)")
     parser.add_argument("--update-benchmarks", action="store_true")
     args = parser.parse_args(argv)
     if args.timeout < 1 or (args.limit is not None and args.limit < 1):
         parser.error("timeout and limit must be positive")
+    if args.max_usd is not None and (not math.isfinite(args.max_usd) or args.max_usd <= 0):
+        parser.error("max-usd must be positive and finite")
     if len(set(args.tasks)) != len(args.tasks):
         parser.error("duplicate task")
     args.tasks = args.tasks[:args.limit]
@@ -59,11 +77,20 @@ def parse_args(argv=None):
     return args
 
 
-@contextmanager
-def proxy(binary, db, arm):
+def proxy_cmd(binary, db, arm, model="sonnet", standard_tier=False):
     mode = "--passthrough" if arm == "vanilla" else "--mode=balanced"
-    with subprocess.Popen([binary, "--port", "0", mode, "--db", db, "--no-hud"],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
+    cmd = [str(binary), "--port", "0", mode, "--db", str(db), "--no-hud"]
+    if model == "astra":
+        cmd += ["--openai-upstream", CODEX_UPSTREAM]
+    if arm == "transfusion" and standard_tier:
+        cmd.append("--standard-tier")
+    return cmd
+
+
+@contextmanager
+def proxy(binary, db, arm, model="sonnet", standard_tier=False):
+    cmd = proxy_cmd(binary, db, arm, model=model, standard_tier=standard_tier)
+    with subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
         try:
             if not select.select([proc.stderr], [], [], 15)[0]:
                 raise TimeoutError("proxy startup timed out")
@@ -86,18 +113,101 @@ def proxy(binary, db, arm):
                 raise
 
 
-def agent(model, arm, url, prompt):
+@lru_cache(maxsize=1)
+def _bwrap_available():
+    if not shutil.which("bwrap"):
+        return False
+    try:
+        res = subprocess.run(
+            ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+             "--tmpfs", "/tmp", "--unshare-pid", "--die-with-parent", "true"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _codex_binary(home=None):
+    home = Path.home() if home is None else Path(home)
+    mise_codex = home / ".local/share/mise/installs/codex/latest/bin/codex"
+    if mise_codex.exists():
+        return str(mise_codex)
+    found = shutil.which("codex")
+    return str(Path(found).resolve()) if found else "codex"
+
+
+def _copy_codex_auth(auth_src, state_dir):
+    state_dir.mkdir(parents=True, exist_ok=True)
+    auth_dst = state_dir / "auth.json"
+    if auth_src.exists() and not auth_dst.exists():
+        data = auth_src.read_bytes()
+        fd = os.open(auth_dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.chmod(auth_dst, 0o600)
+
+
+def agent(model, arm, url, prompt, *, work=None, state=None, use_bwrap=None):
     env = os.environ.copy()
     treatment = arm == "transfusion"
-    if model == "sonnet":
+    if model in ("sonnet", "opus"):
         env.update(ANTHROPIC_BASE_URL=url, ENABLE_TOOL_SEARCH="true",
                    CLAUDE_CODE_PROMPT_CACHE_TTL="1h", CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL="1h")
         cmd = ["claude", "-p", "--model", MODELS[model], "--permission-mode", "acceptEdits",
                "--allowedTools", "Bash(python3 -m unittest:*)", "Bash(node --test:*)",
                "--output-format", "json", "--no-session-persistence"]
         if treatment:
-            cmd += ["--autocompact", "193000"]
+            cmd += ["--autocompact", "200000" if model == "opus" else "193000"]
         cmd.append("--")
+    elif model == "astra":
+        home = Path.home()
+        codex_bin = _codex_binary(home)
+        provider_cfg = (
+            f'model_providers.tf={{name="Transfusion",base_url="{url}/v1",'
+            'wire_api="responses",requires_openai_auth=true,supports_websockets=false}'
+        )
+        codex_cmd = [
+            codex_bin, "exec",
+            "--sandbox", "workspace-write",
+            "--web-search", "disabled",
+            "--no-subagents",
+            "--ignore-user-config",
+            "--skip-git-repo-check",
+            "-m", MODELS[model],
+            "--effort", "medium",
+            "-c", 'model_provider="tf"',
+            "-c", provider_cfg,
+            "--json",
+        ]
+        want_bwrap = _bwrap_available() if use_bwrap is None else bool(use_bwrap)
+        if want_bwrap and work is not None and state is not None:
+            work_path, state_path = Path(work), Path(state)
+            state_path.mkdir(parents=True, exist_ok=True)
+            auth = home / ".codex/auth.json"
+            cmd = [
+                "bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                "--tmpfs", "/tmp", "--tmpfs", str(home),
+                "--unshare-pid", "--die-with-parent", "--chdir", str(work_path),
+            ]
+            for path in (home / ".local/share/mise", home / ".local/share/uv"):
+                if path.exists():
+                    cmd += ["--ro-bind", str(path), str(path)]
+            codex_path = Path(codex_bin)
+            if (codex_path.is_absolute() and codex_path.is_relative_to(home)
+                    and not codex_path.is_relative_to(home / ".local/share/mise")):
+                cmd += ["--ro-bind", str(codex_path), str(codex_path)]
+            cmd += ["--bind", str(state_path), str(home / ".codex")]
+            if auth.exists():
+                cmd += ["--ro-bind", str(auth), str(auth)]
+            cmd += ["--bind", str(work_path), str(work_path), *codex_cmd]
+            env.pop("CODEX_HOME", None)
+        else:
+            if state is not None:
+                state_path = Path(state)
+                _copy_codex_auth(home / ".codex/auth.json", state_path)
+                env["CODEX_HOME"] = str(state_path)
+            cmd = codex_cmd
     else:
         provider = MODELS[model].split("/")[0]
         config = {"provider": {provider: {"options": {"baseURL": f"{url}/up/{provider}/v1"}}}}
@@ -117,12 +227,71 @@ def telemetry(db):
         return [dict(zip(FIELDS, row)) for row in rows]
 
 
+def row_cost_usd(row):
+    return sum((r.get("cost_usd") or 0.0) for r in row.get("requests", []))
+
+
+def _p95(reqs, key):
+    vals = sorted(r[key] for r in reqs if r.get(key) is not None)
+    return vals[math.ceil(0.95 * len(vals)) - 1] if vals else None
+
+
+def _fmt_pair(a, b, unit=""):
+    sa = DASH if a is None else f"{a:g}" if isinstance(a, float) else str(a)
+    sb = DASH if b is None else f"{b:g}" if isinstance(b, float) else str(b)
+    suffix = f" {unit}" if unit and (sa != DASH or sb != DASH) else ""
+    return f"{sa} → {sb}{suffix}"
+
+
+def format_summary(model, done, tasks):
+    paired_tasks = [tid for tid in tasks if (tid, "vanilla") in done and (tid, "transfusion") in done]
+    n = len(paired_tasks)
+    if n == 0:
+        return f"Summary ({model}): 0/{len(tasks)} completed pairs"
+
+    arm_stats = {}
+    for arm in ARMS:
+        jobs = [done[tid, arm] for tid in paired_tasks]
+        reqs = [r for j in jobs for r in j["requests"]]
+        complete = all(j["complete"] and j["requests"] for j in jobs) and all(
+            r["status"] == 200 and r["tap_ok"] and r["api_output"] > 0 for r in reqs)
+        usd = sum((r.get("cost_usd") or 0.0) for r in reqs)
+        priced = complete and not model.endswith("-free") and all((r.get("cost_usd") or 0.0) > 0 for r in reqs)
+        ttfts = [r["ttft_ms"] for r in reqs if (r.get("ttft_ms") or 0) > 0]
+        arm_stats[arm] = dict(
+            solved=sum(1 for j in jobs if j["solved"]),
+            usd=usd,
+            priced=priced,
+            ttft=median(ttfts) if ttfts and complete else None,
+            proxy_p95=_p95(reqs, "proxy_us") if complete else None,
+            prep_p95=_p95(reqs, "prep_us") if complete else None,
+            store_wait_p95=_p95(reqs, "store_wait_us") if complete else None,
+        )
+
+    v, t = arm_stats["vanilla"], arm_stats["transfusion"]
+    total_usd = v["usd"] + t["usd"]
+    if v["priced"] and t["priced"] and v["usd"] > 0:
+        savings = f"{1 - t['usd'] / v['usd']:.1%}"
+        cost_str = f"total USD ${total_usd:.5f} (${v['usd']:.5f} → ${t['usd']:.5f}, savings {savings})"
+    else:
+        cost_str = f"total USD ${total_usd:.5f} (unpriced/incomplete, savings {DASH})" if total_usd > 0 else f"unpriced/incomplete (savings {DASH})"
+
+    line1 = f"Summary ({model}): {n}/{len(tasks)} pairs | solved {v['solved']}/{n} → {t['solved']}/{n} | {cost_str}"
+    line2 = (
+        f"  median TTFT {_fmt_pair(v['ttft'], t['ttft'], 'ms')} | "
+        f"proxy p95 {_fmt_pair(v['proxy_p95'], t['proxy_p95'], 'µs')} | "
+        f"prep p95 {_fmt_pair(v['prep_p95'], t['prep_p95'], 'µs')} | "
+        f"store_wait p95 {_fmt_pair(v['store_wait_p95'], t['store_wait_p95'], 'µs')}"
+    )
+    return f"{line1}\n{line2}"
+
+
 def attempt(args, task, arm):
     with tempfile.TemporaryDirectory(prefix="tf_pair_") as tmp:
-        work, db = Path(tmp) / "repo", Path(tmp) / "run.sqlite"
+        work, state, db = Path(tmp) / "repo", Path(tmp) / "state", Path(tmp) / "run.sqlite"
         materialize_task(task.task_id, work)
-        with proxy(args.binary, db, arm) as url:
-            cmd, env = agent(args.model, arm, url, task.prompt)
+        with proxy(args.binary, db, arm, model=args.model, standard_tier=args.standard_tier) as url:
+            cmd, env = agent(args.model, arm, url, task.prompt, work=work, state=state)
             start = time.monotonic()
             rc, _, err, timeout = _run_with_process_group(cmd, work, args.timeout, env)
             seconds = round(time.monotonic() - start, 3)
@@ -152,21 +321,32 @@ def main(argv=None):
             if row["model"] != args.model or key in done or row["arm"] not in ARMS:
                 raise ValueError("incompatible resume file")
             done[key] = row
+    spent_usd = sum(row_cost_usd(r) for r in done.values())
     with args.out.open("a" if args.resume else "x") as out:
         for i, task_id in enumerate(args.tasks):
+            missing_arms = [arm for arm in pair_order(i) if (task_id, arm) not in done]
+            if missing_arms and args.max_usd is not None and spent_usd >= args.max_usd:
+                print(
+                    f"Stopping before {task_id}: cumulative billed USD ${spent_usd:.5f} "
+                    f">= --max-usd ${args.max_usd:.5f}",
+                    flush=True,
+                )
+                break
             for arm in pair_order(i):
                 key = task_id, arm
                 if key not in done:
                     row = attempt(args, get_task(task_id), arm)
                     print(json.dumps(row, allow_nan=False), file=out, flush=True)
                     done[key] = row
+                    spent_usd += row_cost_usd(row)
             print(f"{i+1}/{len(args.tasks)} {task_id}", end="")
             for arm in ARMS:
                 row = done[task_id, arm]
-                cost = sum(r["cost_usd"] for r in row["requests"])
+                cost = row_cost_usd(row)
                 usd = f"${cost:.5f}" if row["complete"] and cost and not args.model.endswith("-free") else "unpriced/incomplete"
                 print(f"  {arm} {'PASS' if row['solved'] else 'FAIL'} {row['seconds']}s {usd}", end="")
             print(flush=True)
+    print(format_summary(args.model, done, args.tasks), flush=True)
     if args.update_benchmarks:
         subprocess.run([sys.executable, ROOT / "bench/update_benchmarks.py"], check=True)
 

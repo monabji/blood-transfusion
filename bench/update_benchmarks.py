@@ -11,9 +11,25 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 RESULTS = ROOT / "bench/results"
-NAMES = {"sonnet": "Claude Sonnet 5.6", "opus": "Claude Opus 5.6", "haiku": "Claude Haiku 5.5",
-         "gemini-helium": "Gemini Helium", "astra": "GPT-6.3 Astra",
-         "flash-free": "DeepSeek v4.1 Flash / Free", "ember-free": "Muse Ember 1.1 Free"}
+NAMES = {
+    "sonnet": "Claude Sonnet 5.6",
+    "opus": "Claude Opus 5.6",
+    "haiku": "Claude Haiku 5.5",
+    "gemini-helium": "Gemini Helium",
+    "astra": "GPT-6.3 Astra",
+    "deepseek-go": "DeepSeek v4.1 Flash",
+    "ember-go": "Muse Ember 1.1",
+    "flash-free": "DeepSeek v4.1 Flash / Free",
+    "ember-free": "Muse Ember 1.1 Free",
+}
+PASS_FIELDS = (
+    "saved_logs_bytes",
+    "saved_dedup_bytes",
+    "saved_junk_bytes",
+    "saved_slicer_bytes",
+    "saved_tools_bytes",
+    "saved_system_bytes",
+)
 ARMS = ("vanilla", "transfusion")
 AGENTS = ("Claude Code", "Codex", "OpenCode")
 DASH = "—"
@@ -105,6 +121,11 @@ def paired(rows):
     return [[p[a] for p in matches] for a in ARMS], len(groups) - len(matches)
 
 
+def _p95(req, key):
+    vals = sorted(r[key] for r in req if r.get(key) is not None)
+    return vals[math.ceil(.95 * len(vals)) - 1] if vals else None
+
+
 def stats(rows, free=False):
     req = [r for job in rows for r in job["requests"]]
     total = lambda key: sum(r[key] for r in req)
@@ -113,14 +134,28 @@ def stats(rows, free=False):
     denom = total("api_input") + total("api_cache_read") + total("api_cache_write")
     priced = complete and not free and all((r.get("cost_usd") or 0) > 0 for r in req)
     times = [r["ttft_ms"] for r in req if (r.get("ttft_ms") or 0) > 0]
-    proxy = sorted(r["proxy_us"] for r in req if r.get("proxy_us") is not None)
+    proxy_p95 = _p95(req, "proxy_us")
+    prep_p95 = _p95(req, "prep_us")
+    store_wait_p95 = _p95(req, "store_wait_us")
+    passes = {
+        k: (sum(int(r.get(k) or 0) for r in req)
+            if complete and any(r.get(k) is not None for r in req) else None)
+        for k in PASS_FIELDS
+    }
+    cache_saved = (
+        sum((r.get("saved_cache_usd") or 0.0) for r in req)
+        if priced and any(r.get("saved_cache_usd") is not None for r in req) else None
+    )
     return dict(n=len(rows), quality=f"{sum(j['solved'] for j in rows)}/{len(rows)}",
                 seconds=sum(j["seconds"] for j in rows), usd=total("cost_usd") if priced else None,
                 hit=f"{100*total('api_cache_read')/denom:.1f}%" if complete and denom else DASH,
                 ttft=f"{median(times):g}" if times and complete else DASH,
-                proxy=proxy[math.ceil(.95*len(proxy))-1] if proxy and complete else DASH,
+                proxy=proxy_p95 if proxy_p95 is not None and complete else DASH,
+                prep_p95=prep_p95 if prep_p95 is not None and complete else DASH,
+                store_wait_p95=store_wait_p95 if store_wait_p95 is not None and complete else DASH,
+                saved_cache_usd=cache_saved,
                 trimmed=total("orig_est_tokens")-total("sent_est_tokens") if complete else DASH,
-                failures=total("fail_open"), complete=complete)
+                failures=total("fail_open"), complete=complete, **passes)
 
 
 def live_results(paths):
@@ -175,6 +210,8 @@ def scoreboard(live, local, compact):
 
 def live_table(live):
     rows = []
+    breakdown_rows = []
+    has_breakdown = False
     notes = []
     for model, (a, b, missing) in live.items():
         if missing:
@@ -186,12 +223,32 @@ def live_table(live):
                      comparison(a,b,"hit"), comparison(a,b,"trimmed"), comparison(a,b,"ttft"),
                      f"{a['seconds']:.2f} → {b['seconds']:.2f}", comparison(a,b,"proxy"),
                      comparison(a,b,"failures")])
+        if (any(b[k] is not None for k in PASS_FIELDS) or b["prep_p95"] != DASH
+                or b["store_wait_p95"] != DASH or b["saved_cache_usd"] is not None):
+            has_breakdown = True
+        breakdown_rows.append([
+            NAMES[model],
+            *[f"{b[k]:,}" if b[k] is not None else DASH for k in PASS_FIELDS],
+            f"${b['saved_cache_usd']:.5f}" if b["saved_cache_usd"] is not None else DASH,
+            comparison(a, b, "prep_p95"),
+            comparison(a, b, "store_wait_p95"),
+        ])
         if not a["complete"] or not b["complete"]:
             notes.append(f"{NAMES[model]} has incomplete usage. Quality and wall time include failed attempts.")
     body = table(["Model", "Tasks N", "Pass@1", "Billed USD Δ", "Cache hit %", "Est. tokens trimmed",
                   "Median TTFT ms", "Wall s", "Proxy p95 µs", "Fail-open"], rows) if rows else (
         "Pending run — execute `python3 bench/run_v3_ab.py` (live Sonnet quota).")
-    return "\n\n".join([body, *notes,
+    parts = [body]
+    if has_breakdown and breakdown_rows:
+        parts.append(
+            "**Per-pass attribution & latency breakdown (treatment bytes saved; vanilla → treatment p95 µs)**\n\n"
+            + table(
+                ["Model", "Logs B", "Dedup B", "Junk B", "Slicer B", "Tools B", "System B",
+                 "Cache USD saved", "Prep p95 µs", "Store-wait p95 µs"],
+                breakdown_rows,
+            )
+        )
+    return "\n\n".join([*parts, *notes,
         "Order alternates by task. Both arms use fresh copies and the same visible and hidden tests. "
         "USD Δ is treatment minus control. Free routes and incomplete prices stay blank. "
         "TTFT pools positive request samples. Token trimming sums estimated original minus sent tokens, including replays."])
