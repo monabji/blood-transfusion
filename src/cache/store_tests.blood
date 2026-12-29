@@ -736,3 +736,93 @@ test "stores written before the System pass gain its column and stay readable wi
         assert after.len() == 2u64 && after[0].saved_system_bytes == 0 && after[1].saved_system_bytes == 9
     }
 }
+
+test "prepared block and snapshot statements bind any text exactly and keep the first writer" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_telemetry_schema()?
+        let odd: Vec<str> = ["plain", "", "it's \"quoted\" ? $1 :name", "'); DROP TABLE compressed_blocks; --", "é日😀\n\t\\", "${"long ".repeat(20_000u64)}end"]
+        // One connection, many rows: every statement is reused with new values, hits and misses mixed.
+        for round in [1i64, 2i64] {
+            for i in 0u64..odd.len() {
+                let text = odd[i]
+                let row = CompressedBlockRow {
+                    session_id: "s$i", tool_use_id: text.clone(), content_hash: "h$i", pass_ver: round, orig_bytes: 1_000_000, comp_bytes: 7,
+                    comp_text: "$round:$text", pass_name: "p$round", unchanged: if i == 1u64 { 5 } else { 0 },
+                }
+                assert insert_compressed_block(row)? == (round == 1)
+                let .Some(got) = lookup_compressed_block("s$i", text, "h$i")? else { assert false; return }
+                assert got.pass_ver == 1 && got.orig_bytes == 1_000_000 && got.comp_bytes == 7 && got.pass_name == "p1"
+                assert got.tool_use_id == text && got.content_hash == "h$i"
+                assert got.unchanged == (if i == 1u64 { 1 } else { 0 }) && got.comp_text == (if i == 1u64 { "" } else { "1:$text" })
+                assert lookup_compressed_block("s$i", text, "other")? is .None
+                assert lookup_compressed_block("S$i", text, "h$i")? is .None
+
+                let snap = FileSnapshotRow { session_id: "s$i", file_path: text.clone(), content_hash: "h", turn_seen: round * 2, content: "$round:$text" }
+                assert insert_file_snapshot(snap)?
+                snap.turn_seen = round * 2 - 1
+                snap.content = "older"
+                assert !insert_file_snapshot(snap)?
+                let .Some(latest) = lookup_latest_file_snapshot("s$i", text)? else { assert false; return }
+                assert latest.turn_seen == round * 2 && latest.content == "$round:$text" && latest.file_path == text
+                assert lookup_latest_file_snapshot("s$i", "$text?")? is .None
+            }
+        }
+        assert count_compressed_blocks()? == 6 && count_file_snapshots()? == 6
+    }
+}
+
+test "prepared statements survive a failed batch and a schema change by another connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-prepared-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("p.sqlite")?
+        let healthy = std.sync.Atomic.new<bool>(true)
+        let ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(8)
+        let row = CompressedBlockRow {
+            session_id: "s", tool_use_id: "a", content_hash: "h", pass_ver: 1, orig_bytes: 9, comp_bytes: 5, comp_text: "one", pass_name: "p", unchanged: 0,
+        }
+        let snap = FileSnapshotRow { session_id: "s", file_path: "f", content_hash: "h", turn_seen: 1, content: "x" }
+        scope {
+            let worker = fork { run_store_worker(db_path, true, healthy, ch) }
+            assert await_store_ready(ch)
+            assert save_blocks(ch, [row.clone()], [snap.clone()]) is .Some(_)
+            // Another process changes the schema under the worker's prepared statements.
+            for change in [
+                "ALTER TABLE compressed_blocks ADD COLUMN later TEXT DEFAULT 'z'", "ALTER TABLE file_snapshots ADD COLUMN later TEXT",
+                "CREATE TRIGGER stop_block BEFORE INSERT ON compressed_blocks WHEN NEW.tool_use_id = 'bad' BEGIN SELECT RAISE(ABORT, 'no'); END",
+            ] {
+                let changed: bool = try {
+                    provide { sql.sqlite.Open(db_path, .{}) } { let _ = sql.exec(change, [])? }
+                    true
+                } catch {
+                    e => { std.test.fail_msg("$change: $e"); false }
+                }
+                assert changed
+                let next = row.clone()
+                next.tool_use_id = "after ${change.len()}"
+                snap.turn_seen += 1
+                let .Some(won) = save_blocks(ch, [move next, row.clone()], [snap.clone()]) else { assert false; return }
+                assert won.len() == 2u64 && won[1].comp_text == "one"
+            }
+            // A row that fails takes its whole batch back, and the next batch works.
+            let good = row.clone()
+            good.tool_use_id = "good"
+            let bad = row.clone()
+            bad.tool_use_id = "bad"
+            assert save_blocks(ch, [good.clone(), move bad], []) is .None
+            let keys: Vec<BlockLookupKey> = [BlockLookupKey { session_id: "s", tool_use_id: "good", content_hash: "h" }]
+            let .Some(found) = lookup_blocks_read_through(ch, move keys, STORE_READY_TIMEOUT_NS) else { assert false; return }
+            assert found[0] is .Absent
+            assert save_blocks(ch, [move good], []) is .Some(_)
+            std.sync.Channel.close(ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+        assert healthy.load(.Acquire)
+        std.sync.Channel.close_drain(move ch) { move c => release_store_command(move c) }
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            assert count_compressed_blocks()? == 5
+            let .Some(latest) = lookup_latest_file_snapshot("s", "f")? else { assert false; return }
+            assert latest.turn_seen == 4 && count_file_snapshots()? == 1
+        }
+    }
+}

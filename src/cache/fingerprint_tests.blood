@@ -262,3 +262,337 @@ test "Gemini systemInstruction scalar and text parts share a stable session acro
     assert a.valid && a.has_first_user && a.system_hash.len() == 64u64
     assert a == b && a.session_id != c.session_id
 }
+
+/// The span-recursive encoder that stored session IDs came from, kept as the oracle for the single-pass one.
+priv fn cj_oracle(raw: [u8], mut h: std.crypto.Sha256, depth: u64) fails { std.json.Bad } {
+    if depth > 64u64 {
+        fail std.json.Bad { at: 0, expected: "nesting <= 64", found: .Other }
+    }
+    let p = std.json.Pull.with_surrogates(raw, std.json.Surrogates.Reject)
+    match p.peek_kind()? {
+        .Object => {
+            p.enter_object()?
+            let keys: Vec<str> = []
+            let spans: Vec<(u64, u64)> = []
+            while true {
+                let .Some(k) = p.next_field_key()? else { break }
+                if std.json.key_eq(k, "cache_control") {
+                    p.skip_value()?
+                    continue
+                }
+                let key = std.json.key_str(k)?
+                let from: u64 = skip_ws_bytes(raw, p.offset())
+                p.skip_value()?
+                // Repeated keys keep their source order.
+                let at: u64 = keys.len()
+                while at > 0u64 && std.bytes.cmp(key, keys[at - 1u64]) == .Less { at -= 1u64 }
+                keys.push(key)
+                spans.push((from, p.offset()))
+                let i: u64 = keys.len() - 1u64
+                while i > at { keys.swap(i, i - 1u64); spans.swap(i, i - 1u64); i -= 1u64 }
+            }
+            update_framed(mut h, "obj", u64_le_bytes(keys.len()))
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let (from, to) = spans[i]
+                update_framed(mut h, "ok", keys[i])
+                cj_oracle(raw[from..to], mut h, depth + 1u64)?
+                i += 1u64
+            }
+        },
+        .Array => {
+            p.enter_array()?
+            let spans: Vec<(u64, u64)> = []
+            while true {
+                let .Some(_) = p.next_elem_kind()? else { break }
+                let from: u64 = skip_ws_bytes(raw, p.offset())
+                p.skip_value()?
+                spans.push((from, p.offset()))
+            }
+            update_framed(mut h, "arr", u64_le_bytes(spans.len()))
+            for (from, to) in spans.view_of() { cj_oracle(raw[from..to], mut h, depth + 1u64)? }
+        },
+        .Str => {
+            let scratch = std.bytes.Bytes.new()
+            update_framed(mut h, "str", p.read_str_bytes(mut scratch)?)
+        },
+        .Number => update_framed(mut h, "num", p.read_raw()?),
+        .Bool => update_framed(mut h, "bool", if p.read_bool()? { b"1" } else { b"0" }),
+        .Null => {
+            p.read_null()?
+            update_framed(mut h, "null", b"")
+        },
+    }
+}
+
+/// Canonical digest of `raw` from the real encoder or the oracle, empty when it is refused.
+priv fn cj_hex(raw: str, oracle: bool, depth: u64) -> str {
+    let h = std.crypto.Sha256.new()
+    let scratch = std.bytes.Bytes.new()
+    let ok: bool = try {
+        if oracle { cj_oracle(raw, mut h, depth)? } else { hash_canonical_json(raw, mut h, mut scratch, depth)? }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    let digest: [u8; 32] = h.finish()
+    if ok { bytes_to_hex_lower(digest) } else { "" }
+}
+
+/// The digest both encoders agree on.
+priv fn cj_same(raw: str, depth: u64) -> str needs { std.test.Asserts } {
+    let got = cj_hex(raw, false, depth)
+    let want = cj_hex(raw, true, depth)
+    if got != want {
+        let head: str = if raw.len() > 400u64 { "${raw.len()} bytes" } else { raw.clone() }
+        std.test.fail_msg("canonical hash changed at depth $depth: $head")
+    }
+    got
+}
+
+test "canonical hash keeps every value kind, key order and cache_control rule of the original encoder" {
+    let docs: Vec<str> = [
+        "{}", "[]", "\"\"", "0", "-0", "0.0", "1", "1.0", "1e5", "1E5", "-12.5e-3", "true", "false", "null", "\"1\"", "\"null\"",
+        "[[]]", "[{}]", "{\"a\":{}}", "{\"a\":[]}", "[1,2]", "[2,1]", "[1,[2]]", "[[1],2]", "[null,true,false,0,\"\"]",
+        r#"{"a":1,"b":2}"#, r#"{"a":1,"b":{"c":2}}"#, r#"{"a":{"b":1},"c":2}"#, r#"{"a":[1,{"b":2}],"c":3}"#,
+        r#"{"a":1,"a":2}"#, r#"{"a":2,"a":1}"#, r#"{"":1,"a":2,"ab":3,"abc":4}"#,
+        r#"{"type":"object","required":["b","a"],"properties":{"b":{"type":"string","enum":["x",null]},"a":{"minimum":0}}}"#,
+        r#"["a\u00e9\n\t\"\\\/","\ud83d\ude00"]"#, r#"{"cache_contro":1}"#, r#"{"cache_controls":1}"#, r#""cache_control""#, r#"["cache_control"]"#,
+        r#"{"data":"YWJj+/=="}"#, r#"{"data":{"data":["YWJj"]}}"#,
+    ]
+    let seen: Vec<str> = []
+    for doc in docs.view_of() {
+        let hex = cj_same(doc, 0u64)
+        assert hex.len() == 64u64 && !seen.contains(hex)
+        seen.push(hex)
+    }
+    // Spellings of one value: key order, whitespace, escapes and stripped `cache_control` never matter.
+    let groups: Vec<Vec<str>> = [
+        [r#"{"a":1,"b":[true,{"c":null,"d":"x"}]}"#, r#"{"b":[true,{"d":"x","c":null}],"a":1}"#,
+         " {\n\t\"b\" : [ true , { \"d\" : \"x\" , \"c\" : null } ] ,\r\n \"a\" : 1 } ", r#"{"\u0062":[true,{"d":"\u0078","\u0063":null}],"a":1}"#,
+         r#"{"cache_control":{"type":"ephemeral"},"b":[true,{"d":"x","cache_control":null,"c":null}],"a":1,"cache_control":[{"z":[]}]}"#,
+         r#"{"b":[true,{"cache\u005fcontrol":{"ttl":"1h"},"d":"x","c":null}],"\u0063ache_control":1,"a":1}"#],
+        ["{}", r#"{"cache_control":{"type":"ephemeral"}}"#, " { } "],
+        [r#"{"":3,"a":2,"ab":1,"b":0,"é":5,"日":4}"#, r#"{"日":4,"\u00e9":5,"b":0,"ab":1,"a":2,"":3}"#],
+        [r#"{"a":1,"a":2,"b":3,"b":4}"#, r#"{"b":3,"a":1,"b":4,"a":2}"#],
+        [r#"{"s":"é/\n😀"}"#, r#"{"s":"\u00E9\/\u000a\uD83D\uDE00"}"#],
+    ]
+    for group in groups.view_of() {
+        let first = cj_same(group[0], 0u64)
+        assert first.len() == 64u64
+        for doc in group.view_of() { assert cj_same(doc, 0u64) == first }
+    }
+    for bad in ["", "{", "[", "{\"a\"}", "{\"a\":}", "{\"a\":1,}", "[1,]", "[1 2]", "{\"a\":1 \"b\":2}", "{a:1}", "tru", "\"\\q\"", "[01]",
+                "{\"a\":\"\\ud800\"}", "{\"\\ud800\":1}", "{\"cache_control\":}", "{\"cache_control\":[1}"] {
+        assert cj_same(bad, 0u64) == ""
+    }
+}
+
+test "canonical hashes recorded from the original encoder still hold" {
+    // Session IDs in existing databases are built from these. A different value here orphans every one of them.
+    for (doc, want) in [
+        (r#"{"type":"object","required":["b","a"],"properties":{"b":{"type":"string","enum":["x",null]},"a":{"minimum":0,"cache_control":1,"big":[true,-1.5e3]}},"a\u00e9\n":"\ud83d\ude00"}"#,
+         "2e9fb2cf86ad59360f74ccbfcb8f51592e1d7adbe1c9a4a1b9fbfe39e60b216e"),
+        ("{\"source\":{\"type\":\"base64\",\"data\":\"${"abc\\/".repeat(20_000u64)}\"},\"n\":[1,{}]}",
+         "765c3a1d6467ea8096b3f46625fa0d3980145e2429ef0c02099de48f6ed9ea5c"),
+        ("[${"{\"b\":2,\"a\":[1]},".repeat(6_000u64)}null]", "8d4625921782c12e0fcc8d2d2ae017b19a1f9c02599999bb255c7e67dae21d47"),
+    ] {
+        assert cj_same(doc, 0u64) == want
+    }
+}
+
+test "canonical hash sorts many keys stably, whatever order they arrive in" {
+    let rng = std.rand.seeded(11u64)
+    for n in [2u64, 15u64, 16u64, 17u64, 33u64, 400u64] {
+        let fields: Vec<str> = []
+        let i: u64 = 0u64
+        while i < n { fields.push("\"k${i * 7919u64 % 1009u64}\":{\"z\":$i,\"a\":[$i]}"); i += 1u64 }
+        let first = cj_same("{${std.text.join(fields, ",")}}", 0u64)
+        assert first.len() == 64u64
+        for _ in 0..4u64 {
+            rng.shuffle(mut fields)
+            assert cj_same("{${std.text.join(fields, ",")}}", 0u64) == first
+        }
+        // The same key throughout: only source order can tell the members apart.
+        let same: Vec<str> = []
+        i = 0u64
+        while i < n { same.push("\"k\":$i"); i += 1u64 }
+        let ordered = cj_same("{\"m\":0,${std.text.join(same, ",")}}", 0u64)
+        same.swap(0u64, n - 1u64)
+        assert cj_same("{\"m\":0,${std.text.join(same, ",")}}", 0u64) != ordered
+    }
+}
+
+test "canonical hash accepts 64 levels and refuses 65 in small and large values" {
+    for pad in [0u64, 70_000u64] {
+        let text = w4b_repeat("p", pad)
+        for (open, close) in [("[", "]"), ("{\"k\":", "}"), ("[{\"k\":", "}]")] {
+            let step: u64 = if open == "[{\"k\":" { 2u64 } else { 1u64 }
+            for base in [0u64, 1u64, 49u64, 50u64, 63u64, 64u64, 65u64] {
+                for levels in [0u64, 2u64, 12u64, 14u64, 16u64, 62u64, 64u64, 66u64] {
+                    let doc = "${open.repeat(levels / step)}\"$text\"${close.repeat(levels / step)}"
+                    assert (cj_same(doc, base) != "") == (base + levels <= 64u64)
+                }
+            }
+        }
+    }
+    // A stripped value is only skipped, so its depth never counted.
+    assert cj_same("{\"cache_control\":${"[".repeat(80u64)}${"]".repeat(80u64)}}", 0u64) == cj_same("{}", 0u64)
+}
+
+test "canonical hash is the same on both sides of the buffered size limit" {
+    let limit: u64 = 65_536u64
+    for (head, tail) in [
+        (r#"{"b":{"y":"#, r#","x":[1,{"cache_control":{},"k":null}]},"a":"tail"}"#),
+        (r#"{"source":{"type":"base64","media_type":"image/png","data":"#, r#"},"type":"image"}"#),
+        (r#"[{"data":"#, r#","cache_control":{"type":"ephemeral"}},{"b":2,"a":1}]"#),
+        ("[", ",[3,{\"b\":1,\"a\":2}]]"), ("", ""),
+    ] {
+        for unit in ["A", "abc\\/", "abc\\u002f", "\\n\\u00e9é"] {
+            // Around the limit for the whole value first, then for the string alone.
+            for target in [limit - head.len() - tail.len(), limit] {
+                for near in [target - 1u64, target, target + 1u64, target * 3u64] {
+                    let fill: u64 = near - 2u64
+                    let text = "\"${unit.repeat(fill / unit.len())}${"x".repeat(fill % unit.len())}\""
+                    assert text.len() == near
+                    assert cj_same("$head$text$tail", 0u64).len() == 64u64
+                }
+            }
+        }
+        assert cj_same("$head\"${"A".repeat(limit)}\\q\"$tail", 0u64) == ""
+        assert cj_same("$head\"${"A".repeat(limit)}\\ud800\"$tail", 0u64) == ""
+    }
+}
+
+/// A random JSON value with the shapes tool schemas, documents and hostile bodies have.
+priv fn cj_random(mut rng: std.rand.Rng, mut b: std.bytes.Bytes, depth: u64) {
+    let roll: u64 = rng.below(if depth > 5u64 { 7u64 } else { 12u64 })
+    if roll < 3u64 {
+        let texts: [str; 8] = ["\"\"", "\"plain\"", "\"é日😀\"", "\"a\\n\\\"\\\\\\/b\"", "\"\\u00e9\\ud83d\\ude00\"", "\"cache_control\"", "\"\\u0000\"", "\"{\\\"a\\\":[1]}\""]
+        b.push_str(texts[rng.below(8u64)])
+    } else if roll < 5u64 {
+        let numbers: [str; 6] = ["0", "-1", "3.50", "1e9", "2E-3", "18446744073709551616"]
+        b.push_str(numbers[rng.below(6u64)])
+    } else if roll == 5u64 {
+        b.push_str(if rng.below(2u64) == 0u64 { "true" } else { "false" })
+    } else if roll == 6u64 {
+        b.push_str("null")
+    } else {
+        let object: bool = roll > 8u64
+        let gaps: [str; 4] = ["", "", " ", "\n\t"]
+        let n: u64 = rng.below(if rng.below(12u64) == 0u64 { 40u64 } else { 6u64 })
+        b.push_str(if object { "{" } else { "[" })
+        for i in 0u64..n {
+            if i > 0u64 { b.push_str(",") }
+            b.push_str(gaps[rng.below(4u64)])
+            if object {
+                let keys: [str; 14] = ["type", "name", "description", "properties", "required", "cache_control", "cache\\u005fcontrol",
+                    "a", "\\u0061", "ab", "", "é", "data", "z"]
+                b.push_str("\"${keys[rng.below(14u64)]}\"${gaps[rng.below(4u64)]}:${gaps[rng.below(4u64)]}")
+            }
+            cj_random(mut rng, mut b, depth + 1u64)
+            b.push_str(gaps[rng.below(4u64)])
+        }
+        b.push_str(if object { "}" } else { "]" })
+    }
+}
+
+test "canonical hash matches the original encoder on random and damaged values" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let round: u64 = 0u64
+    while round < 60u64 {
+        let b = std.bytes.Bytes.new()
+        cj_random(mut rng, mut b, 0u64)
+        assert cj_same(b.to_str()?, 0u64).len() == 64u64
+        // One byte overwritten or cut off must be judged the same way too.
+        let cut: u64 = rng.below(b.len())
+        let hurt: [u8; 8] = [34u8, 44u8, 58u8, 92u8, 93u8, 123u8, 125u8, 48u8]
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(b.view_of()[0u64..cut])
+        if rng.below(2u64) == 0u64 {
+            bad.push_byte(hurt[rng.below(8u64)])
+            bad.push_bytes(b.view_of()[cut + 1u64..b.len()])
+        }
+        let _ = cj_same(std.text.from_utf8_lossy(bad.view_of()), 0u64)
+        round += 1u64
+    }
+}
+
+/// `tools_hash` as the original per-tool encoder framed it.
+priv fn cj_tools_oracle(tools: Vec<str>) -> str fails { std.json.Bad } {
+    let h = std.crypto.Sha256.new()
+    for tool in tools.view_of() {
+        update_framed(mut h, "tool_start", b"")
+        cj_oracle(tool, mut h, 0u64)?
+        update_framed(mut h, "tool_end", b"")
+    }
+    let digest: [u8; 32] = h.finish()
+    bytes_to_hex_lower(digest)
+}
+
+test "tools hash matches the original encoder across flush and size limits, with and without the memo" {
+    let rng = std.rand.seeded(77u64)
+    let route = RouteKind.AnthropicMessages
+    // Array sizes around one flush, several flushes, and the limit where tools are read one by one.
+    for target in [40u64, 16_000u64, 16_500u64, 33_000u64, 65_535u64, 65_536u64, 65_537u64, 210_000u64] {
+        for big in [0u64, 15_900u64, 70_000u64] {
+            let tools: Vec<str> = []
+            let size: u64 = 2u64
+            if big > 0u64 {
+                tools.push("{\"name\":\"big\",\"description\":\"${"d".repeat(big)}\",\"cache_control\":{\"type\":\"ephemeral\"}}")
+                size += tools[0].len()
+            }
+            while size + 2_000u64 < target {
+                let b = std.bytes.Bytes.new()
+                cj_random(mut rng, mut b, 1u64)
+                let at: u64 = tools.len()
+                tools.push("{\"name\":\"t$at\",\"input_schema\":${b.to_str()?},\"description\":\"${"w".repeat(rng.below(900u64))}\"}")
+                size += tools[at].len() + 1u64
+            }
+            // The last tool makes the array exactly `target` bytes long.
+            if size + 60u64 < target {
+                let frame: u64 = "{\"z\":\"\",\"a\":1}".len() + (if tools.len() > 0u64 { 1u64 } else { 0u64 })
+                tools.push("{\"z\":\"${"e".repeat(target - size + (if tools.len() > 0u64 { 1u64 } else { 0u64 }) - frame)}\",\"a\":1}")
+            }
+            if tools.len() == 0u64 { tools.push("{\"z\":1}") }
+            let raw = "[${std.text.join(tools, ",")}]"
+            let want = cj_tools_oracle(tools)?
+            let body = tdm_body("tools", raw, "")
+            let plain = scan_llm_request(route, body, "")
+            assert !plain.fail_open && plain.fingerprint.tools_hash == want
+            let memo = ToolsDigestMemo {}
+            let cold = scan_llm_request_with_memo(route, body, "", Option.Some(memo))
+            assert cold.fingerprint == plain.fingerprint
+            let .Some(entry) = cold.tools_learned else { assert false; return }
+            memo.put(entry)
+            assert scan_llm_request_with_memo(route, body, "", Option.Some(memo)).fingerprint == plain.fingerprint
+            // A tool that breaks off is refused whatever its position and size.
+            let broken = "[${std.text.join(tools, ",")},{\"name\":\"\\ud800\"}]"
+            assert scan_llm_request(route, tdm_body("tools", broken, ""), "").fail_open
+            assert scan_llm_request_with_memo(route, tdm_body("tools", broken, ""), "", Option.Some(memo)).fail_open
+        }
+    }
+}
+
+test "remembered tools are used only for the exact bytes they were hashed from" {
+    let raw = r#"[{"name":"Read","description":"a"},{"name":"Write"}]"#
+    // Digests no encoder would produce show where the answer came from.
+    let entry = ToolsDigestEntry { raw: std.crypto.sha256("raw"), canon: std.crypto.sha256("canon") }
+    let memo = ToolsDigestMemo {}
+    for (sent, same) in [(raw.clone(), true), (r#"[{"name":"Read","description":"b"},{"name":"Write"}]"#, false),
+                         (r#"[{"name":"Read","description":"a"},{"name":"Write"} ]"#, false), (r#"[{"name":"Read","description":"a"}]"#, false)] {
+        let kept = std.bytes.Bytes.new()
+        kept.push_str(raw)
+        let acc = FingerprintAccumulator.new()
+        let scratch = std.bytes.Bytes.new()
+        let p = std.json.Pull.with_surrogates(sent, std.json.Surrogates.Reject)
+        feed_tools_pull_memo(mut acc, mut p, mut scratch, Option.Some(memo), Option.Some(ToolsSeen { raw: move kept, entry }))?
+        assert p.at_end() && acc.has_tools
+        assert (acc.tools_digests() == Option.Some(entry)) == same
+        assert (acc.tools_learned() is .None) == same
+        if !same {
+            assert acc.tools_raw_digest == Option.Some(std.crypto.sha256(sent))
+            assert acc.finish(.AnthropicMessages, "").tools_hash == scan_llm_request(.AnthropicMessages, tdm_body("tools", sent, ""), "").fingerprint.tools_hash
+        }
+    }
+}

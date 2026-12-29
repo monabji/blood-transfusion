@@ -2959,3 +2959,136 @@ test "image dedup removes 100 KiB from the wire but credits at most 1600 estimat
         assert cold[0].text == first[0].text && cold[0].replayed == 6_400u64 && cold[0].fresh == 0u64
     }
 }
+
+/// The raw `tools` array the only checkpoint remembers, empty when it remembers none, and whether its bytes are counted.
+priv fn rt_remembered(t: CptTwins) -> (str, bool) {
+    t.fast.with { mut st =>
+        let cp = st.checkpoints.slots[0]
+        let base: u64 = measure_checkpoint(cp)
+        match cp.scan.tools_seen {
+            .Some(seen) => (std.text.from_utf8_lossy(seen.raw.view_of()), st.checkpoints.bytes == base + seen.raw.cap() && seen.raw.cap() >= seen.raw.len()),
+            .None => ("", st.checkpoints.bytes == base),
+        }
+    }
+}
+
+test "tools after the conversation are remembered per turn and never outlive a change" {
+    let read = "{\"name\":\"Read\",\"description\":\"${"file ".repeat(4_000u64)}\",\"input_schema\":{\"type\":\"object\"}}"
+    let changed = read.replace("\"Read\"", "\"Raed\"") // the same length, a different tool
+    let respelled = "$read "
+    for mode in [transfusion.compress.CompressionMode.Safe, transfusion.compress.CompressionMode.Aggressive] {
+        let t = cpt_twins(4096u64)
+        let s = cpt_script(31u64)
+        let ids: Vec<str> = []
+        for (tools, after) in [
+            (read.clone(), true), (read.clone(), true), (changed.clone(), true), (changed.clone(), true), (read.clone(), true),
+            (respelled.clone(), true), (read.clone(), false), (read.clone(), true), ("", true), (read.clone(), true),
+        ] {
+            cpt_step(mut s)
+            let body = cpt_render(.AnthropicMessages, s.items, CptShape { items_first: after, tools: tools.clone(), billing: "b${ids.len()}" })
+            // Bytes, statistics and cache state against a twin that hashes everything every turn.
+            if cpt_compare(t, CptRequest { route: .AnthropicMessages, body: body.clone(), mode }, .MemoryOnly) is .Err(why) {
+                std.test.fail_msg("turn ${ids.len()}: $why")
+            }
+            ids.push(compute_session_fingerprint(.AnthropicMessages, body).session_id.clone())
+            // Ahead of the conversation, tools are already part of the compared head.
+            let own: bool = t.fast.with { mut st => st.checkpoints.slots.len() } == 1u64
+            if own {
+                let (kept, counted) = rt_remembered(t)
+                assert counted && kept == (if after && tools.len() > 0u64 { "[$tools]" } else { "" })
+            }
+        }
+        assert ids[0] == ids[1] && ids[1] != ids[2] && ids[2] == ids[3] && ids[4] == ids[0] && ids[5] == ids[0] && ids[6] == ids[0]
+        assert ids[8] != ids[0] && ids[9] == ids[0] && cpt_resumed(t) > 3u64
+        cpt_close(move t)
+    }
+}
+
+test "a session whose remembered tools exceed the checkpoint budget runs without one" {
+    let t = cpt_twins(4096u64)
+    t.fast.with { mut st => st.checkpoints.max_bytes = 60_000u64 }
+    let s = cpt_script(31u64)
+    let tools = "{\"name\":\"Read\",\"description\":\"${"x".repeat(70_000u64)}\"}"
+    for _ in 0..3u64 {
+        cpt_step(mut s)
+        let body = cpt_render(.AnthropicMessages, s.items, CptShape { tools: tools.clone() })
+        if cpt_compare(t, CptRequest { route: .AnthropicMessages, body }, .MemoryOnly) is .Err(why) { std.test.fail_msg(why) }
+        assert t.fast.with { mut st => st.checkpoints.slots.len() + st.checkpoints.bytes } == 0u64
+    }
+    cpt_close(move t)
+}
+
+/// How many wake-up hints are left in a queue nobody drained.
+priv fn wk_drain(move ch: std.sync.Channel<StoreCommand>) -> u64 {
+    let hints: u64 = 0u64
+    while ch.try_recv() is .Ok(cmd) {
+        if cmd is .GetBlocks { keys, reply: _ } && keys.len() == 1u64 && keys[0].session_id == "" { hints += 1u64 }
+        release_store_command(move cmd)
+    }
+    std.sync.Channel.close_drain(move ch) { move c => release_store_command(move c) }
+    hints
+}
+
+test "only large requests that may save blocks wake the writer, and nothing depends on it" {
+    let pad = "p".repeat(20_000u64)
+    let big = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$pad\"}],\"tools\":[{\"name\":\"Read\"}]}"
+    let small = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"name":"Read"}]}"#
+    for (route, body, mode, policy, hints) in [
+        (RouteKind.AnthropicMessages, big.clone(), transfusion.compress.CompressionMode.Safe, StorePolicy.Persistent, 1u64),
+        (RouteKind.OpenAiChatCompletions, big.clone(), transfusion.compress.CompressionMode.Balanced, StorePolicy.Persistent, 1u64),
+        (RouteKind.AnthropicMessages, small, transfusion.compress.CompressionMode.Safe, StorePolicy.Persistent, 0u64),
+        (RouteKind.AnthropicCountTokens, big.clone(), transfusion.compress.CompressionMode.Safe, StorePolicy.Persistent, 0u64),
+        (RouteKind.AnthropicMessages, big.clone(), transfusion.compress.CompressionMode.Passthrough, StorePolicy.Persistent, 0u64),
+        (RouteKind.AnthropicMessages, big.clone(), transfusion.compress.CompressionMode.Safe, StorePolicy.MemoryOnly, 0u64),
+        (RouteKind.AnthropicMessages, big.clone(), transfusion.compress.CompressionMode.Safe, StorePolicy.Unavailable, 0u64),
+    ] {
+        let want: str = ""
+        // A queue nobody reads, first empty and then with something in it already.
+        for queued in [0u64, 1u64] {
+            let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+            let ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(8)
+            if queued == 1u64 { wake_store_worker(ch) }
+            let r = process_request_prefix_mode_with_policy(route, body, "", "", mode, policy, mu, .Some(ch))
+            // The policy for `tools` cannot be saved here, and that is still reported as a miss.
+            assert r.store_missed == (policy == .Persistent && route != .AnthropicCountTokens && mode != .Passthrough)
+            assert r.rewritten is .None
+            if queued == 0u64 { want = cpt_summary(r) }
+            assert cpt_summary(r) == want
+            assert wk_drain(move ch) == (if queued == 0u64 { hints } else { 1u64 })
+            let _ = std.sync.Mutex.into_inner(move mu)
+        }
+    }
+}
+
+test "waking the writer leaves no trace in the database or in what is sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-wake-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("w.sqlite")?
+        let healthy = std.sync.Atomic.new<bool>(true)
+        let ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(64)
+        let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+        scope {
+            let worker = fork { run_store_worker(db_path, true, healthy, ch) }
+            assert await_store_ready(ch)
+            let prev: str = ""
+            for turns in 1u64..9u64 {
+                for _ in 0..40u64 { wake_store_worker(ch) }
+                assert await_store_ready(ch)
+                let (sent, p) = save_first_send(turns, mu, ch)
+                assert !p.fail_open && !p.store_missed && p.blocks_modified == turns
+                assert prev == "" || save_first_extends(prev, sent)
+                prev = sent
+            }
+            std.sync.Channel.close(ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+        assert healthy.load(.Acquire)
+        std.sync.Channel.close_drain(move ch) { move c => release_store_command(move c) }
+        let _ = std.sync.Mutex.into_inner(move mu)
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            assert count_compressed_blocks()? >= 8
+            assert lookup_compressed_block("", "", "")? is .None
+        }
+    }
+}

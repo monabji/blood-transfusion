@@ -27,6 +27,9 @@ pub enum StorePolicy {
     Unavailable,
 }
 
+/// Smaller requests are scanned before the writer thread could wake up.
+priv const WAKE_STORE_MIN_BODY_BYTES: u64 = 16_384
+
 /// Pure immutable input passed to a compression pass for one `tool_result` block.
 pub struct ToolResultInput {
     pub session_id: str,
@@ -2276,6 +2279,8 @@ priv struct ScanState {
     /// Recorded only once the first user message is hashed, from where on messages never touch `top.acc`.
     marks: Vec<MessageMark> = [],
     items_acc: FingerprintAccumulator,
+    /// Set only by `remember_tools`, never by a scan.
+    tools_seen: Option<ToolsSeen> = Option.None,
     fp_scratch: std.bytes.Bytes,
     target_scratch: std.bytes.Bytes,
 }
@@ -2442,7 +2447,7 @@ priv fn scan_top_fields(
             let ts_off = skip_json_ws(body, p.offset())
             let tk = p.peek_kind()?
             if gemini && !(tk is .Array) { return .Rejected }
-            feed_tools_pull_memo(mut st.top.acc, mut p, mut st.fp_scratch, tools_memo)?
+            feed_tools_pull_memo(mut st.top.acc, mut p, mut st.fp_scratch, tools_memo, st.tools_seen)?
             let te_off = p.offset()
             if tk is .Array && te_off > ts_off && te_off <= body.len {
                 st.top.tools_span_start = ts_off
@@ -2556,6 +2561,23 @@ priv fn scan_items(
         }
     }
     true
+}
+
+/// Keeps the `tools` bytes of a finished scan for the next turn when they follow the conversation. Ahead of it
+/// they are part of the checkpoint's head, which is compared as a whole.
+priv fn ScanState.remember_tools(mut st: ScanState, body: [u8]) {
+    let kept: Option<ToolsSeen> = std.mem.replace(mut st.tools_seen, Option.None)
+    if st.top.tools_span_start <= st.items_start { return }
+    let .Some(entry) = st.top.acc.tools_digests() else { return }
+    if move kept is .Some(got) {
+        if got.entry.raw == entry.raw {
+            st.tools_seen = Option.Some(move got)
+            return
+        }
+    }
+    let raw = std.bytes.Bytes.with_capacity(st.top.tools_span_end - st.top.tools_span_start)
+    raw.push_bytes(body[st.top.tools_span_start..st.top.tools_span_end])
+    st.tools_seen = Option.Some(ToolsSeen { raw: move raw, entry })
 }
 
 /// Assembles the public scan result and keeps the resumable state beside it.
@@ -3746,6 +3768,12 @@ priv fn process_request_prefix_fixed_repair(
     }
 
     let is_readonly_route: bool = route == RouteKind.AnthropicCountTokens
+    // Only a hint. Whether blocks get saved, and the wait for their commit, is decided below as ever.
+    if store_policy == StorePolicy.Persistent && !is_readonly_route && body.len >= WAKE_STORE_MIN_BODY_BYTES
+        && mode != transfusion.compress.CompressionMode.Passthrough
+    {
+        if store_ch_opt is .Some(ch) { wake_store_worker(ch) }
+    }
     let key = CheckpointKey { route, mode, store_policy, client_session_id: client_session_id.clone() }
     // Hashing runs outside the lock, on a copy of the few memoized digests.
     let (tools_memo, taken, may_capture): (ToolsDigestMemo, Option<SessionCheckpoint>, bool) = cache_mu.with { mut st =>
@@ -3809,6 +3837,7 @@ priv fn process_request_prefix_fixed_repair(
         state.targets = std.mem.replace(mut scan.targets, [])
         state.target_scratch = std.bytes.Bytes.new()
         state.fp_scratch = std.bytes.Bytes.with_capacity(256)
+        state.remember_tools(body)
         settled.session_id = scan.fingerprint.session_id.clone()
         if move cp_opt is .Some(got) {
             let cp = move got
@@ -3832,7 +3861,8 @@ priv fn process_request_prefix_fixed_repair(
         }
         if move stored_opt is .Some(got) {
             let cp = move got
-            cp.mem_bytes = measure_checkpoint(cp)
+            let tools_bytes: u64 = if cp.scan.tools_seen is .Some(seen) { seen.raw.cap() } else { 0u64 }
+            cp.mem_bytes = measure_checkpoint(cp) + tools_bytes
             out.append_move(st.checkpoints.put(move cp, body, lent))
         } else if lent > 0u64 {
             st.checkpoints.settle_loan(lent)

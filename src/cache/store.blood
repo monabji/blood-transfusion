@@ -604,21 +604,10 @@ priv fn insert_request_and_trace(ev: TelemetryEvent) needs { sql.Db } fails { sq
 /// Returns `true` if a new row was inserted, `false` if the key already existed.
 pub fn insert_compressed_block(row: CompressedBlockRow) -> bool needs { sql.Db } fails { sql.Error } {
     let persisted_text: str = if row.unchanged != 0 { "" } else { row.comp_text }
-    let affected: i64 = sql.exec(
-        "INSERT OR IGNORE INTO compressed_blocks(session_id, tool_use_id, content_hash, pass_ver, orig_bytes, comp_bytes, comp_text, pass_name, unchanged) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        [
-            sql.text(row.session_id),
-            sql.text(row.tool_use_id),
-            sql.text(row.content_hash),
-            sql.int(row.pass_ver),
-            sql.int(row.orig_bytes),
-            sql.int(row.comp_bytes),
-            sql.text(persisted_text),
-            sql.text(row.pass_name),
-            sql.int(if row.unchanged != 0 { 1 } else { 0 }),
-        ],
-    )?
-    affected > 0
+    let unchanged: i64 = if row.unchanged != 0 { 1 } else { 0 }
+    // Tagged SQL is prepared once per connection. `sql.exec` would parse and plan it again for every row.
+    let insert = sql"INSERT OR IGNORE INTO compressed_blocks(session_id, tool_use_id, content_hash, pass_ver, orig_bytes, comp_bytes, comp_text, pass_name, unchanged) VALUES(${row.session_id}, ${row.tool_use_id}, ${row.content_hash}, ${row.pass_ver}, ${row.orig_bytes}, ${row.comp_bytes}, $persisted_text, ${row.pass_name}, $unchanged)"
+    insert.exec()? > 0
 }
 
 /// Looks up one memoized compressed block by exact composite primary key.
@@ -627,10 +616,8 @@ pub fn lookup_compressed_block(
     tool_use_id: str,
     content_hash: str,
 ) -> Option<CompressedBlockRow> needs { sql.Db } fails { sql.Error } {
-    sql.query_opt<CompressedBlockRow>(
-        "SELECT session_id, tool_use_id, content_hash, pass_ver, orig_bytes, comp_bytes, comp_text, pass_name, unchanged FROM compressed_blocks WHERE session_id = ? AND tool_use_id = ? AND content_hash = ?",
-        [sql.text(session_id), sql.text(tool_use_id), sql.text(content_hash)],
-    )?
+    let find = sql"SELECT session_id, tool_use_id, content_hash, pass_ver, orig_bytes, comp_bytes, comp_text, pass_name, unchanged FROM compressed_blocks WHERE session_id = $session_id AND tool_use_id = $tool_use_id AND content_hash = $content_hash"
+    find.query_opt<CompressedBlockRow>()?
 }
 
 /// Loads one newest-first page of `compressed_blocks`.
@@ -660,30 +647,17 @@ priv struct SnapTurnRow {
 /// Inserts a file snapshot or replaces an existing identical-hash row when `turn_seen >= existing.turn_seen`
 /// so tied-turn reversions (`A@2 -> B@4 -> A@4`) receive a strictly newer SQLite `rowid` matching `SnapshotLru`.
 pub fn insert_file_snapshot(row: FileSnapshotRow) -> bool needs { sql.Db } fails { sql.Error } {
-    let existing = sql.query_opt<SnapTurnRow>(
-        "SELECT turn_seen FROM file_snapshots WHERE session_id = ? AND file_path = ? AND content_hash = ?",
-        [sql.text(row.session_id), sql.text(row.file_path), sql.text(row.content_hash)],
-    )?
+    let find = sql"SELECT turn_seen FROM file_snapshots WHERE session_id = ${row.session_id} AND file_path = ${row.file_path} AND content_hash = ${row.content_hash}"
+    let existing = find.query_opt<SnapTurnRow>()?
     if existing is .Some(er) {
         if row.turn_seen < er.turn_seen {
             return false
         }
-        let _ = sql.exec(
-            "DELETE FROM file_snapshots WHERE session_id = ? AND file_path = ? AND content_hash = ?",
-            [sql.text(row.session_id), sql.text(row.file_path), sql.text(row.content_hash)],
-        )?
+        let drop_old = sql"DELETE FROM file_snapshots WHERE session_id = ${row.session_id} AND file_path = ${row.file_path} AND content_hash = ${row.content_hash}"
+        let _ = drop_old.exec()?
     }
-    let affected: i64 = sql.exec(
-        "INSERT INTO file_snapshots(session_id, file_path, content_hash, turn_seen, content) VALUES(?, ?, ?, ?, ?)",
-        [
-            sql.text(row.session_id),
-            sql.text(row.file_path),
-            sql.text(row.content_hash),
-            sql.int(row.turn_seen),
-            sql.text(row.content),
-        ],
-    )?
-    affected > 0
+    let insert = sql"INSERT INTO file_snapshots(session_id, file_path, content_hash, turn_seen, content) VALUES(${row.session_id}, ${row.file_path}, ${row.content_hash}, ${row.turn_seen}, ${row.content})"
+    insert.exec()? > 0
 }
 
 /// Returns the most recently seen snapshot for `(session_id, file_path)`.
@@ -691,10 +665,8 @@ pub fn lookup_latest_file_snapshot(
     session_id: str,
     file_path: str,
 ) -> Option<FileSnapshotRow> needs { sql.Db } fails { sql.Error } {
-    sql.query_opt<FileSnapshotRow>(
-        "SELECT session_id, file_path, content_hash, turn_seen, content FROM file_snapshots WHERE session_id = ? AND file_path = ? ORDER BY turn_seen DESC, rowid DESC LIMIT 1",
-        [sql.text(session_id), sql.text(file_path)],
-    )?
+    let find = sql"SELECT session_id, file_path, content_hash, turn_seen, content FROM file_snapshots WHERE session_id = $session_id AND file_path = $file_path ORDER BY turn_seen DESC, rowid DESC LIMIT 1"
+    find.query_opt<FileSnapshotRow>()?
 }
 
 /// Loads one newest-first page of `file_snapshots`.
@@ -993,6 +965,19 @@ priv fn save_blocks(
     std.sync.Shared.release_atomic(move claim)
     std.sync.Channel.release(move reply_ch)
     if sent && rows.len() == want { .Some(rows) } else { .None }
+}
+
+/// Has the writer thread look up a key that never exists, so that it is awake and its caches are warm by the time
+/// a request has new blocks to save. It only reads and nobody waits for the answer. With work queued the writer is
+/// awake already, so nothing is sent and hints never take the room of real commands.
+priv fn wake_store_worker(ch: std.sync.Channel<StoreCommand>) {
+    if ch.len() > 0u64 { return }
+    let reply_ch: std.sync.Channel<Vec<BlockLookupOutcome>> = std.sync.Channel.new<Vec<BlockLookupOutcome>>(1)
+    let _ = send_store_command_nonblocking(ch, StoreCommand.GetBlocks {
+        keys: [BlockLookupKey { session_id: "", tool_use_id: "", content_hash: "" }],
+        reply: reply_ch.sink(),
+    })
+    std.sync.Channel.release(move reply_ch)
 }
 
 /// Safely disposes a `StoreCommand`, waking any waiting read-through caller with an empty/None reply.

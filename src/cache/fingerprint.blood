@@ -14,7 +14,11 @@ pub struct SessionFingerprint {
 }
 
 priv const MAX_CANON_JSON_DEPTH: u64 = 64u64
-priv const MAX_INSERTION_SORT_KEYS: u64 = 16u64
+/// Containers below this size are framed into one reusable buffer and hashed in a single `update`. Larger ones are
+/// walked by span, so a multi-megabyte body or `data` field is never copied. Both spell out the same framed bytes.
+priv const CANON_BUFFER_LIMIT: u64 = 65_536u64
+/// Encoded tools are hashed in pieces of about this size, so they never leave the fastest cache levels.
+priv const TOOLS_FLUSH_BYTES: u64 = 16_384u64
 priv const BILLING_HEADER_PREFIX: [u8] = b"x-anthropic-billing-header:"
 
 /// Encodes raw bytes as lowercase hexadecimal.
@@ -96,20 +100,6 @@ priv fn skip_ws_bytes(bytes: [u8], start: u64) -> u64 {
     i
 }
 
-priv fn str_lt_bytes(a: str, b: str) -> bool {
-    let ab: [u8] = a
-    let bb: [u8] = b
-    let min_len: u64 = if ab.len < bb.len { ab.len } else { bb.len }
-    let i: u64 = 0u64
-    while i < min_len {
-        if ab[i] != bb[i] {
-            return ab[i] < bb[i]
-        }
-        i += 1u64
-    }
-    ab.len < bb.len
-}
-
 priv struct CanonFieldSpan {
     key: str,
     val_start: u64,
@@ -141,6 +131,110 @@ priv fn hash_large_data(raw: [u8], mut h: std.crypto.Sha256) -> bool {
     true
 }
 
+/// One object member already framed in `CanonBuf.out`: its decoded key, then its whole `ok` + value segment.
+@derive(Copy)
+priv struct CanonMember {
+    key_at: u64,
+    key_len: u64,
+    at: u64,
+    end: u64,
+}
+
+/// Reusable buffers for the single-pass canonical encoder.
+priv struct CanonBuf {
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Members of every object still open, innermost last.
+    members: Vec<CanonMember> = [],
+    swap: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// Appends the bytes `update_framed` feeds to the hasher.
+priv fn push_framed(mut out: std.bytes.Bytes, tag: str, data: [u8]) {
+    out.push_u64_le(tag.len())
+    out.push_str(tag)
+    out.push_u64_le(data.len)
+    out.push_bytes(data)
+}
+
+/// Rewrites the segments of `members[base..]`, which end `out`, in stable key order.
+priv fn sort_canon_members(mut buf: CanonBuf, base: u64) {
+    let first: u64 = buf.members[base].at
+    let out: [u8] = buf.out.view_of()
+    let members: [CanonMember] = buf.members.slice_mut(base, buf.members.len())
+    members.sort_by { a, b =>
+        std.bytes.cmp(out[a.key_at..a.key_at + a.key_len], out[b.key_at..b.key_at + b.key_len])
+    }
+    buf.swap.clear()
+    for m in members {
+        buf.swap.push_bytes(out[m.at..m.end])
+    }
+    buf.out.truncate(first)
+    buf.out.push_bytes(buf.swap.view_of())
+}
+
+/// Appends the canonical framing of the value at `p` in one forward pass. `hash_canonical_json` documents the format.
+/// An object's count is patched in and its members reordered once its last member has been read.
+priv fn push_canonical_json(
+    mut p: std.json.Pull,
+    kind: std.json.Kind,
+    mut buf: CanonBuf,
+    mut scratch: std.bytes.Bytes,
+    depth: u64,
+) fails { std.json.Bad } {
+    if depth > MAX_CANON_JSON_DEPTH {
+        fail std.json.Bad { at: p.offset(), expected: "nesting <= 64", found: .Other }
+    }
+    match kind {
+        .Object => {
+            p.enter_object()?
+            push_framed(mut buf.out, "obj", u64_le_bytes(0u64))
+            let body_at: u64 = buf.out.len()
+            let base: u64 = buf.members.len()
+            let sorted: bool = true
+            while true {
+                let .Some(key) = p.next_field_key_bytes(mut scratch)? else { break }
+                if key == b"cache_control" {
+                    p.skip_value()?
+                    continue
+                }
+                let at: u64 = buf.out.len()
+                push_framed(mut buf.out, "ok", key)
+                let member = CanonMember { key_at: buf.out.len() - key.len, key_len: key.len, at, end: 0u64 }
+                if sorted && buf.members.len() > base {
+                    let prev = buf.members[buf.members.len() - 1u64]
+                    sorted = std.bytes.cmp(buf.out.view_range(prev.key_at, prev.key_at + prev.key_len), key) != .Greater
+                }
+                let vk = p.peek_kind()?
+                push_canonical_json(mut p, vk, mut buf, mut scratch, depth + 1u64)?
+                member.end = buf.out.len()
+                buf.members.push(member)
+            }
+            buf.out.put_u64_le(body_at - 8u64, buf.members.len() - base)
+            if !sorted { sort_canon_members(mut buf, base) }
+            buf.members.truncate(base)
+        },
+        .Array => {
+            p.enter_array()?
+            push_framed(mut buf.out, "arr", u64_le_bytes(0u64))
+            let body_at: u64 = buf.out.len()
+            let count: u64 = 0u64
+            while true {
+                let .Some(ek) = p.next_elem_kind()? else { break }
+                push_canonical_json(mut p, ek, mut buf, mut scratch, depth + 1u64)?
+                count += 1u64
+            }
+            buf.out.put_u64_le(body_at - 8u64, count)
+        },
+        .Str => push_framed(mut buf.out, "str", p.read_str_bytes(mut scratch)?),
+        .Number => push_framed(mut buf.out, "num", p.read_raw()?),
+        .Bool => push_framed(mut buf.out, "bool", if p.read_bool()? { b"1" } else { b"0" }),
+        .Null => {
+            p.read_null()?
+            push_framed(mut buf.out, "null", b"")
+        },
+    }
+}
+
 /// Recursively hashes a JSON value in canonical key-sorted order, stripping `"cache_control"`
 /// at every nesting level so semantically identical tool schemas and blocks share one hash.
 priv fn hash_canonical_json(
@@ -154,6 +248,12 @@ priv fn hash_canonical_json(
     }
     let p = std.json.Pull.with_surrogates(raw, std.json.Surrogates.Reject)
     let kind = p.peek_kind()?
+    if raw.len < CANON_BUFFER_LIMIT && (kind is .Object | .Array) {
+        let buf = CanonBuf {}
+        push_canonical_json(mut p, kind, mut buf, mut scratch, depth)?
+        h.update(buf.out.view_of())
+        return
+    }
     match kind {
         .Object => {
             p.enter_object()?
@@ -171,88 +271,8 @@ priv fn hash_canonical_json(
                     fields.push(CanonFieldSpan { key: key_str, val_start: vs, val_end: ve })
                 }
             }
-            // Stable sort by UTF-8 key bytes: nothing to do when already sorted, in-place insertion sort
-            // for typical small objects, bottom-up mergesort above that (no quadratic worst case).
-            let flen: u64 = fields.len()
-            let sorted_len: u64 = if flen == 0u64 { 0u64 } else { 1u64 }
-            while sorted_len < flen && !str_lt_bytes(fields[sorted_len].key, fields[sorted_len - 1u64].key) {
-                sorted_len += 1u64
-            }
-            if sorted_len < flen && flen <= MAX_INSERTION_SORT_KEYS {
-                while sorted_len < flen {
-                    let at: u64 = sorted_len
-                    while at > 0u64 && str_lt_bytes(fields[at].key, fields[at - 1u64].key) {
-                        fields.swap(at, at - 1u64)
-                        at -= 1u64
-                    }
-                    sorted_len += 1u64
-                }
-            } else if sorted_len < flen {
-                let scratch_f: Vec<CanonFieldSpan> = Vec.with_capacity<CanonFieldSpan>(flen)
-                let si_init: u64 = 0u64
-                while si_init < flen {
-                    scratch_f.push(CanonFieldSpan { key: "", val_start: 0u64, val_end: 0u64 })
-                    si_init += 1u64
-                }
-                let width: u64 = 1u64
-                while width < flen {
-                    let left: u64 = 0u64
-                    while left < flen {
-                        let mid: u64 = if left + width < flen { left + width } else { flen }
-                        let right: u64 = if left + width * 2u64 < flen { left + width * 2u64 } else { flen }
-                        let a: u64 = left
-                        let b: u64 = mid
-                        let out_i: u64 = left
-                        while a < mid && b < right {
-                            if !str_lt_bytes(fields[b].key, fields[a].key) {
-                                scratch_f[out_i] = CanonFieldSpan {
-                                    key: fields[a].key.clone(),
-                                    val_start: fields[a].val_start,
-                                    val_end: fields[a].val_end,
-                                }
-                                a += 1u64
-                            } else {
-                                scratch_f[out_i] = CanonFieldSpan {
-                                    key: fields[b].key.clone(),
-                                    val_start: fields[b].val_start,
-                                    val_end: fields[b].val_end,
-                                }
-                                b += 1u64
-                            }
-                            out_i += 1u64
-                        }
-                        while a < mid {
-                            scratch_f[out_i] = CanonFieldSpan {
-                                key: fields[a].key.clone(),
-                                val_start: fields[a].val_start,
-                                val_end: fields[a].val_end,
-                            }
-                            a += 1u64
-                            out_i += 1u64
-                        }
-                        while b < right {
-                            scratch_f[out_i] = CanonFieldSpan {
-                                key: fields[b].key.clone(),
-                                val_start: fields[b].val_start,
-                                val_end: fields[b].val_end,
-                            }
-                            b += 1u64
-                            out_i += 1u64
-                        }
-                        left += width * 2u64
-                    }
-                    let ci: u64 = 0u64
-                    while ci < flen {
-                        fields[ci] = CanonFieldSpan {
-                            key: scratch_f[ci].key.clone(),
-                            val_start: scratch_f[ci].val_start,
-                            val_end: scratch_f[ci].val_end,
-                        }
-                        ci += 1u64
-                    }
-                    width *= 2u64
-                }
-            }
+            // Stable, by UTF-8 key bytes: repeated keys keep their source order.
+            fields.sort_by { a, b => std.bytes.cmp(a.key, b.key) }
             update_framed(mut h, "obj", u64_le_bytes(fields.len()))
             let fi: u64 = 0u64
             while fi < fields.len() {
@@ -260,7 +280,7 @@ priv fn hash_canonical_json(
                 update_framed(mut h, "ok", f.key)
                 if f.val_end >= f.val_start && f.val_end <= raw.len {
                     let val = raw[f.val_start..f.val_end]
-                    if !(val.len >= 65_536u64 && f.key == "data" && val[0] == 34u8
+                    if !(val.len >= CANON_BUFFER_LIMIT && f.key == "data" && val[0] == 34u8
                         && depth < MAX_CANON_JSON_DEPTH && hash_large_data(val, mut h)) {
                         hash_canonical_json(val, mut h, mut scratch, depth + 1u64)?
                     }
@@ -357,6 +377,14 @@ pub fn ToolsDigestMemo.put(mut memo: ToolsDigestMemo, entry: ToolsDigestEntry) {
     memo.next = (memo.next + 1u64) % TOOLS_DIGEST_MEMO_SLOTS
 }
 
+/// The `tools` array a conversation last sent, with both of its digests. A checkpoint keeps it when `tools`
+/// follows the conversation, where every resumed turn would otherwise hash the same bytes again.
+/// Holds request text, so it stays inside a checkpoint and is never logged, shown or persisted.
+priv struct ToolsSeen {
+    raw: std.bytes.Bytes,
+    entry: ToolsDigestEntry,
+}
+
 /// Shared streaming SHA-256 accumulator used by `scan_llm_request` so session identity logic
 /// has a single source of truth across fingerprinting and prefix scanning.
 pub struct FingerprintAccumulator {
@@ -392,6 +420,13 @@ pub fn FingerprintAccumulator.adopt_user(mut acc: FingerprintAccumulator, from: 
 /// Digest pair computed by a memo miss, for the caller to publish once the whole body has validated.
 pub fn FingerprintAccumulator.tools_learned(acc: FingerprintAccumulator) -> Option<ToolsDigestEntry> {
     acc.tools_learned
+}
+
+/// Both digests of the `tools` array, when it was hashed through a memo.
+pub fn FingerprintAccumulator.tools_digests(acc: FingerprintAccumulator) -> Option<ToolsDigestEntry> {
+    let .Some(raw) = acc.tools_raw_digest else { return .None }
+    let .Some(canon) = acc.tools_canon else { return .None }
+    .Some(ToolsDigestEntry { raw, canon })
 }
 
 /// Hashes a single canonical content block object (`system[]` or user `content[]`),
@@ -645,34 +680,70 @@ pub fn FingerprintAccumulator.feed_tools_pull(
     if acc.tools_canon is .Some(_) {
         fail std.json.Bad { at: p.offset(), expected: "a single memoized tools array", found: .Other }
     }
+    feed_tools_array(mut acc, mut p, mut scratch, false)?
+}
+
+/// `small` says the whole array has fewer than `CANON_BUFFER_LIMIT` raw bytes, so no tool needs measuring first.
+priv fn feed_tools_array(
+    mut acc: FingerprintAccumulator,
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    small: bool,
+) fails { std.json.Bad } {
     p.enter_array()?
     let count: u64 = 0
+    let buf = CanonBuf { out: std.bytes.Bytes.with_capacity(2u64 * TOOLS_FLUSH_BYTES) }
     while true {
-        let ek_opt = p.next_elem_kind()?
-        let .Some(_) = ek_opt else { break }
-        let elem_raw = p.read_raw()?
-        update_framed(mut acc.tools_h, "tool_start", b"")
-        hash_canonical_json(elem_raw, mut acc.tools_h, mut scratch, 0u64)?
-        update_framed(mut acc.tools_h, "tool_end", b"")
+        let .Some(kind) = p.next_elem_kind()? else { break }
         count += 1
+        push_framed(mut buf.out, "tool_start", b"")
+        if small {
+            push_canonical_json(mut p, kind, mut buf, mut scratch, 0u64)?
+        } else {
+            let elem_raw = p.read_raw()?
+            if elem_raw.len < CANON_BUFFER_LIMIT {
+                let elem = std.json.Pull.with_surrogates(elem_raw, std.json.Surrogates.Reject)
+                push_canonical_json(mut elem, kind, mut buf, mut scratch, 0u64)?
+            } else {
+                acc.tools_h.update(buf.out.view_of())
+                buf.out.clear()
+                hash_canonical_json(elem_raw, mut acc.tools_h, mut scratch, 0u64)?
+            }
+        }
+        push_framed(mut buf.out, "tool_end", b"")
+        if buf.out.len() >= TOOLS_FLUSH_BYTES {
+            acc.tools_h.update(buf.out.view_of())
+            buf.out.clear()
+        }
     }
+    acc.tools_h.update(buf.out.view_of())
     if count > 0 {
         acc.has_tools = true
     }
 }
 
 /// `feed_tools_pull` that validates and skips an array whose exact bytes are already in the memo,
-/// and records the digest pair in `tools_learned` when they are not.
+/// and records the digest pair in `tools_learned` when they are not. Bytes equal to `seen_opt` skip even the
+/// hash that looks them up.
 priv fn feed_tools_pull_memo(
     mut acc: FingerprintAccumulator,
     mut p: std.json.Pull,
     mut scratch: std.bytes.Bytes,
     memo_opt: Option<view ToolsDigestMemo>,
+    seen_opt: Option<ToolsSeen>,
 ) fails { std.json.Bad } {
     let is_array: bool = p.peek_kind()? is .Array
     if is_array && !acc.has_tools {
         if memo_opt is .Some(memo) {
             let raw_arr = p.read_raw()?
+            if seen_opt is .Some(seen) {
+                if std.bytes.eq(raw_arr, seen.raw.view_of()) {
+                    acc.tools_raw_digest = Option.Some(seen.entry.raw)
+                    acc.tools_canon = Option.Some(seen.entry.canon)
+                    acc.has_tools = true
+                    return
+                }
+            }
             let raw: [u8; 32] = std.crypto.sha256(raw_arr)
             acc.tools_raw_digest = Option.Some(raw)
             if find_tools_digest(memo, raw) is .Some(canon) {
@@ -681,7 +752,7 @@ priv fn feed_tools_pull_memo(
                 return
             }
             let walk = std.json.Pull.with_surrogates(raw_arr, std.json.Surrogates.Reject)
-            acc.feed_tools_pull(mut walk, mut scratch)?
+            feed_tools_array(mut acc, mut walk, mut scratch, raw_arr.len < CANON_BUFFER_LIMIT)?
             if acc.has_tools {
                 let canon: [u8; 32] = acc.tools_h.finish()
                 acc.tools_canon = Option.Some(canon)
