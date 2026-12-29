@@ -392,3 +392,36 @@ test "junk keeps media in patches, numbered or read source, credentials and draw
     let tsx = CompressInput { tool_name: "Bash", file_path: "src/Icon.tsx", meta_known: true, content: "$prose<svg>$shapes</svg>\n" }
     assert !guard_junk_blob(tsx).changed
 }
+
+test "junk compacts lossily decoded executables, with or without enough replacement characters" {
+    // Mostly string tables: 40 replacement characters are far below any ratio, so only the header tells.
+    let strings = filled(20000u64, "usage: mise [OPTIONS] <COMMAND> libc.so.6 GLIBC_2.34\n")
+    let elf = "\u{7F}ELF\u{2}\u{1}\u{1}${filled(120u64, "\u{FFFD}")}\n$strings"
+    let out = guard_junk_blob(shell_out(elf))
+    assert out.changed && out.pass_name == "junk"
+    assert out.comp_text.starts_with("[transfusion: binary/non-text blob compacted (${elf.len()} bytes, sha256:")
+    assert out.comp_text.len() < 400u64
+    assert out == guard_junk_blob(shell_out(elf))
+    assert guard_junk_blob(shell_out("Script completed\nWall time 0.1 seconds\nOutput:\n$elf")).changed
+
+    // 10% replacement bytes are binary only when control bytes come with them.
+    let mixed = filled(6000u64, "\u{FFFD}\u{1}ab cd ef gh ij kl mn op qr\n")
+    assert guard_junk_blob(shell_out(mixed)).comp_text.starts_with("[transfusion: binary/non-text blob")
+    let latin1 = filled(6000u64, "La for\u{FFFD}t est loin, mais elle\n")
+    assert !guard_junk_blob(shell_out(latin1)).changed
+
+    // An explicit range, too few replacement characters, and a payload under 1024 bytes all pass through.
+    assert !guard_junk_blob(CompressInput { tool_name: "Bash", meta_known: true, has_explicit_range: true, content: elf.clone() }).changed
+    assert !guard_junk_blob(shell_out("\u{7F}ELF${filled(93u64, "\u{FFFD}")}\n$strings")).changed
+    assert !guard_junk_blob(shell_out("\u{7F}ELF${filled(120u64, "\u{FFFD}")}\n")).changed
+}
+
+test "junk never mistakes multilingual text or prose about ELF for a binary" {
+    for unit in ["输血代理减少令牌浪费。\n", "Прокси сокращает расход токенов.\n", "الوكيل يقلل من هدر الرموز.\n", "🩸🚀 ﷺ ｆｕｌｌ ﬁn\n"] {
+        // Whole repetitions, so the sample stays valid UTF-8.
+        let b = std.bytes.Bytes.new()
+        while b.len() < 12000u64 { b.push_str(unit) }
+        assert !guard_junk_blob(shell_out(std.text.from_utf8_lossy(b.view_of()))).changed
+    }
+    assert !guard_junk_blob(shell_out(filled(6000u64, "Check the \\x7fELF magic, then U+FFFD (\u{FFFD}) handling in the reader code path here.\n"))).changed
+}

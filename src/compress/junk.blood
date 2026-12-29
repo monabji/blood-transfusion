@@ -167,6 +167,9 @@ const JUNK_CTRL_HI: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0]
 const BASE64_LO: [u8; 16] = [42, 62, 62, 62, 62, 62, 62, 62, 62, 62, 60, 21, 20, 23, 20, 29]
 const BASE64_HI: [u8; 16] = [0, 0, 1, 2, 4, 8, 16, 32, 0, 0, 0, 0, 0, 0, 0, 0]
 
+/// Replacement characters that confirm an ELF header belongs to a lossily decoded executable.
+const MIN_ELF_REPLACEMENTS: u64 = 32u64
+
 /// Decides whether `bytes` is a binary blob. `from` must not be past the first byte that
 /// `JUNK_CTRL_*` stops on; plain text in between is skipped in bulk.
 priv fn is_binary_from(bytes: [u8], from: u64) -> bool {
@@ -227,7 +230,13 @@ priv fn is_binary_from(bytes: [u8], from: u64) -> bool {
     if fffd * 3u64 * 100u64 > bytes.len * 15u64 {
         return true
     }
-    false
+    // From 8% replacement bytes, control bytes tell a decoded binary from Latin-1 prose, which has none.
+    if fffd * 3u64 * 100u64 >= bytes.len * 8u64 && ctrl * 100u64 >= bytes.len {
+        return true
+    }
+    // An executable's string tables can dilute both ratios, but its header is unmistakable.
+    fffd >= MIN_ELF_REPLACEMENTS
+        && bytes_starts_with(bytes[codex_exec_header_len(bytes)..bytes.len], b"\x7FELF")
 }
 
 /// Gather the statistics used by the junk heuristics:
