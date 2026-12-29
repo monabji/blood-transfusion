@@ -645,6 +645,77 @@ test "structured JSON logs keep their ends and every failure and count the rest"
     }
 }
 
+/// Runs `raw` through Pass 1 alone and through the whole pipeline, where Pass 3 comes first. Both must keep it.
+priv fn assert_untouched(raw: str) {
+    assert !bash_logs(raw).changed
+    let inp = CompressInput { tool_name: "Bash", meta_known: true, content: raw.clone() }
+    assert !run_compression_pipeline(CompressionMode.Safe, inp, Option.None, CompressContext {}).changed
+    assert !run_compression_pipeline(CompressionMode.Balanced, inp, Option.None, CompressContext {}).changed
+}
+
+test "JSON data records and source assignments without log evidence keep every line" {
+    let pad = "catalog word ".repeat(37u64)
+    for line in [
+        "{\"id\":#,\"sku\":\"$pad\",\"price\":#}",
+        "{\"id\":#,\"body\":\"{\\\"level\\\":\\\"info\\\"} $pad\"}", // a log key only inside an escaped string
+        "{\"id\":#,\"level\":3,\"m\":\"$pad\"} trailing", // not one bare object
+        "2026-12-28,{\"sku\":\"$pad\",\"n\":#}", // a date column
+        "2026-1228 {\"sku\":\"$pad\",\"n\":#}",
+        "[2026-12-28] {\"sku\":\"$pad\",\"n\":#};",
+        "row # {\"level\":\"info\",\"m\":\"$pad\"}",
+    ] {
+        assert_untouched(repeat_lines(100u64, line))
+    }
+    for word in ["const", "let", "var", "export", "import", "function", "return", "class", "fn", "pub", "def"] {
+        assert_untouched(repeat_lines(100u64, "$word row_# = {\"a\":\"$pad\",\"level\":\"info\"};"))
+        assert_untouched(repeat_lines(100u64, "$word row_# = {\"a\":\"$pad\",\"level\":\"info\"}"))
+    }
+}
+
+test "dated lines and bare objects with a log key still compact" {
+    let pad = "session stream delta ".repeat(20u64)
+    for line in [
+        "[2026-12-28T06:26:55.684Z] NTIVE: {\"provider\":\"codex\",\"seq\":#,\"m\":\"$pad\"}",
+        "[2026-12-28] {\"seq\":#,\"m\":\"$pad\"}",
+        "2026-12-28T06:26:55Z app {\"seq\":#,\"m\":\"$pad\"}",
+        "2026-12-28 06:26:55 app {\"seq\":#,\"m\":\"$pad\"}",
+        "{\"ts\":17000#,\"level\":\"info\",\"msg\":\"$pad\"}",
+    ] {
+        let raw = repeat_lines(100u64, line)
+        let gone = repeat_lines_from(3u64, 92u64, line)
+        assert bash_logs(raw).comp_text == "${repeat_lines(3u64, line)}[transfusion: 92 repetitive structured log lines omitted (${gone.len()} bytes)]\n${repeat_lines_from(95u64, 5u64, line)}"
+    }
+    for key in ["timestamp", "@timestamp", "time", "ts", "level", "severity", "logger", "msg", "message", "event", "log"] {
+        assert bash_logs(repeat_lines(100u64, "{\"n\":#,\"m\":\"$pad\",\"$key\":\"a\"}")).changed
+        assert !bash_logs(repeat_lines(100u64, "{\"n\":#,\"m\":\"$pad\",\"x$key\":\"a\"}")).changed
+    }
+}
+
+test "status codes after a tab, numeric levels and false results survive in the middle of a log" {
+    let pad = "session stream delta ".repeat(20u64)
+    let line = "{\"level\":30,\"time\":17000#,\"ok\":true,\"msg\":\"$pad\"}"
+    for bad in [
+        "{\"level\":30,\"time\":1700000,\"status\":\t500,\"msg\":\"$pad\"}",
+        "{\"level\":50,\"time\":1700000,\"msg\":\"connection refused\",\"m\":\"$pad\"}",
+        "{\"level\":50,\"time\":1700000,\"msg\":\"$pad\"}",
+        "{\"level\": 40,\"time\":1700000,\"msg\":\"$pad\"}",
+        "{\"level\":60,\"time\":1700000,\"msg\":\"$pad\"}",
+        "{\"severity\":\t\"CRITICAL\",\"time\":1700000,\"msg\":\"$pad\"}",
+        "{\"level\":\"warn\",\"time\":1700000,\"msg\":\"$pad\"}",
+        "{\"level\":30,\"time\":1700000,\"ok\":false,\"msg\":\"$pad\"}",
+        "{\"level\":30,\"time\":1700000,\"success\": false,\"msg\":\"$pad\"}",
+        "{\"level\":30,\"time\":1700000,\"msg\":\"connection refused $pad\"}",
+        "{\"level\":30,\"time\":1700000,\"msg\":\"upstream timeout $pad\"}",
+        "{\"level\":30,\"time\":1700000,\"msg\":\"permission denied $pad\"}",
+        "{\"level\":30,\"time\":1700000,\"msg\":\"Unauthorized $pad\"}",
+    ] {
+        let mid = repeat_lines_from(3u64, 47u64, line)
+        let rest = repeat_lines_from(50u64, 45u64, line)
+        let raw = "${repeat_lines(50u64, line)}$bad\n${repeat_lines_from(50u64, 50u64, line)}"
+        assert bash_logs(raw).comp_text == "${repeat_lines(3u64, line)}[transfusion: 47 repetitive structured log lines omitted (${mid.len()} bytes)]\n$bad\n[transfusion: 45 repetitive structured log lines omitted (${rest.len()} bytes)]\n${repeat_lines_from(95u64, 5u64, line)}"
+    }
+}
+
 test "a structured log made mostly of failures is kept whole" {
     let bad = event_lines(0u64, 100u64).replace("stream delta", "stream error")
     let inp = CompressInput { tool_name: "bash", meta_known: true, content: bad.clone() }
@@ -682,7 +753,9 @@ test "structured log compaction leaves file reads, ranges, patches, source table
 }
 
 test "failure words are found in any case at every offset around the scan width" {
-    for word in ["error", "FATAL", "Exception", "panic", "Traceback", "failed", "status\":4", "status\\\": 5", "status_code=500"] {
+    for word in ["error", "FATAL", "Exception", "panic", "Traceback", "failed", "status\":4", "status\\\": 5", "status_code=500", "status\":\t500",
+        "level\":40", "level\\\": 50", "level=60", "level\":\"50\"", "level\":100", "severity\":\"warn", "LEVEL\":\"Alert", "level\":\"emerg", "level\":\"crit", "level\":\"err\"",
+        "ok\":false", "ok\" :\tFalse", "success\\\": false", "refused", "Timeout", "timed out", "DENIED", "unauth"] {
         let pad: u64 = 0u64
         while pad < 70u64 {
             let hits = failure_offsets("${"-".repeat(pad)}$word")
@@ -691,4 +764,5 @@ test "failure words are found in any case at every offset around the scan width"
         }
     }
     assert failure_offsets("status\":200, \"status\":\"ok\", expected start stats train fact pair statusCode").len() == 0u64
+    assert failure_offsets("level\":30, \"level\":\"info\", \"level\":4, level up 50, severity\":10, \"ok\":true, \"success\":true, ok false, token, time, reference, deny, level").len() == 0u64
 }

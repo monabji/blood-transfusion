@@ -1364,8 +1364,9 @@ priv fn may_be_structured_log(inp: CompressInput) -> bool {
     ext.len() == 0u64 || ext == ".log" || ext == ".out" || ext == ".txt"
 }
 
-/// A long line carrying a JSON object. Indented lines and lines ending in `,` are rows of a source table.
-priv fn is_json_log_line(line: [u8]) -> bool {
+/// A long line carrying a JSON object, log or not. Indented lines and lines ending in `,` are rows of a source
+/// table.
+priv fn is_json_record_line(line: [u8]) -> bool {
     if line.len < MIN_JSON_LOG_LINE || line[0] == 32u8 || line[0] == 9u8 {
         return false
     }
@@ -1378,14 +1379,81 @@ priv fn is_json_log_line(line: [u8]) -> bool {
         && bytes_contains(line, b"\":")
 }
 
-/// Number of non-empty lines when at least 70% of them are JSON log lines, or 0. Patches never qualify.
-priv fn structured_log_lines(work: [u8], spans: [LineSpan]) -> u64 {
+/// Whether `line` opens with an ISO date, bare or after `[`: `2026-12-28T06:26:55Z`, `[2026-12-28 06:26:55]`.
+/// A date followed by `,` or a tab is the first column of a table.
+priv fn starts_with_log_date(line: [u8]) -> bool {
+    let s: u64 = if line.len > 0u64 && line[0] == 91u8 { 1u64 } else { 0u64 }
+    if line.len < s + 11u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let c: u8 = line[s + i]
+        let fits: bool = if i == 4u64 || i == 7u64 { c == 45u8 } else { c >= 48u8 && c <= 57u8 }
+        if !fits {
+            return false
+        }
+        i += 1u64
+    }
+    let after: u8 = line[s + 10u64]
+    after == 84u8 || after == 32u8 || after == 93u8
+}
+
+/// Whether `line` holds a JSON key that log writers emit. Keys inside an escaped JSON string do not count.
+priv fn has_log_key(line: [u8]) -> bool {
+    let c: u64 = std.bytes.find_byte(line, 0u64, line.len, 58u8)
+    while c < line.len {
+        if c >= 4u64 && line[c - 1u64] == 34u8 {
+            let upto: [u8] = line[0u64..c]
+            let hit: bool = match line[c - 2u64] {
+                112u8 => bytes_ends_with(upto, b"\"timestamp\"") || bytes_ends_with(upto, b"\"@timestamp\""),
+                101u8 => bytes_ends_with(upto, b"\"time\"") || bytes_ends_with(upto, b"\"message\""),
+                115u8 => bytes_ends_with(upto, b"\"ts\""),
+                108u8 => bytes_ends_with(upto, b"\"level\""),
+                121u8 => bytes_ends_with(upto, b"\"severity\""),
+                114u8 => bytes_ends_with(upto, b"\"logger\""),
+                103u8 => bytes_ends_with(upto, b"\"msg\"") || bytes_ends_with(upto, b"\"log\""),
+                116u8 => bytes_ends_with(upto, b"\"event\""),
+                _ => false,
+            }
+            if hit {
+                return true
+            }
+        }
+        c = std.bytes.find_byte(line, c + 1u64, line.len, 58u8)
+    }
+    false
+}
+
+/// A JSON record that is provably a log event: it opens with a date, or is one bare object with a log key.
+/// Data records and source code (`const row = {..};`) open with neither, so their lines are never dropped.
+priv fn is_json_log_line(line: [u8]) -> bool {
+    if !is_json_record_line(line) {
+        return false
+    }
+    let (_, end) = trim_ascii_bounds(line, 0u64, line.len)
+    let last: u8 = line[end - 1u64]
+    if line[0] == 123u8 {
+        return last == 125u8 && has_log_key(line)
+    }
+    last != 59u8 && starts_with_log_date(line)
+}
+
+/// Number of non-empty lines when at least 70% of them are JSON records, or 0. `logs_only` counts only records
+/// that are provably log events. Patches never qualify.
+priv fn json_record_lines(work: [u8], spans: [LineSpan], logs_only: bool) -> u64 {
     let filled: u64 = 0u64
     let dense: u64 = 0u64
     for sp in spans {
         if sp.content_end > sp.start {
             filled += 1u64
-            if is_json_log_line(work[sp.start..sp.content_end]) { dense += 1u64 }
+            let line: [u8] = work[sp.start..sp.content_end]
+            let counts: bool = if logs_only { is_json_log_line(line) } else { is_json_record_line(line) }
+            if counts {
+                dense += 1u64
+            } else if (filled - dense) * 10u64 > spans.len * 3u64 {
+                return 0u64 // the lines left cannot reach 70%
+            }
         }
     }
     if filled < MIN_JSON_LOG_LINES || dense * 10u64 < filled * 7u64
@@ -1398,7 +1466,8 @@ priv fn structured_log_lines(work: [u8], spans: [LineSpan]) -> u64 {
     filled
 }
 
-/// Whether Pass 1 owns `inp` as a structured log, so Pass 3 must not replace it with a preview.
+/// Whether `inp` is JSON records, one per line, so Pass 3 must not replace it with a preview. Pass 1 compacts the
+/// ones that are logs. The others are data, and a preview would hide their middle records.
 priv fn is_structured_log_output(inp: CompressInput) -> bool {
     if !may_be_structured_log(inp) {
         return false
@@ -1406,32 +1475,76 @@ priv fn is_structured_log_output(inp: CompressInput) -> bool {
     let whole: [u8] = inp.content
     let body: [u8] = whole[codex_exec_header_len(whole)..whole.len]
     let spans = split_line_spans(body)
-    structured_log_lines(body, spans.view_of()) > 0u64
+    json_record_lines(body, spans.view_of(), false) > 0u64
 }
 
-/// Whether the `status` at `p` is a key holding a 4xx or 5xx code: `"status":404`, `statusCode: 500`, and the
-/// same inside an escaped JSON string.
+/// First byte past any spaces, tabs, quotes and backslashes at `i`.
+priv fn skip_json_padding(bytes: [u8], i: u64) -> u64 {
+    let p: u64 = i
+    while p < bytes.len && (bytes[p] == 34u8 || bytes[p] == 32u8 || bytes[p] == 92u8 || bytes[p] == 9u8) {
+        p += 1u64
+    }
+    p
+}
+
+/// Where the value of the key ending at `key_end` starts, or `bytes.len` when no `:` or `=` follows it. Reads
+/// `"key":value`, `key = value`, and the same inside an escaped JSON string.
+priv fn value_start(bytes: [u8], key_end: u64) -> u64 {
+    let i: u64 = skip_json_padding(bytes, key_end)
+    if i >= bytes.len || (bytes[i] != 58u8 && bytes[i] != 61u8) {
+        return bytes.len
+    }
+    skip_json_padding(bytes, i + 1u64)
+}
+
+/// Whether the `status` at `p` is a key holding a 4xx or 5xx code: `"status":404`, `statusCode: 500`.
 priv fn is_failure_status_at(bytes: [u8], p: u64) -> bool {
     let i: u64 = p + 6u64
     if match_exact_at(bytes, i, b"_") { i += 1u64 }
     if match_ci_at(bytes, i, b"code") { i += 4u64 }
-    while i < bytes.len && (bytes[i] == 92u8 || bytes[i] == 34u8 || bytes[i] == 32u8) { i += 1u64 }
-    if i >= bytes.len || (bytes[i] != 58u8 && bytes[i] != 61u8) {
-        return false
+    let v: u64 = value_start(bytes, i)
+    v < bytes.len && (bytes[v] == 52u8 || bytes[v] == 53u8)
+}
+
+/// Whether the `level` or `severity` key ending at `key_end` holds a warning or worse: a name, or a number of 40
+/// or more as Pino and Bunyan write it. One digit is ambiguous (syslog counts down) and does not match.
+priv fn is_failure_level_at(bytes: [u8], key_end: u64) -> bool {
+    let v: u64 = value_start(bytes, key_end)
+    let digits: u64 = 0u64
+    while v + digits < bytes.len && bytes[v + digits] >= 48u8 && bytes[v + digits] <= 57u8 {
+        digits += 1u64
     }
-    i += 1u64
-    while i < bytes.len && (bytes[i] == 92u8 || bytes[i] == 34u8 || bytes[i] == 32u8) { i += 1u64 }
-    i < bytes.len && (bytes[i] == 52u8 || bytes[i] == 53u8)
+    if digits > 0u64 {
+        return digits > 2u64 || (digits == 2u64 && bytes[v] >= 52u8)
+    }
+    match_ci_at(bytes, v, b"warn")
+        || match_ci_at(bytes, v, b"err")
+        || match_ci_at(bytes, v, b"fatal")
+        || match_ci_at(bytes, v, b"crit")
+        || match_ci_at(bytes, v, b"alert")
+        || match_ci_at(bytes, v, b"emerg")
+}
+
+/// Whether the key ending at `key_end` holds `false`.
+priv fn is_false_at(bytes: [u8], key_end: u64) -> bool {
+    match_ci_at(bytes, value_start(bytes, key_end), b"false")
 }
 
 /// Whether a word that marks a failed event starts at `p`, in any case.
 priv fn failure_word_at(bytes: [u8], p: u64) -> bool {
     match bytes[p] | 32u8 {
+        100u8 => match_ci_at(bytes, p, b"denied"),
         101u8 => match_ci_at(bytes, p, b"error") || match_ci_at(bytes, p, b"exception"),
         102u8 => match_ci_at(bytes, p, b"fail") || match_ci_at(bytes, p, b"fatal"),
+        108u8 => match_ci_at(bytes, p, b"level") && is_failure_level_at(bytes, p + 5u64),
+        111u8 => match_ci_at(bytes, p, b"ok") && is_false_at(bytes, p + 2u64),
         112u8 => match_ci_at(bytes, p, b"panic"),
-        116u8 => match_ci_at(bytes, p, b"traceback"),
-        115u8 => match_ci_at(bytes, p, b"status") && is_failure_status_at(bytes, p),
+        114u8 => match_ci_at(bytes, p, b"refused"),
+        115u8 => (match_ci_at(bytes, p, b"status") && is_failure_status_at(bytes, p))
+            || (match_ci_at(bytes, p, b"success") && is_false_at(bytes, p + 7u64))
+            || (match_ci_at(bytes, p, b"severity") && is_failure_level_at(bytes, p + 8u64)),
+        116u8 => match_ci_at(bytes, p, b"traceback") || match_ci_at(bytes, p, b"timeout") || match_ci_at(bytes, p, b"timed out"),
+        117u8 => match_ci_at(bytes, p, b"unauth"),
         _ => false,
     }
 }
@@ -1451,8 +1564,13 @@ priv fn failure_offsets(bytes: [u8]) -> Vec<u64> {
         let cand: u32 = (((a == 101u8) & (((b == 114u8) & (c == 114u8)) | ((b == 120u8) & (c == 99u8)))) // err exc
             | ((a == 102u8) & (b == 97u8) & ((c == 105u8) | (c == 116u8))) // fai fat
             | ((a == 112u8) & (b == 97u8) & (c == 110u8)) // pan
-            | ((a == 116u8) & (b == 114u8) & (c == 97u8)) // tra
-            | ((a == 115u8) & (b == 116u8) & (c == 97u8))).bitmask() // sta
+            | ((a == 116u8) & (((b == 114u8) & (c == 97u8)) | ((b == 105u8) & (c == 109u8)))) // tra tim
+            | ((a == 115u8) & (((b == 116u8) & (c == 97u8)) | ((b == 117u8) & (c == 99u8)) | ((b == 101u8) & (c == 118u8)))) // sta suc sev
+            | ((a == 114u8) & (b == 101u8) & (c == 102u8)) // ref
+            | ((a == 100u8) & (b == 101u8) & (c == 110u8)) // den
+            | ((a == 117u8) & (b == 110u8) & (c == 97u8)) // una
+            | ((a == 108u8) & (b == 101u8) & (c == 118u8)) // lev
+            | ((a == 111u8) & (b == 107u8) & ((c < 97u8) | (c > 122u8)))).bitmask() // ok and no letter
         while cand != 0u32 {
             let p: u64 = i + cand.trailing_zeros().to_u64()
             if failure_word_at(bytes, p) {
@@ -1475,7 +1593,7 @@ priv fn failure_offsets(bytes: [u8]) -> Vec<u64> {
 /// naming a failure, and every line that is not JSON stay verbatim. No limit applies to failures: when they
 /// leave too little to remove, the caller keeps the whole log.
 priv fn compact_structured_log(work: [u8], spans: [LineSpan]) -> Option<std.bytes.Bytes> {
-    let filled: u64 = structured_log_lines(work, spans)
+    let filled: u64 = json_record_lines(work, spans, true)
     if filled == 0u64 {
         return .None
     }
