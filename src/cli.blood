@@ -39,6 +39,16 @@ pub struct ReceiptArgs {
     pub svg_out: str = "",
 }
 
+pub struct AuditArgs {
+    pub scan: LeanArgs,
+    /// Draws the shareable card instead of the text report.
+    pub svg: bool = false,
+    pub png: bool = false,
+    pub copy: bool = false,
+    /// Where to save the card. Empty prints or copies it instead.
+    pub out: str = "",
+}
+
 pub struct SwitchOnArgs {
     /// Links every OpenCode provider, not only those in use.
     pub all_providers: bool = false,
@@ -64,7 +74,7 @@ pub enum CliAction {
     Stats(StatsArgs),
     Receipt(ReceiptArgs),
     Lean(LeanArgs),
-    Audit(LeanArgs),
+    Audit(AuditArgs),
     Tune(TuneOptions),
     Probe,
     BenchSpike,
@@ -188,7 +198,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         i += 1
         if arg == "-h" || arg == "--help" { return .Ok(.Help) }
         if arg == "--no-color" { cfg.color_choice = .Never; continue }
-        if (proxy || receipt) && arg == "--copy" { copy = true; continue }
+        if (proxy || receipt || audit) && arg == "--copy" { copy = true; continue }
         if run && arg == "--codex-chatgpt" { codex_chatgpt = true; continue }
         if run && arg == "--no-title" { no_title = true; continue }
         if run && arg == "--short-cache" { short_cache = true; continue }
@@ -226,8 +236,8 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         if tune && arg == "--undo" { to.undo = true; continue }
         if tune && arg == "--disable-unused-mcps" { to.disable_unused_mcps = true; continue }
         if receipt && (arg == "--markdown" || arg == "--md") { ro.markdown = true; continue }
-        if receipt && arg == "--svg" { ro.svg = true; continue }
-        if receipt && arg == "--png" { ro.png = true; continue }
+        if (receipt || audit) && arg == "--svg" { ro.svg = true; continue }
+        if (receipt || audit) && arg == "--png" { ro.png = true; continue }
 
         // Only named value options can consume the next token. Never echo unknown input.
         let pair = std.text.split_once(arg, "=") ?? std.text.Pair { before: arg.clone(), after: "" }
@@ -241,7 +251,8 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
             "--days" => stats,
             "--claude-dir" | "--codex-dir" | "--agents-skills-dir" | "--opencode-config-dir" | "--opencode-data-dir" => lean || audit,
             "--profile" => tune,
-            "--session" | "--since" | "--out" => receipt,
+            "--session" | "--since" => receipt,
+            "--out" => receipt || audit,
             "--port" | "--mode" | "--record-max-bytes" | "--upstream"
             | "--anthropic-upstream" | "--openai-upstream" => proxy,
             _ => false,
@@ -349,9 +360,12 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
     if stats {
         return .Ok(.Stats(StatsArgs { db_path: cfg.db_path, project: cfg.project, opts: so, color_choice }))
     }
-    if receipt {
+    if receipt || audit {
+        // Without --svg or --png, the file name picks the format.
         if !ro.svg && std.text.ends_with(ascii_to_lower(svg_out), ".png") { ro.png = true }
         else if !ro.png && svg_out.len() > 0 { ro.svg = true }
+    }
+    if receipt {
         if ro.svg && ro.png { return .Err("receipt cannot combine --svg and --png") }
         if ro.markdown && (ro.svg || ro.png) { return .Err("receipt cannot combine --markdown with --svg, --png or --out") }
         if ro.png && svg_out.len() == 0 && !copy { svg_out = "receipt.png" }
@@ -367,7 +381,13 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
             opts: lo,
             color_choice,
         }
-        return if audit { .Ok(.Audit(la)) } else { .Ok(.Lean(la)) }
+        if lean { return .Ok(.Lean(la)) }
+        if ro.svg && ro.png { return .Err("audit cannot combine --svg and --png") }
+        if lo.json && (ro.svg || ro.png || copy) { return .Err("audit cannot combine --json with --svg, --png, --out or --copy") }
+        // The text report names servers, so only the anonymized card can be copied.
+        if copy && !ro.svg && !ro.png { return .Err("audit --copy needs --svg or --png") }
+        if ro.png && svg_out.len() == 0 && !copy { svg_out = "transfusion-audit.png" }
+        return .Ok(.Audit(AuditArgs { scan: la, svg: ro.svg, png: ro.png, copy, out: svg_out }))
     }
     if tune {
         if to.apply && to.undo { return .Err("tune cannot combine --apply and --undo") }

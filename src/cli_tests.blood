@@ -449,3 +449,36 @@ test "run --lean picks model-specific Claude compaction windows for Sonnet and H
     let .Ok(.Run(o)) = parse_cli_args(["run", "--lean", "--", "claude", "--model", "claude-opus-5-6"]) else { assert false; return }
     assert o.cmd[1] == "--autocompact" && o.cmd[2] == "200000"
 }
+
+test "CLI audit card options pick a format, a file and the clipboard" {
+    let .Ok(.Audit(text)) = parse_cli_args(["audit"]) else { assert false; return }
+    assert !text.svg && !text.png && !text.copy && text.out == ""
+    let .Ok(.Audit(json)) = parse_cli_args(["audit", "--json", "--claude-dir", "/c"]) else { assert false; return }
+    assert json.scan.opts.json && json.scan.claude_dir == "/c"
+    let .Ok(.Audit(png)) = parse_cli_args(["audit", "--png"]) else { assert false; return }
+    assert png.png && !png.svg && png.out == "transfusion-audit.png"
+    let .Ok(.Audit(copied)) = parse_cli_args(["audit", "--png", "--copy"]) else { assert false; return }
+    assert copied.png && copied.copy && copied.out == ""
+    let .Ok(.Audit(both)) = parse_cli_args(["audit", "--png", "--copy", "--out=y.png"]) else { assert false; return }
+    assert both.png && both.copy && both.out == "y.png"
+    let .Ok(.Audit(svg)) = parse_cli_args(["audit", "--svg", "--out", "x.svg"]) else { assert false; return }
+    assert svg.svg && !svg.png && svg.out == "x.svg"
+    let .Ok(.Audit(stdout)) = parse_cli_args(["audit", "--svg"]) else { assert false; return }
+    assert stdout.svg && stdout.out == "" && !stdout.copy
+    // The file name picks the format on its own.
+    let .Ok(.Audit(named)) = parse_cli_args(["audit", "--out", "card.PNG"]) else { assert false; return }
+    assert named.png && !named.svg
+}
+
+test "CLI audit rejects formats that exclude each other" {
+    for bad in ["--png", "--svg", "--out=x.svg", "--out=x.png", "--copy"] {
+        assert parse_cli_args(["audit", "--json", bad.clone()]) is .Err(_) && parse_cli_args(["audit", bad.clone(), "--json"]) is .Err(_)
+    }
+    assert parse_cli_args(["audit", "--png", "--svg"]) is .Err(_)
+    assert parse_cli_args(["audit", "--svg", "--out", "x.png"]) is .Ok(.Audit(_))
+    // The text report names servers, so it is never copied for sharing.
+    assert parse_cli_args(["audit", "--copy"]) is .Err(_)
+    assert parse_cli_args(["audit", "--out"]) is .Err(_) && parse_cli_args(["audit", "--out="]) is .Err(_)
+    assert parse_cli_args(["audit", "--since", "7d"]) is .Err(_) && parse_cli_args(["audit", "--md"]) is .Err(_)
+    assert parse_cli_args(["lean", "--png"]) is .Err(_) && parse_cli_args(["lean", "--out", "x.png"]) is .Err(_)
+}

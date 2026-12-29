@@ -1,0 +1,237 @@
+namespace transfusion
+
+// Shareable 1200x630 "Billing Autopsy" card for `transfusion audit --svg` and `--png`, in the same arterial
+// skin as the donor receipt. Every function here is pure.
+//
+// The card is meant to be posted in public, so no text from the report is ever drawn. Agents and leaks are
+// matched to the fixed labels below, and everything else on the card is a number.
+
+/// Top and height of the two panels, and the inner width of each.
+priv const AUTOPSY_PANEL_Y: u64 = 340u64
+priv const AUTOPSY_PANEL_H: u64 = 228u64
+priv const AUTOPSY_PANEL_W: u64 = 364u64
+priv const AUTOPSY_LEAK_ROWS: u64 = 5u64
+
+/// Leaks of one kind, summed over all agents.
+priv struct AutopsyLeak {
+    label: str,
+    usd: f64,
+}
+
+/// Public name of an agent. Anything the audit does not know itself stays unnamed.
+priv fn autopsy_agent_label(agent: str) -> str {
+    match agent {
+        "Claude Code" => "Claude Code",
+        "Codex" => "Codex",
+        "OpenCode" => "OpenCode",
+        _ => "Other agent",
+    }
+}
+
+/// Category of a leak, picked by its title. The title and detail themselves can name servers and counts.
+priv fn autopsy_leak_label(title: str) -> str {
+    match title {
+        "Silent cache busts" => "Silent cache busts",
+        "1-hour cache writes" => "1-hour cache writes",
+        "Late auto-compact" => "Late auto-compact",
+        "Fast mode" => "Fast mode (2x)",
+        "Haiku 5.5 above 100K tokens" => "Haiku >100K 5x cliff",
+        "compaction.prune is on" => "Cache-breaking prune",
+        "Low cache hit rate" => "Low cache hit rate",
+        _ => {
+            if title.contains("MCP server") && title.ends_with(" never called") { "Unused MCP servers" }
+            else if title.contains("MCP server") && title.ends_with(" rarely called") { "Rarely used MCP servers" }
+            else if title.contains(" skill") && title.ends_with(" never used") { "Unused skills" }
+            else { "Other cost leaks" }
+        },
+    }
+}
+
+/// Leak categories, most expensive first.
+priv fn autopsy_leaks(leaks: [AuditLeak]) -> Vec<AutopsyLeak> {
+    let out: Vec<AutopsyLeak> = []
+    for l in leaks {
+        let label = autopsy_leak_label(l.title)
+        let usd = autopsy_amount(l.est_usd)
+        let found = false
+        for i in 0..out.len() {
+            if out[i].label == label { out[i].usd += usd; found = true }
+        }
+        if !found { out.push(AutopsyLeak { label, usd }) }
+    }
+    out.sort_by { a, b => b.usd.cmp(a.usd) }
+    out
+}
+
+priv fn autopsy_amount(v: f64) -> f64 { std.f64.max(svg_usd_in_range(v), 0.0) }
+
+/// What every fix together could save, as in the text report: overlapping automatic fixes count once, and
+/// the total never exceeds the spend.
+priv fn autopsy_leaked(r: AuditReport) -> f64 {
+    let total = autopsy_amount(r.total_usd)
+    let sum = std.f64.max(total - autopsy_amount(r.after_usd), 0.0)
+    for l in r.leaks.view_of() { if l.fix == .Manual { sum += autopsy_amount(l.est_usd) } }
+    std.f64.min(sum, total)
+}
+
+/// Dollars with thousands separators, or the short form from ten million up.
+priv fn autopsy_usd(v: f64) -> str {
+    let usd = autopsy_amount(v)
+    if usd > 0.0 && usd < 0.01 { return "<$0.01" }
+    let cents = (usd * 100.0 + 0.5).to_u64()
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_byte(36u8)
+    out.push_str(svg_count(cents / 100u64))
+    if cents < 1_000_000_000u64 {
+        out.push_str(if cents % 100u64 < 10u64 { ".0" } else { "." })
+        out.push_u64(cents % 100u64)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn autopsy_share(part: f64, whole: f64) -> str {
+    if whole > 0.0 && part > 0.0 && part * 2000.0 < whole { return "<0.1%" }
+    lean_pct(std.f64.min(part, whole), whole)
+}
+
+/// `part / whole` of `width`, and at least a sliver for anything above zero.
+priv fn autopsy_bar(part: f64, whole: f64, width: u64) -> u64 {
+    if part <= 0.0 || whole <= 0.0 { return 0u64 }
+    std.num.max(std.num.min((part / whole * width.to_f64() + 0.5).to_u64(), width), 3u64)
+}
+
+priv fn autopsy_header(mut out: std.bytes.Bytes) {
+    out.push_str("<path d='M350 32C350 32 336 50 336 60A14 14 0 0 0 364 60C364 50 350 32 350 32Z' fill='#f0283f'/>\n")
+    out.push_str("<path d='M343 60A7 7 0 0 0 350 67' fill='none' stroke='#fff4f2' stroke-opacity='0.75' stroke-width='2.5' stroke-linecap='round'/>\n")
+    svg_text(mut out, 380u64, 45u64, SvgFont { size: 13, weight: 700, fill: SVG_ROSE, track: 25 }, "BLOOD TRANSFUSION")
+    svg_text(mut out, 380u64, 72u64, SvgFont { size: 26, weight: 800 }, "BILLING AUTOPSY")
+    let brand_x = SVG_COL_END - svg_tag_width("WRITTEN IN BLOOD", 13u64)
+    svg_tag(mut out, brand_x, 42u64, 13u64, "WRITTEN IN BLOOD", SVG_VENOUS, "#fff4f2")
+    svg_tag(mut out, brand_x - 10u64 - svg_tag_width("100% OFFLINE", 13u64), 42u64, 13u64, "100% OFFLINE", "#16281d", SVG_MINT)
+}
+
+/// Totals on either side of the drip chamber.
+priv fn autopsy_counts(mut out: std.bytes.Bytes, sessions: u64, requests: u64) {
+    for (x, label, n) in [(88u64, "SESSIONS", sessions), (236u64, "REQUESTS", requests)] {
+        let value = svg_count(n)
+        svg_text(mut out, x, 510u64, SvgFont { size: 12, weight: 600, fill: SVG_MUTED, anchor: "middle" }, label)
+        svg_text(mut out, x, 536u64, SvgFont { size: svg_fit_size(value, 88u64, 22u64), weight: 700, anchor: "middle" }, value)
+    }
+}
+
+priv fn autopsy_hero(mut out: std.bytes.Bytes, r: AuditReport) {
+    let total = autopsy_amount(r.total_usd)
+    let leaked = autopsy_leaked(r)
+    let kinds = autopsy_leaks(r.leaks.view_of()).len()
+    let (badge, fill, ink) = if leaked > 0.0 { ("~${autopsy_usd(leaked)} LEAKED", "#f0283f", "#fff4f2") }
+        else if kinds > 0u64 { ("$kinds UNPRICED ${if kinds == 1u64 { "LEAK" } else { "LEAKS" }}", SVG_VENOUS, "#fff4f2") }
+        else if r.total_requests == 0u64 { ("NO LOGS FOUND", SVG_LINE, SVG_INK) }
+        else { ("0 LEAKS DETECTED", SVG_MINT, "#0f1f16") }
+    let badge_w = svg_tag_width(badge, 24u64)
+    svg_tag(mut out, SVG_COL_END - badge_w, 134u64, 24u64, badge, fill, ink)
+    if leaked > 0.0 {
+        let share = "${autopsy_share(leaked, total)} of spend"
+        svg_tag(mut out, SVG_COL_END - svg_tag_width(share, 15u64), 194u64, 15u64, share, "#341017", SVG_ROSE)
+    }
+
+    let value = autopsy_usd(total)
+    let size = svg_fit_size(value, SVG_COL_W - badge_w - 28u64, 104u64)
+    svg_text(mut out, SVG_COL_X, 114u64, SvgFont { size: 15, weight: 700, fill: SVG_MUTED, track: 20 }, "TOTAL AUDITED SPEND")
+    // Smaller amounts stay centred on the same line.
+    svg_text(mut out, SVG_COL_X, 175u64 + size * 73u64 / 200u64, SvgFont { size, weight: 800, fill: "url(#bone)" }, value)
+
+    let unpriced = 0u64
+    for a in r.agents.view_of() { unpriced = unpriced.saturating_add(a.unpriced_requests) }
+    let sub = std.text.Builder.new()
+    sub.push_str(if r.total_requests == 0u64 { "No agent logs on this computer yet" } else { "API-equivalent cost, not a subscription bill" })
+    if unpriced > 0u64 { sub.push_str(" · ${svg_count(unpriced)} requests have no price") }
+    if r.notes.len() > 0u64 { sub.push_str(" · some logs unreadable") }
+    let line = sub.finish()
+    svg_text(mut out, SVG_COL_X, 250u64, SvgFont { size: svg_fit_size(line, SVG_COL_W, 16u64), fill: "#cdb8b1" }, line)
+}
+
+priv fn autopsy_panel(mut out: std.bytes.Bytes, x: u64, title: str, note: str) {
+    let w = AUTOPSY_PANEL_W + 40u64
+    out.push_str("<rect x=\"$x\" y=\"$AUTOPSY_PANEL_Y\" width=\"$w\" height=\"$AUTOPSY_PANEL_H\" rx=\"4\" fill=\"$SVG_PANEL\" stroke=\"$SVG_LINE\"/>\n")
+    svg_text(mut out, x + 20u64, AUTOPSY_PANEL_Y + 28u64, SvgFont { size: 13, weight: 700, fill: SVG_MUTED, track: 5 }, title)
+    svg_text(mut out, x + w - 20u64, AUTOPSY_PANEL_Y + 28u64, SvgFont { size: 12, fill: SVG_MUTED, anchor: "end" }, note)
+}
+
+/// Appends a meter: a dim track with `filled` of it in `fill`.
+priv fn autopsy_meter(mut out: std.bytes.Bytes, x: u64, y: u64, filled: u64, fill: str) {
+    svg_rect(mut out, x, y, AUTOPSY_PANEL_W, 6u64, 3u64, SVG_LINE)
+    if filled > 0u64 { svg_rect(mut out, x, y, filled, 6u64, 3u64, fill) }
+}
+
+priv fn autopsy_agents(mut out: std.bytes.Bytes, r: AuditReport) {
+    let x = SVG_COL_X + 20u64
+    let end = x + AUTOPSY_PANEL_W
+    autopsy_panel(mut out, SVG_COL_X, "AGENTS AUDITED", "share of spend")
+    let shown = std.num.min(r.agents.len(), 3u64)
+    if shown == 0u64 { svg_text(mut out, x, AUTOPSY_PANEL_Y + 62u64, SvgFont { size: 14, fill: SVG_MUTED }, "None found yet") }
+    for i in 0u64..shown {
+        let a = r.agents[i]
+        let y = AUTOPSY_PANEL_Y + 60u64 + i * 60u64
+        let on = a.requests > 0u64
+        let usd = autopsy_amount(a.usd)
+        let spend = if !on { "—" } else if usd == 0.0 && a.unpriced_requests > 0u64 { "unpriced" } else { autopsy_usd(usd) }
+        let meta = if on {
+            "${show_tenths(std.num.min(a.hit_tenths, 1000u64))}% cache hit · ${svg_count(a.requests)} requests · ${svg_count(a.sessions)} sessions"
+        } else { "No logs found" }
+        svg_text(mut out, x, y, SvgFont { size: 17, weight: 700, fill: if on { SVG_INK } else { SVG_MUTED } }, autopsy_agent_label(a.agent))
+        svg_text(mut out, end, y, SvgFont { size: 18, weight: 700, fill: if on { SVG_INK } else { SVG_MUTED }, anchor: "end" }, spend)
+        svg_text(mut out, x, y + 18u64, SvgFont { size: svg_fit_size(meta, AUTOPSY_PANEL_W, 12u64), fill: SVG_MUTED }, meta)
+        autopsy_meter(mut out, x, y + 27u64, autopsy_bar(usd, autopsy_amount(r.total_usd), AUTOPSY_PANEL_W), "url(#pulse)")
+    }
+}
+
+priv fn autopsy_leak_panel(mut out: std.bytes.Bytes, r: AuditReport) {
+    let left = SVG_COL_END - AUTOPSY_PANEL_W - 40u64
+    let x = left + 20u64
+    let end = x + AUTOPSY_PANEL_W
+    let leaks = autopsy_leaks(r.leaks.view_of())
+    let shown = std.num.min(leaks.len(), AUTOPSY_LEAK_ROWS)
+    let more = leaks.len() - shown
+    autopsy_panel(mut out, left, "TOP COST LEAKS", if more > 0u64 { "+$more more · % of spend" } else if shown > 0u64 { "% of spend" } else { "" })
+    if shown == 0u64 {
+        let (line, ink) = if r.total_requests == 0u64 { ("Nothing to audit yet", SVG_MUTED) } else { ("No cost leaks found", SVG_MINT) }
+        svg_text(mut out, x, AUTOPSY_PANEL_Y + 62u64, SvgFont { size: 15, weight: 600, fill: ink }, line)
+    }
+    for i in 0u64..shown {
+        let usd = leaks[i].usd
+        let y = AUTOPSY_PANEL_Y + 60u64 + i * 34u64
+        svg_text(mut out, x, y, SvgFont { size: 14, weight: 600 }, leaks[i].label)
+        if usd > 0.0 {
+            // The longest label and the share column leave 108px for the amount.
+            let amount = "~${autopsy_usd(usd)}"
+            svg_text(mut out, end - 54u64, y, SvgFont { size: svg_fit_size(amount, 108u64, 14u64), weight: 700, fill: SVG_ROSE, anchor: "end" }, amount)
+            svg_text(mut out, end, y, SvgFont { size: 13, fill: SVG_MUTED, anchor: "end" }, autopsy_share(usd, autopsy_amount(r.total_usd)))
+        } else {
+            svg_text(mut out, end, y, SvgFont { size: 13, fill: SVG_MUTED, anchor: "end" }, "not measurable")
+        }
+        autopsy_meter(mut out, x, y + 9u64, autopsy_bar(usd, leaks[0].usd, AUTOPSY_PANEL_W), "#f0283f")
+    }
+}
+
+/// Renders the audit as a self-contained 1200x630 SVG that is safe to publish. `usage` is the token total over
+/// all agents, for the overall cache hit rate. Pure, so the same report always gives the same bytes.
+pub fn render_audit_svg(report: AuditReport, usage: LeanUsage) -> str {
+    let sessions = 0u64
+    for a in report.agents.view_of() { sessions = sessions.saturating_add(a.sessions) }
+    let out = std.bytes.Bytes.with_capacity(24_576u64)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1200\" height=\"630\" viewBox=\"0 0 1200 630\" role=\"img\" font-family=\"$SVG_MONO\">\n")
+    out.push_str("<title>Blood Transfusion billing autopsy</title>\n")
+    svg_defs(mut out)
+    svg_backdrop(mut out)
+    svg_bag(mut out, ReceiptSummary { api_input: usage.input, api_cache_write: usage.cache_write, api_cache_read: usage.cache_read })
+    autopsy_counts(mut out, sessions, report.total_requests)
+    autopsy_header(mut out)
+    autopsy_hero(mut out, report)
+    svg_pulse(mut out)
+    autopsy_agents(mut out, report)
+    autopsy_leak_panel(mut out, report)
+    svg_text(mut out, SVG_COL_X, 596u64, SvgFont { size: 13, fill: SVG_MUTED }, "100% offline · local logs only · zero data sent")
+    svg_text(mut out, SVG_COL_END, 596u64, SvgFont { size: 13, weight: 700, anchor: "end" }, "github.com/monabji/blood-transfusion")
+    out.push_str("</svg>\n")
+    std.text.from_utf8_lossy(out.view_of())
+}

@@ -451,6 +451,8 @@ priv fn usage_text() -> str {
   transfusion stats [--days N] [--project NAME] [--json] [--width W]
   transfusion receipt [--markdown|--md|--svg|--png] [--out PATH] [--since today|7d|30d|all] [--session last] [--copy]
   transfusion audit [--json]         Full cost audit across Claude Code, Codex and OpenCode
+  transfusion audit --png|--svg [--out PATH] [--copy]
+                                     The audit as an anonymized card that is safe to share
   transfusion tune [--apply|--undo] [--profile balanced|max] [--disable-unused-mcps] [--json]
   transfusion lean [--json] [--claude-dir PATH] [--codex-dir PATH] [--opencode-config-dir PATH]
   transfusion probe                  Check Anthropic and OpenAI connectivity
@@ -521,6 +523,7 @@ Examples
   transfusion inspect --cache-diff --all
   transfusion stats --days 14 --json
   transfusion receipt --md --since 7d --copy
+  transfusion audit --png --copy
 "#
 }
 
@@ -569,6 +572,66 @@ priv fn receipt_command(args: ReceiptArgs) -> u8 needs {
         }
     }
     code
+}
+
+/// Writes the audit card to `args.out`, copies it, or both. An SVG with neither goes to stdout.
+priv fn audit_card_command(args: AuditArgs) -> u8 needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Random,
+} {
+    let dirs = lean_dirs(args.scan)
+    let lean = scan_lean_report(dirs)
+    let usage = LeanUsage {}
+    for u in [lean.claude.usage, lean.codex.usage, lean.opencode.usage] {
+        usage.input += u.input
+        usage.cache_read += u.cache_read
+        usage.cache_write += u.cache_write
+    }
+    let report = build_audit_report(
+        lean,
+        read_bounded_text_opt(std.path.join(dirs.claude, "settings.json"), 1_048_576u64) ?? "",
+        read_bounded_text_opt(std.path.join(dirs.codex, "config.toml"), 1_048_576u64) ?? "",
+        read_bounded_text_opt(std.path.join(dirs.opencode_config, "opencode.json"), 1_048_576u64) ?? "",
+    )
+    let svg = render_audit_svg(report, usage)
+    let copying = args.copy && report.total_requests > 0u64
+    if args.copy && !copying { std.sys.Stdio.eprintln("[transfusion] audit is empty; nothing copied") }
+    if args.out.len() == 0u64 && !args.copy { return cli_output(svg) }
+    if args.out.len() == 0u64 && !copying { return 0u8 }
+
+    let png: Option<ReceiptPng> = .None
+    if args.png {
+        match render_svg_to_png(svg) {
+            .Ok(p) => { png = .Some(move p) },
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("transfusion audit: $msg")
+                return 1u8
+            },
+        }
+    }
+    let kind = if png is .Some(p) { "${p.width}x${p.height} PNG" } else { "1200x630 SVG" }
+    if args.out.len() > 0u64 {
+        let wrote: bool = try {
+            if png is .Some(p) { std.sys.Fs.write_atomic(args.out, p.bytes.view_of())? } else { std.sys.Fs.write_atomic(args.out, svg)? }
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote {
+            std.sys.Stdio.eprintln("transfusion audit: could not write ${args.out}")
+            return 1u8
+        }
+        std.sys.Stdio.eprintln("wrote $kind audit card to ${args.out}")
+    }
+    if copying {
+        let took = if png is .Some(p) { copy_png_to_clipboard(p.bytes.view_of()) } else { copy_to_clipboard(svg) }
+        if took is .Some(tool) {
+            std.sys.Stdio.eprintln("[copied $kind audit card via $tool]")
+        } else {
+            std.sys.Stdio.eprintln("[transfusion] clipboard unavailable; use --out PATH to save the card")
+            if args.out.len() == 0u64 { return 1u8 }
+        }
+    }
+    0u8
 }
 
 pub fn main() -> u8 {
@@ -640,7 +703,8 @@ pub fn main() -> u8 {
                 run_lean_command(args)
             },
             .Audit(audit) => {
-                let args = audit
+                if audit.svg || audit.png { return audit_card_command(audit) }
+                let args = audit.scan
                 args.opts.color = resolve_color_enabled(args.color_choice, 1)
                 run_audit_command(args)
             },

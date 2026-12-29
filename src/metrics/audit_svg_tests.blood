@@ -1,0 +1,170 @@
+namespace transfusion
+
+priv fn autopsy_t_leak(agent: str, title: str, detail: str, est_usd: f64) -> AuditLeak {
+    AuditLeak { agent: agent.clone(), title: title.clone(), detail: detail.clone(), est_usd, agent_usd: 100.0, fix: .Manual, how: "claude mcp remove private-company-mcp" }
+}
+
+priv fn autopsy_t_agent(agent: str, sessions: u64, requests: u64, usd: f64, hit_tenths: u64) -> AuditAgent {
+    AuditAgent { agent: agent.clone(), sessions, requests, usd, hit_tenths, unpriced_requests: 0, cache_busts: 0, cache_bust_wasted_usd: 0.0 }
+}
+
+priv fn autopsy_t_report() -> AuditReport {
+    AuditReport {
+        agents: [
+            autopsy_t_agent("Claude Code", 185, 6_060, 790.0, 949),
+            autopsy_t_agent("Codex", 254, 7_767, 290.0, 963),
+            autopsy_t_agent("OpenCode", 704, 25_134, 2.64, 968),
+        ],
+        total_usd: 1082.64,
+        total_requests: 38_961,
+        leaks: [
+            autopsy_t_leak("Claude Code", "4 MCP servers rarely called", "in under 5% of sessions: private-company-mcp, producthunt +2", 35.64),
+            autopsy_t_leak("Codex", "Fast mode", "841 requests ran Fast", 24.15),
+            autopsy_t_leak("Claude Code", "52 of 60 skills never used", "acme-secret-skill", 10.0),
+            autopsy_t_leak("Codex", "38 of 38 skills never used", "", 5.0),
+            autopsy_t_leak("Claude Code", "Silent cache busts", "", 3.0),
+            autopsy_t_leak("Claude Code", "1 MCP server never called", "claude_ai_Gmail", 1.41),
+            autopsy_t_leak("Claude Code", "Haiku 5.5 above 100K tokens", "", 0.47),
+        ],
+        after_usd: 1082.64,
+        next_command: "",
+    }
+}
+
+priv fn autopsy_t_usage() -> LeanUsage { LeanUsage { input: 40, cache_read: 950, cache_write: 10 } }
+
+priv fn autopsy_t_empty() -> AuditReport {
+    build_audit_report(LeanReport { claude: LeanAgentSummary { agent: "Claude Code" }, codex: LeanAgentSummary { agent: "Codex" } }, "", "", "")
+}
+
+test "audit svg: the card shows spend, agents, cache hit rate and merged leaks" {
+    let svg = render_audit_svg(autopsy_t_report(), autopsy_t_usage())
+    assert svg_well_formed(svg)
+    for text in [
+        "BILLING AUTOPSY", "BLOOD TRANSFUSION", "100% OFFLINE", "WRITTEN IN BLOOD", "TOTAL AUDITED SPEND", "$1,082.64",
+        "~$79.67 LEAKED", "7.4% of spend", "95.0%", "1,143", "38,961",
+        "Claude Code", "Codex", "OpenCode", "$790.00", "94.9% cache hit · 6,060 requests · 185 sessions",
+        "Rarely used MCP servers", "~$35.64", "Fast mode (2x)", "Unused skills", "~$15.00", "Silent cache busts", "Unused MCP servers",
+        "+1 more · % of spend", "100% offline · local logs only · zero data sent", "github.com/monabji/blood-transfusion",
+    ] { assert svg_shows(svg, text) }
+    // Two agents' unused skills are one row, and the sixth category is only counted.
+    assert std.text.count(svg, "Unused skills") == 1u64 && !svg.contains("Haiku")
+    assert svg == render_audit_svg(autopsy_t_report(), autopsy_t_usage())
+}
+
+test "audit svg: names, paths, credentials and markup in the report never reach the card" {
+    let hostile: [str; 10] = [
+        "private-company-mcp", "acme-secret-skill", "/home/user/secret-repo", "sk-ant-api03-abcdef", "AIzaSyD-abcdef",
+        "</text><script>alert(1)</script>", "ses_0123abcd", "host.internal", "custom-model-v9", "a\u{202E}b\u{0001}c",
+    ]
+    let clean = render_audit_svg(autopsy_t_report(), autopsy_t_usage())
+    for h in hostile {
+        let r = autopsy_t_report()
+        r.next_command = h.clone()
+        r.notes = [h.clone()]
+        r.models = [LeanModel { kind: .Astra, providers: [h.clone()], requests: 1 }]
+        // Titles that look like a known category must not carry the rest of their text along.
+        r.leaks = []
+        for title in [h.clone(), "$h MCP server never called", "MCP server $h rarely called", "$h skill never used", "Fast mode $h", "Haiku 5.5 $h"] {
+            r.leaks.push(autopsy_t_leak(h, title, h, 2.0))
+        }
+        for i in 0..r.agents.len() { r.agents[i].agent = "Codex $h" }
+        let svg = render_audit_svg(r, autopsy_t_usage())
+        assert svg_well_formed(svg) && !svg.contains(h) && !svg.contains(svg_escape(h))
+        assert svg_shows(svg, "Other agent") && svg_shows(svg, "Other cost leaks") && svg_shows(svg, "Unused MCP servers")
+    }
+    for name in ["producthunt", "claude_ai_Gmail", "private-company-mcp", "acme-secret-skill", "claude mcp remove"] { assert !clean.contains(name) }
+}
+
+test "audit svg: a report built from real server and skill names keeps them private" {
+    let lean = LeanReport {
+        claude: LeanAgentSummary {
+            agent: "Claude Code", sessions: 10, requests: 100, total_usd: 100.0, skills_total: 3, skills_unused_usd: 2.0,
+            mcps: [
+                LeanItem { name: "private-company-mcp", kind: "mcp", est_usd: 3.0 },
+                LeanItem { name: "rare-internal-mcp", kind: "mcp", est_usd: 4.0, status: "rare" },
+            ],
+            rare_total_usd: 4.0,
+            unused_skills: [LeanItem { name: "acme-secret-skill", kind: "skill" }],
+            usage: LeanUsage { input: 10, cache_read: 90 },
+        },
+        codex: LeanAgentSummary { agent: "Codex", note: "could not read /home/user/secret-repo" },
+    }
+    let report = build_audit_report(lean, "{\"env\":{\"TOKEN\":\"sk-secret\"}}", "", "")
+    // The report does carry the names, so this checks the card and not an empty input.
+    assert render_audit_text(report, false).contains("private-company-mcp")
+    let svg = render_audit_svg(report, lean.claude.usage)
+    for name in ["private-company-mcp", "rare-internal-mcp", "acme-secret-skill", "secret-repo", "sk-secret"] { assert !svg.contains(name) }
+    assert svg_shows(svg, "~$9.00 LEAKED") && svg_shows(svg, "Rarely used MCP servers") && svg_shows(svg, "No logs found")
+    assert svg.contains("some logs unreadable")
+}
+
+test "audit svg: every leak the audit can report has its own category" {
+    for title in ["Silent cache busts", "1-hour cache writes", "Late auto-compact", "Fast mode", "Haiku 5.5 above 100K tokens", "compaction.prune is on",
+        "Low cache hit rate", "1 MCP server never called", "4 MCP servers rarely called", "1 of 1 skill never used", "52 of 60 skills never used"] {
+        assert autopsy_leak_label(title) != "Other cost leaks"
+        // Leaves room for the amount and share beside it.
+        assert svg_mono_width(visible_width(autopsy_leak_label(title)), 14u64) <= AUTOPSY_PANEL_W - 54u64 - 108u64
+    }
+}
+
+test "audit svg: empty, clean and unpriced reports stay honest" {
+    let empty = render_audit_svg(autopsy_t_empty(), LeanUsage {})
+    assert svg_well_formed(empty) && svg_shows(empty, "$0.00") && svg_shows(empty, "NO LOGS FOUND") && !empty.contains("LEAKED")
+    assert std.text.count(empty, ">No logs found</text>") == 3u64 && svg_shows(empty, "Nothing to audit yet")
+
+    let clean = autopsy_t_report()
+    clean.leaks = []
+    let healthy = render_audit_svg(clean, autopsy_t_usage())
+    assert svg_shows(healthy, "0 LEAKS DETECTED") && svg_shows(healthy, "No cost leaks found") && !healthy.contains("LEAKED")
+
+    let unknown = autopsy_t_report()
+    unknown.leaks = [autopsy_t_leak("OpenCode", "Low cache hit rate", "", 0.0)]
+    unknown.agents[2].usd = 0.0
+    unknown.agents[2].unpriced_requests = 5_012
+    let svg = render_audit_svg(unknown, autopsy_t_usage())
+    assert svg_shows(svg, "1 UNPRICED LEAK") && svg_shows(svg, "not measurable") && !svg.contains("0 LEAKS")
+    assert svg_shows(svg, "unpriced") && svg.contains("5,012 requests have no price")
+
+    let one = autopsy_t_report()
+    one.agents = [autopsy_t_agent("Codex", 1, 1, 1082.64, 1000)]
+    let single = render_audit_svg(one, autopsy_t_usage())
+    assert svg_well_formed(single) && svg_shows(single, "Codex") && !single.contains(">Claude Code<")
+    one.agents = []
+    assert svg_shows(render_audit_svg(one, autopsy_t_usage()), "None found yet")
+}
+
+test "audit svg: overlapping automatic fixes count once and never pass the spend" {
+    let r = autopsy_t_report()
+    r.leaks[1].fix = .Tune
+    r.after_usd = r.total_usd - 20.0
+    // 20 from the automatic fixes, plus every manual leak.
+    let leaked = autopsy_leaked(r)
+    assert leaked > 75.51 && leaked < 75.53
+    r.leaks[0].est_usd = 5000.0
+    assert autopsy_leaked(r) == r.total_usd
+}
+
+test "audit svg: amounts keep their format at every size" {
+    assert autopsy_usd(0.0) == "$0.00" && autopsy_usd(0.004) == "<$0.01" && autopsy_usd(0.05) == "$0.05"
+    assert autopsy_usd(1082.64) == "$1,082.64" && autopsy_usd(999.999) == "$1,000.00" && autopsy_usd(1_234_567.8) == "$1,234,567.80"
+    assert autopsy_usd(12_345_678.0) == "$12.35M" && autopsy_usd(-3.0) == "$0.00" && autopsy_usd(std.f64.NAN) == "$0.00"
+    assert autopsy_share(0.01, 1000.0) == "<0.1%" && autopsy_share(5.0, 0.0) == "0.0%" && autopsy_share(9.0, 3.0) == "100.0%"
+}
+
+test "audit svg: the spend never reaches its badge, and extreme values stay valid" {
+    let m = std.u64.MAX
+    for v in [0.0f64, 0.05, 1082.64, 999_999.99, 9_999_999.99, 999_999_999.0, std.f64.MAX, std.f64.INFINITY, std.f64.NAN] {
+        let r = autopsy_t_report()
+        r.total_usd = v
+        r.after_usd = 0.0
+        r.total_requests = m
+        for i in 0..r.agents.len() { r.agents[i] = AuditAgent { agent: "Codex", sessions: m, requests: m, usd: v, hit_tenths: m, unpriced_requests: m, cache_busts: m, cache_bust_wasted_usd: v } }
+        for i in 0..r.leaks.len() { r.leaks[i].est_usd = v }
+        assert svg_well_formed(render_audit_svg(r, LeanUsage { input: m, cache_read: m, cache_write: m }))
+        let value = autopsy_usd(v)
+        let room = SVG_COL_W - svg_tag_width("~$value LEAKED", 24u64) - 28u64
+        let size = svg_fit_size(value, room, 104u64)
+        assert size >= 48u64 && svg_mono_width(visible_width(value), size) <= room + 1u64
+    }
+}
