@@ -2,150 +2,226 @@ https://github.com/user-attachments/assets/d5a0cd22-d4d7-4c19-8b4f-f8a081b5e6dd
 
 # Blood Transfusion
 
-**Cut your Claude Code, Codex, OpenCode, and Gemini bills without hurting coding quality — in under 0.3 ms.**
+**Your coding agent's prompt cache breaks silently. See the exact byte that broke it, and stop paying to resend the same context.**
 
-Blood Transfusion is a local, prompt-cache-aware LLM proxy and cost optimizer written in [Blood](https://github.com/anomalyco/blood). One single binary on `127.0.0.1:7777` handles **Anthropic, OpenAI Chat, OpenAI Responses, and native Google Gemini** across **7 providers** (Anthropic, OpenAI, Google, OpenCode Zen, OpenCode Go, DeepSeek, OpenRouter). Zero extra LLM calls. Zero cloud telemetry. Zero broken edits.
+Blood Transfusion is a local, prompt-cache-aware proxy for Claude Code, Codex, OpenCode and Gemini. It is a single ~11 MB native binary written in [Blood](https://github.com/anomalyco/blood) that speaks 4 wire protocols across 7 providers. On a 200 KB request it adds under 0.3 ms p95 cold in Balanced mode and 4 µs warm. It makes no extra LLM calls and sends no telemetry anywhere.
 
 ```sh
-./transfusion audit                     # Per-model cost & latency leak audit across all agents (< 3s, 100% offline)
-./transfusion on --mode=balanced        # Start the sub-millisecond local proxy for Claude Code, Codex & OpenCode
-./transfusion tune --apply              # Model-specific compaction & output caps (atomic backup + --undo)
-./transfusion receipt --svg --out r.svg # Export a 1200x630 dark-mode savings receipt card (anonymized)
+curl -fsSL https://raw.githubusercontent.com/monabji/blood-transfusion/main/install.sh | sh
 ```
 
----
-
-## Real Numbers by Model (Provider-Billed Usage, Zero Fluff)
-
-Measured against real coding histories (**38,511 requests / `$1,059.55`**), live paired benchmarks, and loopback E2E verification. Full methodology in [`bench/V3-MODEL-RESULTS.md`](bench/V3-MODEL-RESULTS.md) and [`bench/V2-RESULTS.md`](bench/V2-RESULTS.md).
-
-| Model & Agent | Automatic (`on` + `tune`) | + Lean / Workload Impact | How Blood Transfusion Optimizes It |
-|---|---:|---:|---|
-| **Claude Sonnet 5.6** *(Claude Code / OpenCode)* | **~13–24%** *(5m tail cache + 160K window)* | **-47.3% cost, 19.4% faster** *(short jobs)* | 5m tail cache (37.5% cheaper writes), per-model `160K` `autoCompactWindow`, exact-duplicate screenshot dedup, auto-cache injection on OpenCode/SDKs |
-| **Gemini Helium** *(Google / OpenCode / CLI)* | **~20–45%** *(on heavy tool/read loops)* | **66% smaller payloads** *(loopback E2E)* | First-class native `/v1beta/models/*:streamGenerateContent` proxy, `functionDeclarations` schema minifier, prefix-stable `functionResponse` compression preserving **95% implicit cache** (`$1.50 -> $0.075/M`), exact `thoughtsTokenCount` billing |
-| **DeepSeek v4.1 Flash / Free** *(OpenCode / Direct)* | **~30–68% fewer cached reads · 41–47% faster TTFT** | **2× longer sessions** before 200K cap | Multi-upstream `/up/opencode` + `/up/opencode-go` + `/up/deepseek` routing, native `prompt_cache_hit_tokens` tap (**98% cache discount**), OpenCode `read` re-read dedup & slicing, JSONL log compactor, `-fast` (2–5×) / `-ultra-fast` (10×) advisories, honest `$0.00` free-tier tracking |
-| **Muse Ember 1.1 Free** *(OpenCode)* | **2×–5.4× faster TTFT** *(stays below 200K cliff)* | **-99.6% on binary dumps** *(129 KB -> 527 B)* | OpenAI Responses `function_call_output` compression, ELF/`U+FFFD` binary dump guard, background compaction + `32 KB` tool output cap, proactive 160K/200K cliff alerts, dedicated free-tier **Tokens Trimmed** share card |
-| **Claude Opus 5.6** *(Claude Code)* | **~12–21%** *(5m tail cache + 200K window)* | **-39% to -47% cost** *(short jobs)* | 5m tail cache, 200K compaction window, exact-duplicate image dedup, opt-in `--keepalive` |
-| **Claude Haiku 5.5** *(Claude Code)* | **up to ~70–79%** *(avoids 100K **5× cliff**)* | **-69.7%** *(14-turn CPython reviews)* | Sets `modelSettings.claude-haiku-5-5.autoCompactWindow = 100000` (compacts ~67K, never crossing 100K 5× rates) |
-| **GPT-6.3 Astra** *(Codex)* | **~7–15%** *(130K compact vs 245K)* | **-50% instant** *(`--standard-tier` / `/fast` off)* | Gzip/zstd Responses decoding & headerless SSE tap, 130K auto-compact, `--standard-tier` 2× Fast-mode guard |
-
-**Proxy overhead (200 KB release benchmarks, `bench-spike`):**
-- Warm cache hit E2E: **`4 µs` p95**
-- Framing (200 KB): **`27 µs` p95**
-- Cold Safe mode: **`258 µs` p95** (`0.26 ms`)
-- Cold Balanced mode: **`308 µs` p95** (`0.31 ms`)
-- Zero-buffer SSE streaming tap (1,000 deltas): **`12 µs` p95**
-
----
-
-## Why It Works (8 Compounding Optimizations)
-
-1. **Universal 4-Protocol, 7-Provider Local Gateway (`transfusion on`)**
-   Routes Claude Code, Codex, Gemini CLI/SDKs, and **all 7 OpenCode providers** (`anthropic`, `openai`, `google`, `opencode`, `opencode-go`, `deepseek`, `openrouter`) through one sub-millisecond `127.0.0.1:7777` proxy via explicit `/up/<provider>/...` prefixes and native `/v1beta/models/*` paths. Unknown `/up/` prefixes return a local `404` without forwarding credentials.
-2. **Native Google Gemini Helium Engine**
-   First-class support for `POST /v1beta/models/{model}:streamGenerateContent` and `:generateContent`: minifies `tools[].functionDeclarations[]`, compresses `contents[].parts[].functionResponse` once and replays byte-identically to preserve Gemini's **95% implicit prefix cache**, and accurately taps `usageMetadata` (`cachedContentTokenCount` + `thoughtsTokenCount` billed at output rates) while redacting `?key=` and `x-goog-api-key` everywhere.
-3. **Adaptive 5-Minute Tail Cache + Opt-In Keepalive (`--keepalive`)**
-   Keeps Anthropic `system` and `tools` on 1-hour cache while dropping the conversation tail to 5-minute writes (**37.5% cheaper writes**) with zero text changes and automatic pause backoff. Optional `--keepalive` sends `max_tokens: 1` prefix-identical read pings (`~$0.04`) on active `>=80K` sessions to prevent `$1.50` cold rewrites during 5–15 minute breaks.
-4. **Universal Exact-Duplicate Image Deduplication**
-   Across **all four wire formats** (Anthropic `image`, OpenAI Chat `image_url`, OpenAI Responses `input_image`, Gemini `inlineData`), keeps the first occurrence of every screenshot 100% untouched and replaces byte-identical 2nd+ duplicates in the same session with a schema-valid deterministic text stub — cutting multi-MB per-turn uploads and duplicate vision tokens with 100% prefix invariance.
-5. **Model-Aware Reversible Tuner (`transfusion tune --apply` / `--undo`)**
-   - **Claude Code:** sets `autoCompactWindow: 200000` (Opus), `modelSettings["claude-sonnet-5-6"]: 160000` (Sonnet), and `modelSettings["claude-haiku-5-5"]: 100000` (dodges Haiku's 100K 5× cliff).
-   - **Codex:** sets `model_auto_compact_token_limit = 130000` and disables 2× Fast mode if set.
-   - **OpenCode v2:** enables `compaction.auto = true`, `compaction.background = true`, and caps `tool_output` (`1000` lines / `32 KB`, keeping full output on disk) so DeepSeek Free stays inside 200K and Muse Ember avoids its 5.4× 200K TTFT cliff.
-6. **Prefix-Stable Pure Compression v3 (`safe` / `balanced` / `aggressive`)**
-   Full `gzip` and `zstd` request/response handling. Compresses each tool result once, memoizes exact compressed bytes in SQLite + LRU, and replays byte-identically:
-   - Collapses test/build logs (`blood`, `pytest`, `cargo`, `vitest`, `jest`, `go test`, `cmake`, `ninja`), structured JSONL event logs (preserving 100% of errors, `4xx`/`5xx` statuses, and numeric severities `>=40`), vendor directory listings, Playwright snapshots, lockfiles, lossily decoded ELF/binary dumps (`\x7fELF` / `U+FFFD`), and inline base64/SVG bloat.
-   - Deduplicates re-read files (`Read file <path>, lines 1-N`) and slices large unranged code reads with exact line numbers preserved. Explicit `offset`/`limit` ranges always pass through 100% uncompressed.
-7. **Anthropic Auto-Cache Breakpoint Injection (OpenCode & Raw SDKs)**
-   When an Anthropic `/v1/messages` request `>=4 KB` has **zero** `cache_control` markers, deterministically injects 5-minute breakpoints on non-deferred tools, system, and tail messages (**60–76% prompt cost cut**). Strictly no-op on Claude Code.
-8. **Offline Per-Model Cost Audit & Shareable SVG Receipt Cards**
-   `transfusion audit` scans local Claude Code, Codex, and OpenCode logs offline in seconds with **Per-Model Optimization Highlights** (Sonnet 5.6, Astra, DeepSeek v4.1 Flash/Free, Muse Ember, Gemini Helium/4). `transfusion receipt --svg` renders a crisp 1200×630 dark-mode share card with exact dollar-weighted cache/text split, top-5 models, and a dedicated **Tokens Trimmed** hero mode for free-tier models.
-
----
-
-## Build
-
-Install [Blood](https://github.com/anomalyco/blood) `v0.0.24`, then build the native release binary:
+<sub>Prebuilt binaries are verified against their SHA-256 checksums. If there is no build for your platform, the script compiles from source, which needs [Blood](https://github.com/anomalyco/blood) `v0.0.24`.</sub>
 
 ```sh
+transfusion audit                      # Offline cost & silent cache-bust audit across all agents
+transfusion on --mode=balanced         # Start local :7777 proxy (smart OpenCode provider linking)
+transfusion tune --apply               # Reversible model-aware compaction & output caps (--undo anytime)
+transfusion receipt --png --copy       # Copy 2400x1260 arterial Donor Card PNG straight to clipboard
+```
+
+![Blood Transfusion Donor Card](assets/receipt-v3-live.png)
+
+<sub>A real 2400×1260 Retina PNG rendered by `transfusion receipt --png` from the proxied side of our 30 live paired v3 A/B sessions (`Sonnet 5.6`, `DeepSeek v4.1 Flash Free`, `Muse Ember 1.1 Free`). Its $0.04 is the proxy's own estimate from removed text; the paired bill comparison is [below](#real-numbers).</sub>
+
+---
+
+## Find the byte that broke your cache
+
+Agents resend the whole conversation on every turn. That is affordable only while the start of the request stays byte-identical, because providers bill a cached prefix at a small fraction of the normal rate. If an MCP server changes one character in a tool description, everything after it is billed again at full price. Nothing errors, and the agent keeps working.
+
+| Model | Cached input, per 1M | Uncached input, per 1M | Price of a miss |
+|---|---:|---:|---:|
+| Claude Sonnet 5.6 | $0.10 | $2.00 | **20×** |
+| Gemini Helium | $0.075 | $1.50 | **20×** |
+| DeepSeek v4.1 Flash | $0.003 | $0.15 | **50×** |
+
+<sub>List prices from [`pricing.blood`](src/metrics/pricing.blood). Anthropic cache writes cost more than plain input, so a real Sonnet miss can exceed 20×.</sub>
+
+The proxy compares consecutive requests, warns you live when the hit rate collapses, and shows what changed:
+
+```sh
+transfusion inspect --cache-diff          # The latest bust
+transfusion inspect --cache-diff --all    # Every bust on record
+```
+
+**Example output** (illustrative data, real format):
+
+```text
+CACHE BUST
+──────────────────────────────────────────────────────────────────────────────
+Culprit   MCP 'jira' mutated tool 'list_issues'
+Where     tools, byte 18342 of the outgoing body
+Cache     97.1% → 0.0% hit in 42.0s
+Cost      $0.2664 wasted, 28.8x the price of a cache hit (96.0K tokens missed)
+Request   req_example_42  after req_example_41
+          claude-sonnet-5-6  anthropic  2026-12-29T09:12:41Z
+
+- before …ription":"List issues. 7 open in this sprint"
++ after  …ription":"List issues. 8 open in this sprint"
+                                 ^ first difference
+
+Fix       Pin or restart that MCP server so its tool list and descriptions stay fixed, or disable it if unused.
+```
+
+It also identifies timestamps and UUIDs in prompts, rewritten history, model switches, changed settings, and evictions on the provider's side.
+
+**You can check before enabling the proxy.** `transfusion audit` finds past silent cache busts in your existing Claude Code, Codex and OpenCode logs, 100% offline. The byte-level diff needs the proxy, because those logs don't contain the full requests.
+
+---
+
+## Real numbers
+
+Everything in this section comes from [`BENCHMARKS.md`](BENCHMARKS.md) and its [raw results](bench/results/), including the parts that don't flatter us.
+
+### Live paired v3 A/B benchmarks
+
+There are 30 complete pairs of real bug-fix tasks. Each task ran with and without Blood Transfusion on fresh copies, with the same visible and hidden tests. Arrows read without → with.
+
+| | Claude Sonnet 5.6 | DeepSeek v4.1 Flash Free | Muse Ember 1.1 Free |
+|---|---:|---:|---:|
+| Complete pairs | 12 | 10 | 8 |
+| Tasks solved | 11/12 → 11/12 | 9/10 → **10/10** | 8/8 → 8/8 |
+| API cost | **-7.35%** | free | free |
+| Cache hit rate | 83.7% → **85.3%** | 80.8% → **87.7%** | 85.6% → **87.5%** |
+| Est. tokens trimmed | 12.3K | 67.5K | 30.8K |
+| Median TTFT | 1,670 → **1,606 ms** | 2,040 → **1,996 ms** | 2,452 → 2,564 ms |
+| Total agent time | 235.5 → 240.4 s | 233.2 → 288.6 s | 260.1 → 286.9 s |
+| Fail-open events | 0 | 0 | 0 |
+
+**Read these with care:**
+
+- **Total time went up on all three models.** TTFT improved slightly on two. We don't claim faster task completion here.
+- **The Sonnet saving is small and includes a cold start.** These tasks take about 20 seconds each, and the very first run, without the proxy, paid for a colder cache. Leaving that pair out, the saving is 5.1%. Cost is provider-reported usage at API rates, so a subscription bill may differ.
+- **Muse Ember had 10 pairs.** Two hit `429` rate limits and are left out above. [`BENCHMARKS.md`](BENCHMARKS.md) counts them as failures on both sides, 8/10 → 8/10.
+- **Gemini Helium has no live paired run yet.** Its native `/v1beta` support is verified by loopback end-to-end and prefix-invariance tests.
+
+### Proxy overhead
+
+Release build, 200 KB `bench-spike` suite:
+
+| Path | p95 |
+|---|---:|
+| Warm end-to-end | **4 µs** |
+| SSE tap, 1,000 deltas | **12 µs** |
+| Request framing | **24 µs** |
+| Cold, Safe mode | **261 µs** |
+| Cold, Balanced mode | **295 µs** |
+
+Larger requests take longer. Replaying 500 recorded payloads of up to 2 MiB, p95 was 1.6 ms for Blood, 30.0 ms for our Node.js reference and 68.5 ms for Python. In the live runs above, p95 was 1.1 ms on Sonnet and 2.7 ms on DeepSeek.
+
+### What it does for each model
+
+| Model | What Blood Transfusion changes | Measured so far |
+|---|---|---|
+| **Claude Sonnet 5.6** | 5-minute tail cache. `autoCompactWindow` of **`193K`**, which compacts near the ~160K sweet spot because Claude Code 2.1.358 compacts ~33K below the window | **-7.35%** live v3 · **-47.3%** on short jobs with `--local-tools` |
+| **Claude Haiku 5.5** | `100K` window, to stay under the 5× price step at 100K | **-39.2%** on short jobs with `--local-tools` · **-69.7%** on 14-turn reviews |
+| **Claude Opus 5.6** | 5-minute tail cache, `200K` window | No paired run yet |
+| **DeepSeek v4.1 Flash / Free** | Re-read dedup, log compaction, background compaction, `32 KB` tool output cap | **80.8% → 87.7%** cache hit, live v3 |
+| **Muse Ember 1.1 Free** | Same OpenCode tuning, plus a guard against binary dumps | **85.6% → 87.5%** cache hit, live v3 |
+| **Gemini Helium** | Native `/v1beta` proxy, `functionResponse` compression, thinking tokens billed correctly | Loopback tests only |
+| **GPT-6.3 Astra** | `130K` compaction, optional `--standard-tier` to turn off Fast-mode pricing | No paired run yet |
+
+The short-job and review results are from earlier, smaller studies. `--local-tools` also gives the agent fewer tools, so those savings aren't from the proxy alone. In a separate 24-fix Haiku study, Safe and Balanced cost 0.7–0.8% *more*. That and the [experiments we dropped](BENCHMARKS.md#what-didnt-work-honest-engineering-log) are written up too.
+
+---
+
+## How it works
+
+1. **One local gateway.** Anthropic Messages, OpenAI Chat, OpenAI Responses and native Gemini all go through `127.0.0.1:7777`, to Anthropic, OpenAI, Google, OpenCode Zen, OpenCode Go, DeepSeek and OpenRouter.
+2. **Compress once, replay exactly.** Each tool result is compressed when it first appears. Later turns resend the same bytes, so compression never breaks your cache.
+3. **Remove noise, keep errors.** It collapses test and build logs, JSONL events, lockfiles, directory listings, binary dumps and repeated file reads. Balanced mode also excerpts large code reads, with original line numbers and explicit markers for omitted ranges.
+4. **Send duplicate images once.** The first copy of a screenshot is untouched. Exact repeats become a short text stub.
+5. **Cheaper Anthropic cache writes.** The conversation tail uses 5-minute writes instead of 1-hour ones, which are 37.5% cheaper at list price. It backs off when a session pauses. Requests with no `cache_control` markers get breakpoints added.
+6. **Tune each agent.** `transfusion tune` previews compaction windows and output caps per model. `--apply` backs up your config first, and `--undo` restores it.
+
+### OpenCode linking that keeps your model list clean
+
+`transfusion on` links OpenCode Zen plus only the providers you already use, so `opencode models` doesn't fill up with ones you can't call. It checks:
+
+- provider names in `auth.json`
+- `integration_id` in `opencode.db`, opened read-only
+- API key environment variables
+- providers configured in `opencode.json`
+
+Stored credential values are never kept. To link all seven providers anyway, use `transfusion on --all-providers`.
+
+---
+
+## Usage
+
+```sh
+# See where the money goes (read-only)
+transfusion audit
+transfusion lean                          # Cost of each MCP server and skill
+
+# Always on
+transfusion on --mode=balanced
+transfusion status
+transfusion tune                          # Preview changes, then add --apply
+transfusion off                           # New sessions go straight to the provider
+
+# Or wrap one session without touching global config
+transfusion run --mode=balanced --lean -- claude --model claude-sonnet-5-6
+transfusion run --mode=balanced --lean --codex-chatgpt -- codex
+transfusion run --mode=balanced -- opencode
+transfusion run --mode=balanced -- gemini
+
+# Check what it did
+transfusion stats --days 7
+transfusion inspect last --unified        # Exactly what was removed
+transfusion inspect --cache-diff          # What broke the cache
+```
+
+Run `transfusion` on its own for the interactive app, or `transfusion demo` to explore it with sample data.
+
+### Share a Donor Card
+
+```sh
+transfusion receipt --png [--out receipt.png] [--copy]
+```
+
+- **Rendering** uses the first available of `rsvg-convert`, `resvg`, `magick` or `qlmanage` (macOS).
+- **`--copy`** puts the image on your clipboard with `wl-copy`, `xclip` or `osascript` (macOS).
+- **Other formats:** `--svg` needs no renderer, and `--md` gives you text. Add `--since 7d` to limit the period.
+
+### Modes and flags
+
+| Option | What it does |
+| --- | --- |
+| `--mode=safe` (default) | Caching, log compaction, and file, image and junk dedup |
+| `--mode=balanced` | Adds code excerpts with original line numbers |
+| `--mode=aggressive` | Also shortens tool schemas, identically from the first turn |
+| `--passthrough` | Records usage and forwards the original bytes |
+| `--standard-tier` | Moves OpenAI/Codex Fast-mode requests to the default tier |
+| `--keepalive` | Opt-in cache pings for active Anthropic sessions of 80K tokens or more. These are small billed requests |
+| `--lean` (`run` only) | Sets compaction for that session: `193K` Sonnet, `100K` Haiku, `200K` Opus, `130K` Codex with `--standard-tier` |
+
+---
+
+## Guarantees
+
+- **Your cache prefix stays stable.** Compressed blocks replay byte-identically. The 15-turn integrity test had 0 prefix breaks in every mode, including a database restart midway.
+- **Edits stay safe.** Kept code is never renumbered or reindented. Reads with an explicit `offset` or `limit` pass through untouched.
+- **It fails open.** If parsing, caching or compression fails, your original request is forwarded unmodified.
+- **Streaming isn't buffered.** Each SSE chunk is forwarded as it arrives.
+- **It stays local.** It listens on `127.0.0.1` only. API keys, cookies and bearer tokens are never logged, stored or put on receipts.
+
+---
+
+## Build from source
+
+With [Blood](https://github.com/anomalyco/blood) `v0.0.24` installed:
+
+```sh
+git clone https://github.com/monabji/blood-transfusion.git
+cd blood-transfusion
 export PATH="$HOME/.blood/bin:$PATH"
 blood build --release -o ./transfusion
 ```
 
----
+## Docs and benchmarks
 
-## Quickstart
-
-### 1. Audit your current spend & per-model leaks (read-only, 100% local)
-
-```sh
-./transfusion audit
-./transfusion lean          # Per-MCP & per-skill cost attribution across Claude Code, Codex & OpenCode
-```
-
-### 2. Turn on always-on filtering + optimal per-model agent settings
-
-```sh
-./transfusion on --mode=balanced
-./transfusion tune          # Preview exact config changes (dry-run)
-./transfusion tune --apply  # Apply with atomic backup (reversible via `transfusion tune --undo`)
-./transfusion status        # Live connection status + proactive cost/cliff advisories
-```
-
-Or open the interactive TUI with `./transfusion` (try `./transfusion demo` for a multi-model live preview).
-
-### 3. Or wrap a single session without editing global configs
-
-```sh
-./transfusion run --mode=balanced --lean -- claude --model claude-sonnet-5-6
-./transfusion run --mode=balanced --lean --codex-chatgpt -- codex
-./transfusion run --mode=balanced -- opencode
-./transfusion run --mode=balanced -- gemini
-```
-
-`transfusion run` automatically sets `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_BASE_URL`, and `DEEPSEEK_BASE_URL`.
-
-### 4. Inspect diffs, stats & shareable receipts
-
-```sh
-./transfusion stats --days 7
-./transfusion inspect last --unified
-./transfusion receipt --since 7d --md --copy
-./transfusion receipt --since 7d --svg --out receipt.svg
-```
-
----
-
-## Modes & Key Flags
-
-| Option | What It Does |
-| --- | --- |
-| `--mode=safe` (default) | 5m tail cache, auto-cache injection, duplicate-image dedup, log/JSONL/test/listing/snapshot compactor, duplicate file dedup, junk/ELF/SVG/data-URI guard. |
-| `--mode=balanced` | Adds query-aware code excerpts with exact preserved line numbers. |
-| `--mode=aggressive` | Also minifies Anthropic, OpenAI, and Gemini `functionDeclarations` tool schemas deterministically once per session. |
-| `--passthrough` | Records provider-billed telemetry and forwards original bytes untouched. |
-| `--standard-tier` | Downgrades OpenAI/Codex `service_tier` (`priority`/`fast`/`ultrafast`) to `default` (saves 50% on Astra). |
-| `--keepalive` | Opt-in 5m cache keepalive pings for active `>=80K` Anthropic sessions (`max_tokens: 1`). |
-| `--lean` (`run` only) | Applies model-aware auto-compact windows (`160K` Sonnet, `100K` Haiku, `200K` Opus, `130K` Codex + `--standard-tier`). |
-
----
-
-## Non-Negotiable Guarantees
-
-- **Prompt-Cache Prefix Invariance:** Every compressed block and duplicate-image stub is memoized once and replayed byte-identically on later turns. System prompts and tool schemas never drift mid-session.
-- **Edit-Safety:** Never renumbers lines or changes indentation inside kept code hunks. Explicit `offset`/`limit` reads always bypass slicing verbatim.
-- **Fail-Open Proxy:** Any parse, decompression, cache, or compression error immediately forwards the unmodified original request upstream.
-- **Zero-Buffer Streaming:** Every SSE chunk flushes downstream immediately; usage metadata is tapped passively after write.
-- **Strict Local Privacy:** Binds to `127.0.0.1` only. Never logs, prints, or stores `x-api-key`, `x-goog-api-key`, `?key=`, `AIza...`, `Authorization`, cookies, or bearer tokens in SQLite, HUD, stderr, receipts, or SVG cards.
-
----
-
-## Docs & Benchmarks
-
-- [v3 Model-Specific Results & Universal Protocol Benchmarks](bench/V3-MODEL-RESULTS.md)
-- [v2 Cross-Agent Results & Benchmarks](bench/V2-RESULTS.md)
-- [Cost Optimization Forensic Audit](bench/COST-OPTIMIZATION.md)
-- [Short Jobs Study (39–47% Lean Savings)](bench/SHORT-JOBS.md)
-- [Long Sessions Study (14-Turn CPython Reviews)](bench/LONG-SESSIONS.md)
-- [Benchmark Harness & Reproduction](bench/README.md)
-- [Blood Toolchain Notes](docs/blood-notes.md)
+- [`BENCHMARKS.md`](BENCHMARKS.md): every result, including the experiments that failed
+- [`bench/README.md`](bench/README.md): run the benchmarks yourself
+- [`scripts/demo.sh`](scripts/demo.sh): a 20-second terminal demo that doesn't change your config
+- [`docs/blood-notes.md`](docs/blood-notes.md): notes on the Blood toolchain
