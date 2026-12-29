@@ -1,12 +1,12 @@
 namespace transfusion
 
 test "switch settings survive a round trip and ignore junk" {
-    let c = SwitchConf { on: true, mode: "balanced", port: 7801, skip: ["codex"], args: ["--db=/tmp/a b=c.sqlite", "--allow-http"] }
+    let c = SwitchConf { on: true, all_providers: true, mode: "balanced", port: 7801, skip: ["codex"], args: ["--db=/tmp/a b=c.sqlite", "--allow-http"] }
     let back = switch_conf_parse(switch_conf_text(c))
-    assert back.on && back.mode == "balanced" && back.port == 7801
+    assert back.on && back.all_providers && back.mode == "balanced" && back.port == 7801
     assert back.skip == ["codex"] && back.args == ["--db=/tmp/a b=c.sqlite", "--allow-http"]
     let odd = switch_conf_parse("mode=passthrough\nport=99999\nwhat\non=yes")
-    assert !odd.on && odd.mode == "safe" && odd.port == DEFAULT_PORT
+    assert !odd.on && !odd.all_providers && odd.mode == "safe" && odd.port == DEFAULT_PORT
 }
 
 test "switch links every agent and puts its file back" {
@@ -28,7 +28,7 @@ test "switch links every agent and puts its file back" {
 const SWITCH_T_OPENCODE: str = "{\n  \"\u{24}schema\": \"https://opencode.ai/config.json\",\n  \"provider\": {\n    \"deepseek\": {\"options\": {\"apiKey\": \"{env:KEY}\"}},\n    \"mine\": {\"options\": {\"baseURL\": \"https://corp.example/v1\"}}\n  },\n  \"mcp\": {}\n}\n"
 
 test "switch links seven OpenCode providers to their own upstream" {
-    let .Some(on) = link_edit(2, SWITCH_T_OPENCODE, 7801, true) else { assert false; return }
+    let .Some(on) = link_edit(2, SWITCH_T_OPENCODE, 7801, true, true) else { assert false; return }
     let want: [(str, str); 7] = [
         ("anthropic", "v1"), ("openai", "v1"), ("google", "up/google/v1beta"), ("opencode", "up/opencode/v1"),
         ("opencode-go", "up/opencode-go/v1"), ("deepseek", "up/deepseek/v1"), ("openrouter", "up/openrouter/v1"),
@@ -40,8 +40,8 @@ test "switch links seven OpenCode providers to their own upstream" {
     // Other settings and providers stay, and the same input gives the same text.
     assert json_get(on, ["provider", "deepseek", "options", "apiKey"]) == Option.Some("\"{env:KEY}\"")
     assert json_get(on, ["provider", "mine", "options", "baseURL"]) == Option.Some("\"https://corp.example/v1\"")
-    assert link_edit(2, SWITCH_T_OPENCODE, 7801, true) == Option.Some(on.clone())
-    assert link_edit(2, on, 7801, true) == Option.Some(on.clone())
+    assert link_edit(2, SWITCH_T_OPENCODE, 7801, true, true) == Option.Some(on.clone())
+    assert link_edit(2, on, 7801, true, true) == Option.Some(on.clone())
     assert link_edit(2, on, 7801, false) == Option.Some(SWITCH_T_OPENCODE.clone())
 }
 
@@ -52,19 +52,21 @@ test "switch finishes a config that an older version linked in part" {
         half = next
     }
     assert link_state_of(2, half, 7777) == .Off
-    let .Some(on) = link_edit(2, half, 7777, true) else { assert false; return }
+    let .Some(on) = link_edit(2, half, 7777, true, true) else { assert false; return }
     assert link_state_of(2, on, 7777) == .On
     assert link_edit(2, half, 7777, false) == Option.Some(SWITCH_T_OPENCODE.clone())
     assert link_edit(2, on, 7777, false) == Option.Some(SWITCH_T_OPENCODE.clone())
 }
 
 test "switch keeps a custom OpenCode address and takes out the rest" {
-    let .Some(on) = link_edit(2, SWITCH_T_OPENCODE, 7777, true) else { assert false; return }
+    let .Some(on) = link_edit(2, SWITCH_T_OPENCODE, 7777, true, true) else { assert false; return }
     for id in ["anthropic", "openai", "google", "opencode", "opencode-go", "deepseek", "openrouter"] {
         let key: [str; 4] = ["provider", id.clone(), "options", "baseURL"]
         for other in ["https://gateway.example/v1", "http://127.0.0.1:9999/up/$id/v1", "http://127.0.0.1:7777/other"] {
             let .Some(mixed) = json_set(on, key, other) else { assert false; return }
-            assert link_state_of(2, mixed, 7777) == .Custom
+            // The other six still go through the proxy, and turning on again leaves this one alone.
+            assert link_state_of(2, mixed, 7777) == .On && !opencode_linked(mixed, 7777).contains(id)
+            assert link_edit(2, mixed, 7777, true, true) == Option.Some(mixed.clone())
             let .Some(out) = link_edit(2, mixed, 7777, false) else { assert false; return }
             assert json_get(out, key) == Option.Some("\"$other\"")
             assert !std.text.replace(out, other, "").contains("127.0.0.1:7777")
@@ -76,7 +78,6 @@ test "switch leaves custom and unreadable configs alone" {
     assert link_state_of(0, "{\"env\":{\"ANTHROPIC_BASE_URL\":\"https://gateway.example\"}}", 7777) == .Custom
     assert link_state_of(1, "model_provider = \"azure\"\n", 7777) == .Custom
     assert link_state_of(1, "openai_base_url = \"https://gateway.example\"\n", 7777) == .Custom
-    assert link_state_of(2, "{\"provider\":{\"openai\":{\"options\":{\"baseURL\":\"https://x\"}}}}", 7777) == .Custom
     assert link_state_of(0, "{ // comment\n}", 7777) == .Unreadable
     assert link_edit(0, "{ // comment\n}", 7777, true) is .None
     assert link_state_of(0, "", 7777) == .Off
@@ -90,8 +91,10 @@ test "switch service file quotes paths and names custom homes apart" {
 }
 
 test "CLI parses the switch commands" {
-    let .Ok(.SwitchOn(a)) = parse_cli_args(["on", "--mode", "balanced", "--port=7800", "--upstream", "http://127.0.0.1:1", "--allow-http"]) else { assert false; return }
-    assert a.mode == Option.Some("balanced") && a.port == Option.Some(7800u16)
+    let .Ok(.SwitchOn(defaults)) = parse_cli_args(["on"]) else { assert false; return }
+    assert !defaults.all_providers
+    let .Ok(.SwitchOn(a)) = parse_cli_args(["on", "--all-providers", "--mode", "balanced", "--port=7800", "--upstream", "http://127.0.0.1:1", "--allow-http"]) else { assert false; return }
+    assert a.all_providers && a.mode == Option.Some("balanced") && a.port == Option.Some(7800u16)
     assert a.args == ["--upstream=http://127.0.0.1:1", "--allow-http"]
     assert parse_cli_args(["on", "--mode", "passthrough"]) is .Err(_)
     assert parse_cli_args(["on", "--nope"]) is .Err(_)
@@ -123,4 +126,117 @@ test "a Codex config that asks for a faster tier is noticed" {
     assert !codex_fast_of("service_tier = \"flex\"\n") && !codex_fast_of("") && !codex_fast_of("model = \"fast\"\n")
     // A profile's own tier is not the default one.
     assert !codex_fast_of("[profiles.quick]\nservice_tier = \"fast\"\n")
+}
+
+test "OpenCode links only the providers in use, in a fixed order" {
+    let auth = opencode_auth_ids(r#"{"openrouter":{"anthropic":{}},"openai":{},"nvidia":{}}"#)
+    assert auth == ["openrouter", "openai", "nvidia"]
+    assert opencode_select("", 7777, false, []) == ["opencode"]
+    assert opencode_select("", 7777, false, auth) == ["openai", "opencode", "openrouter"]
+    // A provider set up in the config counts. Our own address or an empty entry doesn't.
+    assert opencode_select(SWITCH_T_OPENCODE, 7777, false, []) == ["opencode", "deepseek"]
+    let entries = r#"{"provider":{"google":{ },"openai":{"options":{"baseURL":"http://127.0.0.1:7777/v1"}},"anthropic":{"options":{"baseURL":"https://corp"}}}}"#
+    assert opencode_select(entries, 7777, false, []) == ["anthropic", "opencode"]
+    assert opencode_select("", 7777, true, []).len() == 7
+    for bad in ["", "[]", "null", "{", r#"{"anthropic":{}"#, r#"{"anthropic":{}} trailing"#] { assert opencode_auth_ids(bad).len() == 0 }
+}
+
+test "OpenCode turning on takes out stale links and keeps custom addresses" {
+    let .Some(old) = link_edit(2, SWITCH_T_OPENCODE, 7777, true, true) else { assert false; return }
+    let .Some(now) = link_edit(2, old, 7777, true, false, ["openrouter"]) else { assert false; return }
+    assert opencode_linked(now, 7777) == ["opencode", "deepseek", "openrouter"] && link_state_of(2, now, 7777) == .On
+    // The same result as a first link, and off gives the original bytes back.
+    assert link_edit(2, now, 7777, true, false, ["openrouter"]) == Option.Some(now.clone())
+    assert link_edit(2, now, 7777, false) == Option.Some(SWITCH_T_OPENCODE.clone())
+    let .Some(mixed) = json_set(old, opencode_key("google"), "https://custom") else { assert false; return }
+    let .Some(kept) = link_edit(2, mixed, 7777, true) else { assert false; return }
+    assert opencode_linked(kept, 7777) == ["opencode", "deepseek"]
+    assert json_get(kept, opencode_key("google")) == Option.Some("\"https://custom\"")
+    assert json_get(kept, ["provider", "mine", "options", "baseURL"]) == Option.Some("\"https://corp.example/v1\"")
+    // Only the built-in provider's own custom address, with nothing of ours, reads as custom. With another provider's,
+    // the rest can still be linked, so the app must be able to turn OpenCode on and off.
+    assert link_state_of(2, r#"{"provider":{"opencode":{"options":{"baseURL":"https://x"}}}}"#, 7777) == .Custom
+    assert link_state_of(2, r#"{"provider":{"google":{"options":{"baseURL":"https://x"}}}}"#, 7777) == .Off
+}
+
+test "OpenCode login names come from its database, which is never created or changed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("opencode.db")?
+        assert opencode_credential_ids(path).len() == 0 && !std.sys.Fs.exists(path)?
+        lean_t_db(path, ["CREATE TABLE other(id TEXT)"])?
+        assert opencode_credential_ids(path).len() == 0
+        lean_t_db(path, [
+            "CREATE TABLE credential(id TEXT, integration_id TEXT, value TEXT NOT NULL)",
+            "INSERT INTO credential VALUES ('1', 'deepseek', 'sk-secret'), ('2', 'deepseek', 'openai'), ('3', NULL, 'google')",
+        ])?
+        let before = std.sys.Fs.read(path)?
+        let ids = opencode_credential_ids(path)
+        assert ids.contains("deepseek") && opencode_select("", 7777, false, ids) == ["opencode", "deepseek"]
+        for id in ids.view_of() { assert id == "deepseek" || id == "" }
+        assert std.sys.Fs.read(path)? == before
+        std.sys.Fs.write_atomic(path, "not a database at all")?
+        assert opencode_credential_ids(path).len() == 0
+        assert std.sys.Fs.read_text(path)? == "not a database at all"
+    }
+}
+
+test "OpenCode is linked on disk from logins and API keys, and off removes every link" {
+    provide { std.sys.Host, std.os.Libc } { provide { std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.Env.Test.set("HOME", root)
+        let conf = "$root/.config/opencode"
+        let file = "$conf/opencode.json"
+        let data = "$root/.local/share/opencode"
+        for sub in [conf.clone(), data.clone(), "$root/xdg/opencode"] { std.sys.Fs.make_dir_all(sub)? }
+
+        // No login files at all, then a broken one.
+        assert link_apply(2, 7777, true) && opencode_links(7777) == ["opencode"]
+        std.sys.Fs.write_atomic("$data/auth.json", "{\"anthropic\":")?
+        std.sys.Fs.write_atomic("$data/opencode.db", "junk")?
+        assert link_apply(2, 7777, true) && opencode_links(7777) == ["opencode"]
+        assert !std.sys.Fs.exists("$root/xdg/opencode/opencode.db")?
+
+        std.sys.Fs.write_atomic("$data/auth.json", "{\"openrouter\":{\"type\":\"api\",\"key\":\"sk-secret\"}}")?
+        std.sys.Env.Test.set("DEEPSEEK_API_KEY", "sk-env")
+        assert link_apply(2, 7777, true) && opencode_links(7777) == ["opencode", "deepseek", "openrouter"]
+        assert link_state(2, 7777) == .On
+        let text = std.sys.Fs.read_text(file)?
+        assert !text.contains("sk-")
+
+        // The override links all seven, and a plain run after it takes the extra ones out.
+        assert link_apply(2, 7777, true, true) && opencode_links(7777).len() == 7
+        assert link_apply(2, 7777, true) && std.sys.Fs.read_text(file)? == text
+        // XDG_DATA_HOME moves the login files, and each Google key name counts.
+        std.sys.Env.Test.set("XDG_DATA_HOME", "$root/xdg")
+        assert link_apply(2, 7777, true) && opencode_links(7777) == ["opencode", "deepseek"]
+        std.sys.Env.Test.set("GEMINI_API_KEY", "g")
+        assert link_apply(2, 7777, true) && opencode_links(7777) == ["google", "opencode", "deepseek"]
+
+        assert link_apply(2, 7777, true, true) && link_apply(2, 7777, false)
+        assert opencode_links(7777).len() == 0 && !std.sys.Fs.read_text(file)?.contains("127.0.0.1")
+        // A config with comments can't be edited. It is left alone, and doesn't stop the switch from turning off.
+        std.sys.Fs.write_atomic(file, "{ // mine\n}\n")?
+        assert !link_apply(2, 7777, true) && link_apply(2, 7777, false)
+        assert std.sys.Fs.read_text(file)? == "{ // mine\n}\n"
+    } }
+}
+
+test "OpenCode provider keys in the environment map to their provider" {
+    let vars: [(str, str); 9] = [
+        ("ANTHROPIC_API_KEY", "anthropic"), ("OPENAI_API_KEY", "openai"), ("GOOGLE_GENERATIVE_AI_API_KEY", "google"),
+        ("GEMINI_API_KEY", "google"), ("GOOGLE_API_KEY", "google"), ("OPENCODE_API_KEY", "opencode"),
+        ("OPENCODE_GO_API_KEY", "opencode-go"), ("DEEPSEEK_API_KEY", "deepseek"), ("OPENROUTER_API_KEY", "openrouter"),
+    ]
+    for pair in vars {
+        let (name, provider) = pair
+        provide { std.sys.Host, std.os.Libc } { provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", "/nonexistent")
+            std.sys.Env.Test.set(name, "k")
+            assert opencode_found() == [provider.clone()]
+        } }
+    }
 }

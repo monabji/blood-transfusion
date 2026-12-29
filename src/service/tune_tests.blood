@@ -39,7 +39,7 @@ test "tune: a preview plans every change and writes nothing" {
         assert plan.actions.map { a => "${a.agent}|${a.setting}|${a.before}|${a.after}|${a.applied}" } == [
             "Claude Code|autoCompactEnabled|not set|true|false",
             "Claude Code|autoCompactWindow|400000|200000|false",
-            "Claude Code|modelSettings.claude-sonnet-5-6.autoCompactWindow|not set|160000|false",
+            "Claude Code|modelSettings.claude-sonnet-5-6.autoCompactWindow|not set|193000|false",
             "Claude Code|modelSettings.claude-haiku-5-5.autoCompactWindow|not set|100000|false",
             "Codex|model_auto_compact_token_limit|not set|130000|false",
             "Codex|service_tier|fast|default|false",
@@ -78,7 +78,7 @@ test "tune: apply changes only its settings, a second apply does nothing, and un
         assert plan.actions.len() == 11 && plan.warnings.len() == 0
         for a in plan.actions.view_of() { assert a.applied }
 
-        assert std.sys.Fs.read_text(opts.claude_settings_path)? == "{\n  \"modelSettings\": {\n    \"claude-haiku-5-5\": {\n      \"autoCompactWindow\": 100000\n    },\n    \"claude-sonnet-5-6\": {\n      \"autoCompactWindow\": 160000\n    }\n  },\n  \"autoCompactEnabled\": true,\n  \"hooks\": {\"Stop\": []},\n  \"autoCompactWindow\": 200000,\n  \"env\": {\n    \"FOO\": \"1\"\n  }\n}\n"
+        assert std.sys.Fs.read_text(opts.claude_settings_path)? == "{\n  \"modelSettings\": {\n    \"claude-haiku-5-5\": {\n      \"autoCompactWindow\": 100000\n    },\n    \"claude-sonnet-5-6\": {\n      \"autoCompactWindow\": 193000\n    }\n  },\n  \"autoCompactEnabled\": true,\n  \"hooks\": {\"Stop\": []},\n  \"autoCompactWindow\": 200000,\n  \"env\": {\n    \"FOO\": \"1\"\n  }\n}\n"
         assert std.sys.Fs.read_text(opts.codex_config_path)? == "model_auto_compact_token_limit = 130000\n# my config\nmodel = \"gpt-6.3-astra\"  # main model\nservice_tier = \"default\" # speed\n\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n\n[mcp_servers.aws-mcp]\nenabled = false\ncommand = \"uvx\"\n\n[mcp_servers.aws-mcp.env]\nKEY = \"sk-secret-value\"\n\n[mcp_servers.kept]\ncommand = \"npx\""
         let open = std.sys.Fs.read_text(opts.opencode_config_path)?
         assert json_get(open, ["compaction", "auto"]) == Option.Some("true") && json_get(open, ["compaction", "background"]) == Option.Some("true")
@@ -126,7 +126,7 @@ test "tune: another profile keeps the first backup" {
         let max = run_tune(opts, [])
         assert max.actions.map { a => "${a.setting}|${a.before}|${a.after}" } == [
             "autoCompactWindow|200000|160000",
-            "modelSettings.claude-sonnet-5-6.autoCompactWindow|160000|140000",
+            "modelSettings.claude-sonnet-5-6.autoCompactWindow|193000|173000",
             "model_auto_compact_token_limit|130000|110000",
             "tool_output.max_lines|1000|600",
             "tool_output.max_bytes|32768|20480",
@@ -345,4 +345,16 @@ test "tune: OpenCode keeps smaller tool output limits" {
     tune_opencode(mut f, .Balanced, mut plan)
     assert json_get(f.after, ["tool_output"]) == Option.Some("{\"max_lines\":300,\"max_bytes\":32768}")
     assert json_get(f.after, ["compaction", "prune"]) is .None && plan.warnings.len() == 0
+}
+
+test "tune: Max uses the original global window for Sonnet" {
+    let sonnet = tune_model_key("claude-sonnet-5-6")
+    let (fresh, _) = tune_t_claude("{}", .Max)
+    assert json_get(fresh, ["autoCompactWindow"]) == Option.Some("160000")
+    assert sonnet.get(fresh) == Option.Some("173000")
+    let (_, again) = tune_t_claude(fresh, .Max)
+    assert again.actions.len() == 0
+    let (small, _) = tune_t_claude(r#"{"autoCompactWindow":150000}"#, .Max)
+    assert json_get(small, ["autoCompactWindow"]) == Option.Some("150000")
+    assert sonnet.get(small) is .None
 }

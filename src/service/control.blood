@@ -8,6 +8,8 @@ namespace transfusion
 /// re-reads this file, which is how a mode change reaches it without a restart.
 pub struct SwitchConf {
     pub on: bool = false,
+    /// Links every OpenCode provider in `OPENCODE_PROVIDERS`, set up or not.
+    pub all_providers: bool = false,
     pub mode: str = "safe",
     pub port: u16 = DEFAULT_PORT,
     /// Agents the user turned off individually.
@@ -22,6 +24,7 @@ pub fn switch_conf_parse(text: str) -> SwitchConf {
         let pair = std.text.split_once(line, "=") ?? std.text.Pair { before: "", after: "" }
         let v = pair.after.clone()
         match pair.before {
+            "all_providers" => { c.all_providers = v == "1" },
             "on" => { c.on = v == "1" },
             "mode" => { if switch_mode_known(v) { c.mode = v } },
             "port" => { if cli_integer(v, 1, 65535) is .Some(n) { c.port = n.to_u16() } },
@@ -36,6 +39,7 @@ pub fn switch_conf_parse(text: str) -> SwitchConf {
 pub fn switch_conf_text(c: SwitchConf) -> str {
     let b = std.text.Builder.new()
     b.push_str("on=${if c.on { "1" } else { "0" }}\nmode=${c.mode}\nport=${c.port}\n")
+    if c.all_providers { b.push_str("all_providers=1\n") }
     for s in c.skip.view_of() { b.push_str("skip=$s\n") }
     for a in c.args.view_of() { b.push_str("arg=$a\n") }
     b.finish()
@@ -115,6 +119,88 @@ priv fn opencode_link_url(provider: str, port: u16) -> str {
 
 priv fn opencode_key(provider: str) -> [str; 4] { ["provider", provider.clone(), "options", "baseURL"] }
 
+/// Our address in the form `json_get` returns it.
+priv fn opencode_link_raw(provider: str, port: u16) -> str { "\"${opencode_link_url(provider, port)}\"" }
+
+/// Provider names in OpenCode's `auth.json`. Their values hold credentials and are skipped, never kept.
+priv fn opencode_auth_ids(auth: str) -> Vec<str> {
+    try {
+        let ids: Vec<str> = []
+        let pull = std.json.Pull.new(auth)
+        pull.enter_object()?
+        while true {
+            let .Some(key) = pull.next_field_key()? else { break }
+            ids.push(std.text.from_utf8_lossy(key))
+            pull.skip_value()?
+        }
+        if pull.at_end() { ids } else { [] }
+    } catch { std.json.Bad { .. } => [] }
+}
+
+/// Provider names in OpenCode's database. A missing or broken one has none.
+priv fn opencode_credential_ids(path: str) -> Vec<str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return [] }
+    opencode_read_ids(path) ?? []
+}
+
+priv fn opencode_read_ids(path: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Opens read-only. Only the name column is read, never `value`, which holds the credential.
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    if !ro_table_exists(mut db, "credential")? { return [] }
+    let rows = db.query("SELECT DISTINCT integration_id FROM credential")?
+    let ids: Vec<str> = []
+    for i in 0..rows.len() { ids.push(ro_val_str(rows, i, 0)) }
+    ids
+}
+
+/// Whether `opencode.json` says anything about a provider besides our own address.
+priv fn opencode_configured(text: str, provider: str, port: u16) -> bool {
+    let .Some(entry) = json_get(text, ["provider", provider.clone()]) else { return false }
+    if !json_is_object(entry) { return false }
+    let path: [str; 2] = ["options", "baseURL"]
+    let rest = if json_get(entry, path) == Option.Some(opencode_link_raw(provider, port)) { json_unset(entry, path) } else { entry.clone() }
+    // Anything but a closing brace after the opening one.
+    rest.byte(json_skip(rest, 1)) != 125u8
+}
+
+/// The providers to link, in `OPENCODE_PROVIDERS` order: the built-in one, those in `found`, and those set up in the config.
+priv fn opencode_select(text: str, port: u16, all: bool, found: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in OPENCODE_PROVIDERS {
+        if all || p == "opencode" || found.contains(p) || opencode_configured(text, p, port) { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Providers with a stored login or an API key in the environment.
+priv fn opencode_found() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    let dir = "${std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "$home/.local/share"}/opencode"
+    let found = opencode_auth_ids(std.sys.Fs.read_text("$dir/auth.json") ?? "")
+    for id in opencode_credential_ids("$dir/opencode.db").view_of() { found.push(id.clone()) }
+    let vars: [(str, str); 9] = [
+        ("anthropic", "ANTHROPIC_API_KEY"), ("openai", "OPENAI_API_KEY"),
+        ("google", "GOOGLE_GENERATIVE_AI_API_KEY"), ("google", "GEMINI_API_KEY"), ("google", "GOOGLE_API_KEY"),
+        ("opencode", "OPENCODE_API_KEY"), ("opencode-go", "OPENCODE_GO_API_KEY"),
+        ("deepseek", "DEEPSEEK_API_KEY"), ("openrouter", "OPENROUTER_API_KEY"),
+    ]
+    for pair in vars {
+        let (provider, name) = pair
+        if std.sys.Env.var_non_empty(name) is .Some(_) { found.push(provider.clone()) }
+    }
+    found
+}
+
+/// The OpenCode providers that use our proxy now.
+pub fn opencode_linked(text: str, port: u16) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in OPENCODE_PROVIDERS { if json_get(text, opencode_key(p)) == Option.Some(opencode_link_raw(p, port)) { out.push(p.clone()) } }
+    out
+}
+
+pub fn opencode_links(port: u16) -> Vec<str> needs { std.sys.Env, std.sys.Fs } { opencode_linked(link_read(link_file(2)) ?? "", port) }
+
 /// Reads how one agent's config text relates to our proxy.
 pub fn link_state_of(ix: u64, text: str, port: u16) -> LinkState {
     let url = link_url(ix, port)
@@ -134,18 +220,17 @@ pub fn link_state_of(ix: u64, text: str, port: u16) -> LinkState {
             .Some(raw) => if raw == "\"$url\"" { LinkState.On } else { LinkState.Custom },
         }
     }
-    let ours = 0u64
-    for p in OPENCODE_PROVIDERS {
-        if json_get(text, opencode_key(p)) is .Some(raw) {
-            if raw == "\"${opencode_link_url(p, port)}\"" { ours += 1 } else { return .Custom }
-        }
+    // `opencode` needs no login, so every link includes it. Without it the config is unlinked, or from a version that
+    // linked only the first two, and turning on adds the rest. Other providers may keep an address of their own.
+    match json_get(text, opencode_key("opencode")) {
+        .None => .Off,
+        .Some(_) => if opencode_linked(text, port).len() > 0 { LinkState.On } else { LinkState.Custom },
     }
-    // An older version linked only the first two. That reads as off, so turning on adds the rest.
-    if ours == OPENCODE_PROVIDERS.len { .On } else { .Off }
 }
 
-/// The config text with our address added or removed, or `None` if it can't be edited safely.
-pub fn link_edit(ix: u64, text: str, port: u16, on: bool) -> Option<str> {
+/// The config text with our address added or removed, or `None` if it can't be edited safely. For OpenCode, `all` links
+/// every provider, and `found` names those with a login or key outside this file.
+priv fn link_edit(ix: u64, text: str, port: u16, on: bool, all: bool = false, found: Vec<str> = []) -> Option<str> {
     let url = link_url(ix, port)
     if ix == 1 {
         if !on { return .Some(toml_unset(text, "openai_base_url", url)) }
@@ -156,19 +241,16 @@ pub fn link_edit(ix: u64, text: str, port: u16, on: bool) -> Option<str> {
         if on { return json_set(base, ["env", "ANTHROPIC_BASE_URL"], url) }
         return .Some(json_unset(base, ["env", "ANTHROPIC_BASE_URL"]))
     }
+    let want: Vec<str> = if on { opencode_select(text, port, all, found) } else { [] }
     let out = base.clone()
-    if on {
-        // Each new entry goes in front, so the last provider is set first.
-        for i in 0..OPENCODE_PROVIDERS.len {
-            let p = OPENCODE_PROVIDERS[OPENCODE_PROVIDERS.len - 1 - i]
-            let .Some(next) = json_set(out, opencode_key(p), opencode_link_url(p, port)) else { return .None }
-            out = next
-        }
-        return .Some(out)
-    }
-    // Remove only an address that is ours, in case one was changed by hand.
-    for p in OPENCODE_PROVIDERS {
-        if json_get(out, opencode_key(p)) == Option.Some("\"${opencode_link_url(p, port)}\"") { out = json_unset(out, opencode_key(p)) }
+    // Remove our address where it isn't wanted, such as from a version that linked all seven. Any other address stays.
+    for p in opencode_linked(text, port).view_of() { if !want.contains(p) { out = json_unset(out, opencode_key(p)) } }
+    // Each new entry goes in front, so the last provider is set first.
+    for i in 0..want.len() {
+        let key = opencode_key(want[want.len() - 1 - i])
+        if json_get(out, key) is .Some(_) { continue }
+        let .Some(next) = json_set(out, key, opencode_link_url(want[want.len() - 1 - i], port)) else { return .None }
+        out = next
     }
     .Some(out)
 }
@@ -198,14 +280,17 @@ pub fn codex_fast() -> bool needs { std.sys.Env, std.sys.Fs } {
 }
 
 /// Points one agent at the proxy or away from it. Returns whether the file now says what was asked.
-pub fn link_apply(ix: u64, port: u16, on: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+priv fn link_apply(ix: u64, port: u16, on: bool, all: bool = false) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let now = link_state(ix, port)
-    // One custom OpenCode address doesn't stop the others from being taken out again.
-    if now == .Missing || (now == .Custom && (on || ix != 2)) { return !on }
+    // OpenCode has one address per provider. A custom one stays and doesn't stop the others from being edited.
+    if now == .Missing || (now == .Custom && ix != 2) { return !on }
     let path = link_file(ix)
     let .Some(text) = link_read(path) else { return false }
-    if on == (now == .On) && now != .Unreadable && (on || !text.contains("http://127.0.0.1:$port")) { return true }
-    let .Some(next) = link_edit(ix, text, port, on) else { return false }
+    // A linked OpenCode may still need providers added or removed.
+    if on && now == .On && ix != 2 { return true }
+    if !on && now == .Off && !text.contains("http://127.0.0.1:$port") { return true }
+    let found: Vec<str> = if on && ix == 2 && !all { opencode_found() } else { [] }
+    let .Some(next) = link_edit(ix, text, port, on, all, found) else { return false }
     if next == text { return true }
     // Edit the file a dotfiles symlink points to, not the link.
     let real = std.sys.Fs.resolve(path) ?? path.clone()
@@ -356,7 +441,7 @@ pub fn switch_on(home: str, mut c: SwitchConf) -> Result<(), str> needs {
     let failed = ""
     for i in 0..LINK_AGENTS {
         if c.skip.contains(link_id(i)) { continue }
-        if link_state(i, c.port) == .Unreadable || !link_apply(i, c.port, true) {
+        if link_state(i, c.port) == .Unreadable || !link_apply(i, c.port, true, c.all_providers) {
             if link_state(i, c.port) == .Unreadable { failed = link_file(i) }
         }
     }
@@ -389,7 +474,7 @@ pub fn switch_off(home: str, mut c: SwitchConf, stop: bool) -> Result<(), str> n
 
 /// Includes or leaves out one agent. Takes effect at once when the switch is on.
 pub fn switch_agent(home: str, mut c: SwitchConf, ix: u64, include: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
-    if c.on && !link_apply(ix, c.port, include) { return false }
+    if c.on && !link_apply(ix, c.port, include, c.all_providers) { return false }
     let id = link_id(ix)
     c.skip.retain { s => s != id }
     if !include { c.skip.push(id) }

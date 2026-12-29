@@ -20,6 +20,10 @@ pub fn switch_status_command(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, s
     b.push_str("  Proxy        ${if up { "running on 127.0.0.1:${c.port}" } else { "not running" }}\n")
     for i in 0..LINK_AGENTS {
         let st = link_state(i, c.port)
+        if i == 2 && st == .On {
+            b.push_str("  ${pad_cell(link_name(i), 11)}  connected (${std.text.join(opencode_links(c.port), ", ")})\n")
+            continue
+        }
         if st != .Missing { b.push_str("  ${pad_cell(link_name(i), 11)}  ${link_state_text(st)}\n") }
     }
     if link_state(1, c.port) != .Missing && codex_fast() {
@@ -41,6 +45,8 @@ pub fn switch_on_command(home: str, a: SwitchOnArgs) -> u8 needs {
 } {
     let c = switch_load(home)
     let old_port = c.port
+    // Every `on` decides this again, so a plain one goes back to the providers in use.
+    c.all_providers = a.all_providers
     if a.mode is .Some(m) { c.mode = m.clone() }
     if a.port is .Some(p) { c.port = p }
     if a.args.len() > 0 { c.args = a.args.clone() }

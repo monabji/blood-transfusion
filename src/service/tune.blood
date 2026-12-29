@@ -51,9 +51,9 @@ priv struct TuneModelWindow {
 }
 
 // 100,000 is the smallest window Claude Code accepts. It ignores a lower one, and the model then falls back to the
-// top-level window. Compaction starts about 33K below the window, so Haiku stays clear of its price step.
+// top-level window. Compaction starts about 33K below the window, so Sonnet targets ~160K (Balanced) or ~140K (Max).
 priv const TUNE_CLAUDE_MODELS: [TuneModelWindow; 2] = [
-    TuneModelWindow { model: "claude-sonnet-5-6", balanced: 160_000, max: 140_000, impact: "Sonnet 5.6 has its own window; transfusion audit estimates your saving" },
+    TuneModelWindow { model: "claude-sonnet-5-6", balanced: 193_000, max: 173_000, impact: "Claude Code compacts about 33K below the window, near 160K on Balanced or 140K on Max" },
     TuneModelWindow { model: "claude-haiku-5-5", balanced: 100_000, max: 100_000, impact: "stays below Haiku 5.5's 100K 5x price cliff" },
 ]
 
@@ -360,7 +360,7 @@ priv fn tune_claude(mut f: TuneFile, profile: TuneProfile, mut plan: TunePlan) {
         let key = tune_model_key(m.model)
         let size = if profile == .Max { m.max } else { m.balanced }
         // A smaller top-level window is the user's choice, and a model entry must not raise it.
-        let now = match key.get(f.after) { .Some(own) => Option.Some(own), .None => window.get(f.after) }
+        let now = match key.get(f.after) { .Some(own) => Option.Some(own), .None => window.get(f.before) }
         if config_over(now, size) { ok = f.set(key, "$size", m.impact, mut plan.actions) }
     }
     if !ok { plan.warnings.push("Claude Code: a setting couldn't be changed safely.") }

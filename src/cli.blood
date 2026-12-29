@@ -40,6 +40,8 @@ pub struct ReceiptArgs {
 }
 
 pub struct SwitchOnArgs {
+    /// Links every OpenCode provider, not only those in use.
+    pub all_providers: bool = false,
     pub mode: Option<str> = Option.None,
     pub port: Option<u16> = Option.None,
     /// Other proxy options, kept for the service. Empty keeps what was set before.
@@ -433,7 +435,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
                 }
                 if !has_ac {
                     let window = if lean_model.contains("haiku") { "100000" }
-                        else if lean_model.contains("sonnet") { "160000" }
+                        else if lean_model.contains("sonnet") { "193000" }
                         else { "200000" }
                     cmd.push(args[i].clone())
                     cmd.push("--autocompact")
@@ -489,9 +491,13 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
 
 /// Checks `on` options with the proxy's own parser, then sets the mode and port apart.
 priv fn parse_switch_on(args: [str], defaults: ProxyConfig) -> Result<CliAction, str> {
-    let rest = args[1..args.len]
-    let .Ok(.Serve(_)) = parse_with_defaults(rest, defaults.clone()) else { return .Err("on takes proxy options such as --mode balanced; see transfusion --help") }
     let out = SwitchOnArgs {}
+    let proxy: Vec<str> = []
+    for arg in args[1..args.len] {
+        if arg == "--all-providers" { out.all_providers = true } else { proxy.push(arg.clone()) }
+    }
+    let rest = proxy.view_of()
+    let .Ok(.Serve(_)) = parse_with_defaults(rest, defaults.clone()) else { return .Err("on takes proxy options such as --mode balanced; see transfusion --help") }
     let i = 0u64
     while i < rest.len {
         let arg = rest[i].clone()

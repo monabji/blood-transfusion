@@ -438,6 +438,7 @@ priv fn usage_text() -> str {
     r#"Usage
   transfusion                        Open the app: switch, modes and stats
   transfusion on [PROXY_OPTIONS]     Filter Claude Code, Codex and OpenCode from now on
+  transfusion on --all-providers     Link all seven OpenCode providers, including unconfigured ones
   transfusion off [--now]            Send new sessions straight to the provider (--now stops the proxy too)
   transfusion mode safe|balanced|aggressive
   transfusion status                 Show whether it is on and which agents use it
