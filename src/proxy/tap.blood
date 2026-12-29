@@ -616,6 +616,9 @@ priv fn parse_openai_responses_sse(
     {
         if tap_object(cur, "response")? is .Some(resp) {
             parse_openai_responses_obj(resp, mut model, mut usage)?
+        } else {
+            // Some compatible endpoints put the terminal response fields directly in data.
+            parse_openai_responses_obj(cur, mut model, mut usage)?
         }
     }
 }

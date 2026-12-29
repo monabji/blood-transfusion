@@ -343,42 +343,26 @@ priv fn make_req_id(boot_nonce: u64, seq: u64) -> str {
     b.to_str() ?? "req_0"
 }
 
-priv fn snapshot_req_body_for_record(
-    body: [u8],
-    encoding: BodyEncoding,
-    max_bytes: u64,
-) -> (str, bool) {
-    if body.len == 0 || max_bytes == 0 {
-        return ("", body.len > 0)
-    }
-    if encoding == BodyEncoding.Gzip {
-        let dec_res: Result<Vec<u8>, std.compress.gzip.Error> = try {
-            Result<Vec<u8>, std.compress.gzip.Error>.Ok {
-                value: std.compress.gzip.decompress(body, max_bytes)?
-            }
-        } catch {
-            e => Result<Vec<u8>, std.compress.gzip.Error>.Err { error: e }
-        }
-        if dec_res is .Ok(plain) {
-            return (std.text.from_utf8_lossy(plain.view_of()), false)
-        }
-        // Fail-open on corrupt/oversized gzip request trace: store truncated placeholder.
-        return ("", true)
-    }
-    if body.len <= max_bytes {
-        (std.text.from_utf8_lossy(body), false)
-    } else {
-        (std.text.from_utf8_lossy(body[0..max_bytes]), true)
-    }
+priv fn decode_zstd_request(body: [u8], limit: u64 = MAX_REQUEST_BODY_BYTES) -> Result<Vec<u8>, std.compress.zstd.Error> {
+    try { std.compress.zstd.decompress(body, limit)? }
 }
 
-/// Plain bytes of a zstd request body. On an error the caller forwards the original untouched. Codex compresses
-/// its requests when it is signed in with ChatGPT.
-priv fn decode_zstd_request(body: [u8]) -> Result<Vec<u8>, std.compress.zstd.Error> {
-    try {
-        Result<Vec<u8>, std.compress.zstd.Error>.Ok { value: std.compress.zstd.decompress(body, MAX_REQUEST_BODY_BYTES)? }
-    } catch {
-        e => Result<Vec<u8>, std.compress.zstd.Error>.Err { error: e }
+/// Decode at most once, even when recording. The wire bytes stay owned by the caller until a
+/// successful rewrite, so an invalid frame or a no-op never changes the upstream payload.
+priv fn decode_request_body(body: [u8], encoding: BodyEncoding, limit: u64) -> Option<Vec<u8>> {
+    match encoding {
+        .Gzip => {
+            let result: Result<Vec<u8>, std.compress.gzip.Error> = try { std.compress.gzip.decompress(body, limit)? }
+            match move result {
+                .Ok(d) => Option.Some(move d),
+                .Err(_) => Option.None,
+            }
+        },
+        .Zstd => match decode_zstd_request(body, limit) {
+            .Ok(d) => Option.Some(move d),
+            .Err(_) => Option.None,
+        },
+        .Identity | .Unsupported => Option.None,
     }
 }
 
@@ -533,11 +517,23 @@ pub fn handle_client_connection(
                 } else {
                     ""
                 }
-                let (rec_req_body, rec_req_trunc): (str, bool) = if cfg.record {
-                    let (raw_rec, trc) = snapshot_req_body_for_record(body.view_of(), req_enc, cfg.record_max_bytes)
-                    (transfusion.compress.redact_credentials_in_text(raw_rec), trc)
+                let filterable: bool = route_info.route != RouteKind.Passthrough && req_len > 0u64
+                let decoded: Vec<u8> = []
+                let readable = req_enc == BodyEncoding.Identity
+                if !readable && (filterable || cfg.record) {
+                    let limit = if filterable { MAX_REQUEST_BODY_BYTES } else { cfg.record_max_bytes }
+                    if decode_request_body(body.view_of(), req_enc, limit) is .Some(d) {
+                        decoded = move d
+                        readable = true
+                    }
+                }
+                let plain: [u8] = if req_enc == BodyEncoding.Identity { body.view_of() } else { decoded.view_of() }
+                let (rec_req_body, rec_req_trunc): (str, bool) = if cfg.record && readable {
+                    let end = std.num.min(plain.len, cfg.record_max_bytes)
+                    let raw_rec = std.text.from_utf8_lossy(plain[0..end])
+                    (transfusion.compress.redact_credentials_in_text(raw_rec), end < plain.len)
                 } else {
-                    ("", false)
+                    ("", cfg.record && req_len > 0u64)
                 }
 
                 let new_stripped_bytes = 0u64
@@ -553,15 +549,7 @@ pub fn handle_client_connection(
                 let derived_session_id: str = req_session_id.clone()
                 let short_cache: bool = false
                 let lapsed_tokens: u64 = 0u64
-                let filterable: bool = route_info.route != RouteKind.Passthrough && req_len > 0u64
-                let decoded: Vec<u8> = []
-                let was_zstd: bool = false
-                if filterable && req_enc == BodyEncoding.Zstd && decode_zstd_request(body.view_of()) is .Ok(d) {
-                    decoded = d
-                    was_zstd = true
-                }
-                let final_body: Vec<u8> = if filterable && (req_enc == BodyEncoding.Identity || was_zstd) {
-                    let plain: [u8] = if was_zstd { decoded.view_of() } else { body.view_of() }
+                let final_body: Vec<u8> = if filterable && readable {
                     orig_est_tokens = plain.len / 4u64
                     sent_est_tokens = orig_est_tokens
                     let store_opt: Option<view std.sync.Channel<StoreCommand>> = if db_enabled {
@@ -597,7 +585,11 @@ pub fn handle_client_connection(
                         .Some(nb) => {
                             sent_est_tokens = nb.len() / 4u64
                             // The request keeps its `content-encoding` header, so it goes out as it came in.
-                            if was_zstd { std.compress.zstd.compress(nb.view_of()) } else { nb }
+                            match req_enc {
+                                .Gzip => std.compress.gzip.compress(nb.view_of()),
+                                .Zstd => std.compress.zstd.compress(nb.view_of()),
+                                .Identity | .Unsupported => nb,
+                            }
                         },
                         .None => body,
                     }
@@ -605,7 +597,7 @@ pub fn handle_client_connection(
                     let meta = extract_request_meta(route_info.route, body.view_of(), req_enc_str)
                     meta_model = meta.model
                     meta_stream = meta.stream
-                    meta_fail_open = meta.fail_open
+                    meta_fail_open = meta.fail_open || (filterable && !readable && req_enc != BodyEncoding.Unsupported)
                     orig_est_tokens = meta.orig_est_tokens
                     sent_est_tokens = meta.orig_est_tokens
                     body
@@ -706,7 +698,8 @@ pub fn handle_client_connection(
                 let is_sse: bool = match ct_val {
                     .Some(ct) => ascii_contains_lower(ct, "text/event-stream"),
                     // Codex can omit Content-Type on successful Responses streams.
-                    .None => route_info.route == RouteKind.OpenAiResponses && meta_stream && up_status == 200u16,
+                    .None => route_info.route == RouteKind.OpenAiResponses && up_status == 200u16
+                        && (meta_stream || req_enc != BodyEncoding.Identity),
                 }
                 let is_json: bool = match ct_val {
                     .Some(ct) => ascii_contains_lower(ct, "application/json") || ascii_contains_lower(ct, "+json"),

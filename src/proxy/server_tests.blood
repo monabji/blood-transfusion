@@ -94,6 +94,33 @@ priv fn mock_handle_conn(move fd: std.os.Fd, client_closed: std.sync.Atomic<bool
         path_only
     }
 
+    if target.contains("packed=") {
+        let hdrs = copy_forward_headers(head_bytes.view_of(), head.headers)
+        let enc = parse_content_encoding(hdrs.get("content-encoding"))
+        let ok = false
+        if target.contains("packed=broken") {
+            ok = enc == .Gzip && body.view_of() == b"broken frame"
+        } else if decode_request_body(body.view_of(), enc, MAX_REQUEST_BODY_BYTES) is .Some(decoded) {
+            let sent = std.text.from_utf8_lossy(decoded.view_of())
+            ok = enc == (if target.contains("packed=zstd") { BodyEncoding.Zstd } else { BodyEncoding.Gzip })
+                && sent.contains("passing/progress lines omitted") && sent.contains("FAILED")
+        }
+        if !ok {
+            let _ = send_error_response(fd, 400, "wrong encoding or unfiltered body")
+            return
+        }
+        // Deliberately omit model from the SSE, and Content-Type from Responses.
+        let ct = if path == "/v1/messages" { "Content-Type: text/event-stream\r\n" } else { "" }
+        let sse = if path == "/v1/messages" {
+            "event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":17}}}\n\nevent: message_delta\ndata: {\"usage\":{\"output_tokens\":9}}\n\n"
+        } else {
+            "data: {\"type\":\"response.created\",\"response\":{\"usage\":null}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":22,\"input_tokens_details\":{\"cached_tokens\":5},\"output_tokens\":9}}}\n\n"
+        }
+        let resp = "HTTP/1.1 200 OK\r\n${ct}Content-Length: ${sse.len()}\r\nConnection: close\r\n\r\n$sse"
+        let _ = try { std.sys.Net.send(fd, resp)?; true } catch { std.sys.IoError { .. } => false }
+        return
+    }
+
     if path == "/v1/messages" {
         if target.contains("echo=1") {
             let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
@@ -307,6 +334,22 @@ priv fn run_e2e_requests(proxy_port: u16) -> str needs { http.Tls, http.HostLook
         let (st3, _) = fetch_stream_all(r3, client_cfg)?
         if st3 != 200 { return "r3 status=$st3" }
 
+        let log = w4b_json_str(make_p3_pytest_log())
+        let ant = "{\"model\":\"claude-sonnet-4-20250514\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"test\"},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"a\",\"content\":$log}]}]}"
+        let resp = "{\"model\":\"gpt-4.1\",\"input\":[{\"role\":\"user\",\"content\":\"test\"},{\"type\":\"function_call_output\",\"call_id\":\"a\",\"output\":$log}]}"
+        for (route, codec, payload) in [("messages", "gzip", ant), ("responses", "gzip", resp.clone()), ("responses", "zstd", resp), ("responses", "broken", "")] {
+            let wire = match codec {
+                "broken" => std.bytes.of_str("broken frame"),
+                "zstd" => std.compress.zstd.compress(payload),
+                _ => std.compress.gzip.compress(payload),
+            }
+            let req = http.ClientRequest.post("http://127.0.0.1:$proxy_port/v1/$route?packed=$codec")
+                .with_header("Content-Encoding", if codec == "zstd" { "zstd" } else { "gzip" })?
+                .with_bytes_body(move wire)
+            let (status, _) = fetch_stream_all(req, client_cfg)?
+            if status != 200u16 { return "$route $codec status=$status" }
+        }
+
         // 4. OpenAI Chat Completions SSE
         let r4 = http.ClientRequest.post("http://127.0.0.1:$proxy_port/v1/chat/completions")
             .with_header("authorization", "Bearer sk-oai-secret-e2e")?
@@ -492,13 +535,24 @@ test "loopback E2E proxy verifies gzip SSE tap, OpenAI normalization, fail-open,
             assert ct.cost_usd == 0.0
 
             let oai_r = sql.query_one<RequestRow>(
-                "SELECT * FROM requests WHERE route = ?",
-                [sql.text("openai.responses")],
+                "SELECT * FROM requests WHERE path = ?",
+                [sql.text("/v1/responses")],
             )?
             assert oai_r.api_input == 400 // 1000 - 600
             assert oai_r.api_cache_read == 600
             assert oai_r.api_output == 200
             assert oai_r.cost_usd > 0.0026 && oai_r.cost_usd < 0.0028
+
+            for path in ["/v1/messages?packed=gzip", "/v1/responses?packed=gzip", "/v1/responses?packed=zstd", "/v1/responses?packed=broken"] {
+                let r = sql.query_one<RequestRow>("SELECT * FROM requests WHERE path = ?", [sql.text(path)])?
+                assert r.tap_ok == 1 && r.sse_events == 2 && r.api_input == 17 && r.api_output == 9
+                if path.ends_with("broken") {
+                    assert r.fail_open == 1
+                } else {
+                    assert r.fail_open == 0 && r.cost_usd > 0.0 && r.orig_est_tokens > r.sent_est_tokens
+                    assert r.model == (if path.starts_with("/v1/messages") { "claude-sonnet-4-20250514" } else { "gpt-4.1" })
+                }
+            }
 
             let oai_c = sql.query_one<RequestRow>(
                 "SELECT * FROM requests WHERE route = ?",
@@ -518,7 +572,7 @@ test "loopback E2E proxy verifies gzip SSE tap, OpenAI normalization, fail-open,
                 "SELECT COUNT(*) AS n FROM requests WHERE fail_open = 1",
                 [],
             )?
-            assert fo_count.n == 2 // {broken + binary blob
+            assert fo_count.n == 3 // {broken + binary blob + corrupt gzip request
 
             let pt = sql.query_one<RequestRow>(
                 "SELECT * FROM requests WHERE path = ?",
@@ -1192,4 +1246,10 @@ test "pooled upstream: cleartext and private addresses stay blocked unless allow
         assert pool_scenario(.Blocked, false, true) == ("", 0u64, 0u64)
         assert pool_scenario(.Blocked, true, false) == ("", 0u64, 0u64)
     }
+}
+
+test "fragmented Responses terminal event accepts inline usage" {
+    let summary = nullable_usage_sse(.OpenAiResponses, "event: response.incomplete\ndata: {\"model\":\"gpt-4.1\",\"usage\":{\"input_tokens\":11,\"output_tokens\":8}}\n\n")
+    assert summary.tap_ok && summary.sse_events == 1u64 && summary.model == "gpt-4.1"
+    assert summary.usage.input == 11u64 && summary.usage.output == 8u64
 }
