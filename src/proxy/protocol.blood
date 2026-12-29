@@ -471,6 +471,15 @@ priv fn upstream_prefix(path: str) -> (Provider, u64) {
     }
 }
 
+/// Reserve the entire /up namespace. An incomplete or unknown gateway must never inherit auth-based routing.
+pub fn is_unknown_upstream_prefix(target: str) -> bool {
+    let path = target_path_only(target)
+    if path == "/up" { return true }
+    if !path.starts_with("/up/") { return false }
+    let (provider, _) = upstream_prefix(path)
+    provider == Provider.Unknown
+}
+
 /// The gateway determines the upstream host independently of the wire protocol.
 priv fn gateway_route(path: str) -> RouteKind {
     if path.ends_with("/messages") { return .AnthropicMessages }
@@ -489,8 +498,12 @@ pub fn classify_route(method: http.Method, target: str, req_headers: http.Client
         let route = if method == http.Method.Post { gateway_route(path[offset..path.len()]) } else { RouteKind.Passthrough }
         return RouteInfo { provider: gateway, route }
     }
+    if path == "/v1beta" || path.starts_with("/v1beta/") {
+        let generation = method == http.Method.Post && is_gemini_generation(path)
+        return RouteInfo { provider: .Google, route: if generation { .GoogleGemini } else { .Passthrough } }
+    }
     if method == http.Method.Post {
-        if (path.starts_with("/v1beta/models/") || path.starts_with("/v1/models/")) && is_gemini_generation(path) {
+        if path.starts_with("/v1/models/") && is_gemini_generation(path) {
             return RouteInfo { provider: .Google, route: .GoogleGemini }
         }
         if path == "/v1/messages" {

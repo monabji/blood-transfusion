@@ -291,7 +291,7 @@ test "OpenCode and OpenCode Go route explicit and implicit protocol paths exactl
     }
 }
 
-test "custom gateway origins preserve path boundaries and unknown URLs pass through" {
+test "custom gateway origins preserve path boundaries and reserve the entire upstream namespace" {
     let cfg = ProxyConfig {
         google_upstream: "https://example.org/g/", deepseek_upstream: "https://example.org/d/",
         openrouter_upstream: "https://example.org/r/", opencode_upstream: "https://example.org/o/",
@@ -299,13 +299,31 @@ test "custom gateway origins preserve path boundaries and unknown URLs pass thro
     let empty = http.ClientHeaders.new()
     for (prefix, base) in [("google","g"), ("deepseek","d"), ("openrouter","r"), ("opencode","o/openai"), ("opencode-go","o/go/openai")] {
         let target = "/up/$prefix/v1/models?next=/messages"
+        assert !is_unknown_upstream_prefix(target)
         let info = classify_route(.Get, target, empty)
         assert resolve_upstream_url(cfg, target, info.provider) == "https://example.org/$base/v1/models?next=/messages"
     }
-    for target in ["/up/", "/up/google", "/up/google?next=/messages", "/up/google-other/v1/messages",
-        "/up/opencode-goo/v1/responses", "/other?target=/up/google/v1/models/m:generateContent"] {
-        let info = classify_route(.Post, target, empty)
-        assert info == RouteInfo { provider: .Anthropic, route: .Passthrough }
-        assert resolve_upstream_url(cfg, target, info.provider) == "$DEFAULT_ANTHROPIC_UPSTREAM$target"
+    for target in ["/up", "/up?x=1", "/up/", "/up/google", "/up/google?next=/messages", "/up/google-other/v1/messages",
+        "/up/opencode-goo/v1/responses", "/up/mistral/v1/chat/completions"] {
+        assert is_unknown_upstream_prefix(target)
+    }
+    let other = "/other?target=/up/google/v1/models/m:generateContent"
+    assert !is_unknown_upstream_prefix(other) && !is_unknown_upstream_prefix("/upload")
+    let info = classify_route(.Post, other, empty)
+    assert info == RouteInfo { provider: .Anthropic, route: .Passthrough }
+    assert resolve_upstream_url(cfg, other, info.provider) == "$DEFAULT_ANTHROPIC_UPSTREAM$other"
+}
+
+test "Google owns v1beta listing, counting and embedding even with competing auth hints" {
+    let headers = http.ClientHeaders.new()
+    headers.set("Authorization", "Bearer test")?
+    headers.set("x-api-key", "test")?
+    for target in ["/v1beta/models", "/v1beta/models/gemini-helium:countTokens?key=test",
+        "/v1beta/models/m:embedContent", "/v1beta/files"] {
+        for method in [http.Method.Get, .Post] {
+            let info = classify_route(method, target, headers)
+            assert info == RouteInfo { provider: .Google, route: .Passthrough }
+            assert resolve_upstream_url(ProxyConfig {}, target, info.provider) == "$DEFAULT_GOOGLE_UPSTREAM$target"
+        }
     }
 }

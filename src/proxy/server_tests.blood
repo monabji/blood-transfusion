@@ -1,5 +1,29 @@
 namespace transfusion
 
+test "transport logs omit raw URLs, query secrets and standalone Google keys" {
+    for desc in [
+        "failed https://host/up/google/v1beta/models/m:countTokens?key=AIzaSecret&api_key=secret",
+        "bad /v1/messages?x=1&key=secret", "failed &api_key=secret", "api_key=secret",
+        "bad token=secret", "failed AIzaSecret", "bad ?%6bey=secret", "Authorization: Bearer secret",
+    ] {
+        let safe = sanitize_error_for_log(desc)
+        assert safe.contains("redacted") && !safe.contains("secret") && !safe.contains("AIza") && !safe.contains("https://")
+    }
+    assert sanitize_error_for_log("connection refused") == "connection refused"
+}
+
+test "Google credential detection and trace redaction agree at scalar and SIMD boundaries" {
+    let key = "AIza0123456789abcdEFGH_-"
+    for pad in ["", "x".repeat(31u64), " ".repeat(32u64), "x".repeat(64u64)] {
+        let text = "$pad$key.more text after the key"
+        assert transfusion.compress.contains_credential_pattern(text)
+        assert transfusion.compress.redact_credentials_in_text(text) == "$pad<redacted>.more text after the key"
+    }
+    assert transfusion.compress.contains_credential_pattern(key)
+    assert transfusion.compress.redact_credentials_in_text(key) == "<redacted>"
+    assert !transfusion.compress.contains_credential_pattern("AIza0123456789abcdEFGH_+")
+}
+
 test "build_upstream_request preserves provider headers and handles fail-open payloads" {
     let cfg = ProxyConfig {}
     let raw = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nConnection: keep-alive\r\nx-api-key: sk-ant-test-secret\r\nanthropic-version: 2023-06-01\r\nanthropic-beta: prompt-caching-2024-07-31\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"stream\":true}"
@@ -440,7 +464,7 @@ priv fn run_e2e_requests(proxy_port: u16) -> str needs { http.Tls, http.HostLook
         | std.compress.gzip.Error.OutputTooLarge => "gzip error",
         std.Malformed { .. } => "malformed utf8",
         std.sys.IoError { .. } => "io error",
-        err => "http client error: ${err.describe()}",
+        err => "http client error: ${sanitize_error_for_log(err.describe())}",
     }
 }
 
@@ -706,7 +730,7 @@ priv fn run_mode_e2e_once(
                 | http.InvalidHeader.BadValueByte { .. }
                 | http.InvalidHeader.EmptyBearerToken => false,
                 err => {
-                    std.sys.Stdio.eprintln("[mode e2e] client error: ${err.describe()}")
+                    std.sys.Stdio.eprintln("[mode e2e] client error: ${sanitize_error_for_log(err.describe())}")
                     false
                 },
             }
@@ -826,7 +850,7 @@ test "loopback E2E proxy redacts recorded trace bodies and fails open on inacces
                 st == 200u16
             } catch {
                 err => {
-                    std.sys.Stdio.eprintln("[sec e2e part A] client error: ${err.describe()}")
+                    std.sys.Stdio.eprintln("[sec e2e part A] client error: ${sanitize_error_for_log(err.describe())}")
                     false
                 }
             }
@@ -894,7 +918,7 @@ test "loopback E2E proxy redacts recorded trace bodies and fails open on inacces
                 st == 200u16
             } catch {
                 err => {
-                    std.sys.Stdio.eprintln("[sec e2e part B] client error: ${err.describe()}")
+                    std.sys.Stdio.eprintln("[sec e2e part B] client error: ${sanitize_error_for_log(err.describe())}")
                     false
                 }
             }
@@ -1141,7 +1165,7 @@ priv fn pool_sse_abandon(port: u16) needs { std.sys.Net } fails { std.sys.IoErro
 }
 
 @derive(std.Eq, Copy)
-priv enum PoolCase { Reuse, Sse, CloseHeader, IdleDrop, NoReplay, Abandon, Blocked }
+priv enum PoolCase { Reuse, Sse, CloseHeader, IdleDrop, NoReplay, Abandon, Blocked, UnknownPrefix }
 
 /// Drives one scenario through the proxy at `pp`; returns what went wrong, or `""`.
 priv fn run_pool_case(case: PoolCase, pp: u16, m: PoolMock) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
@@ -1176,6 +1200,13 @@ priv fn run_pool_case(case: PoolCase, pp: u16, m: PoolMock) -> str needs { std.s
             pool_sse_abandon(pp)?
             if !wait_for_count(m.closed, 1u64) { return "abandoned upstream stream stayed open" }
             if !pool_ok(pp, "after=1")? { return "request after abandoned stream failed" }
+        },
+        .UnknownPrefix => {
+            let raw = "POST /up/mistral/v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-only\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+            let resp = send_raw_http(pp, raw)?
+            if !resp.starts_with("HTTP/1.1 404") || !resp.contains("unknown upstream prefix") {
+                return "expected a local 404"
+            }
         },
         .Blocked => {
             let resp = send_raw_http(pp, pool_post("n=1", "{\"model\":\"m\"}"))?
@@ -1224,6 +1255,12 @@ priv fn pool_scenario(case: PoolCase, allow_http: bool, allow_private_ips: bool)
         let _ = std.tasks.Task.join_ok(move mock)
     }
     (problem, m.accepts.load(.Acquire), m.requests.load(.Acquire))
+}
+
+test "unknown upstream returns a local 404 without connecting or forwarding Authorization" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        assert pool_scenario(.UnknownPrefix, true, true) == ("", 0u64, 0u64)
+    }
 }
 
 test "pooled upstream: 5 sequential POSTs share one connection and shutdown closes it" {

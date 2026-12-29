@@ -548,6 +548,15 @@ priv fn is_word_boundary_before(bytes: [u8], pos: u64) -> bool {
     !((p >= 65u8 && p <= 90u8) || (p >= 97u8 && p <= 122u8) || (p >= 48u8 && p <= 57u8) || p == 95u8)
 }
 
+priv fn google_key_end(bytes: [u8], pos: u64) -> Option<u64> {
+    if pos + 24u64 > bytes.len || !match_exact_at(bytes, pos, b"AIza") { return .None }
+    let end = pos + 4u64
+    while end < bytes.len && (is_cred_word_byte(bytes[end]) || bytes[end] == 45u8) {
+        end += 1u64
+    }
+    if end - pos >= 24u64 { .Some(end) } else { .None }
+}
+
 priv fn match_secret_prefix_at(bytes: [u8], pos: u64) -> Option<u64> {
     if !is_word_boundary_before(bytes, pos) {
         return .None
@@ -816,7 +825,7 @@ priv fn cred_kv_tag4(bytes: [u8], i: u64) -> bool {
         || t == load4_folded(b"aws_", 0u64)
 }
 
-/// Full credential check at one offset that is either a word start or a `-`.
+/// Check a word start, PEM delimiter or possible embedded Google key.
 priv fn credential_starts_at(bytes: [u8], i: u64) -> bool {
     let n: u64 = bytes.len
     let c: u8 = bytes[i]
@@ -834,6 +843,7 @@ priv fn credential_starts_at(bytes: [u8], i: u64) -> bool {
     if i + 6u64 > n {
         return false
     }
+    if c == 65u8 && google_key_end(bytes, i) is .Some(_) { return true }
     if cred_prefix_prefilter(bytes, i, c) {
         if match_secret_prefix_at(bytes, i) is .Some(_) {
             return true
@@ -879,7 +889,8 @@ pub fn contains_credential_pattern(bytes: [u8]) -> bool {
             | ((a == 114u8) & sb) // refresh
             | ((a == 99u8) & (b == 108u8))).bitmask() // client
         let dash: u32 = ((raw0 == 45u8) & (b == 45u8)).bitmask()
-        let cand: u32 = (pair & word_start) | dash
+        let google: u32 = ((raw0 == 65u8) & (b == 105u8)).bitmask() // AIza
+        let cand: u32 = (pair & word_start) | dash | google
         while cand != 0u32 {
             if credential_starts_at(bytes, i + cand.trailing_zeros().to_u64()) {
                 return true
@@ -892,7 +903,7 @@ pub fn contains_credential_pattern(bytes: [u8]) -> bool {
     while i < n {
         let c: u8 = bytes[i]
         let is_w: bool = is_cred_word_byte(c)
-        if (c == 45u8 || (is_w && !after_word)) && credential_starts_at(bytes, i) {
+        if (c == 45u8 || c == 65u8 || (is_w && !after_word)) && credential_starts_at(bytes, i) {
             return true
         }
         after_word = is_w
@@ -1006,6 +1017,14 @@ pub fn redact_credentials_in_text(text: str) -> str {
     while i < n {
         let c: u8 = bytes[i]
         let is_w: bool = is_cred_word_byte(c)
+        if c == 65u8 {
+            if google_key_end(bytes, i) is .Some(end) {
+                out.push_str("<redacted>")
+                i = end
+                prev_word = false
+                continue
+            }
+        }
         if prev_word {
             if is_w {
                 out.push_byte(c)

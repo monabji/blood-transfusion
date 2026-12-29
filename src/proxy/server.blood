@@ -30,6 +30,19 @@ priv fn response_has_body(method: http.Method, status: u16) -> bool {
     true
 }
 
+// Transport errors may echo whole URLs or fragments of headers. The separately logged
+// target already identifies the request, so discard suspicious descriptions wholesale.
+priv fn sanitize_error_for_log(desc: str) -> str {
+    let clean = sanitize_terminal_text(desc)
+    let lower = ascii_to_lower(clean)
+    if clean.contains("?") || clean.contains("=") || clean.contains("://") || clean.contains("AIza")
+        || lower.contains("authorization") || lower.contains("api-key") || lower.contains("bearer ")
+        || transfusion.compress.contains_credential_pattern(clean) {
+        return "transport error (details redacted)"
+    }
+    clean
+}
+
 priv fn send_error_response(fd: std.os.Fd, status: u16, message: str) -> bool needs { std.sys.Net } {
     let body: str = "{\"error\":{\"type\":\"transfusion_proxy_error\",\"message\":\"$message\"}}"
     let out = std.bytes.Bytes.with_capacity(256 + body.len())
@@ -597,6 +610,10 @@ pub fn handle_client_connection(
                 } else {
                     "/"
                 }
+                if is_unknown_upstream_prefix(target_path) {
+                    let _ = send_error_response(client_fd, 404, "unknown upstream prefix")
+                    return
+                }
                 if target_path == "/transfusion/status" {
                     let _ = send_status_page(client_fd, cfg.service_id, live_mode.load(.Acquire))
                     return
@@ -615,7 +632,12 @@ pub fn handle_client_connection(
                 }
                 let route_info = classify_route(head.method, target_path, fwd_headers)
                 let gemini = route_info.route == .GoogleGemini
-                let safe_path = if gemini { target_path_only(target_path).to_owned() } else { sanitize_target_for_log(target_path) }
+                let safe_path = if gemini || route_info.provider == .Google {
+                    target_path_only(target_path).to_owned()
+                } else { sanitize_target_for_log(target_path) }
+                if safe_path.contains("AIza") {
+                    safe_path = transfusion.compress.redact_credentials_in_text(safe_path)
+                }
                 let req_enc_str = fwd_headers.get("content-encoding") ?? ""
                 let req_enc = parse_content_encoding(fwd_headers.get("content-encoding"))
                 let db_configured: bool = !cfg.no_db && cfg.db_path.len() > 0
@@ -763,7 +785,7 @@ pub fn handle_client_connection(
                         let total_ms: u64 = (std.perf.now_ns() - t_start) / 1_000_000u64
                         let proxy_us: u64 = parse_prep_ns / 1000u64
                         if !cfg.quiet {
-                            let desc: str = if gemini { "Google transport error" } else { err.describe() }
+                            let desc: str = sanitize_error_for_log(err.describe())
                             std.sys.Stdio.eprintln("[transfusion] upstream error $method_str $safe_path: $desc")
                         }
                         let _ = send_error_response(client_fd, 502, "upstream request failed")
@@ -907,7 +929,7 @@ pub fn handle_client_connection(
                         match move chunk_res {
                             .Err(err) => {
                                 if !cfg.quiet {
-                                    let desc: str = if gemini { "Google transport error" } else { err.describe() }
+                                    let desc: str = sanitize_error_for_log(err.describe())
                                     std.sys.Stdio.eprintln("[transfusion] stream error $method_str $safe_path: $desc")
                                 }
                                 stream_ok = false
