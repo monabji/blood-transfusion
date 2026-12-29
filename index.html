@@ -10,6 +10,30 @@
 <meta property="og:description" content="AI agents send your whole conversation again with every message, junk included, and you pay for all of it. Blood Transfusion is a small free app that takes the junk out first.">
 <meta property="og:image" content="https://monabji.github.io/blood-transfusion/og.png">
 <meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="https://monabji.github.io/blood-transfusion/">
+<meta name="robots" content="index, follow">
+<meta property="og:url" content="https://monabji.github.io/blood-transfusion/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Blood Transfusion">
+<meta property="og:image:alt" content="Blood Transfusion — Stop paying AI to read junk.">
+<meta name="twitter:title" content="Blood Transfusion: stop paying AI to read junk">
+<meta name="twitter:description" content="AI agents send your whole conversation again with every message, junk included, and you pay for all of it. Blood Transfusion is a small free app that takes the junk out first.">
+<meta name="twitter:image" content="https://monabji.github.io/blood-transfusion/og.png">
+<meta name="twitter:image:alt" content="Blood Transfusion — Stop paying AI to read junk.">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Blood Transfusion",
+  "description": "AI agents send your whole conversation again with every message, junk included, and you pay for all of it. Blood Transfusion is a small free app that takes the junk out first.",
+  "url": "https://monabji.github.io/blood-transfusion/",
+  "operatingSystem": "Linux, macOS, Windows (WSL)",
+  "applicationCategory": "DeveloperApplication",
+  "offers": {"@type": "Offer", "price": 0, "priceCurrency": "USD"},
+  "license": "https://spdx.org/licenses/Apache-2.0.html",
+  "codeRepository": "https://github.com/monabji/blood-transfusion"
+}
+</script>
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/caslon-condensed.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
@@ -19,17 +43,17 @@
 </head>
 <body class="home">
 <a class="skip" href="#main">Skip to the page</a>
-<header class="top"><a class="mark" href="./">Blood Transfusion</a><nav class="tabs" aria-label="Main"><a href="./" aria-current="page">Home</a><a href="./how/">How it works</a><a href="./under-the-hood/">Under the hood</a><a href="./questions/">Questions</a><a href="./benchmarks/">Benchmarks</a><a href="./install/">Install</a></nav><button class="menu" type="button" popovertarget="sheet">Menu</button></header>
-<nav id="sheet" popover aria-label="Main"><button type="button" popovertarget="sheet" popovertargetaction="hide">Close</button><a href="./" aria-current="page">Home</a><a href="./how/">How it works</a><a href="./under-the-hood/">Under the hood</a><a href="./questions/">Questions</a><a href="./benchmarks/">Benchmarks</a><a href="./install/">Install</a></nav>
+<header class="top"><a class="mark" href="./">Blood Transfusion</a><nav class="tabs" aria-label="Main"><a href="./" aria-current="page">Home</a><a href="./how/">How it works</a><a href="./under-the-hood/">Under the hood</a><a href="./questions/">Questions</a><a href="./benchmarks/">Benchmarks</a><a href="./install/">Install</a><a href="https://github.com/monabji/blood-transfusion" target="_blank" rel="noopener noreferrer">GitHub</a></nav><button class="menu" type="button" popovertarget="sheet">Menu</button></header>
+<nav id="sheet" popover aria-label="Main"><button type="button" popovertarget="sheet" popovertargetaction="hide">Close</button><a href="./" aria-current="page">Home</a><a href="./how/">How it works</a><a href="./under-the-hood/">Under the hood</a><a href="./questions/">Questions</a><a href="./benchmarks/">Benchmarks</a><a href="./install/">Install</a><a href="https://github.com/monabji/blood-transfusion" target="_blank" rel="noopener noreferrer">GitHub</a></nav>
 <main id="main">
 <section class="hero"><h1>Stop paying AI to read junk.</h1>
 <div class="scene"><video src="media/stream.mp4" poster="media/stream.webp" data-loop muted loop playsinline autoplay preload="auto" aria-hidden="true" tabindex="-1"></video>
 <p class="before">What your agent sends</p><p class="after">What the AI reads, with Transfusion</p></div>
-<div class="pitch"><p>Every time you message an AI agent, it sends your whole conversation again, junk included, and you pay for every word. Blood Transfusion is a small free app that takes the junk out first.</p><div class="cmd" data-copybox><code>curl -fsSL https://raw.githubusercontent.com/monabji/blood-transfusion/main/install.sh | sh</code><button type="button" data-copy>Copy</button></div><p class="under">Works with Claude Code, Codex, OpenCode and Gemini.</p></div><button class="still" type="button" data-still>Pause</button></section>
+<div class="pitch"><p>Every time you message an AI agent, it sends your whole conversation again, junk included, and you pay for every word. Blood Transfusion is a small free app that takes the junk out first.</p><div class="exhibit x-install" data-view="install"><form autocomplete="off"><input type="hidden" name="by" value="script"></form><div data-out><div class='choices' role='group'><button type='button' data-set='by=script' aria-pressed='true'>curl</button><button type='button' data-set='by=node' aria-pressed='false'>Node</button><button type='button' data-set='by=brew' aria-pressed='false'>Homebrew</button><button type='button' data-set='by=wsl' aria-pressed='false'>Windows (WSL)</button><button type='button' data-set='by=agent' aria-pressed='false'>Ask your agent</button><button type='button' data-set='by=source' aria-pressed='false'>From source</button></div><div class='cmd' data-copybox><code>curl -fsSL https://raw.githubusercontent.com/monabji/blood-transfusion/main/install.sh | sh</code><button type='button' data-copy>Copy</button></div><p class='gloss'>Prebuilt for Linux (x86_64 and ARM64) with SHA-256 verification. Falls back to source build on macOS.</p></div></div><p class="under">Works with Claude Code, Codex, OpenCode and Gemini.</p></div><button class="still" type="button" data-still>Pause</button></section>
 <section class="proof"><div class="film" role="group" aria-label="Launch film"><video class="tease" src="media/title.mp4" poster="media/title-end.webp" data-end="media/title-end.webp" muted playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
 <video class="full" src="media/film.mp4" preload="none" playsinline controls aria-label="The Blood Transfusion launch film"></video><button type="button" data-film>Play the film</button></div>
 <div class="words"><h2>Same answers. 70% less.</h2><p>Claude Haiku did the same code reviews twice and got 111 of 112 questions right both times. On its own it cost $3.31. With Transfusion it cost $1.01.</p>
-<ul><li>Takes up 11 MB, less than five seconds of 4K phone video.</li><li>Starts on less memory than one empty browser tab.</li><li>Cleans 350 messages in the blink of an eye.</li><li>Runs on your computer, with no account to make.</li></ul><p class="more"><a href="./how/">How it works</a><a href="./questions/#break">Will it break my agent?</a><a href="./questions/#companies">Why don't AI companies do this?</a><a href="./benchmarks/">See every test</a></p></div></section>
+<ul><li>SubQ Savant 1.5 (OpenRouter) fixed all nine bugs in both runs and cost 62.4% less with Transfusion.</li><li>Takes up 11 MB, less than five seconds of 4K phone video.</li><li>Starts on less memory than one empty browser tab.</li><li>Cleans 350 messages in the blink of an eye.</li><li>Runs on your computer, with no account to make.</li></ul><p class="more"><a href="./how/">How it works</a><a href="./questions/#break">Will it break my agent?</a><a href="./questions/#companies">Why don't AI companies do this?</a><a href="./benchmarks/">See every test</a></p></div></section>
 </main>
 <footer class="foot"><p>Blood Transfusion is free and open source under Apache 2.0. The program and this website are both written in <a href="https://blood-lang.org">Blood</a>.</p><p><a href="https://github.com/monabji/blood-transfusion">Source on GitHub</a><a href="./install/">Install</a><a href="./questions/">Questions</a></p></footer>
 </body>

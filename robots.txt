@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://monabji.github.io/blood-transfusion/sitemap.xml
