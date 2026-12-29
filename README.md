@@ -1,4 +1,4 @@
-https://github.com/user-attachments/assets/54939f84-4fa1-4e5e-9e0f-17d7d6a69c42
+[![Watch the V2 launch film](video-v2/poster.png)](video/blood-transfusion-launch.mp4)
 
 # Blood Transfusion
 
