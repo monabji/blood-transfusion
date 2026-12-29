@@ -93,9 +93,11 @@ def agent(model, arm, url, prompt):
         env.update(ANTHROPIC_BASE_URL=url, ENABLE_TOOL_SEARCH="true",
                    CLAUDE_CODE_PROMPT_CACHE_TTL="1h", CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL="1h")
         cmd = ["claude", "-p", "--model", MODELS[model], "--permission-mode", "acceptEdits",
+               "--allowedTools", "Bash(python3 -m unittest:*)", "Bash(node --test:*)",
                "--output-format", "json", "--no-session-persistence"]
         if treatment:
             cmd += ["--autocompact", "193000"]
+        cmd.append("--")
     else:
         provider = MODELS[model].split("/")[0]
         config = {"provider": {provider: {"options": {"baseURL": f"{url}/up/{provider}/v1"}}}}
@@ -122,8 +124,11 @@ def attempt(args, task, arm):
         with proxy(args.binary, db, arm) as url:
             cmd, env = agent(args.model, arm, url, task.prompt)
             start = time.monotonic()
-            rc, _, _, timeout = _run_with_process_group(cmd, work, args.timeout, env)
+            rc, _, err, timeout = _run_with_process_group(cmd, work, args.timeout, env)
             seconds = round(time.monotonic() - start, 3)
+        if rc != 0 and err:
+            tail = re.sub(r"(?i)(sk-[A-Za-z0-9_-]+|bearer\s+\S+|x-api-key\s*[:=]\s*\S+)", "[REDACTED]", err)[-200:]
+            print(f"  [stderr_tail {task.task_id}/{arm} rc={rc}]: {tail!r}", flush=True)
         requests = telemetry(db)
         visible, hidden, tampered, *_ = _run_verification_tests(task, work)
         complete = bool(requests) and all(

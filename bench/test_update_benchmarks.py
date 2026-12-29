@@ -272,7 +272,13 @@ class TestRunV3ABHelpers(unittest.TestCase):
         self.assertNotIn("--autocompact", cmd_van)
         idx = cmd_tf.index("--autocompact")
         self.assertEqual(cmd_tf[idx + 1], "193000")
-        self.assertEqual(cmd_tf[-1], "Fix bug")
+        for cmd in (cmd_van, cmd_tf):
+            allowed_idx = cmd.index("--allowedTools")
+            self.assertEqual(
+                cmd[allowed_idx + 1:allowed_idx + 3],
+                ["Bash(python3 -m unittest:*)", "Bash(node --test:*)"],
+            )
+            self.assertEqual(cmd[-2:], ["--", "Fix bug"])
 
     def test_agent_command_opencode_v2_tuning_only_on_treatment(self):
         for model, provider in (
