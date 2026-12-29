@@ -412,6 +412,17 @@ class TestRunV3ABHelpers(unittest.TestCase):
                 )
                 self.assertEqual(cmd[-2:], ["--", "Fix bug"])
 
+    def test_agent_command_claude_settings_override_base_url(self):
+        url = "http://127.0.0.1:9999"
+        for model in ("opus", "sonnet"):
+            for arm in ("vanilla", "transfusion"):
+                with self.subTest(model=model, arm=arm):
+                    cmd, _ = run_v3_ab.agent(model, arm, url, "Fix bug")
+                    self.assertEqual(cmd.count("--settings"), 1)
+                    idx = cmd.index("--settings")
+                    self.assertLess(idx + 1, cmd.index("--"))
+                    self.assertEqual(json.loads(cmd[idx + 1]), {"env": {"ANTHROPIC_BASE_URL": url}})
+
     def test_agent_command_astra_codex_bwrap_and_codex_home_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

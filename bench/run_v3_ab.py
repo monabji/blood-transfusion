@@ -162,7 +162,9 @@ def agent(model, arm, url, prompt, *, work=None, state=None, use_bwrap=None):
                    CLAUDE_CODE_PROMPT_CACHE_TTL="1h", CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL="1h")
         cmd = ["claude", "-p", "--model", MODELS[model], "--permission-mode", "acceptEdits",
                "--allowedTools", "Bash(python3 -m unittest:*)", "Bash(node --test:*)",
-               "--output-format", "json", "--no-session-persistence"]
+               "--output-format", "json", "--no-session-persistence",
+               # `transfusion on` sets this in ~/.claude/settings.json, which beats process env.
+               "--settings", json.dumps({"env": {"ANTHROPIC_BASE_URL": url}})]
         if treatment:
             cmd += ["--autocompact", "200000" if model == "opus" else "193000"]
         cmd.append("--")
