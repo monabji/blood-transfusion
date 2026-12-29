@@ -337,9 +337,19 @@ class TestRunV3ABHelpers(unittest.TestCase):
         stats = ub.stats([_job(model="subq-savant-or")])
         board = ub.scoreboard({"subq-savant-or": (stats, stats, 0)}, {}, {})
         rows = [line for line in board.splitlines() if line.startswith("| SubQ Savant")]
-        self.assertEqual(len(rows), 2)
-        self.assertTrue(any("(OpenRouter)" in row and "v3 live" in row for row in rows))
-        self.assertTrue(any("1.5 |" in row and "No paired run" in row for row in rows))
+        self.assertEqual(len(rows), 1)
+        self.assertIn("(OpenRouter)", rows[0])
+        self.assertIn("v3 live", rows[0])
+        self.assertNotIn("No paired run", board)
+
+    def test_scoreboard_only_shows_recorded_targets(self):
+        empty = ub.scoreboard({}, {}, {})
+        for model in ("hy4-flash-free", "subq-savant", "subq-savant-or", "hy4"):
+            with self.subTest(model=model):
+                label = f"| {ub.NAMES[model]} |"
+                self.assertNotIn(label, empty)
+                stats = ub.stats([_job(model=model)])
+                self.assertIn(label, ub.scoreboard({model: (stats, stats, 0)}, {}, {}))
 
     def test_pair_order_alternates(self):
         self.assertEqual(run_v3_ab.pair_order(0), ("vanilla", "transfusion"))

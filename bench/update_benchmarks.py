@@ -194,16 +194,14 @@ def scoreboard(live, local, compact):
         if model in live and live[model][0]["n"]:
             a, b, _ = live[model]
             evidence = f"v3 live · {a['n']} pairs"
-        elif model in local:
+        elif model in local and local[model][0]["n"]:
             a, b = local[model]
             evidence = f"Prior Safe + local tools · {a['n']} pairs"
         else:
-            evidence = "No paired run"
             if model.endswith("-free"):
                 pilot = compact.get(model.removesuffix("-free"), [])
                 if any(r["status"] == 429 for job in pilot for r in job["requests"]):
-                    evidence = "Free pilot HTTP 429"
-            rows.append([name, *([DASH]*5), evidence])
+                    rows.append([name, *([DASH]*5), "Free pilot HTTP 429"])
             continue
         rows.append([name, saving(a, b), f"{a['seconds']:.1f} → {b['seconds']:.1f} s",
                      comparison(a, b, "quality"), b["hit"],

@@ -5,7 +5,7 @@ https://github.com/user-attachments/assets/d5a0cd22-d4d7-4c19-8b4f-f8a081b5e6dd
 [![License](https://img.shields.io/badge/license-Apache--2.0-f0283f?style=flat-square)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/monabji/blood-transfusion?style=flat-square&color=86d8a4)](https://github.com/monabji/blood-transfusion/releases)
 [![Written in Blood](https://img.shields.io/badge/written%20in-Blood%20v0.0.24-bd1a30?style=flat-square)](https://github.com/anomalyco/blood)
-[![Tests](https://img.shields.io/badge/tests-529%20passing-86d8a4?style=flat-square)](BENCHMARKS.md)
+[![Tests](https://img.shields.io/badge/tests-561%20passing-86d8a4?style=flat-square)](BENCHMARKS.md)
 
 Every time you message a coding agent, it resends the whole conversation to the AI. That includes old test logs, repeated file reads, and junk files, and you pay for all of it.
 
@@ -41,6 +41,7 @@ The terminal app handles everything. You can turn filtering on or off, choose a 
 | Model | Benchmark | Cost before | Cost after | Saved | Solved |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Claude Haiku 5.5 | 14-turn code reviews | $3.31 | $1.01 | **69.7%** | 111/112 |
+| SubQ Savant 1.5 (OpenRouter) | 9 live bug fixes | $0.06 | $0.02 | **62.4%** | 9/9 |
 | Claude Sonnet 5.6 | Bug fixes, lean tools | $1.10 | $0.58 | **47.3%** | 6/8 |
 | Claude Haiku 5.5 | Bug fixes, lean tools | $0.07 | $0.04 | **39.2%** | 6/8 |
 | DeepSeek v4.1 Flash | 50 live bug fixes | $0.26 | $0.16 | **38.2%** | 50/50 |
