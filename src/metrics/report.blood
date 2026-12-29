@@ -17,6 +17,7 @@ pub struct StatsOptions {
 @derive(std.Eq, std.Show, Copy)
 pub struct ReceiptOptions {
     pub markdown: bool = false,
+    pub svg: bool = false,
     pub color: bool = true,
     pub since_days: u64 = 0, // 0 = all-time
     pub last_session_only: bool = false,
@@ -115,6 +116,7 @@ pub struct ReceiptSummary {
     pub cost_usd: f64 = 0.0,
     pub unpriced_requests: u64 = 0,
     pub saved_usd: f64 = 0.0,
+    pub saved_cache_usd: f64 = 0.0,
     pub pass_savings: PassSavingsBytes = PassSavingsBytes {},
     pub models: Vec<str> = [],
 }
@@ -1361,7 +1363,7 @@ pub fn build_receipt_summary(rows: [RequestRow], now_ms: i64, opts: ReceiptOptio
     sort_models_desc(mut model_buckets)
 
     let top_models: Vec<str> = []
-    let cap: u64 = if model_buckets.len() < 3u64 { model_buckets.len() } else { 3u64 }
+    let cap: u64 = if model_buckets.len() < 6u64 { model_buckets.len() } else { 6u64 }
     let ti: u64 = 0u64
     while ti < cap {
         top_models.push(model_buckets[ti].label.clone())
@@ -1387,6 +1389,7 @@ pub fn build_receipt_summary(rows: [RequestRow], now_ms: i64, opts: ReceiptOptio
         cost_usd: totals.cost_usd,
         unpriced_requests: totals.unpriced_requests,
         saved_usd: totals.saved_usd,
+        saved_cache_usd: totals.saved_cache_usd,
         pass_savings: totals.pass_savings,
         models: top_models,
     }
@@ -1657,7 +1660,9 @@ pub fn render_receipt_from_db(
         .Ok(rows) => {
             let sum = build_receipt_summary(rows.view_of(), now_ms, opts)
             let requests = sum.requests
-            let rendered: str = if opts.markdown {
+            let rendered: str = if opts.svg {
+                render_receipt_svg(sum)
+            } else if opts.markdown {
                 render_receipt_markdown(sum)
             } else {
                 render_receipt_ascii(sum, opts)

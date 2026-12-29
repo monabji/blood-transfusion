@@ -446,7 +446,7 @@ priv fn usage_text() -> str {
   transfusion run [PROXY_OPTIONS] [--] CMD [ARGS...]
   transfusion inspect [req_id|last] [--block N] [--width W] [--full] [--unified]
   transfusion stats [--days N] [--project NAME] [--json] [--width W]
-  transfusion receipt [--markdown|--md] [--since today|7d|30d|all] [--session last] [--copy]
+  transfusion receipt [--markdown|--md] [--svg] [--out PATH] [--since today|7d|30d|all] [--session last] [--copy]
   transfusion lean [--json] [--claude-dir PATH] [--codex-dir PATH]
   transfusion probe                  Check Anthropic and OpenAI connectivity
   transfusion bench replay (--corpus PATH | --from-db PATH) [--mode MODE] [--iters N] [--warmup N] [--out PATH]
@@ -460,6 +460,8 @@ Proxy options
   --mode MODE               safe (default, logs/dedup/junk), balanced (+slicing),
                             aggressive (+tool schemas), passthrough (telemetry only)
   --passthrough             Alias for --mode passthrough
+  --standard-tier           Downgrade OpenAI/Codex priority/fast service_tier to default (saves 50% on Astra)
+  --lean                    Run only. Apply balanced auto-compact window (160K Claude / 130K Codex + standard tier)
   --no-db                   Disable SQLite persistence
   --record                  Record sanitized request and response traces
   --record-max-bytes N      Limit each recorded body (default 20971520)
@@ -532,6 +534,20 @@ priv fn receipt_command(args: ReceiptArgs) -> u8 needs {
     let .Ok(out) = render_receipt_from_db(args.db_path, opts) else {
         std.sys.Stdio.eprintln("transfusion receipt: cannot read telemetry database")
         return 1u8
+    }
+    if args.svg_out.len() > 0u64 {
+        let wrote: bool = try {
+            std.sys.Fs.write_atomic(args.svg_out, out.text)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wrote {
+            std.sys.Stdio.eprintln("transfusion receipt: could not write ${args.svg_out}")
+            return 1u8
+        }
+        std.sys.Stdio.eprintln("wrote 1200x630 SVG receipt card to ${args.svg_out}")
+        return 0u8
     }
     let code = cli_output(out.text)
     if args.copy {
