@@ -235,7 +235,7 @@ build_from_source() {
         printf '\n' >&2
         printf '[transfusion] Blood %s is required to build from source.\n' "$BLOOD_VERSION" >&2
         printf 'Install Blood %s and build Blood Transfusion with:\n' "$BLOOD_VERSION" >&2
-        printf '  curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/main/install.sh | sh && export PATH="$HOME/.blood/bin:$PATH"\n' >&2
+        printf '  curl -fsSL https://blood-lang.org/install.sh | sh && export PATH="$HOME/.blood/bin:$PATH"\n' >&2
         printf '  git clone --depth 1 %s.git && cd blood-transfusion && blood build --release -o "%s/transfusion"\n' "$REPO_URL" "$INSTALL_DIR" >&2
         exit 1
     fi
