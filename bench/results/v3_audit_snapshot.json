@@ -2,11 +2,11 @@
   "agents": [
     {
       "agent": "Claude Code",
-      "sessions": 181,
-      "requests": 6037,
+      "sessions": 193,
+      "requests": 6401,
       "unpriced_requests": 0,
-      "cache_hit_pct": 94.9,
-      "usd": 785.9863
+      "cache_hit_pct": 94.8,
+      "usd": 833.3503
     },
     {
       "agent": "Codex",
@@ -18,11 +18,11 @@
     },
     {
       "agent": "OpenCode",
-      "sessions": 704,
-      "requests": 25134,
+      "sessions": 906,
+      "requests": 26469,
       "unpriced_requests": 22920,
-      "cache_hit_pct": 96.8,
-      "usd": 7.325
+      "cache_hit_pct": 96.7,
+      "usd": 8.0042
     }
   ]
 }
