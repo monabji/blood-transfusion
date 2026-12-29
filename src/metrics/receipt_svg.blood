@@ -1,0 +1,351 @@
+namespace transfusion
+
+// Shareable 1200x630 SVG receipt card. Every function here is pure, and the card is built only
+// from the anonymized aggregates in `ReceiptSummary`.
+
+priv const SVG_INK: str = "#f8fafc"
+priv const SVG_MUTED: str = "#94a3b8"
+priv const SVG_TRACK: str = "#262b36"
+priv const SVG_CRIMSON: str = "#f43f5e"
+priv const SVG_EMERALD: str = "#10b981"
+priv const SVG_SANS: str = "Inter, 'Segoe UI', Helvetica, Arial, sans-serif"
+priv const SVG_MONO: str = "'JetBrains Mono', 'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace"
+
+/// Inner width shared by the breakdown and attribution panels.
+priv const SVG_PANEL_W: u64 = 1056u64
+/// Largest dollar amount drawn, so a corrupt total cannot overflow the cent conversion.
+priv const SVG_MAX_USD: f64 = 999_999_999.0
+
+priv struct SvgFont {
+    size: u64 = 14,
+    weight: u64 = 400,
+    mono: bool = false,
+    fill: str = "#f8fafc",
+    anchor: str = "start",
+}
+
+/// Escapes text for XML content and quoted attributes.
+/// Also drops control, bidi and noncharacter code points, which XML forbids or a viewer could misrender.
+pub fn svg_escape(s: str) -> str {
+    let clean = sanitize_terminal_text(s)
+    let b: [u8] = clean
+    let out = std.bytes.Bytes.with_capacity(b.len + 16u64)
+    let i: u64 = 0u64
+    while i < b.len {
+        let c = b[i]
+        if c == 0xEFu8 && i + 2u64 < b.len && b[i + 1u64] == 0xBFu8 && b[i + 2u64] >= 0xBEu8 {
+            i += 3u64 // U+FFFE and U+FFFF
+            continue
+        }
+        if c == 38u8 {
+            out.push_str("&amp;")
+        } else if c == 60u8 {
+            out.push_str("&lt;")
+        } else if c == 62u8 {
+            out.push_str("&gt;")
+        } else if c == 34u8 {
+            out.push_str("&quot;")
+        } else if c == 39u8 {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Appends one text element. `content` is always escaped here.
+priv fn svg_text(mut out: std.bytes.Bytes, x: u64, y: u64, font: SvgFont, content: str) {
+    let family = if font.mono { SVG_MONO } else { SVG_SANS }
+    out.push_str("<text x=\"$x\" y=\"$y\" font-family=\"$family\" font-size=\"${font.size}\" font-weight=\"${font.weight}\" fill=\"${font.fill}\" text-anchor=\"${font.anchor}\">")
+    out.push_str(svg_escape(content))
+    out.push_str("</text>\n")
+}
+
+priv fn svg_rect(mut out: std.bytes.Bytes, x: u64, y: u64, w: u64, h: u64, rx: u64, fill: str) {
+    out.push_str("<rect x=\"$x\" y=\"$y\" width=\"$w\" height=\"$h\" rx=\"$rx\" fill=\"$fill\"/>\n")
+}
+
+priv fn svg_card(mut out: std.bytes.Bytes, x: u64, y: u64, w: u64, h: u64) {
+    out.push_str("<rect x=\"$x\" y=\"$y\" width=\"$w\" height=\"$h\" rx=\"14\" fill=\"#12141a\" stroke=\"#232733\"/>\n")
+}
+
+/// Width of `cols` monospace characters, using the 0.6em advance common to the font stack.
+priv fn svg_mono_width(cols: u64, size: u64) -> u64 {
+    (cols * size * 6u64 + 9u64) / 10u64
+}
+
+/// Largest font size up to `max_size` at which `s` fits in `width`.
+priv fn svg_fit_size(s: str, width: u64, max_size: u64) -> u64 {
+    let cols = visible_width(s)
+    if cols == 0u64 { return max_size }
+    std.num.max(std.num.min(width * 10u64 / (cols * 6u64), max_size), 8u64)
+}
+
+/// Appends a rounded label with monospace text and returns its width.
+priv fn svg_pill(mut out: std.bytes.Bytes, x: u64, y: u64, label: str, fill: str, ink: str) -> u64 {
+    let w = svg_mono_width(visible_width(label), 13u64) + 24u64
+    svg_rect(mut out, x, y, w, 28u64, 14u64, fill)
+    svg_text(mut out, x + 12u64, y + 19u64, SvgFont { size: 13, weight: 600, mono: true, fill: ink.clone() }, label)
+    w
+}
+
+/// Integer with thousands separators, or the short form from ten million up.
+priv fn svg_count(n: u64) -> str {
+    if n >= 10_000_000u64 { return format_tokens_short(n) }
+    let digits = "$n"
+    let b: [u8] = digits
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < b.len {
+        if i > 0u64 && (b.len - i) % 3u64 == 0u64 { out.push_byte(44u8) }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn svg_latency(us: u64) -> str {
+    if us == 0u64 { return "—" }
+    if us < 1000u64 { return "${us}µs" }
+    if us < 999_950u64 { return "${show_tenths((us + 50u64) / 100u64)}ms" }
+    format_duration_ms(us / 1000u64)
+}
+
+priv fn svg_usd_in_range(v: f64) -> f64 {
+    std.f64.clamp(finite_f64(v), 0.0 - SVG_MAX_USD, SVG_MAX_USD)
+}
+
+/// `part / whole` scaled to `width`, never past it.
+priv fn svg_scale(part: u64, whole: u64, width: u64) -> u64 {
+    if whole == 0u64 { return 0u64 }
+    std.num.min((part.to_f64() * width.to_f64() / whole.to_f64() + 0.5).to_u64(), width)
+}
+
+priv fn svg_header(mut out: std.bytes.Bytes, period: str) {
+    out.push_str("<path d=\"M62 32C62 32 48 50 48 60A14 14 0 0 0 76 60C76 50 62 32 62 32Z\" fill=\"#e11d48\"/>\n")
+    out.push_str("<path d=\"M55 60A7 7 0 0 0 62 67\" fill=\"none\" stroke=\"#f8fafc\" stroke-opacity=\"0.7\" stroke-width=\"2.5\" stroke-linecap=\"round\"/>\n")
+    svg_text(mut out, 92u64, 63u64, SvgFont { size: 28, weight: 800 }, "BLOOD TRANSFUSION")
+
+    let tag = "LOCAL PROXY • WRITTEN IN BLOOD"
+    let tag_x = 1152u64 - (svg_mono_width(visible_width(tag), 13u64) + 24u64)
+    let _ = svg_pill(mut out, tag_x, 40u64, tag, "#2a0f18", SVG_CRIMSON)
+    let label = truncate_visible(period, 28u64)
+    if label.len() > 0u64 {
+        let label_w = svg_mono_width(visible_width(label), 13u64) + 24u64
+        let _ = svg_pill(mut out, tag_x - 12u64 - label_w, 40u64, label, "#1c202a", SVG_INK)
+    }
+}
+
+/// One headline card: label, large number, and a supporting line.
+priv struct SvgKpi {
+    label: str,
+    value: str,
+    ink: str = "#f8fafc",
+    sub: str,
+}
+
+priv fn svg_kpi(mut out: std.bytes.Bytes, x: u64, kpi: SvgKpi) {
+    svg_card(mut out, x, 100u64, 352u64, 180u64)
+    svg_text(mut out, x + 24u64, 134u64, SvgFont { size: 14, weight: 700, fill: SVG_MUTED }, kpi.label)
+    let size = svg_fit_size(kpi.value, 304u64, 64u64)
+    svg_text(mut out, x + 24u64, 206u64, SvgFont { size, weight: 700, mono: true, fill: kpi.ink.clone() }, kpi.value)
+    svg_text(mut out, x + 24u64, 258u64, SvgFont { size: 14, fill: SVG_MUTED }, kpi.sub)
+}
+
+/// Appends a badge aligned to the right edge of the card that starts at `card_x`.
+priv fn svg_kpi_badge(mut out: std.bytes.Bytes, card_x: u64, label: str) {
+    let w = svg_mono_width(visible_width(label), 13u64) + 24u64
+    let _ = svg_pill(mut out, card_x + 332u64 - w, 115u64, label, "#0c2a22", SVG_EMERALD)
+}
+
+priv fn svg_hero(mut out: std.bytes.Bytes, sum: ReceiptSummary) {
+    let cost = std.f64.max(svg_usd_in_range(sum.cost_usd), 0.0)
+    let saved = svg_usd_in_range(sum.saved_usd)
+    let partial = if sum.unpriced_requests > 0u64 { "+" } else { "" }
+
+    let saved_text = mark_unpriced(format_saved_usd(saved), cost, sum.unpriced_requests)
+    let saved_ink = if saved > 0.0 { SVG_EMERALD } else { SVG_INK }
+    let saved_sub: str = if sum.requests == 0u64 {
+        "No requests recorded yet"
+    } else if saved > 0.0 {
+        "Estimated, vs ${format_usd_compact(cost + saved)}$partial without the proxy"
+    } else if saved < 0.0 {
+        "Cache pauses cost more than was saved"
+    } else {
+        "No savings recorded in this period"
+    }
+    svg_kpi(mut out, 48u64, SvgKpi { label: "SAVED", value: saved_text, ink: saved_ink, sub: saved_sub })
+    if saved > 0.0 {
+        let tenths = (saved * 1000.0 / (cost + saved) + 0.5).to_u64()
+        svg_kpi_badge(mut out, 48u64, "${show_tenths(tenths)}% saved")
+    }
+
+    let prompt = svg_prompt_tokens(sum)
+    let hit = if prompt > 0u64 { format_pct_tenths(sum.api_cache_read, prompt) } else { "—" }
+    let hit_sub = if prompt > 0u64 {
+        "${format_tokens_short(sum.api_cache_read)} of ${format_tokens_short(prompt)} prompt tokens"
+    } else {
+        "No prompt tokens recorded yet"
+    }
+    svg_kpi(mut out, 424u64, SvgKpi { label: "CACHE HIT RATE", value: hit, sub: hit_sub })
+    svg_rect(mut out, 448u64, 224u64, 304u64, 8u64, 4u64, SVG_TRACK)
+    let filled = svg_scale(sum.api_cache_read, prompt, 304u64)
+    if filled > 0u64 { svg_rect(mut out, 448u64, 224u64, filled, 8u64, 4u64, SVG_CRIMSON) }
+
+    let proxy_sub = if sum.proxy_p95_us > 0u64 {
+        "p95 added locally per request · p50 ${svg_latency(sum.proxy_p50_us)}"
+    } else {
+        "No timings recorded yet"
+    }
+    svg_kpi(mut out, 800u64, SvgKpi { label: "PROXY OVERHEAD", value: svg_latency(sum.proxy_p95_us), sub: proxy_sub })
+    if sum.proxy_p95_us > 0u64 {
+        svg_kpi_badge(mut out, 800u64, if sum.proxy_p95_us < 1000u64 { "p95 < 1ms" } else { "p95" })
+    }
+}
+
+priv fn svg_prompt_tokens(sum: ReceiptSummary) -> u64 {
+    sum.api_input.saturating_add(sum.api_cache_write).saturating_add(sum.api_cache_read)
+}
+
+priv fn svg_breakdown(mut out: std.bytes.Bytes, sum: ReceiptSummary) {
+    svg_card(mut out, 48u64, 296u64, 1104u64, 88u64)
+    let cost = std.f64.max(svg_usd_in_range(sum.cost_usd), 0.0)
+    let saved = svg_usd_in_range(sum.saved_usd)
+    let cells: [(str, str); 6] = [
+        ("Cost Billed", mark_unpriced(format_usd_compact(cost), cost, sum.unpriced_requests)),
+        ("Saved", mark_unpriced(format_saved_usd(saved), cost, sum.unpriced_requests)),
+        ("Requests", svg_count(sum.requests)),
+        ("Sessions", svg_count(sum.sessions)),
+        ("Total Prompt Tokens", format_tokens_short(svg_prompt_tokens(sum))),
+        ("Output Tokens", format_tokens_short(sum.api_output)),
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let (label, value) = cells[i]
+        let x = 72u64 + i * 180u64
+        let ink = if i == 1u64 && saved > 0.0 { SVG_EMERALD } else { SVG_INK }
+        svg_text(mut out, x, 326u64, SvgFont { size: 13, fill: SVG_MUTED }, label)
+        let size = svg_fit_size(value, 160u64, 24u64)
+        svg_text(mut out, x, 360u64, SvgFont { size, weight: 700, mono: true, fill: ink.clone() }, value)
+        i += 1u64
+    }
+}
+
+/// The summary records bytes removed per pass, but only one combined dollar total. So the bar splits removed
+/// text by bytes, and is given to cache writes only when no text was removed and they explain the whole total.
+priv fn svg_attribution(mut out: std.bytes.Bytes, sum: ReceiptSummary) {
+    let p = sum.pass_savings
+    let vals: [u64; 6] = [p.logs, p.dedup, p.junk, p.slicer, p.tools, p.system]
+    let total: u64 = 0u64
+    let t: u64 = 0u64
+    while t < 6u64 {
+        total = total.saturating_add(vals[t])
+        t += 1u64
+    }
+    let cache_only = total == 0u64 && sum.stripped_bytes == 0u64 && svg_usd_in_range(sum.saved_usd) > 0.0
+
+    svg_card(mut out, 48u64, 400u64, 1104u64, 112u64)
+    svg_text(mut out, 72u64, 430u64, SvgFont { size: 14, weight: 700, fill: SVG_MUTED }, "WHERE SAVINGS CAME FROM")
+    let note = if total > 0u64 {
+        "Share of removed text by pass. Cache write savings count in dollars only."
+    } else if cache_only {
+        "All from cheaper cache writes. No text was removed."
+    } else if sum.stripped_bytes > 0u64 {
+        "Removed text was not split by pass"
+    } else {
+        "No savings recorded yet"
+    }
+    svg_text(mut out, 1128u64, 430u64, SvgFont { size: 13, fill: SVG_MUTED, anchor: "end" }, note)
+
+    let names: [str; 6] = ["Logs", "Dedup", "Junk", "Slicer", "Tools", "System"]
+    let colors: [str; 6] = ["#f43f5e", "#f59e0b", "#a78bfa", "#38bdf8", "#2dd4bf", "#94a3b8"]
+    svg_rect(mut out, 72u64, 444u64, SVG_PANEL_W, 16u64, 4u64, if cache_only { SVG_EMERALD } else { SVG_TRACK })
+
+    // Edges come from running totals, so the segments always end exactly at the bar's edge.
+    let seen: u64 = 0u64
+    let left: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 6u64 {
+        seen = seen.saturating_add(vals[i])
+        let right = svg_scale(seen, total, SVG_PANEL_W)
+        if right > left {
+            svg_rect(mut out, 72u64 + left, 444u64, right - left, 16u64, 0u64, colors[i])
+        }
+        left = right
+        i += 1u64
+    }
+
+    let cache_ink = if cache_only { SVG_INK } else { SVG_MUTED }
+    svg_rect(mut out, 72u64, 481u64, 10u64, 10u64, 2u64, if cache_only { SVG_EMERALD } else { SVG_TRACK })
+    let cache_label = if cache_only { "5m Cache Writes 100%" } else { "5m Cache Writes —" }
+    svg_text(mut out, 90u64, 491u64, SvgFont { size: 14, weight: 600, fill: cache_ink }, cache_label)
+    let j: u64 = 0u64
+    while j < 6u64 {
+        let x = 276u64 + j * 146u64
+        let used = vals[j] > 0u64
+        let share = if used && vals[j].to_f64() * 1000.0 < total.to_f64() { "<0.1%" } else { format_pct_tenths(vals[j], total) }
+        svg_rect(mut out, x, 481u64, 10u64, 10u64, 2u64, if used { colors[j] } else { SVG_TRACK })
+        svg_text(mut out, x + 18u64, 491u64, SvgFont { size: 14, weight: 600, fill: if used { SVG_INK } else { SVG_MUTED } }, "${names[j]} $share")
+        j += 1u64
+    }
+}
+
+/// Names of the first five models, shortened together until the row fits its 920px.
+priv fn svg_model_labels(models: [str]) -> Vec<str> {
+    let shown = std.num.min(models.len, 5u64)
+    let max_cols: u64 = 40u64
+    while true {
+        let labels: Vec<str> = []
+        let width: u64 = 0u64
+        let i: u64 = 0u64
+        while i < shown {
+            let label = truncate_visible(models[i], max_cols)
+            width += svg_mono_width(visible_width(label), 13u64) + 34u64
+            labels.push(label)
+            i += 1u64
+        }
+        if width <= 920u64 || max_cols <= 8u64 { return labels }
+        max_cols -= 1u64
+    }
+    []
+}
+
+priv fn svg_models(mut out: std.bytes.Bytes, models: [str]) {
+    svg_text(mut out, 48u64, 547u64, SvgFont { size: 14, weight: 700, fill: SVG_MUTED }, "MODELS")
+    if models.len == 0u64 {
+        svg_text(mut out, 128u64, 547u64, SvgFont { size: 14, fill: SVG_MUTED }, "None recorded yet")
+        return
+    }
+    let x: u64 = 128u64
+    let labels = svg_model_labels(models)
+    for label in labels.view_of() {
+        x += svg_pill(mut out, x, 528u64, label, "#1c202a", SVG_INK) + 10u64
+    }
+    if models.len > 5u64 {
+        svg_text(mut out, x + 2u64, 547u64, SvgFont { size: 13, mono: true, fill: SVG_MUTED }, "+${models.len - 5u64} more")
+    }
+}
+
+/// Renders the receipt as a self-contained 1200x630 SVG. Pure, so the same summary always gives the same bytes.
+pub fn render_receipt_svg(summary: ReceiptSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(12_288u64)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1200\" height=\"630\" viewBox=\"0 0 1200 630\" role=\"img\">\n")
+    out.push_str("<title>Blood Transfusion savings receipt</title>\n")
+    out.push_str("<defs><radialGradient id=\"glow\" cx=\"0\" cy=\"0\" r=\"0.75\"><stop offset=\"0\" stop-color=\"#e11d48\" stop-opacity=\"0.2\"/><stop offset=\"1\" stop-color=\"#e11d48\" stop-opacity=\"0\"/></radialGradient></defs>\n")
+    svg_rect(mut out, 0u64, 0u64, 1200u64, 630u64, 0u64, "#0a0b0e")
+    svg_rect(mut out, 0u64, 0u64, 1200u64, 630u64, 0u64, "url(#glow)")
+    svg_rect(mut out, 0u64, 0u64, 1200u64, 4u64, 0u64, "#e11d48")
+
+    svg_header(mut out, summary.period_label)
+    svg_hero(mut out, summary)
+    svg_breakdown(mut out, summary)
+    svg_attribution(mut out, summary)
+    svg_models(mut out, summary.models.view_of())
+
+    svg_text(mut out, 600u64, 598u64, SvgFont { size: 14, fill: SVG_MUTED, anchor: "middle" },
+        "100% local • 0 extra LLM calls • provider-billed API usage • github.com/monabji/blood-transfusion")
+    out.push_str("</svg>\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
