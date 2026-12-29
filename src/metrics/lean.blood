@@ -17,7 +17,7 @@ priv const LEAN_MAX_SKILL_FILE_BYTES: u64 = 65_536u64
 priv const LEAN_MAX_FILES_PER_AGENT: u64 = 2048u64
 
 /// Auto-compact sizes that `transfusion tune` sets in its balanced profile. The audit replays logs against them.
-pub const COMPACT_CLAUDE_TOKENS: u64 = 160_000u64
+pub const COMPACT_CLAUDE_TOKENS: u64 = 200_000u64
 pub const COMPACT_CODEX_TOKENS: u64 = 130_000u64
 // Context left after a compaction and how much of it was still cached, from the medians of real Claude Code and
 // Codex compactions. The rest is written again at the full write price, which is why compacting too early costs more.
@@ -2077,12 +2077,21 @@ pub fn render_audit_text(r: AuditReport, color: bool) -> str {
     }
 
     b.push_str("\n$dim$rule$off\n")
+    let manual_usd: f64 = 0.0
+    for l in r.leaks.view_of() {
+        if l.fix == .Manual && l.est_usd > 0.0 { manual_usd += l.est_usd }
+    }
     if r.next_command.len() > 0u64 {
         let saved = r.total_usd - r.after_usd
         if saved > 0.0 {
-            b.push_str("${bold}BEFORE$off ${audit_usd(r.total_usd)}  →  ${bold}AFTER$off $green${audit_usd(r.after_usd)}$off   ${green}up to ${warn_format_usd_short(saved)} less (${lean_pct(saved, r.total_usd)})$off for the same work\n")
+            b.push_str("${bold}AUTO  $off ${audit_usd(r.total_usd)} → $green${audit_usd(r.after_usd)}$off  ${green}up to ${warn_format_usd_short(saved)} less (${lean_pct(saved, r.total_usd)})$off\n")
         }
-        b.push_str("${bold}NEXT$off   $green${r.next_command}$off\n")
+        if manual_usd > 0.50 {
+            let full_sav = std.f64.min(saved + manual_usd, r.total_usd)
+            let full_after = std.f64.max(r.total_usd - full_sav, 0.0)
+            b.push_str("${bold}+LEAN $off ${audit_usd(r.total_usd)} → $green${audit_usd(full_after)}$off  ${green}up to ${warn_format_usd_short(full_sav)} less (${lean_pct(full_sav, r.total_usd)})$off (+MCPs/skills & /fast)\n")
+        }
+        b.push_str("${bold}NEXT  $off $green${r.next_command}$off\n")
         b.push_str("       ${dim}undo any time: transfusion tune --undo, transfusion off$off\n\n")
     } else {
         b.push_str("Nothing left for transfusion to change automatically.\n\n")

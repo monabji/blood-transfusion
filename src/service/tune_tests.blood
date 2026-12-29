@@ -38,7 +38,7 @@ test "tune: a preview plans every change and writes nothing" {
         let plan = run_tune(opts, ["aws-mcp"])
         assert plan.actions.map { a => "${a.agent}|${a.setting}|${a.before}|${a.after}|${a.applied}" } == [
             "Claude Code|autoCompactEnabled|not set|true|false",
-            "Claude Code|autoCompactWindow|400000|160000|false",
+            "Claude Code|autoCompactWindow|400000|200000|false",
             "Codex|model_auto_compact_token_limit|not set|130000|false",
             "Codex|service_tier|fast|default|false",
             "Codex|mcp_servers.aws-mcp.enabled|not set|false|false",
@@ -56,7 +56,7 @@ test "tune: a preview plans every change and writes nothing" {
         assert text == render_tune_text(plan, opts) && text.contains("preview, nothing changed") && !text.contains("sk-secret")
         assert !render_tune_json(plan).contains("sk-secret")
         let doc = std.json.Cursor.new(render_tune_json(plan))
-        assert doc.field("actions")?.index(1)?.field("after")?.as_str()? == "160000"
+        assert doc.field("actions")?.index(1)?.field("after")?.as_str()? == "200000"
         assert !doc.field("actions")?.index(1)?.field("applied")?.as_bool()?
     }
 }
@@ -74,7 +74,7 @@ test "tune: apply changes only its settings, a second apply does nothing, and un
         assert plan.actions.len() == 7 && plan.warnings.len() == 0
         for a in plan.actions.view_of() { assert a.applied }
 
-        assert std.sys.Fs.read_text(opts.claude_settings_path)? == "{\n  \"autoCompactEnabled\": true,\n  \"hooks\": {\"Stop\": []},\n  \"autoCompactWindow\": 160000,\n  \"env\": {\n    \"FOO\": \"1\"\n  }\n}\n"
+        assert std.sys.Fs.read_text(opts.claude_settings_path)? == "{\n  \"autoCompactEnabled\": true,\n  \"hooks\": {\"Stop\": []},\n  \"autoCompactWindow\": 200000,\n  \"env\": {\n    \"FOO\": \"1\"\n  }\n}\n"
         assert std.sys.Fs.read_text(opts.codex_config_path)? == "model_auto_compact_token_limit = 130000\n# my config\nmodel = \"gpt-6.3-astra\"  # main model\nservice_tier = \"default\" # speed\n\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n\n[mcp_servers.aws-mcp]\nenabled = false\ncommand = \"uvx\"\n\n[mcp_servers.aws-mcp.env]\nKEY = \"sk-secret-value\"\n\n[mcp_servers.kept]\ncommand = \"npx\""
         let open = std.sys.Fs.read_text(opts.opencode_config_path)?
         assert json_get(open, ["compaction", "auto"]) == Option.Some("true") && json_get(open, ["compaction", "prune"]) == Option.Some("false")
@@ -117,8 +117,8 @@ test "tune: another profile keeps the first backup" {
         let _ = run_tune(opts, [])
         opts.profile = .Max
         let max = run_tune(opts, [])
-        assert max.actions.map { a => "${a.setting}|${a.before}|${a.after}" } == ["autoCompactWindow|160000|120000", "model_auto_compact_token_limit|130000|110000"]
-        assert max.warnings.len() == 1 && max.warnings[0].contains("can cost more")
+        assert max.actions.map { a => "${a.setting}|${a.before}|${a.after}" } == ["autoCompactWindow|200000|160000", "model_auto_compact_token_limit|130000|110000"]
+        assert max.warnings.len() == 1 && max.warnings[0].contains("160K compacts more often")
         // Smaller values are the user's choice and are never raised.
         opts.profile = .Balanced
         assert run_tune(opts, []).actions.len() == 0
@@ -142,7 +142,7 @@ test "tune: undo after other edits takes back only its own settings" {
         let paths: [str; 2] = [opts.claude_settings_path.clone(), opts.codex_config_path.clone()]
         for i in 0..paths.len {
             let .Some(linked) = link_edit(i, std.sys.Fs.read_text(paths[i])?, 7777, true) else { assert false; return }
-            std.sys.Fs.write_atomic(paths[i], std.text.replace(linked, "160000", "200000"))?
+            std.sys.Fs.write_atomic(paths[i], std.text.replace(linked, "200000", "250000"))?
         }
         let back = tune_t_opts(root)
         back.undo = true
@@ -150,7 +150,7 @@ test "tune: undo after other edits takes back only its own settings" {
         assert plan.warnings.len() == 2
         let claude = std.sys.Fs.read_text(opts.claude_settings_path)?
         assert link_state_of(0, claude, 7777) == .On
-        assert json_get(claude, ["autoCompactWindow"]) == Option.Some("200000") && json_get(claude, ["autoCompactEnabled"]) is .None
+        assert json_get(claude, ["autoCompactWindow"]) == Option.Some("250000") && json_get(claude, ["autoCompactEnabled"]) is .None
         assert std.sys.Fs.read_text(opts.codex_config_path)? == "openai_base_url = \"http://127.0.0.1:7777/v1\"\n$TUNE_T_CODEX"
         assert std.sys.Fs.read_text(opts.opencode_config_path)? == TUNE_T_OPEN
     }
@@ -192,7 +192,7 @@ test "tune: missing, commented and linked configs" {
         opts.apply = true
         let plan = run_tune(opts, [])
         assert plan.actions.len() == 2 && plan.warnings.len() == 1 && plan.warnings[0].starts_with("OpenCode:")
-        assert json_get(std.sys.Fs.read_text(opts.claude_settings_path)?, ["autoCompactWindow"]) == Option.Some("160000")
+        assert json_get(std.sys.Fs.read_text(opts.claude_settings_path)?, ["autoCompactWindow"]) == Option.Some("200000")
         assert !std.sys.Fs.exists("$root/codex")?
         assert std.sys.Fs.read_text("$root/opencode/opencode.json")? == commented
         let back = tune_t_opts(root)

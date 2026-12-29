@@ -325,7 +325,7 @@ test "audit: leaks from all three agents, ranked, with overlapping fixes counted
     assert !text.contains("sk-secret") && !render_audit_json(r).contains("sk-secret")
     assert !contains_byte(text, 27u8) && strip_ansi(render_audit_text(r, true)) == text
     for line in text.lines() { assert visible_width(line) <= 100u64 }
-    assert text.contains("BEFORE $161.00") && text.contains("AFTER $118.83") && text.contains("NEXT   transfusion on && transfusion tune --apply")
+    assert text.contains("AUTO   $161.00") && text.contains("$118.83") && text.contains("NEXT   transfusion on && transfusion tune --apply")
     let doc = std.json.Cursor.new(render_audit_json(r))
     assert doc.field("leaks")?.index(0)?.field("fix")?.as_str()? == "tune"
     assert doc.field("leaks")?.index(6)?.field("est_usd")?.kind()? == std.json.Kind.Null
@@ -334,7 +334,7 @@ test "audit: leaks from all three agents, ranked, with overlapping fixes counted
 test "audit: settings that are already right are not leaks" {
     let r = build_audit_report(
         lean_t_report(),
-        "{\"autoCompactWindow\":160000,\"env\":{\"ANTHROPIC_BASE_URL\":\"http://127.0.0.1:7777\"}}",
+        "{\"autoCompactWindow\":200000,\"env\":{\"ANTHROPIC_BASE_URL\":\"http://127.0.0.1:7777\"}}",
         "model_auto_compact_token_limit = 110_000\n",
         "{}",
     )

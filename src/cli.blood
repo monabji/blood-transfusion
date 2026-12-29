@@ -420,7 +420,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
                 if !has_ac {
                     cmd.push(args[i].clone())
                     cmd.push("--autocompact")
-                    cmd.push("160000")
+                    cmd.push("200000")
                     i += 1
                 }
             } else if prog == "codex" {
@@ -661,7 +661,12 @@ priv fn run_child(
     let child_args = if args.codex_chatgpt { codex_command(args.cmd.view_of(), port) } else { args.cmd.clone() }
     let cmd = std.sys.argv_command(child_args)
     let vars = std.sys.Env.vars()
-    cmd.env = .Some(child_env_with_cache(vars.view_of(), port, args.cfg, args.short_cache, args.no_title))
+    let child_env = if !args.short_cache && !args.no_title {
+        build_child_env(vars.view_of(), port, args.cfg)
+    } else {
+        child_env_with_cache(vars.view_of(), port, args.cfg, args.short_cache, args.no_title)
+    }
+    cmd.env = .Some(child_env)
     let child = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions {
             stdin: if excerpt.len() > 0 { .Pipe } else { .Inherit }, stdout: .Inherit, stderr: .Inherit,

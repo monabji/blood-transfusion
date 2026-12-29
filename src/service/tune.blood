@@ -40,7 +40,7 @@ pub struct TunePlan {
     pub backup_path: str,
 }
 
-priv const TUNE_CLAUDE_MAX: u64 = 120_000u64
+priv const TUNE_CLAUDE_MAX: u64 = 160_000u64
 priv const TUNE_CODEX_MAX: u64 = 110_000u64
 /// Sessions Codex must have logged before a server without calls counts as unused.
 priv const TUNE_MIN_SESSIONS: u64 = 5u64
@@ -291,7 +291,7 @@ priv fn tune_claude(mut f: TuneFile, profile: TuneProfile, mut plan: TunePlan) {
     let ok = f.set(TuneKey { agent: 0, path: ["autoCompactEnabled"] }, "true", "long sessions compact on their own", mut plan.actions)
     if ok && config_over(window.get(f.after), target) {
         ok = f.set(window, "$target", "less old context re-read per request; default is about 365K", mut plan.actions)
-        if profile == .Max { plan.warnings.push("Claude Code: each compaction rewrites the cache, so 120K can cost more than 160K in long sessions. Compare with transfusion audit.") }
+        if profile == .Max { plan.warnings.push("Claude Code: 160K compacts more often than 200K; compare results with transfusion audit.") }
     }
     if !ok { plan.warnings.push("Claude Code: a setting couldn't be changed safely.") }
     if (json_get(f.before, ["modelSettings"]) ?? "").contains("\"autoCompactWindow\"") || json_get(f.before, ["env", "CLAUDE_CODE_AUTO_COMPACT_WINDOW"]) is .Some(_) {
