@@ -1,0 +1,627 @@
+namespace transfusion
+
+// `transfusion tune`: a few cost settings in each agent's own config file. It previews by default, writes only with
+// `--apply`, and `--undo` puts the files back. Like the switch, it changes single settings and leaves the rest of the
+// file as it was, comments included.
+
+/// How early agents compact.
+@derive(Copy, std.Eq, std.Show)
+pub enum TuneProfile { Balanced, Max }
+
+pub struct TuneOptions {
+    pub apply: bool = false,
+    pub undo: bool = false,
+    pub profile: TuneProfile = TuneProfile.Balanced,
+    pub disable_unused_mcps: bool = false,
+    pub json: bool = false,
+    pub color: bool = false,
+    /// An empty path leaves that agent alone. `run_tune_command` fills in the defaults.
+    pub claude_settings_path: str = "",
+    pub codex_config_path: str = "",
+    pub opencode_config_path: str = "",
+    pub backup_dir: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct TuneAction {
+    pub agent: str,
+    pub file_path: str,
+    pub setting: str,
+    pub before: str,
+    pub after: str,
+    pub est_impact: str,
+    pub applied: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TunePlan {
+    pub actions: Vec<TuneAction>,
+    pub warnings: Vec<str>,
+    pub backup_path: str,
+}
+
+priv const TUNE_CLAUDE_MAX: u64 = 120_000u64
+priv const TUNE_CODEX_MAX: u64 = 110_000u64
+/// Sessions Codex must have logged before a server without calls counts as unused.
+priv const TUNE_MIN_SESSIONS: u64 = 5u64
+priv const TUNE_UNSET: str = "not set"
+
+// ---------------------------------------------------------------------------
+// TOML. `edit.blood` reads and writes top-level strings. Here values are also numbers and booleans, sit inside
+// tables, and are replaced in place, so this walks real TOML lines and is not fooled by multi-line strings.
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct TomlSpot {
+    line: u64,
+    value: u64,
+    end: u64,
+}
+
+@derive(Copy)
+priv struct TomlFound {
+    /// Where a new line for this table goes, or `None` when the table is missing.
+    table: Option<u64> = .None,
+    spot: Option<TomlSpot> = .None,
+}
+
+priv fn toml_line_end(t: str, at: u64) -> u64 {
+    let i = at
+    while i < t.len() && t.byte(i) != 10u8 { i += 1 }
+    std.num.min<u64>(i + 1, t.len())
+}
+
+/// End of the string that opens at `at`, in any of TOML's four forms.
+priv fn toml_string_end(t: str, at: u64) -> u64 {
+    let q = t.byte(at)
+    let long = at + 2 < t.len() && t.byte(at + 1) == q && t.byte(at + 2) == q
+    let i = if long { at + 3 } else { at + 1 }
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == 92u8 && q == 34u8 { i += 2; continue }
+        if c == q && !long { return i + 1 }
+        if c == q && i + 2 < t.len() && t.byte(i + 1) == q && t.byte(i + 2) == q {
+            // A long string may end in up to two quotes of its own.
+            i += 3
+            while i < t.len() && t.byte(i) == q { i += 1 }
+            return i
+        }
+        i += 1
+    }
+    t.len()
+}
+
+/// End of the value that starts at `at`: a string, an array or inline table, or a bare word.
+priv fn toml_value_end(t: str, at: u64) -> u64 {
+    let depth = 0u64
+    let i = at
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == 34u8 || c == 39u8 {
+            i = toml_string_end(t, i)
+            if depth == 0 { return i }
+            continue
+        }
+        if c == 91u8 || c == 123u8 { depth += 1 }
+        else if c == 93u8 || c == 125u8 {
+            depth = depth.saturating_sub(1)
+            if depth == 0 { return i + 1 }
+        } else if c == 35u8 {
+            if depth == 0 { break }
+            i = toml_line_end(t, i)
+            continue
+        } else if depth == 0 && json_blank(c) { break }
+        i += 1
+    }
+    std.num.min<u64>(i, t.len())
+}
+
+priv fn toml_unquote(s: str) -> str {
+    let n = s.len()
+    if n >= 2 && (s.byte(0) == 34u8 || s.byte(0) == 39u8) && s.byte(n - 1) == s.byte(0) { s[1..n - 1].clone() } else { s.clone() }
+}
+
+/// Finds `key` in `[mcp_servers.<server>]`, or at the top level when `server` is empty.
+priv fn toml_find(t: str, server: str, key: str) -> TomlFound {
+    let out = TomlFound { table: if server.len() == 0 { Option.Some(0u64) } else { Option.None } }
+    let here = server.len() == 0
+    let i = 0u64
+    while true {
+        i = json_skip(t, i)
+        if i >= t.len() { break }
+        let next = toml_line_end(t, i)
+        if t.byte(i) == 35u8 { i = next; continue }
+        if t.byte(i) == 91u8 {
+            let close = std.text.find_from(t, "]", i) ?? next
+            let name = if close < next { t[i + 1..close].trim() } else { "" }
+            here = server.len() > 0 && name.starts_with("mcp_servers.") && toml_unquote(name[12..name.len()].trim()) == server
+            if here { out.table = .Some(next) }
+            i = next
+            continue
+        }
+        let eq = i
+        while eq < next && t.byte(eq) != 61u8 {
+            eq = if t.byte(eq) == 34u8 || t.byte(eq) == 39u8 { toml_string_end(t, eq) } else { eq + 1 }
+        }
+        if eq >= next { i = next; continue }
+        let value = eq + 1
+        while value < t.len() && (t.byte(value) == 32u8 || t.byte(value) == 9u8) { value += 1 }
+        let end = toml_value_end(t, value)
+        if here && toml_unquote(t[i..eq].trim()) == key {
+            out.spot = .Some(TomlSpot { line: i, value, end })
+            return out
+        }
+        i = toml_line_end(t, end)
+    }
+    out
+}
+
+priv fn toml_drop(t: str, server: str, key: str) -> str {
+    match toml_find(t, server, key).spot {
+        .Some(s) => json_splice(t, s.line, toml_line_end(t, s.end), ""),
+        .None => t.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The settings tune may touch
+// ---------------------------------------------------------------------------
+
+pub struct TuneKey {
+    pub agent: u64,
+    /// JSON path, or a single TOML key.
+    pub path: Vec<str>,
+    /// Codex MCP server whose table holds the key.
+    pub server: str = "",
+}
+
+priv fn TuneKey.label(k: TuneKey) -> str {
+    if k.server.len() > 0 { "mcp_servers.${k.server}.${k.path[0]}" } else { std.text.join(k.path, ".") }
+}
+
+pub fn TuneKey.get(k: TuneKey, text: str) -> Option<str> {
+    if k.agent != 1 { return json_get(text, k.path.view_of()) }
+    match toml_find(text, k.server, k.path[0]).spot { .Some(s) => .Some(text[s.value..s.end].clone()), .None => .None }
+}
+
+priv fn TuneKey.put_toml(k: TuneKey, t: str, raw: str) -> Option<str> {
+    let found = toml_find(t, k.server, k.path[0])
+    if found.spot is .Some(s) { return .Some(json_splice(t, s.value, s.end, raw)) }
+    let .Some(at) = found.table else { return .None }
+    // A header can be the last line of the file without a line break.
+    let lead = if at > 0 && t.byte(at - 1) != 10u8 { "\n" } else { "" }
+    .Some(json_splice(t, at, at, "$lead${k.path[0]} = $raw\n"))
+}
+
+/// Sets a raw value such as `true`, `160000` or `"default"`.
+pub fn TuneKey.put(k: TuneKey, text: str, raw: str) -> Option<str> {
+    if k.agent == 1 { return k.put_toml(text, raw) }
+    // `json_set` writes strings, so place a marker and swap it for the raw value.
+    let mark = "transfusion:tune:value"
+    if text.contains(mark) { return .None }
+    let .Some(marked) = json_set(if text.trim().len() == 0 { "{}\n" } else { text }, k.path.view_of(), mark) else { return .None }
+    .Some(std.text.replace(marked, "\"$mark\"", raw))
+}
+
+pub fn TuneKey.drop(k: TuneKey, text: str) -> str {
+    if k.agent == 1 { toml_drop(text, k.server, k.path[0]) } else { json_unset(text, k.path.view_of()) }
+}
+
+/// Every setting of one agent that tune could have changed in `text`.
+priv fn tune_keys(agent: u64, text: str) -> Vec<TuneKey> {
+    if agent == 0 { return [TuneKey { agent, path: ["autoCompactEnabled"] }, TuneKey { agent, path: ["autoCompactWindow"] }] }
+    if agent == 2 { return [TuneKey { agent, path: ["compaction", "auto"] }, TuneKey { agent, path: ["compaction", "prune"] }] }
+    let out: Vec<TuneKey> = [TuneKey { agent, path: ["model_auto_compact_token_limit"] }, TuneKey { agent, path: ["service_tier"] }]
+    let seen: Vec<str> = []
+    for line in text.lines() {
+        let server = codex_mcp_header(line)
+        if server.len() == 0 || seen.contains(server) { continue }
+        seen.push(server.clone())
+        out.push(TuneKey { agent, path: ["enabled"], server })
+    }
+    out
+}
+
+priv fn tune_show(raw: Option<str>) -> str {
+    match raw { .Some(v) => truncate_visible(sanitize_single_line(toml_unquote(v)), 32u64), .None => TUNE_UNSET.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Planning
+// ---------------------------------------------------------------------------
+
+/// One config file, read once. Everything planned for it goes into `after`.
+priv struct TuneFile {
+    agent: u64,
+    path: str,
+    existed: bool,
+    before: str,
+    after: str,
+}
+
+priv fn tune_backup_name(agent: u64) -> str {
+    match agent { 0 => "claude_settings.json", 1 => "codex_config.toml", _ => "opencode.json" }
+}
+
+priv fn tune_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Reads a config file. `None` when the agent isn't installed or its file can't be edited safely.
+priv fn tune_open(agent: u64, path: str, mut warnings: Vec<str>) -> Option<TuneFile> needs { std.sys.Fs } {
+    if path.len() == 0 { return .None }
+    let name = link_name(agent)
+    if path.contains("\n") { warnings.push("$name: its config path has a line break, so it was left alone."); return .None }
+    // Edit the file a dotfiles symlink points to, not the link.
+    let real = std.sys.Fs.resolve(path) ?? path.clone()
+    if !tune_exists(real) {
+        let dir = std.path.parent(real) ?? ""
+        if dir.len() == 0 || !tune_exists(dir) { return .None }
+        if agent == 2 && tune_exists("${real}c") { warnings.push("$name: opencode.jsonc isn't supported, so it was left alone."); return .None }
+        return .Some(TuneFile { agent, path: real, existed: false, before: "", after: "" })
+    }
+    let .Some(text) = link_read(real) else { warnings.push("$name: ${tune_backup_name(agent)} couldn't be read and was left alone."); return .None }
+    if agent != 1 && text.trim().len() > 0 && !json_is_object(text) {
+        warnings.push("$name: ${std.path.file_name(real) ?? "config"} isn't plain JSON (comments or a syntax error), so it was left alone.")
+        return .None
+    }
+    .Some(TuneFile { agent, path: real, existed: true, before: text.clone(), after: text })
+}
+
+/// Plans one change. Returns whether it could be made.
+priv fn TuneFile.set(mut f: TuneFile, key: TuneKey, raw: str, impact: str, mut actions: Vec<TuneAction>) -> bool {
+    let now = key.get(f.after)
+    if now == Option.Some(raw.clone()) { return true }
+    let .Some(next) = key.put(f.after, raw) else { return false }
+    if key.get(next) != Option.Some(raw.clone()) { return false }
+    actions.push(TuneAction {
+        agent: link_name(f.agent),
+        file_path: f.path.clone(),
+        setting: key.label(),
+        before: tune_show(now),
+        after: tune_show(.Some(raw.clone())),
+        est_impact: impact.clone(),
+        applied: false,
+    })
+    f.after = next
+    true
+}
+
+priv fn tune_claude(mut f: TuneFile, profile: TuneProfile, mut plan: TunePlan) {
+    let target = if profile == .Max { TUNE_CLAUDE_MAX } else { COMPACT_CLAUDE_TOKENS }
+    let window = TuneKey { agent: 0, path: ["autoCompactWindow"] }
+    let ok = f.set(TuneKey { agent: 0, path: ["autoCompactEnabled"] }, "true", "long sessions compact on their own", mut plan.actions)
+    if ok && config_over(window.get(f.after), target) {
+        ok = f.set(window, "$target", "less old context re-read per request; default is about 365K", mut plan.actions)
+        if profile == .Max { plan.warnings.push("Claude Code: each compaction rewrites the cache, so 120K can cost more than 160K in long sessions. Compare with transfusion audit.") }
+    }
+    if !ok { plan.warnings.push("Claude Code: a setting couldn't be changed safely.") }
+    if (json_get(f.before, ["modelSettings"]) ?? "").contains("\"autoCompactWindow\"") || json_get(f.before, ["env", "CLAUDE_CODE_AUTO_COMPACT_WINDOW"]) is .Some(_) {
+        plan.warnings.push("Claude Code: a per-model or environment auto-compact window in settings.json overrides the one set here.")
+    }
+}
+
+priv fn tune_codex(mut f: TuneFile, profile: TuneProfile, unused_mcps: [str], mut plan: TunePlan) {
+    let target = if profile == .Max { TUNE_CODEX_MAX } else { COMPACT_CODEX_TOKENS }
+    let limit = TuneKey { agent: 1, path: ["model_auto_compact_token_limit"] }
+    if config_over(limit.get(f.after), target) && !f.set(limit, "$target", "less old context re-read per request; default is about 245K", mut plan.actions) {
+        plan.warnings.push("Codex: the auto-compact limit couldn't be changed safely.")
+    }
+    let tier = TuneKey { agent: 1, path: ["service_tier"] }
+    if codex_tier_is_fast(toml_unquote(tier.get(f.after) ?? "")) {
+        if !f.set(tier, "\"default\"", "half the usage on GPT-6.3 Astra; answers arrive slower", mut plan.actions) {
+            plan.warnings.push("Codex: Fast mode couldn't be turned off safely.")
+        }
+    }
+    for name in unused_mcps {
+        let key = TuneKey { agent: 1, path: ["enabled"], server: name.clone() }
+        if !f.set(key, "false", "its tools leave the prompt; no calls in your logs", mut plan.actions) {
+            plan.warnings.push("Codex: no [mcp_servers.${sanitize_single_line(name)}] table, so that server was left alone.")
+        }
+    }
+}
+
+priv fn tune_opencode(mut f: TuneFile, mut plan: TunePlan) {
+    let ok = f.set(TuneKey { agent: 2, path: ["compaction", "auto"] }, "true", "long sessions compact on their own", mut plan.actions)
+        && f.set(TuneKey { agent: 2, path: ["compaction", "prune"] }, "false", "old output stays put, so the cached prefix holds (OpenCode 1; 2 ignores it)", mut plan.actions)
+    if !ok { plan.warnings.push("OpenCode: \"compaction\" couldn't be changed safely.") }
+}
+
+priv fn tune_plan_files(opts: TuneOptions, unused_mcps: [str], mut plan: TunePlan) -> Vec<TuneFile> needs { std.sys.Fs } {
+    let out: Vec<TuneFile> = []
+    let paths: [str; 3] = [opts.claude_settings_path.clone(), opts.codex_config_path.clone(), opts.opencode_config_path.clone()]
+    for i in 0..LINK_AGENTS {
+        let .Some(f) = tune_open(i, paths[i], mut plan.warnings) else { continue }
+        match i {
+            0 => tune_claude(mut f, opts.profile, mut plan),
+            1 => {
+                let none: Vec<str> = []
+                tune_codex(mut f, opts.profile, if opts.disable_unused_mcps { unused_mcps } else { none.view_of() }, mut plan)
+            },
+            _ => tune_opencode(mut f, mut plan),
+        }
+        if f.after != f.before { out.push(f) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Backup, apply and undo
+// ---------------------------------------------------------------------------
+
+/// One line of `manifest.txt`: which backup belongs to which file, and what tune left there.
+priv struct TuneEntry {
+    name: str,
+    /// The file didn't exist before, so undoing it removes it.
+    created: bool,
+    after_hash: str,
+    path: str,
+}
+
+priv const TUNE_MANIFEST_HEAD: str = "# Written by transfusion tune. transfusion tune --undo reads it: backup, state, hash after tune, file.\n"
+
+priv fn tune_latest(backup_dir: str) -> str { std.path.join(backup_dir, "latest") }
+
+priv fn tune_manifest_path(dir: str) -> str { std.path.join(dir, "manifest.txt") }
+
+/// The settings as tune left them, kept beside the original to tell later edits apart.
+priv fn tune_after_path(dir: str, name: str) -> str { std.path.join(dir, "$name.tuned") }
+
+priv fn tune_manifest_text(entries: [TuneEntry]) -> str {
+    let b = std.text.Builder.new()
+    b.push_str(TUNE_MANIFEST_HEAD)
+    for e in entries { b.push_str("${e.name}\t${if e.created { "created" } else { "edited" }}\t${e.after_hash}\t${e.path}\n") }
+    b.finish()
+}
+
+priv fn tune_manifest_parse(text: str) -> Vec<TuneEntry> {
+    let out: Vec<TuneEntry> = []
+    let none = std.text.Pair { before: "", after: "" }
+    for line in text.lines() {
+        let name = std.text.split_once(line, "\t") ?? none
+        let state = std.text.split_once(name.after, "\t") ?? none
+        let hash = std.text.split_once(state.after, "\t") ?? none
+        // Only names tune writes itself, so a damaged manifest can't point outside the backup.
+        let known = false
+        for i in 0..LINK_AGENTS { if name.before == tune_backup_name(i) { known = true } }
+        if !known || hash.after.len() == 0 { continue }
+        out.push(TuneEntry { name: name.before, created: state.before == "created", after_hash: hash.before, path: hash.after })
+    }
+    out
+}
+
+/// Replaces a file atomically. It keeps the permissions of an existing file and creates new ones private.
+priv fn tune_write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(text).view_of().to_vec())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Makes the backup directory, private because config files can hold keys.
+priv fn tune_make_dirs(backup_dir: str) -> bool needs { std.sys.Fs } {
+    let latest = tune_latest(backup_dir)
+    try {
+        std.sys.Fs.make_dir_all(backup_dir)?
+        if !std.sys.Fs.exists(latest)? { std.sys.Fs.create_dir_mode(latest, 448u32)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Backs up one file, notes it in the manifest, and only then changes it.
+priv fn tune_apply_file(f: TuneFile, backup_dir: str, mut warnings: Vec<str>) -> bool needs { std.sys.Fs } {
+    let dir = tune_latest(backup_dir)
+    let name = tune_backup_name(f.agent)
+    if (link_read(f.path) ?? "") != f.before || tune_exists(f.path) != f.existed {
+        warnings.push("${link_name(f.agent)}: its config changed while tuning, so nothing was written. Try again.")
+        return false
+    }
+    let manifest = link_read(tune_manifest_path(dir)) ?? ""
+    let entries = tune_manifest_parse(manifest)
+    let created = !f.existed
+    let keep = false
+    for e in entries.view_of() {
+        if e.name != name { continue }
+        // Tuning a file twice keeps the first backup, so undo still goes back to the start.
+        if e.path == f.path && e.after_hash == sha256_hex(f.before) { keep = true; created = e.created; continue }
+        // The older backup is about to be replaced. Its content stays available under its hash.
+        let old = link_read(std.path.join(dir, name)) ?? ""
+        if old.len() > 0 && !tune_write(std.path.join(backup_dir, "${sha256_hex(old)[0..12]}-$name"), old) {
+            warnings.push("${link_name(f.agent)}: the older backup couldn't be kept, so nothing was written.")
+            return false
+        }
+    }
+    let old_after = link_read(tune_after_path(dir, name)) ?? ""
+    entries.retain { e => e.name != name }
+    entries.push(TuneEntry { name: name.clone(), created, after_hash: sha256_hex(f.after), path: f.path.clone() })
+    let saved = (keep || tune_write(std.path.join(dir, name), f.before))
+        && tune_write(tune_after_path(dir, name), f.after)
+        && tune_write(tune_manifest_path(dir), tune_manifest_text(entries.view_of()))
+    if !saved {
+        warnings.push("${link_name(f.agent)}: the backup couldn't be written, so its config was left alone.")
+        return false
+    }
+    if tune_write(f.path, f.after) { return true }
+    // The file is unchanged, so the backup should describe what it did before.
+    if keep { let _ = tune_write(tune_after_path(dir, name), old_after) }
+    let _ = tune_write(tune_manifest_path(dir), if manifest.len() > 0 { manifest } else { TUNE_MANIFEST_HEAD.clone() })
+    warnings.push("${link_name(f.agent)}: ${f.path} couldn't be written.")
+    false
+}
+
+/// Takes tune's own settings back out of a file that has changed since, and leaves every other edit.
+priv fn tune_revert(agent: u64, now: str, tuned: str, original: str) -> str {
+    let out = now.clone()
+    for key in tune_keys(agent, tuned).view_of() {
+        let ours = key.get(tuned)
+        let was = key.get(original)
+        if ours == was || key.get(out) != ours { continue }
+        out = match was { .Some(raw) => key.put(out, raw) ?? out.clone(), .None => key.drop(out) }
+    }
+    out
+}
+
+/// Puts one file back. Returns whether its backup is no longer needed.
+priv fn tune_undo_file(e: TuneEntry, dir: str, mut plan: TunePlan) -> bool needs { std.sys.Fs } {
+    let agent = 0u64
+    for i in 0..LINK_AGENTS { if tune_backup_name(i) == e.name { agent = i } }
+    let who = link_name(agent)
+    let backup = std.path.join(dir, e.name)
+    if !tune_exists(backup) { plan.warnings.push("$who: the backup is missing, so its config was left alone."); return false }
+    let .Some(original) = link_read(backup) else { plan.warnings.push("$who: the backup couldn't be read, so its config was left alone."); return false }
+    let here = tune_exists(e.path)
+    let .Some(now) = link_read(e.path) else { plan.warnings.push("$who: ${e.path} couldn't be read and was left alone."); return false }
+
+    let next = original.clone()
+    let whole = !here || sha256_hex(now) == e.after_hash
+    if !whole {
+        if now == original { return true }
+        // Edited since, for example by `transfusion on`. Going back to the old bytes would lose that.
+        let tuned = link_read(tune_after_path(dir, e.name)) ?? ""
+        if tuned.len() == 0 || (agent != 1 && !json_is_object(now)) {
+            plan.warnings.push("$who: ${e.path} has changed and can't be edited safely. The original is $backup.")
+            return false
+        }
+        next = tune_revert(agent, now, tuned, original)
+        plan.warnings.push("$who: its config was edited after tuning, so only tune's settings were undone. The original is $backup.")
+    }
+    let ok = if whole && e.created {
+        !here || try { std.sys.Fs.remove(e.path)?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        next == now || tune_write(e.path, next)
+    }
+    if !ok { plan.warnings.push("$who: ${e.path} couldn't be written.") }
+    for key in tune_keys(agent, now).view_of() {
+        let from = key.get(now)
+        let to = key.get(next)
+        if from == to { continue }
+        plan.actions.push(TuneAction {
+            agent: who.clone(),
+            file_path: e.path.clone(),
+            setting: key.label(),
+            before: tune_show(from),
+            after: tune_show(to),
+            est_impact: "back to your setting",
+            applied: ok,
+        })
+    }
+    ok
+}
+
+priv fn tune_undo(backup_dir: str, mut plan: TunePlan) needs { std.sys.Fs } {
+    let dir = tune_latest(backup_dir)
+    let path = tune_manifest_path(dir)
+    let entries = tune_manifest_parse(if tune_exists(path) { link_read(path) ?? "" } else { "" })
+    if entries.len() == 0 { plan.warnings.push("There is no tuning to undo."); return }
+    entries.retain { e => !tune_undo_file(e, dir, mut plan) }
+    // Backups stay on disk. Without the manifest a second undo can't bring old files back.
+    let done = if entries.len() > 0 {
+        tune_write(path, tune_manifest_text(entries.view_of()))
+    } else {
+        try { std.sys.Fs.rename(path, std.path.join(dir, "manifest.undone.txt"))?; true } catch { std.sys.IoError { .. } => false }
+    }
+    if !done { plan.warnings.push("$path couldn't be updated.") }
+}
+
+/// Plans the changes, and applies or undoes them when asked. Nothing is written without `opts.apply` or `opts.undo`.
+/// `unused_mcps` names Codex servers to switch off, used only with `opts.disable_unused_mcps`.
+pub fn run_tune(opts: TuneOptions, unused_mcps: [str]) -> TunePlan needs { std.sys.Fs } {
+    let plan = TunePlan { actions: [], warnings: [], backup_path: if opts.backup_dir.len() > 0 { tune_latest(opts.backup_dir) } else { "" } }
+    if opts.apply && opts.undo { plan.warnings.push("Use either --apply or --undo."); return plan }
+    if (opts.apply || opts.undo) && opts.backup_dir.len() == 0 { plan.warnings.push("No backup directory, so nothing was changed."); return plan }
+    if opts.undo { tune_undo(opts.backup_dir, mut plan); return plan }
+    let files = tune_plan_files(opts, unused_mcps, mut plan)
+    if !opts.apply || files.len() == 0 { return plan }
+    if !tune_make_dirs(opts.backup_dir) { plan.warnings.push("${opts.backup_dir} couldn't be created, so nothing was changed."); return plan }
+    for f in files.view_of() {
+        if !tune_apply_file(f, opts.backup_dir, mut plan.warnings) { continue }
+        for i in 0..plan.actions.len() { if plan.actions[i].file_path == f.path { plan.actions[i].applied = true } }
+    }
+    plan
+}
+
+/// Codex servers with no calls in the logs. Empty until there are enough sessions to say so.
+pub fn unused_codex_mcps(codex: LeanAgentSummary) -> Vec<str> {
+    let out: Vec<str> = []
+    if codex.sessions < TUNE_MIN_SESSIONS { return out }
+    for m in codex.mcps.view_of() { if m.status == "unused" { out.push(m.name.clone()) } }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Output
+// ---------------------------------------------------------------------------
+
+pub fn render_tune_text(plan: TunePlan, opts: TuneOptions) -> str {
+    let b = std.text.Builder.new()
+    let bold = ansi_code(opts.color, "\x1b[1m")
+    let dim = ansi_code(opts.color, "\x1b[2m")
+    let green = ansi_code(opts.color, "\x1b[1;32m")
+    let yellow = ansi_code(opts.color, "\x1b[33m")
+    let off = ansi_code(opts.color, "\x1b[0m")
+    let mode = if opts.undo { "undo" } else if opts.apply { "apply" } else { "preview, nothing changed" }
+    b.push_str("${bold}TRANSFUSION TUNE$off  $dim$mode$off\n")
+    let file = ""
+    let done = 0u64
+    for a in plan.actions.view_of() {
+        if a.file_path != file {
+            file = a.file_path.clone()
+            b.push_str("\n$bold${a.agent}$off  $dim${sanitize_single_line(file)}$off\n")
+        }
+        if a.applied { done += 1 }
+        let failed = (opts.apply || opts.undo) && !a.applied
+        b.push_str("  ${sanitize_single_line(a.setting)}: ${a.before} → $green${a.after}$off${if failed { "  ${yellow}not written$off" } else { "" }}\n")
+        b.push_str("    $dim${a.est_impact}$off\n")
+    }
+    if plan.actions.len() == 0 && !opts.undo { b.push_str("\nYour agents are already tuned. Nothing to change.\n") }
+    if plan.warnings.len() > 0 { b.push_str("\n") }
+    for w in plan.warnings.view_of() { b.push_str("$yellow!$off ${sanitize_single_line(w)}\n") }
+    if done > 0 && opts.apply {
+        b.push_str("\nBackup: ${sanitize_single_line(plan.backup_path)}\nNew sessions use these settings. Undo with: transfusion tune --undo\n")
+    } else if done > 0 {
+        b.push_str("\nNew sessions use your earlier settings.\n")
+    } else if plan.actions.len() > 0 && !opts.apply && !opts.undo {
+        let again = if opts.profile == .Max { " --profile max" } else { "" }
+        b.push_str("\nTo write this: transfusion tune --apply$again${if opts.disable_unused_mcps { " --disable-unused-mcps" } else { "" }}\n")
+    }
+    b.finish()
+}
+
+pub fn render_tune_json(plan: TunePlan) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"actions\":[")
+    for i in 0..plan.actions.len() {
+        let a = plan.actions[i]
+        if i > 0 { out.push_byte(44u8) }
+        let keys: [str; 6] = ["agent", "file_path", "setting", "before", "after", "est_impact"]
+        let values: [str; 6] = [a.agent.clone(), a.file_path.clone(), a.setting.clone(), a.before.clone(), a.after.clone(), a.est_impact.clone()]
+        out.push_str("{")
+        for k in 0..keys.len {
+            std.json.push_str(mut out, keys[k])
+            out.push_byte(58u8)
+            std.json.push_str(mut out, values[k])
+            out.push_byte(44u8)
+        }
+        out.push_str(if a.applied { "\"applied\":true}" } else { "\"applied\":false}" })
+    }
+    out.push_str("],\"warnings\":[")
+    for i in 0..plan.warnings.len() {
+        if i > 0 { out.push_byte(44u8) }
+        std.json.push_str(mut out, plan.warnings[i])
+    }
+    out.push_str("],\"backup_path\":")
+    std.json.push_str(mut out, plan.backup_path)
+    out.push_str("}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Entry point for `transfusion tune`. Paths left empty get the same defaults as the switch.
+pub fn run_tune_command(options: TuneOptions) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let opts = options.clone()
+    if opts.claude_settings_path.len() == 0 { opts.claude_settings_path = link_file(0) }
+    if opts.codex_config_path.len() == 0 { opts.codex_config_path = link_file(1) }
+    if opts.opencode_config_path.len() == 0 { opts.opencode_config_path = link_file(2) }
+    if opts.backup_dir.len() == 0 { opts.backup_dir = std.path.join(state_dir(), "tune-backups") }
+    let unused: Vec<str> = if opts.disable_unused_mcps && !opts.undo {
+        unused_codex_mcps(scan_lean_report(LeanDirs { codex: std.path.parent(opts.codex_config_path) ?? "" }).codex)
+    } else { [] }
+    let plan = run_tune(opts, unused.view_of())
+    let written = cli_output(if opts.json { render_tune_json(plan) } else { render_tune_text(plan, opts) })
+    if opts.apply || opts.undo { for a in plan.actions.view_of() { if !a.applied { return 1u8 } } }
+    written
+}

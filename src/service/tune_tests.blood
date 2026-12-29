@@ -1,0 +1,256 @@
+namespace transfusion
+
+const TUNE_T_CLAUDE: str = "{\n  \"hooks\": {\"Stop\": []},\n  \"autoCompactWindow\": 400000,\n  \"env\": {\n    \"FOO\": \"1\"\n  }\n}\n"
+const TUNE_T_CODEX: str = "# my config\nmodel = \"gpt-6.3-astra\"  # main model\nservice_tier = \"fast\" # speed\n\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n\n[mcp_servers.aws-mcp]\ncommand = \"uvx\"\n\n[mcp_servers.aws-mcp.env]\nKEY = \"sk-secret-value\"\n\n[mcp_servers.kept]\ncommand = \"npx\""
+const TUNE_T_OPEN: str = "{\n  \"\u{24}schema\": \"https://opencode.ai/config.json\",\n  \"mcp\": {\"servers\": {}},\n  \"compaction\": {\"prune\": true}\n}\n"
+
+/// Options for three config files in `dir`. Tests never use a default path.
+priv fn tune_t_opts(dir: str) -> TuneOptions {
+    TuneOptions {
+        claude_settings_path: "$dir/claude/settings.json",
+        codex_config_path: "$dir/codex/config.toml",
+        opencode_config_path: "$dir/opencode/opencode.json",
+        backup_dir: "$dir/state/tune-backups",
+    }
+}
+
+priv fn tune_t_setup(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for sub in ["claude", "codex", "opencode"] { std.sys.Fs.make_dir_all("$dir/$sub")? }
+    std.sys.Fs.write_atomic("$dir/claude/settings.json", TUNE_T_CLAUDE)?
+    std.sys.Fs.write_atomic("$dir/codex/config.toml", TUNE_T_CODEX)?
+    std.sys.Fs.write_atomic("$dir/opencode/opencode.json", TUNE_T_OPEN)?
+}
+
+priv fn tune_t_original(dir: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.read_text("$dir/claude/settings.json") ?? "") == TUNE_T_CLAUDE
+        && (std.sys.Fs.read_text("$dir/codex/config.toml") ?? "") == TUNE_T_CODEX
+        && (std.sys.Fs.read_text("$dir/opencode/opencode.json") ?? "") == TUNE_T_OPEN
+}
+
+test "tune: a preview plans every change and writes nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        tune_t_setup(root)?
+        let opts = tune_t_opts(root)
+        opts.disable_unused_mcps = true
+        let plan = run_tune(opts, ["aws-mcp"])
+        assert plan.actions.map { a => "${a.agent}|${a.setting}|${a.before}|${a.after}|${a.applied}" } == [
+            "Claude Code|autoCompactEnabled|not set|true|false",
+            "Claude Code|autoCompactWindow|400000|160000|false",
+            "Codex|model_auto_compact_token_limit|not set|130000|false",
+            "Codex|service_tier|fast|default|false",
+            "Codex|mcp_servers.aws-mcp.enabled|not set|false|false",
+            "OpenCode|compaction.auto|not set|true|false",
+            "OpenCode|compaction.prune|true|false|false",
+        ]
+        assert plan.warnings.len() == 0
+        assert tune_t_original(root)
+        assert !std.sys.Fs.exists("$root/state")?
+        // Without the flag, no server is touched even when names are passed.
+        opts.disable_unused_mcps = false
+        assert run_tune(opts, ["aws-mcp"]).actions.len() == 6
+        // Same files, same output, and no secret in it.
+        let text = render_tune_text(plan, opts)
+        assert text == render_tune_text(plan, opts) && text.contains("preview, nothing changed") && !text.contains("sk-secret")
+        assert !render_tune_json(plan).contains("sk-secret")
+        let doc = std.json.Cursor.new(render_tune_json(plan))
+        assert doc.field("actions")?.index(1)?.field("after")?.as_str()? == "160000"
+        assert !doc.field("actions")?.index(1)?.field("applied")?.as_bool()?
+    }
+}
+
+test "tune: apply changes only its settings, a second apply does nothing, and undo restores the bytes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        tune_t_setup(root)?
+        let opts = tune_t_opts(root)
+        opts.apply = true
+        opts.disable_unused_mcps = true
+        let plan = run_tune(opts, ["aws-mcp"])
+        assert plan.actions.len() == 7 && plan.warnings.len() == 0
+        for a in plan.actions.view_of() { assert a.applied }
+
+        assert std.sys.Fs.read_text(opts.claude_settings_path)? == "{\n  \"autoCompactEnabled\": true,\n  \"hooks\": {\"Stop\": []},\n  \"autoCompactWindow\": 160000,\n  \"env\": {\n    \"FOO\": \"1\"\n  }\n}\n"
+        assert std.sys.Fs.read_text(opts.codex_config_path)? == "model_auto_compact_token_limit = 130000\n# my config\nmodel = \"gpt-6.3-astra\"  # main model\nservice_tier = \"default\" # speed\n\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n\n[mcp_servers.aws-mcp]\nenabled = false\ncommand = \"uvx\"\n\n[mcp_servers.aws-mcp.env]\nKEY = \"sk-secret-value\"\n\n[mcp_servers.kept]\ncommand = \"npx\""
+        let open = std.sys.Fs.read_text(opts.opencode_config_path)?
+        assert json_get(open, ["compaction", "auto"]) == Option.Some("true") && json_get(open, ["compaction", "prune"]) == Option.Some("false")
+        assert json_get(open, ["mcp"]) == Option.Some("{\"servers\": {}}")
+
+        // The backup holds the originals, readable only by the user.
+        let latest = plan.backup_path
+        assert std.sys.Fs.read_text("$latest/claude_settings.json")? == TUNE_T_CLAUDE
+        assert std.sys.Fs.read_text("$latest/codex_config.toml")? == TUNE_T_CODEX
+        assert std.sys.Fs.read_text("$latest/opencode.json")? == TUNE_T_OPEN
+        assert std.sys.Fs.read_text("$latest/manifest.txt")?.contains(opts.codex_config_path)
+        assert std.sys.Fs.stat(latest)?.mode & 63u16 == 0u16
+        assert std.sys.Fs.stat("$latest/codex_config.toml")?.mode & 63u16 == 0u16
+
+        let manifest = std.sys.Fs.read_text("$latest/manifest.txt")?
+        let again = run_tune(opts, ["aws-mcp"])
+        assert again.actions.len() == 0 && again.warnings.len() == 0
+        assert std.sys.Fs.read_text("$latest/manifest.txt")? == manifest
+
+        let back = tune_t_opts(root)
+        back.undo = true
+        let undone = run_tune(back, [])
+        assert undone.actions.len() == 7 && undone.warnings.len() == 0
+        assert tune_t_original(root)
+        // A second undo has nothing to work with, so later edits are safe from it.
+        let twice = run_tune(back, [])
+        assert twice.actions.len() == 0 && twice.warnings == ["There is no tuning to undo."]
+        assert tune_t_original(root)
+    }
+}
+
+test "tune: another profile keeps the first backup" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        tune_t_setup(root)?
+        let opts = tune_t_opts(root)
+        opts.apply = true
+        let _ = run_tune(opts, [])
+        opts.profile = .Max
+        let max = run_tune(opts, [])
+        assert max.actions.map { a => "${a.setting}|${a.before}|${a.after}" } == ["autoCompactWindow|160000|120000", "model_auto_compact_token_limit|130000|110000"]
+        assert max.warnings.len() == 1 && max.warnings[0].contains("can cost more")
+        // Smaller values are the user's choice and are never raised.
+        opts.profile = .Balanced
+        assert run_tune(opts, []).actions.len() == 0
+        opts.apply = false
+        opts.undo = true
+        let _ = run_tune(opts, [])
+        assert tune_t_original(root)
+    }
+}
+
+test "tune: undo after other edits takes back only its own settings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        tune_t_setup(root)?
+        let opts = tune_t_opts(root)
+        opts.apply = true
+        let _ = run_tune(opts, [])
+        // The switch links both agents, and the user picks a window of their own.
+        let paths: [str; 2] = [opts.claude_settings_path.clone(), opts.codex_config_path.clone()]
+        for i in 0..paths.len {
+            let .Some(linked) = link_edit(i, std.sys.Fs.read_text(paths[i])?, 7777, true) else { assert false; return }
+            std.sys.Fs.write_atomic(paths[i], std.text.replace(linked, "160000", "200000"))?
+        }
+        let back = tune_t_opts(root)
+        back.undo = true
+        let plan = run_tune(back, [])
+        assert plan.warnings.len() == 2
+        let claude = std.sys.Fs.read_text(opts.claude_settings_path)?
+        assert link_state_of(0, claude, 7777) == .On
+        assert json_get(claude, ["autoCompactWindow"]) == Option.Some("200000") && json_get(claude, ["autoCompactEnabled"]) is .None
+        assert std.sys.Fs.read_text(opts.codex_config_path)? == "openai_base_url = \"http://127.0.0.1:7777/v1\"\n$TUNE_T_CODEX"
+        assert std.sys.Fs.read_text(opts.opencode_config_path)? == TUNE_T_OPEN
+    }
+}
+
+test "tune: a config edited between two applies is backed up again and the older copy stays" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        tune_t_setup(root)?
+        let opts = tune_t_opts(root)
+        opts.apply = true
+        let _ = run_tune(opts, [])
+        std.sys.Fs.write_atomic(opts.codex_config_path, "service_tier = \"priority\"\n")?
+        assert run_tune(opts, []).actions.len() == 2
+        assert std.sys.Fs.read_text("$root/state/tune-backups/latest/codex_config.toml")? == "service_tier = \"priority\"\n"
+        assert std.sys.Fs.read_text("$root/state/tune-backups/${sha256_hex(TUNE_T_CODEX)[0..12]}-codex_config.toml")? == TUNE_T_CODEX
+        // The other two files keep their first backup in the same manifest.
+        let back = tune_t_opts(root)
+        back.undo = true
+        let _ = run_tune(back, [])
+        assert std.sys.Fs.read_text(opts.codex_config_path)? == "service_tier = \"priority\"\n"
+        assert std.sys.Fs.read_text(opts.claude_settings_path)? == TUNE_T_CLAUDE
+    }
+}
+
+test "tune: missing, commented and linked configs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        // Claude Code is installed without settings, Codex isn't installed, OpenCode's file has a comment.
+        std.sys.Fs.make_dir_all("$root/claude")?
+        std.sys.Fs.make_dir_all("$root/opencode")?
+        let commented = "{\n  // mine\n  \"compaction\": {}\n}\n"
+        std.sys.Fs.write_atomic("$root/opencode/opencode.json", commented)?
+        let opts = tune_t_opts(root)
+        opts.apply = true
+        let plan = run_tune(opts, [])
+        assert plan.actions.len() == 2 && plan.warnings.len() == 1 && plan.warnings[0].starts_with("OpenCode:")
+        assert json_get(std.sys.Fs.read_text(opts.claude_settings_path)?, ["autoCompactWindow"]) == Option.Some("160000")
+        assert !std.sys.Fs.exists("$root/codex")?
+        assert std.sys.Fs.read_text("$root/opencode/opencode.json")? == commented
+        let back = tune_t_opts(root)
+        back.undo = true
+        let _ = run_tune(back, [])
+        assert !std.sys.Fs.exists(opts.claude_settings_path)?
+
+        // A dotfiles link stays a link, and the file behind it changes.
+        std.sys.Fs.make_dir_all("$root/dotfiles")?
+        std.sys.Fs.write_atomic("$root/dotfiles/claude.json", TUNE_T_CLAUDE)?
+        std.sys.Fs.symlink("$root/dotfiles/claude.json", opts.claude_settings_path)?
+        let _ = run_tune(opts, [])
+        assert std.sys.Fs.stat(opts.claude_settings_path)?.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_text("$root/dotfiles/claude.json")? != TUNE_T_CLAUDE
+        let _ = run_tune(back, [])
+        assert std.sys.Fs.read_text("$root/dotfiles/claude.json")? == TUNE_T_CLAUDE
+        assert std.sys.Fs.stat(opts.claude_settings_path)?.kind == std.sys.FileKind.Symlink
+    }
+}
+
+test "tune: conflicting or incomplete options change nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        tune_t_setup(root)?
+        let both = tune_t_opts(root)
+        both.apply = true
+        both.undo = true
+        assert run_tune(both, []).warnings.len() == 1
+        let homeless = tune_t_opts(root)
+        homeless.apply = true
+        homeless.backup_dir = ""
+        assert run_tune(homeless, []).warnings.len() == 1
+        // No paths means no agents, never the real ones.
+        assert run_tune(TuneOptions {}, []) == TunePlan { actions: [], warnings: [], backup_path: "" }
+        assert tune_t_original(root)
+    }
+}
+
+test "tune: TOML edits see through strings, arrays and quoted names" {
+    let toml = "notes = \"\"\"\nservice_tier = \"fast\"\n[mcp_servers.fake]\n\"\"\"\nlist = [\n  \"a]\", # ]\n  [1, 2],\n]\n\"service_tier\" = 'priority'\n[profiles.quick]\nservice_tier = \"fast\"\n[mcp_servers.\"my.server\"] # odd\nenabled = true # on\n[mcp_servers.last]"
+    let tier = TuneKey { agent: 1, path: ["service_tier"] }
+    assert tier.get(toml) == Option.Some("'priority'")
+    let .Some(slow) = tier.put(toml, "\"default\"") else { assert false; return }
+    assert slow == std.text.replace(toml, "'priority'", "\"default\"")
+    assert TuneKey { agent: 1, path: ["enabled"], server: "fake" }.put(toml, "false") is .None
+    let dotted = TuneKey { agent: 1, path: ["enabled"], server: "my.server" }
+    assert dotted.put(toml, "false") == Option.Some(std.text.replace(toml, "enabled = true # on", "enabled = false # on"))
+    let last = TuneKey { agent: 1, path: ["enabled"], server: "last" }
+    let .Some(off) = last.put(toml, "false") else { assert false; return }
+    assert off == "$toml\nenabled = false\n"
+    assert last.drop(off) == "$toml\n"
+    assert config_tokens("200_000") == Option.Some(200_000u64) && config_tokens("\"auto\"") is .None
+}
+
+test "tune: a Codex server counts as unused only with enough sessions" {
+    let mcps: Vec<LeanItem> = [LeanItem { name: "idle", kind: "mcp" }, LeanItem { name: "busy", kind: "mcp", calls: 3, status: "active" }]
+    assert unused_codex_mcps(LeanAgentSummary { agent: "Codex", sessions: 4, mcps: mcps.clone() }).len() == 0
+    assert unused_codex_mcps(LeanAgentSummary { agent: "Codex", sessions: 5, mcps }) == ["idle"]
+}
