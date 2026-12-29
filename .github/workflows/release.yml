@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-linux-x86_64:
+    name: Build & Release (linux-x86_64)
+    runs-on: ubuntu-latest
+    env:
+      BLOOD_VERSION: "v0.0.24"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "asset=transfusion-${TAG}-linux-x86_64.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - name: Install Blood toolchain (${{ env.BLOOD_VERSION }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/main/install.sh | sh -s -- --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Check, lint, and test (release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood check && blood lint && blood test --release
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood build --release -o ./transfusion
+          chmod +x ./transfusion
+          ./transfusion --version
+
+      - name: Package tarball and SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="${{ steps.meta.outputs.asset }}"
+          tar -czf "${ASSET}" ./transfusion
+          sha256sum "${ASSET}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            ${{ steps.meta.outputs.asset }}
+            SHA256SUMS.txt
