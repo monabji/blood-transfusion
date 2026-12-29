@@ -1,0 +1,81 @@
+namespace transfusion
+
+test "keepalive ping body preserves prefix and sets min output" {
+    let orig = "{\"model\":\"claude-opus-5-6\",\"max_tokens\":16384,\"stream\":true,\"system\":[{\"type\":\"text\",\"text\":\"sys\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"5m\"}}]}]}"
+    let ping_opt = build_keepalive_ping_body(orig)
+    assert(ping_opt is .Some(_))
+    let .Some(ping_vec) = ping_opt else { return }
+    let ping = std.text.from_utf8_lossy(ping_vec.view_of())
+    assert(ping.contains("\"max_tokens\":1"))
+    assert(ping.contains("\"stream\":false"))
+    assert(!ping.contains("16384"))
+    assert(!ping.contains("\"stream\":true"))
+    assert(ping.contains("\"system\":[{\"type\":\"text\",\"text\":\"sys\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}]"))
+    assert(ping.contains("\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"5m\"}}]}]"))
+    // Valid JSON check
+    let valid: bool = try {
+        let c = std.json.Cursor.new(ping_vec.view_of())
+        let _ = c.opt_str("model")?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    assert(valid)
+}
+
+test "keepalive ping body rejects explicit thinking budget" {
+    let orig = "{\"model\":\"claude-opus-5-6\",\"max_tokens\":16000,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":10000},\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"5m\"}}]}]}"
+    assert(build_keepalive_ping_body(orig) is .None)
+}
+
+test "keepalive ping body allows adaptive thinking" {
+    let orig = "{\"model\":\"claude-opus-5-6\",\"max_tokens\":16000,\"thinking\":{\"type\":\"adaptive\"},\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"5m\"}}]}]}"
+    let ping_opt = build_keepalive_ping_body(orig)
+    assert(ping_opt is .Some(_))
+    let .Some(ping_vec) = ping_opt else { return }
+    let ping = std.text.from_utf8_lossy(ping_vec.view_of())
+    assert(ping.contains("\"max_tokens\":1"))
+    assert(ping.contains("\"stream\":false"))
+    assert(ping.contains("\"thinking\":{\"type\":\"adaptive\"}"))
+}
+
+test "keepalive ping body rejects no cache control" {
+    let orig = "{\"model\":\"claude-opus-5-6\",\"max_tokens\":4096,\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}"
+    assert(build_keepalive_ping_body(orig) is .None)
+}
+
+test "keepalive table tool_use vs end_turn schedule" {
+    let tbl = KeepaliveTable.new(KeepalivePolicy { enabled: true })
+    let body: Vec<u8> = [123u8, 125u8]
+    // Below 80K threshold is ignored.
+    assert(!tbl.arm("s-small", "claude-opus-5-6", 1000i64, 50_000u64, true, body.clone()))
+    assert(tbl.len() == 0u64)
+
+    // Tool-use gets 4 pings, end_turn gets 2 pings.
+    assert(tbl.arm("s-tool", "claude-opus-5-6", 1000i64, 200_000u64, true, body.clone()))
+    assert(tbl.arm("s-end", "claude-opus-5-6", 1000i64, 150_000u64, false, body.clone()))
+    assert(tbl.len() == 2u64)
+
+    // Not due before 270s
+    assert(tbl.take_due(270_999i64).len() == 0u64)
+
+    // Ping 1 at 271_000ms: both due
+    let d1 = tbl.take_due(271_000i64)
+    assert(d1.len() == 2u64)
+    assert(tbl.len() == 2u64)
+
+    // Ping 2 at 541_000ms: both due; s-end hits cap (2) and evicts
+    let d2 = tbl.take_due(541_000i64)
+    assert(d2.len() == 2u64)
+    assert(tbl.len() == 1u64)
+
+    // Ping 3 at 811_000ms: only s-tool due
+    let d3 = tbl.take_due(811_000i64)
+    assert(d3.len() == 1u64)
+    assert(d3[0].session_id == "s-tool")
+    assert(d3[0].ping_index == 3u64)
+
+    // Cancel s-tool on live user request
+    tbl.cancel("s-tool")
+    assert(tbl.len() == 0u64)
+}

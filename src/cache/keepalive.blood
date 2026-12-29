@@ -1,0 +1,312 @@
+namespace transfusion
+
+// Pure in-memory cache keepalive state machine and Anthropic ping body builder.
+//
+// When opted in (`--keepalive`), protects hot >=80K 5-minute Anthropic prompt caches across
+// 5-18 minute thinking/build pauses by re-reading the exact Turn-N cached prefix (`max_tokens: 1`,
+// `stream: false`) before the 5m TTL expires. A $0.04 cache-read ping avoids a $1.00-$1.60 cold
+// cache rewrite (25x-40x ROI) and keeps TTFT hot on the next turn.
+//
+// Security & privacy invariants:
+// - Strictly in-memory only; never persisted to SQLite, logs, traces, or disk.
+// - Never modifies `tools`, `system`, or `messages` bytes so the cached prefix stays 100% identical.
+// - Automatically refuses to build a ping when explicit `thinking.budget_tokens` is set (which
+//   would disallow `max_tokens: 1` and risk spending thinking output tokens).
+
+pub const KEEPALIVE_DEFAULT_MIN_TOKENS: u64 = 80_000u64
+pub const KEEPALIVE_DEFAULT_INTERVAL_MS: i64 = 270_000i64 // 4m30s (safely inside 5m TTL)
+pub const KEEPALIVE_MAX_PINGS_TOOL_USE: u64 = 4u64        // up to 18 min during long tool/build runs
+pub const KEEPALIVE_MAX_PINGS_END_TURN: u64 = 2u64        // up to 9 min during human review pauses
+pub const KEEPALIVE_MAX_SESSIONS: u64 = 16u64
+pub const KEEPALIVE_MAX_BODY_BYTES: u64 = 8_388_608u64    // 8 MiB memory cap per parked session
+
+@derive(std.Eq, std.Show, Copy)
+pub struct KeepalivePolicy {
+    pub enabled: bool = false,
+    pub min_cached_tokens: u64 = KEEPALIVE_DEFAULT_MIN_TOKENS,
+    pub interval_ms: i64 = KEEPALIVE_DEFAULT_INTERVAL_MS,
+    pub max_pings_tool_use: u64 = KEEPALIVE_MAX_PINGS_TOOL_USE,
+    pub max_pings_end_turn: u64 = KEEPALIVE_MAX_PINGS_END_TURN,
+}
+
+pub struct KeepaliveSession {
+    pub session_id: str,
+    pub model: str,
+    pub last_activity_ms: i64,
+    pub next_ping_ms: i64,
+    pub cached_tokens: u64,
+    pub ended_with_tool_use: bool,
+    pub pings_sent: u64 = 0,
+    pub max_pings: u64,
+    pub ping_body: Vec<u8>,
+}
+
+pub struct KeepaliveDue {
+    pub session_id: str,
+    pub model: str,
+    pub cached_tokens: u64,
+    pub ping_index: u64,
+    pub ping_body: Vec<u8>,
+}
+
+pub struct KeepaliveTable {
+    pub policy: KeepalivePolicy = KeepalivePolicy {},
+    priv rows: Vec<KeepaliveSession> = [],
+}
+
+pub fn KeepaliveTable.new(policy: KeepalivePolicy) -> KeepaliveTable {
+    KeepaliveTable { policy, rows: [] }
+}
+
+pub fn KeepaliveTable.len(t: KeepaliveTable) -> u64 {
+    t.rows.len()
+}
+
+priv fn find_keepalive_row(t: KeepaliveTable, session_id: str) -> Option<u64> {
+    for i in 0..t.rows.len() {
+        if t.rows[i].session_id == session_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Cancels any scheduled keepalive for `session_id` (e.g. when a new live request arrives or fails).
+pub fn KeepaliveTable.cancel(mut t: KeepaliveTable, session_id: str) {
+    if find_keepalive_row(t, session_id) is .Some(idx) {
+        let last = t.rows.len() - 1u64
+        if idx != last {
+            let tail_opt: Option<KeepaliveSession> = try {
+                Option.Some(t.rows.pop()?)
+            } catch {
+                std.NotFound { .. } => Option.None
+            }
+            if tail_opt is .Some(v) {
+                t.rows[idx] = move v
+            }
+        } else {
+            let _ = try {
+                let _ = t.rows.pop()?
+                true
+            } catch {
+                std.NotFound { .. } => false
+            }
+        }
+    }
+}
+
+/// Arms or refreshes keepalive tracking after a successful 5m-tail Anthropic response completes.
+pub fn KeepaliveTable.arm(
+    mut t: KeepaliveTable,
+    session_id: str,
+    model: str,
+    now_ms: i64,
+    cached_tokens: u64,
+    ended_with_tool_use: bool,
+    move ping_body: Vec<u8>,
+) -> bool {
+    if !t.policy.enabled
+        || session_id.len() == 0u64
+        || cached_tokens < t.policy.min_cached_tokens
+        || ping_body.len() == 0u64
+        || ping_body.len() > KEEPALIVE_MAX_BODY_BYTES
+    {
+        t.cancel(session_id)
+        return false
+    }
+    let max_pings: u64 = if ended_with_tool_use {
+        t.policy.max_pings_tool_use
+    } else {
+        t.policy.max_pings_end_turn
+    }
+    if max_pings == 0u64 {
+        t.cancel(session_id)
+        return false
+    }
+    let entry = KeepaliveSession {
+        session_id: session_id.clone(),
+        model: model.clone(),
+        last_activity_ms: now_ms,
+        next_ping_ms: now_ms + t.policy.interval_ms,
+        cached_tokens,
+        ended_with_tool_use,
+        pings_sent: 0u64,
+        max_pings,
+        ping_body: move ping_body,
+    }
+    if find_keepalive_row(t, session_id) is .Some(idx) {
+        t.rows[idx] = move entry
+        return true
+    }
+    if t.rows.len() >= KEEPALIVE_MAX_SESSIONS {
+        let oldest: u64 = 0u64
+        for i in 1..t.rows.len() {
+            if t.rows[i].last_activity_ms < t.rows[oldest].last_activity_ms {
+                oldest = i
+            }
+        }
+        t.rows[oldest] = move entry
+    } else {
+        t.rows.push(move entry)
+    }
+    true
+}
+
+/// Collects all sessions due for a keepalive ping at `now_ms`, advancing their schedule and
+/// evicting any session that has reached its ping cap.
+pub fn KeepaliveTable.take_due(mut t: KeepaliveTable, now_ms: i64) -> Vec<KeepaliveDue> {
+    let due: Vec<KeepaliveDue> = []
+    if !t.policy.enabled {
+        t.rows.clear()
+        return due
+    }
+    let keep: Vec<KeepaliveSession> = []
+    let old = std.mem.take(mut t.rows)
+    for row in move old {
+        if row.pings_sent >= row.max_pings {
+            continue
+        }
+        if now_ms >= row.next_ping_ms {
+            let next_sent = row.pings_sent + 1u64
+            due.push(KeepaliveDue {
+                session_id: row.session_id.clone(),
+                model: row.model.clone(),
+                cached_tokens: row.cached_tokens,
+                ping_index: next_sent,
+                ping_body: row.ping_body.clone(),
+            })
+            if next_sent < row.max_pings {
+                let updated = row
+                updated.pings_sent = next_sent
+                updated.next_ping_ms = now_ms + t.policy.interval_ms
+                keep.push(move updated)
+            }
+        } else {
+            keep.push(move row)
+        }
+    }
+    t.rows = move keep
+    due
+}
+
+/// Checks if a top-level `thinking` JSON object declares an explicit `budget_tokens` field.
+priv fn thinking_has_budget_tokens(raw: [u8]) -> bool {
+    let ok: bool = try {
+        let p = std.json.Pull.with_surrogates(raw, std.json.Surrogates.Reject)
+        if !(p.peek_kind()? is .Object) {
+            return false
+        }
+        p.enter_object()?
+        while true {
+            let .Some(k) = p.next_field_key()? else { break }
+            if std.json.key_eq(k, "budget_tokens") {
+                return true
+            }
+            p.skip_value()?
+        }
+        false
+    } catch {
+        std.json.Bad { .. } => true // Fail closed (do not ping) on malformed thinking object
+    }
+    ok
+}
+
+/// Builds a prefix-identical Anthropic `/v1/messages` keepalive ping body from an existing request:
+/// rewrites ONLY top-level `max_tokens` -> `1` and `stream` -> `false` (injecting `"stream":false`
+/// if omitted, or `"max_tokens":1` if omitted), while leaving `model`, `tools`, `system`, and
+/// `messages` byte-for-byte identical so Anthropic reads & refreshes the 5m cache with 0 writes.
+///
+/// Returns `Option.None` if the request is invalid JSON, exceeds `KEEPALIVE_MAX_BODY_BYTES`,
+/// lacks `"cache_control"`, or sets explicit `thinking.budget_tokens`.
+pub fn build_keepalive_ping_body(orig_body: [u8]) -> Option<Vec<u8>> {
+    if orig_body.len == 0u64 || orig_body.len > KEEPALIVE_MAX_BODY_BYTES {
+        return .None
+    }
+    // Only keepalive requests that actually carry Anthropic cache breakpoints.
+    if std.bytes.find(orig_body, 0u64, orig_body.len, b"\"cache_control\"") >= orig_body.len {
+        return .None
+    }
+
+    let max_tok_span: Option<(u64, u64)> = .None
+    let stream_span: Option<(u64, u64)> = .None
+    let obj_end: u64 = 0u64
+    let has_fields: bool = false
+    let reject: bool = false
+
+    let parsed: bool = try {
+        let p = std.json.Pull.with_surrogates(orig_body, std.json.Surrogates.Reject)
+        if !(p.peek_kind()? is .Object) {
+            return .None
+        }
+        p.enter_object()?
+        while true {
+            let .Some(k) = p.next_field_key()? else { break }
+            has_fields = true
+            let is_max_tok = std.json.key_eq(k, "max_tokens")
+            let is_stream = !is_max_tok && std.json.key_eq(k, "stream")
+            let is_thinking = !is_max_tok && !is_stream && std.json.key_eq(k, "thinking")
+            let vs = skip_json_ws(orig_body, p.offset())
+            p.skip_value()?
+            let ve = p.offset()
+            if is_max_tok {
+                max_tok_span = .Some((vs, ve))
+            } else if is_stream {
+                stream_span = .Some((vs, ve))
+            } else if is_thinking {
+                if thinking_has_budget_tokens(orig_body[vs..ve]) {
+                    reject = true
+                }
+            }
+        }
+        // `p.offset()` is right after the closing `}` of the root object.
+        if p.offset() == 0u64 {
+            return .None
+        }
+        obj_end = p.offset() - 1u64
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+
+    if !parsed || reject || !has_fields || obj_end >= orig_body.len || orig_body[obj_end] != 125u8 {
+        return .None
+    }
+
+    // Collect non-overlapping edits sorted by start offset.
+    let edits: Vec<(u64, u64, str)> = []
+    if max_tok_span is .Some((ms, me)) {
+        if stream_span is .Some((ss, se)) {
+            if ms <= ss {
+                edits.push((ms, me, "1"))
+                edits.push((ss, se, "false"))
+            } else {
+                edits.push((ss, se, "false"))
+                edits.push((ms, me, "1"))
+            }
+        } else {
+            edits.push((ms, me, "1"))
+        }
+    } else if stream_span is .Some((ss, se)) {
+        edits.push((ss, se, "false"))
+    }
+
+    let out = std.bytes.Bytes.with_capacity(orig_body.len + 32u64)
+    let cursor: u64 = 0u64
+    for ed in edits.view_of() {
+        if ed.0 < cursor || ed.1 > obj_end {
+            return .None
+        }
+        out.push_bytes(orig_body[cursor..ed.0])
+        out.push_str(ed.2)
+        cursor = ed.1
+    }
+    out.push_bytes(orig_body[cursor..obj_end])
+    if max_tok_span is .None {
+        out.push_str(",\"max_tokens\":1")
+    }
+    if stream_span is .None {
+        out.push_str(",\"stream\":false")
+    }
+    out.push_bytes(orig_body[obj_end..orig_body.len])
+    .Some(out.into_vec())
+}
