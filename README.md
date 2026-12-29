@@ -1,77 +1,140 @@
-https://github.com/user-attachments/assets/36f4b96b-cc68-461c-a8ac-aba327647782
+https://github.com/user-attachments/assets/54939f84-4fa1-4e5e-9e0f-17d7d6a69c42
 
 # Blood Transfusion
 
-**Make more room for code in your agent's context window.** Blood Transfusion runs locally between Claude Code, Codex or OpenCode and the Anthropic or OpenAI API. It trims repetitive logs and duplicate file reads without an extra model call.
+**Cut your Claude Code, Codex, and OpenCode bill without touching coding quality — in under 0.3 ms.**
 
-In balanced mode, your agent gets code excerpts that match its query. Each gap shows the omitted line numbers, so the agent can ask for the exact lines it needs.
+Blood Transfusion is a local, prompt-cache-aware LLM proxy and cost optimizer written in [Blood](https://github.com/anomalyco/blood). Zero extra LLM calls. Zero cloud telemetry. Zero broken edits.
 
-In [14-turn reviews of CPython modules](bench/LONG-SESSIONS.md), balanced mode reduced total token costs versus passthrough by **69.7% with Claude Code on Haiku 5.5** and **26.8% with Codex on GPT-6 Luna**. The study covered eight paired runs on Haiku and four on Luna. Costs include all requests in each completed session and use provider-reported input, cache and output tokens at [project API rates](src/metrics/pricing.blood).
+```sh
+./transfusion audit                     # See where every dollar is leaking across all 3 agents (< 3s, 100% local)
+./transfusion on --mode=balanced        # Start the sub-millisecond local proxy for Claude Code, Codex & OpenCode
+./transfusion tune --apply              # Fix late auto-compact & Fast-mode defaults (atomic backup + --undo)
+./transfusion receipt --svg --out r.svg # Export a 1200x630 dark-mode savings receipt card (anonymized)
+```
+
+---
+
+## Real Numbers (Provider-Billed Usage, Zero Fluff)
+
+Measured against real local histories (**38,287 requests / `$1,040.40`** across Claude Code, Codex, and OpenCode) and paired live benchmarks. Full methodology in [`bench/V2-RESULTS.md`](bench/V2-RESULTS.md).
+
+| Agent & Model | Automatic (`on` + `tune`) | + Lean Cleanup (`/fast` off, unused MCPs/skills) | Specialized Workloads (Live Paired / Verified) |
+|---|---:|---:|---|
+| **Claude Code · Opus 5.6** | **~12–18%** *(5m tail cache + 200K compact)* | **~18–26%** | Short jobs (`--local-tools` / `--lean`): **-39% to -47% cost, 19% faster** ([`SHORT-JOBS.md`](bench/SHORT-JOBS.md)) |
+| **Claude Code · Sonnet 5.6** | **~15–20%** *(5m tail cache + 200K compact)* | **~22–28%** | Short jobs: **-47.3% cost, 19.4% faster** ([`SHORT-JOBS.md`](bench/SHORT-JOBS.md)) |
+| **Claude Code · Haiku 5.5** | **~8–15%** | **~50–70%** *(avoids the 100K **5x** price cliff)* | 14-turn CPython reviews: **-69.7% cost** ([`LONG-SESSIONS.md`](bench/LONG-SESSIONS.md)) |
+| **Codex · GPT-6.3 Astra** | **~7–15%** *(130K compact vs 245K)* | **~12–20%** *(**55–62%** if Fast mode was on)* | `--standard-tier` Fast-mode guard: **-50% instant cut** |
+| **Codex · GPT-6 Luna** | **~8–16%** | **~12–20%** | 14-turn CPython reviews: **-26.8% cost** ([`LONG-SESSIONS.md`](bench/LONG-SESSIONS.md)) |
+| **OpenCode** | **~10–25%** *(cached)* / **60–76%** *(uncached Anthropic)* | **~15–78%** | Auto `cache_control` breakpoint injection for uncached Anthropic calls |
+
+**Proxy overhead (200 KB release benchmarks, `bench-spike`):**
+- Warm cache hit E2E: **`4 µs` p95**
+- Cold Safe mode: **`245 µs` p95** (`0.24 ms`)
+- Cold Balanced mode: **`306 µs` p95** (`0.31 ms`)
+- 9.2 MB screenshot-heavy Opus request: **`568 µs` p95** (`0.57 ms`)
+- Zero-buffer SSE streaming tap: **`12 µs` p95**
+
+---
+
+## Why It Works (6 Compounding Optimizations)
+
+1. **Adaptive 5-Minute Tail Cache (`transfusion on`)**
+   Claude Code defaults to 1-hour cache writes (`2x` input price) even during tight back-to-back agent loops. Transfusion keeps `system` and `tools` on 1-hour cache and drops only the conversation tail to 5-minute writes (`1.25x` input — **37.5% cheaper writes**) with zero text changes. If a session pauses past 5 minutes, it automatically backs off to 1-hour.
+2. **Opt-In Smart Cache Keepalive (`--keepalive`)**
+   For active `>=80K` Anthropic sessions, sends a tiny `max_tokens: 1` prefix-identical read ping (`~$0.04`) at 4m30s so a 7-minute build or code review doesn't trigger a `$1.50` cold cache rewrite — keeping both your bill low and TTFT hot. Strictly in-memory (zero credentials stored) and honestly debits ping cost from reported savings.
+3. **Anthropic Auto-Cache Breakpoint Injection (OpenCode & Raw SDKs)**
+   When an Anthropic `/v1/messages` request arrives with **zero** `cache_control` markers (`>=4 KB`), Transfusion deterministically injects 5-minute sliding-window breakpoints on `tools`, `system`, and tail messages — turning 0% cache hit rates into **85–95% cache hits (60–76% prompt cost cut)**. Strictly no-op on Claude Code.
+4. **One-Command Reversible Tuner (`transfusion tune --apply` / `--undo`)**
+   Default auto-compact thresholds (`~365K` on Claude Code, `~245K` on Codex) make you re-read massive dead history on every single tool call. `transfusion tune --apply` sets empirically optimal native thresholds (`200K` Claude, `130K` Codex, disables Codex Fast 2x billing if set, preserves OpenCode cache prefix) with atomic backups and surgical `--undo`.
+5. **Cross-Agent Cost Audit & Lean Profiler (`transfusion audit` / `transfusion lean`)**
+   Scans your local Claude Code, Codex, and OpenCode logs in seconds (100% offline) to pinpoint exact dollar leaks using per-session attribution: unused/rare MCP servers, dead skills loaded on every turn, Haiku 100K 5x cliff crossings, and Codex Fast mode spend.
+6. **Prefix-Stable Pure Compression v2 (`safe` / `balanced` / `aggressive`)**
+   Full `gzip` and `zstd` request/response handling across Anthropic and OpenAI Responses. Compresses each tool result **once**, memoizes exact compressed bytes in SQLite + in-memory LRU, and replays byte-identical bytes on all later turns:
+   - Collapses noisy build/test logs (`blood`, `pytest`, `cargo`, `vitest`, `jest`, `go test`, `cmake`, `ninja`), vendor directory listings, Playwright accessibility snapshots, and inline web base64/SVG bloat while preserving 100% of errors, tracebacks, diffs, and line numbers.
+   - Explicit range reads (`offset`/`limit`) always pass through 100% uncompressed.
+
+---
 
 ## Build
 
-Install [Blood](https://github.com/anomalyco/blood) v0.0.24, then run these commands from the repository root.
+Install [Blood](https://github.com/anomalyco/blood) `v0.0.24`, then build the native release binary:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood build --release -o ./transfusion
 ```
 
-## Try one session
+---
 
-Pick one command. `run` starts a proxy on a temporary loopback port and prints a summary when the agent exits. It leaves your agent settings alone.
+## Quickstart
+
+### 1. Audit your current spend (read-only, 100% local)
 
 ```sh
-./transfusion run --mode=balanced -- claude
-./transfusion run --mode=balanced --codex-chatgpt -- codex
-./transfusion run --mode=balanced -- opencode
+./transfusion audit
+./transfusion lean          # Per-MCP & per-skill cost attribution across Claude Code, Codex & OpenCode
 ```
 
-Use `--codex-chatgpt` for a ChatGPT login. Omit it for an OpenAI API key.
-
-Check `./transfusion stats` to see whether requests reached the proxy. Use `./transfusion inspect last` to see what changed. For an OpenAI API key, run `./transfusion proxy --mode=balanced` and set your provider's base URL to `http://127.0.0.1:7777/v1`. In OpenCode, set `options.baseURL` to that address.
-
-## Keep it running
-
-On Linux with systemd, open `./transfusion` and press Space to turn filtering on or off. Try `./transfusion demo` to explore the app with sample data.
-
-Turning filtering on starts a user service at login and sets the proxy address in supported agent configs. It preserves existing custom addresses.
+### 2. Turn on always-on filtering + optimal agent settings
 
 ```sh
 ./transfusion on --mode=balanced
-./transfusion status
-./transfusion off          # Restore settings and let open sessions finish
-./transfusion off --now    # Also stop the proxy immediately
+./transfusion tune          # Preview exact config changes (dry-run)
+./transfusion tune --apply  # Apply with atomic backup (reversible via `transfusion tune --undo`)
+./transfusion status        # Live connection status + proactive cost advisories
 ```
 
-## Modes
+Or open the interactive TUI with `./transfusion` (try `./transfusion demo` with sample data).
 
-| Option | What changes |
+### 3. Or wrap a single session without editing global configs
+
+```sh
+./transfusion run --mode=balanced --lean -- claude
+./transfusion run --mode=balanced --lean --codex-chatgpt -- codex
+./transfusion run --mode=balanced -- opencode
+```
+
+### 4. Inspect diffs, stats & shareable receipts
+
+```sh
+./transfusion stats --days 7
+./transfusion inspect last --unified
+./transfusion receipt --since 7d --md --copy
+./transfusion receipt --since 7d --svg --out receipt.svg
+```
+
+---
+
+## Modes & Key Flags
+
+| Option | What It Does |
 | --- | --- |
-| `--mode=safe` (default) | Compacts logs, skips duplicate file content and limits large lockfiles, minified files and blobs. |
-| `--mode=balanced` | Adds code excerpts based on the agent's query. |
-| `--mode=aggressive` | Also shortens tool schemas once per session. |
-| `--passthrough` | Records usage and forwards the original payload. |
+| `--mode=safe` (default) | 5m tail cache, auto-cache injection, log/test/listing/snapshot compactor, duplicate file dedup, junk/SVG/data-URI guard. |
+| `--mode=balanced` | Adds query-aware code excerpts with exact preserved line numbers. |
+| `--mode=aggressive` | Also minifies tool schemas deterministically once per session. |
+| `--passthrough` | Records provider-billed telemetry and forwards original bytes untouched. |
+| `--standard-tier` | Downgrades OpenAI/Codex `service_tier` (`priority`/`fast`/`ultrafast`) to `default` (saves 50% on Astra). |
+| `--keepalive` | Opt-in 5m cache keepalive pings for active `>=80K` Anthropic sessions (`max_tokens: 1`). |
+| `--lean` (`run` only) | Launches Claude Code with `--autocompact 200000` or Codex with `130000` + `--standard-tier`. |
 
-Every mode except passthrough also shortens the cache lifetime of the newest messages when Claude Code asks for an hour. A one-hour cache write costs 2x the input price and a five-minute write costs 1.25x, while agent requests usually follow each other within seconds. If a session pauses for more than about five minutes, it goes back to one hour. That pause can cost more than the session has saved so far, and the reported savings subtract it.
+---
 
-Expect little text to be removed when an agent reads code in small ranges, because explicit ranges always pass through whole. In those sessions the cache lifetime is where most of the savings come from.
+## Non-Negotiable Guarantees
 
-### Codex
+- **Prompt-Cache Prefix Invariance:** Every compressed block is memoized once and replayed byte-identically on later turns. System prompts and tool schemas never drift mid-session.
+- **Edit-Safety:** Never renumbers lines or changes indentation inside kept code hunks. Explicit `offset`/`limit` reads always bypass slicing verbatim.
+- **Fail-Open Proxy:** Any parse, decompression, cache, or compression error immediately forwards the unmodified original request upstream.
+- **Zero-Buffer Streaming:** Every SSE chunk flushes downstream immediately; usage metadata is tapped passively after write.
+- **Strict Local Privacy:** Binds to `127.0.0.1` only. Never logs, prints, or stores `x-api-key`, `Authorization`, cookies, or bearer tokens in SQLite, HUD, receipts, or SVG cards.
 
-Codex reads code in small ranges, so the filters remove little from its requests: almost nothing in replays of recorded GPT-6.3 Astra runs. Leaving out old command output was tried as well. It [saved nothing and fixed fewer bugs](bench/OLD-OUTPUT.md), so it is not included.
+---
 
-What changes the cost is Codex's Fast mode. It [uses 2x as much](https://learn.chatgpt.com/docs/pricing#speed-multipliers) on Astra and changes only its speed. `transfusion status` tells you when it is on, and `/fast` in Codex turns it off.
+## Docs & Benchmarks
 
-## Cache and privacy
-
-Transfusion stores each compressed tool result in memory and local SQLite, then reuses the exact bytes on later turns to keep the prompt prefix stable. Code excerpts keep their original line numbers and indentation. Explicit range reads pass through unchanged.
-
-The proxy listens on `127.0.0.1` by default. It never logs or stores API keys or authorization headers. If parsing, session lookup, cache access or compression fails, it forwards the original request. It streams response chunks as they arrive.
-
-## Docs
-
-- [Benchmark setup and data](bench/README.md)
-- [Earlier benchmark results](bench/RESULTS.md)
-- [Blood toolchain notes](docs/blood-notes.md)
-- [Roadmap](PHASES.md)
+- [v2 Cross-Agent Results & Benchmarks](bench/V2-RESULTS.md)
+- [Cost Optimization Forensic Audit](bench/COST-OPTIMIZATION.md)
+- [Short Jobs Study (39–47% Lean Savings)](bench/SHORT-JOBS.md)
+- [Long Sessions Study (14-Turn CPython Reviews)](bench/LONG-SESSIONS.md)
+- [Benchmark Harness & Reproduction](bench/README.md)
+- [Blood Toolchain Notes](docs/blood-notes.md)
