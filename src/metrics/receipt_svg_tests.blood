@@ -17,6 +17,8 @@ priv fn svg_sample() -> ReceiptSummary {
         ttft_med_ms: 480,
         cost_usd: 300.0,
         saved_usd: 100.0,
+        saved_text_usd: 100.0,
+        tokens_saved: 2500,
         pass_savings: PassSavingsBytes { logs: 5_000, dedup: 2_500, junk: 1_000, slicer: 1_000, tools: 500 },
         models: ["claude-opus-5-6", "claude-sonnet-5-6"],
     }
@@ -46,7 +48,7 @@ test "receipt svg: envelope is a 1200x630 card with brand and footer" {
 test "receipt svg: a populated summary shows its exact numbers" {
     let svg = render_receipt_svg(svg_sample())
     assert svg_shows(svg, "Last 7 days")
-    assert std.text.count(svg, ">${format_usd_compact(100.0)}</text>") == 2u64
+    assert std.text.count(svg, ">${format_usd_compact(100.0)}</text>") == 1u64
     assert svg_shows(svg, format_usd_compact(300.0))
     assert svg_shows(svg, "25.0% saved")
     assert svg_shows(svg, "90.0%")
@@ -56,8 +58,8 @@ test "receipt svg: a populated summary shows its exact numbers" {
     assert svg_shows(svg, "678")
     assert svg_shows(svg, "100.00M")
     assert svg_shows(svg, "2.00M")
-    assert svg_shows(svg, "claude-opus-5-6")
-    assert svg_shows(svg, "claude-sonnet-5-6")
+    assert svg_shows(svg, "Opus 5.6")
+    assert svg_shows(svg, "Sonnet 5.6")
 }
 
 test "receipt svg: attribution segments follow pass bytes and fill the bar" {
@@ -65,16 +67,16 @@ test "receipt svg: attribution segments follow pass bytes and fill the bar" {
     for label in ["Logs 50.0%", "Dedup 25.0%", "Junk 10.0%", "Slicer 10.0%", "Tools 5.0%", "System 0.0%", "5m Cache Writes —"] {
         assert svg_shows(svg, label)
     }
-    assert svg.contains("<rect x=\"72\" y=\"444\" width=\"528\"")
-    assert svg.contains("<rect x=\"600\" y=\"444\" width=\"264\"")
-    // The last segment that has any bytes ends at 72 + 1056.
-    assert svg.contains("<rect x=\"1075\" y=\"444\" width=\"53\"")
+    assert svg.contains("<rect x=\"72\" y=\"462\" width=\"340\"")
+    assert svg.contains("<rect x=\"412\" y=\"462\" width=\"170\"")
+    // The last segment that has any bytes ends at 72 + 680.
+    assert svg.contains("<rect x=\"718\" y=\"462\" width=\"34\"")
 }
 
 test "receipt svg: cache writes own the bar only when no text was removed" {
-    let svg = render_receipt_svg(ReceiptSummary { requests: 3, sessions: 1, cost_usd: 1.0, saved_usd: 0.5 })
+    let svg = render_receipt_svg(ReceiptSummary { requests: 3, sessions: 1, cost_usd: 1.0, saved_usd: 0.5, saved_cache_usd: 0.5 })
     assert svg_well_formed(svg)
-    assert svg_shows(svg, "5m Cache Writes 100%")
+    assert svg_shows(svg, "5m Cache Writes $0.50")
     assert svg_shows(svg, "Logs 0.0%")
 
     let unsplit = render_receipt_svg(ReceiptSummary { requests: 3, sessions: 1, cost_usd: 1.0, saved_usd: 0.5, stripped_bytes: 400 })
@@ -108,14 +110,14 @@ test "receipt svg: losses, unpriced usage and broken floats stay honest" {
     assert svg_shows(unpriced, "unpriced")
 
     for v in [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.MAX] {
-        assert svg_well_formed(render_receipt_svg(ReceiptSummary { requests: 1, cost_usd: v, saved_usd: v }))
+        assert svg_well_formed(render_receipt_svg(ReceiptSummary { requests: 1, cost_usd: v, saved_usd: v, saved_cache_usd: v, saved_text_usd: v }))
     }
 }
 
 test "receipt svg: counters at their maximum do not overflow" {
     let m = std.u64.MAX
     let svg = render_receipt_svg(ReceiptSummary {
-        requests: m, sessions: m, stripped_bytes: m, api_input: m, api_cache_read: m, api_cache_write: m, api_output: m,
+        requests: m, sessions: m, stripped_bytes: m, tokens_saved: m, cost_usd: 1.0, api_input: m, api_cache_read: m, api_cache_write: m, api_output: m,
         proxy_p50_us: m, proxy_p95_us: m, unpriced_requests: m,
         pass_savings: PassSavingsBytes { logs: m, dedup: m, junk: m, slicer: m, tools: m, system: m },
     })
@@ -154,14 +156,50 @@ test "receipt svg: long model names are shortened until the row fits" {
         models.push(long.clone())
         i += 1u64
     }
-    let labels = svg_model_labels(models.view_of())
-    assert labels.len() == 5u64
-    let width: u64 = 0u64
-    for label in labels.view_of() {
-        assert label.ends_with("…")
-        width += svg_mono_width(visible_width(label), 13u64) + 34u64
+    let label = svg_model_label(long)
+    assert label.ends_with("…") && svg_mono_width(visible_width(label), 14u64) <= 268u64
+    let svg = render_receipt_svg(ReceiptSummary { models })
+    assert std.text.count(svg, label) == 5u64 && svg_shows(svg, "+1 more")
+}
+
+priv fn svg_paid_example() -> ReceiptSummary {
+    let sum = svg_sample()
+    sum.saved_cache_usd = 25.0
+    sum.saved_text_usd = 75.0
+    sum.models = ["claude-opus-5-6", "claude-sonnet-5-6", "gpt-6.3-astra", "deepseek-v4.1-flash-free", "muse-ember-1.1-free"]
+    sum.additional_models = 2u64
+    sum
+}
+
+priv fn svg_free_example() -> ReceiptSummary {
+    ReceiptSummary {
+        requests: 400, sessions: 15, free_tier_requests: 400, tokens_saved: 14_200_000,
+        stripped_bytes: 56_800_000, pass_savings: PassSavingsBytes { logs: 28_400_000, dedup: 28_400_000 },
+        api_input: 3_000_000, api_output: 100_000, proxy_p95_us: 450, proxy_p50_us: 100,
+        models: ["deepseek-v4.1-flash-free", "muse-ember-1.1-free"],
     }
-    assert width <= 920u64
+}
+
+test "receipt svg: mixed savings use dollars then byte proportions" {
+    let svg = render_receipt_svg(svg_paid_example())
+    assert svg_shows(svg, "5m Cache Writes $25.00") && svg_shows(svg, "Text $75.00")
+    assert svg.contains(r#"<rect x="72" y="462" width="170""#)
+    assert svg.contains(r#"<rect x="242" y="462" width="255""#)
+    assert svg.contains(r#"<rect x="497" y="462" width="128""#)
+    assert svg_shows(svg, "Tokens Trimmed ~2.5K")
+    assert svg_shows(svg, "Muse Ember 1.1 Free") && svg_shows(svg, "+2 more")
+    assert svg == render_receipt_svg(svg_paid_example())
+}
+
+test "receipt svg: free tier features estimated token savings without dollar claims" {
+    let sum = svg_free_example()
+    let svg = render_receipt_svg(sum)
+    assert svg_shows(svg, "14.2M") && svg_shows(svg, "TOKENS TRIMMED · EST.")
+    assert svg_shows(svg, "Free-tier context trimmed") && svg_shows(svg, "(faster TTFT, fewer compactions)")
+    assert !svg.contains("$0.00") && !svg.contains("unpriced")
+    assert svg == render_receipt_svg(sum)
+    sum.unpriced_requests = 1u64
+    assert svg_shows(render_receipt_svg(sum), "unpriced")
 }
 
 test "receipt svg: repeated calls are byte-identical" {
