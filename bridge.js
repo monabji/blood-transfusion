@@ -106,6 +106,20 @@ $$("video[data-end]").forEach((v) => {
   new IntersectionObserver((seen, io) => { if (seen[0].isIntersecting) { io.disconnect(); v.play().catch(rest); } }, { threshold: 0.35 }).observe(v);
 });
 
+/* The star on Home bleeds before it opens GitHub. Its script loads once someone goes near it */
+$$("[data-star]").forEach((a) => {
+  const load = () => import(new URL(base + "splatter.js", document.baseURI));
+  const open = () => { const tab = window.open(a.href, "_blank"); if (tab) tab.opener = null; else location.href = a.href; };
+  const near = () => { load().catch(() => {}); };
+  a.addEventListener("pointerenter", near, { once: true });
+  a.addEventListener("focus", near, { once: true });
+  a.addEventListener("click", (e) => {
+    if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    e.preventDefault();
+    load().then((m) => m.bleed(a, open)).catch(open);
+  });
+});
+
 (async () => {
   if (!document.querySelector("[data-view]")) return;
   mod = await WebAssembly.compileStreaming(fetch(base + "transfusion.wasm"));
