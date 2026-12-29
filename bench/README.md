@@ -1,16 +1,50 @@
 # TRANSFUSION Benchmark Harness (`bench/`)
 
-Reproducible benchmark suite for **Phase 5**: latency/memory/footprint vs. Node.js and Python, prompt-cache prefix integrity, end-to-end coding-agent A/B evaluation, SVG chart rendering, and Markdown report generation.
+**Canonical report:** [`../BENCHMARKS.md`](../BENCHMARKS.md) (auto-generated from `bench/results/` by `bench/update_benchmarks.py`). Legacy per-experiment reports are preserved in [`archive/`](archive/).
+
+Reproducible benchmark suite for **TRANSFUSION**: live paired v3 A/B coding evaluations, latency/memory/footprint vs. Node.js and Python, prompt-cache prefix integrity, end-to-end coding-agent A/B evaluation, SVG chart rendering, and Markdown report generation.
 
 All visualization and reporting scripts use **Python 3 stdlib only** (no `matplotlib`, `numpy`, or third-party packages).
 
 > [!WARNING]
-> **Do not quote the checked-in Benchmark 2C (live Anthropic cache audit) costs as savings.** That run used `--tools Read`, which made Claude Code send every MCP tool schema upfront, so its baseline was inflated. The costs stored in `bench2_cache_audit_anthropic.json` and `bench2_cache_turns_anthropic.csv` also ignore Haiku 5.5's higher price for prompts over 100,000 tokens. The raw files are kept as recorded. `RESULTS.md` shows the recomputed costs, and `run_cache_audit.py` was rerun with normal tools. The [follow-up](PHASE5-FOLLOWUP.md) reports unequal starting cache warmth and a separate paired coding evaluation.
+> **Do not quote the checked-in Benchmark 2C (live Anthropic cache audit) costs as savings.** That run used `--tools Read`, which made Claude Code send every MCP tool schema upfront, so its baseline was inflated. The costs stored in `bench2_cache_audit_anthropic.json` and `bench2_cache_turns_anthropic.csv` also ignore Haiku 5.5's higher price for prompts over 100,000 tokens. The raw files are kept as recorded. [`archive/RESULTS.md`](archive/RESULTS.md) shows the recomputed costs, and `run_cache_audit.py` was rerun with normal tools. The [follow-up](archive/PHASE5-FOLLOWUP.md) reports unequal starting cache warmth and a separate paired coding evaluation.
+
+## Canonical Report & v3 Paired A/B Harness
+
+### Refreshing `../BENCHMARKS.md` (`update_benchmarks.py`)
+```bash
+# Deterministic offline regeneration from bench/results/ (default --out BENCHMARKS.md)
+python3 bench/update_benchmarks.py
+
+# Refresh release bench-spike timings and append an optimization changelog entry
+python3 bench/update_benchmarks.py --run-bench-spike --binary ./transfusion --log-run "description of change"
+
+# Refresh local aggregate spend audit snapshot (aggregates only; no prompts/keys)
+python3 bench/update_benchmarks.py --run-audit --binary ./transfusion
+```
+`update_benchmarks.py` reads `bench/results/v3_live_ab_*.jsonl`, `v3_bench_spike.json` (falling back to `phase5-followup/spike.txt`), `v3_audit_snapshot.json`, `run_changelog.jsonl`, and historical artifacts to deterministically write `../BENCHMARKS.md`.
+
+### Running v3 Live Paired A/B Coding Benchmarks (`run_v3_ab.py`)
+```bash
+# Claude Sonnet 5.6 (treatment arm adds --autocompact 193000)
+python3 bench/run_v3_ab.py --model sonnet --binary ./transfusion --update-benchmarks
+
+# OpenCode models (flash-free, ember-free, gemini-helium; treatment arm applies OpenCode v2 tuning)
+python3 bench/run_v3_ab.py --model flash-free --limit 4 --resume --update-benchmarks
+```
+- Supports `--model sonnet|flash-free|ember-free|gemini-helium`, `--tasks`, `--limit`, `--timeout`, `--resume`, `--out`, and `--update-benchmarks`.
+- Alternates arm order (`vanilla` vs. `transfusion`) per task to reduce cache-warmth order bias.
+- Verifies every attempt against visible tests, hidden tests, and anti-tamper checks on a fresh repo copy.
+- Writes **numeric telemetry only** (zero prompts, code, or credentials) to `bench/results/v3_live_ab_<model>.jsonl`.
 
 ## Directory Layout
 
 | Path | Purpose |
 | :--- | :--- |
+| `update_benchmarks.py` | Deterministic generator for the canonical [`../BENCHMARKS.md`](../BENCHMARKS.md) report; optionally captures `--run-bench-spike`, `--run-audit`, and `--log-run`. |
+| `run_v3_ab.py` | Live paired A/B coding-task harness (`sonnet`, `flash-free`, `ember-free`, `gemini-helium`) with alternating arm order, visible/hidden/anti-tamper verification, and numeric-only JSONL output. |
+| `test_update_benchmarks.py` | Offline unit tests for `update_benchmarks.py` and `run_v3_ab.py` (determinism, parsing, aggregation, CLI/catalog helpers). |
+| `archive/` | 16 archived legacy per-experiment markdown reports consolidated into [`../BENCHMARKS.md`](../BENCHMARKS.md). |
 | `generate_corpus.py` | Generates the 500-payload synthetic/realistic corpus (`10 KB` → `2 MB`) across logs, dedup, junk, slicer, tools, mixed, and passthrough categories. |
 | `generate_trajectory_15turn.py` | Generates the deterministic 15-turn Anthropic `cache_control` trajectory fixture. |
 | `generate_trajectory_adaptive.py` | Generates the 8-turn repair session for the offline adaptive replay. `--min-bytes` grows it for latency runs. |
@@ -183,4 +217,4 @@ rewrites an explicit range. The result says nothing about tool calls, accuracy, 
 
 ## Pre-launch live study
 
-[PRELAUNCH.md](PRELAUNCH.md) has the matched before and after results, including where Balanced does not help.
+[`archive/PRELAUNCH.md`](archive/PRELAUNCH.md) has the matched before and after results, including where Balanced does not help.
