@@ -18,9 +18,9 @@ pub struct LongPromptTier {
     pub pricing: ModelPricing,
 }
 
-/// Normalized token usage counts shared across Anthropic and OpenAI.
-/// Invariant: `input` is ALWAYS uncached input tokens. OpenAI total input/prompt
-/// counts have `cached_tokens` subtracted in `tap.blood` before populating this struct,
+/// Normalized token usage counts shared across providers.
+/// Invariant: `input` is ALWAYS uncached input tokens. OpenAI and Gemini input/prompt
+/// counts have cache reads and writes subtracted in `tap.blood` before populating this struct,
 /// so total prompt tokens = `input + cache_write + cache_read` with zero double-counting.
 @derive(std.Eq, std.Show, Copy)
 pub struct UsageTokens {
@@ -33,15 +33,25 @@ pub struct UsageTokens {
 
 priv fn normalize_model_name(model: str) -> str {
     let lower = ascii_to_lower(model)
-    if lower.starts_with("anthropic/") {
-        let b: [u8] = lower
-        return std.text.from_utf8_lossy(b[10..b.len])
+    // Gateways can qualify an already provider-qualified ID, e.g. openrouter/google/…
+    let start = 0u64
+    let end = if lower.ends_with(":tee") { lower.len() - 4u64 } else { lower.len() }
+    while start < end {
+        let slash = std.bytes.find_byte(lower, start, end, 47u8)
+        if slash == end { break }
+        match lower[start..slash] {
+            "anthropic" | "openai" | "google" | "~google" | "deepseek" | "~deepseek"
+            | "meta" | "openrouter" | "opencode" | "opencode-go" => start = slash + 1u64,
+            _ => break,
+        }
     }
-    if lower.starts_with("openai/") {
-        let b: [u8] = lower
-        return std.text.from_utf8_lossy(b[7..b.len])
-    }
-    lower
+    if start == 0 && end == lower.len() { return lower }
+    lower[start..end].clone()
+}
+
+pub fn is_free_tier_model(model: str) -> bool {
+    let lower = ascii_to_lower(model)
+    lower.ends_with("-free") || lower.ends_with(":free") || lower == "openrouter/free"
 }
 
 /// USD per million tokens, in the order of the official tables' columns plus output.
@@ -85,27 +95,44 @@ priv fn base_model_id(model: str) -> str {
 /// These are the short-prompt rates; use `lookup_request_pricing` to price a request.
 /// Anything not listed here returns `Option.None`, so a cost is never guessed.
 ///
-/// Checked 2026-12-28 against https://platform.claude.com/docs/en/about-claude/pricing,
+/// Claude and OpenAI checked 2026-12-28 against https://platform.claude.com/docs/en/about-claude/pricing,
 /// https://developers.openai.com/api/docs/pricing and the OpenAI model pages. Fast, batch and
 /// regional prices are not covered. For OpenAI, the 5m and 1h rates hold the 30-minute and
-/// 12-hour cache write prices.
+/// 12-hour cache write prices. Gemini, DeepSeek and Muse use the 2026-12-29 list rates.
 pub fn lookup_model_pricing(model: str) -> Option<ModelPricing> {
     match base_model_id(model) {
         "claude-fable-5-2" | "claude-mythos-5-2" => .Some(rates(8.0, 10.0, 16.0, 0.20, 40.0)),
         "claude-fable-5-1" | "claude-mythos-5-1" => .Some(rates(10.0, 12.50, 20.0, 0.25, 50.0)),
         "claude-fable-5" | "claude-mythos-5" => .Some(rates(10.0, 12.50, 20.0, 1.0, 50.0)),
-        "claude-opus-5-6" | "claude-opus-5-5" => .Some(rates(4.0, 5.0, 8.0, 0.20, 20.0)),
+        "claude-opus-5-6" | "claude-opus-5-5" | "claude-opus-5.6" | "claude-opus-5.5" => .Some(rates(4.0, 5.0, 8.0, 0.20, 20.0)),
         "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" | "claude-opus-4-5" => .Some(rates(5.0, 6.25, 10.0, 0.50, 25.0)),
         "claude-opus-4-1" | "claude-opus-4-0" | "claude-opus-4" => .Some(rates(15.0, 18.75, 30.0, 1.50, 75.0)),
-        "claude-sonnet-5-6" | "claude-sonnet-5-5" => .Some(rates(2.0, 2.50, 4.0, 0.10, 10.0)),
+        "claude-sonnet-5-6" | "claude-sonnet-5-5" | "claude-sonnet-5.6" | "claude-sonnet-5.5" => .Some(rates(2.0, 2.50, 4.0, 0.10, 10.0)),
         "claude-sonnet-5" => .Some(rates(2.0, 2.50, 4.0, 0.20, 10.0)),
         "claude-sonnet-4-6" | "claude-sonnet-4-5" | "claude-sonnet-4-0" | "claude-sonnet-4" => .Some(rates(3.0, 3.75, 6.0, 0.30, 15.0)),
-        "claude-haiku-5-5" => .Some(rates(0.10, 0.125, 0.20, 0.01, 0.50)),
+        "claude-haiku-5-5" | "claude-haiku-5.5" => .Some(rates(0.10, 0.125, 0.20, 0.01, 0.50)),
         "claude-haiku-4-5" => .Some(rates(1.0, 1.25, 2.0, 0.10, 5.0)),
         // Retired, no longer on the pricing page.
         "claude-3-7-sonnet" | "claude-3-5-sonnet" => .Some(rates(3.0, 3.75, 6.0, 0.30, 15.0)),
         "claude-3-5-haiku" => .Some(rates(0.80, 1.0, 1.60, 0.08, 4.0)),
         "claude-3-haiku" => .Some(rates(0.25, 0.30, 0.50, 0.03, 1.25)),
+
+        "gemini-helium" | "gemini-helium-latest" | "gemini-4-hydrogen" | "gemini-hydrogen-latest" => .Some(rates(1.50, 1.50, 1.50, 0.075, 7.50)),
+        "gemini-4-neon" => .Some(rates(3.0, 3.0, 3.0, 0.15, 15.0)),
+        "gemini-4-argon" | "gemini-4-carbon" => .Some(rates(4.0, 4.0, 4.0, 0.20, 20.0)),
+        "gemini-3.8-flash" | "gemini-3.7-flash" | "gemini-3.6-flash" => .Some(rates(0.75, 0.75, 0.75, 0.075, 3.75)),
+        "gemini-3.5-flash" => .Some(rates(1.50, 1.50, 1.50, 0.15, 9.0)),
+        "gemini-3.5-flash-lite" => .Some(rates(0.30, 0.30, 0.30, 0.03, 2.50)),
+        "gemini-3.1-pro" | "gemini-3.1-pro-preview" | "gemini-3-pro" => .Some(rates(2.0, 2.0, 2.0, 0.20, 12.0)),
+        "gemini-3-flash" => .Some(rates(0.50, 0.50, 0.50, 0.05, 3.0)),
+
+        "deepseek-v4.1-flash" | "deepseek-flash" | "deepseek-flash-latest"
+        | "deepseek-v4.1-flash-1214" | "deepseek-v4.1-flash-1017" => .Some(rates(0.15, 0.15, 0.15, 0.003, 0.60)),
+        "deepseek-v4.1-flash-fast" => .Some(rates(0.60, 0.60, 0.60, 0.012, 2.40)),
+        "deepseek-v4.1-flash-ultra-fast" => .Some(rates(1.20, 1.20, 1.20, 0.024, 4.80)),
+
+        "muse-ember-1.1" => .Some(rates(0.07, 0.07, 0.07, 0.002, 0.35)),
+        "muse-ember-1.0" | "muse-ember" => .Some(rates(0.10, 0.10, 0.10, 0.004, 0.50)),
 
         "gpt-6.3-astra" | "gpt-6.2-astra" => .Some(rates(8.0, 10.0, 20.0, 0.40, 40.0)),
         "gpt-6-astra" => .Some(rates(10.0, 12.50, 25.0, 1.0, 50.0)),
@@ -139,12 +166,17 @@ pub fn lookup_model_pricing(model: str) -> Option<ModelPricing> {
     }
 }
 
-/// Long-prompt rates from the same pages. Haiku 5.5 changes above 100,000 prompt tokens, and
-/// GPT-5.4 and later above 272,000. Other models have one price at any prompt length.
+/// Thresholds count the entire prompt, including cache reads and writes.
 pub fn lookup_long_prompt_tier(model: str) -> Option<LongPromptTier> {
     let id = base_model_id(model)
-    if id == "claude-haiku-5-5" {
+    if id == "claude-haiku-5-5" || id == "claude-haiku-5.5" {
         return .Some(LongPromptTier { above_prompt_tokens: 100_000, pricing: rates(0.50, 0.625, 1.0, 0.05, 2.50) })
+    }
+    if id == "gemini-3.1-pro" || id == "gemini-3.1-pro-preview" || id == "gemini-3-pro" {
+        return .Some(LongPromptTier { above_prompt_tokens: 200_000, pricing: rates(4.0, 4.0, 4.0, 0.40, 18.0) })
+    }
+    if id == "muse-ember-1.0" || id == "muse-ember" {
+        return .Some(LongPromptTier { above_prompt_tokens: 200_000, pricing: rates(0.30, 0.30, 0.30, 0.012, 1.50) })
     }
     let pricing = match id {
         "gpt-6.3-astra" | "gpt-6.2-astra" => rates(16.0, 20.0, 40.0, 0.8, 60.0),
@@ -198,7 +230,7 @@ pub fn compute_cost_usd(route: RouteKind, status: u16, model: str, u: UsageToken
 }
 
 /// Whether a successful model request used tokens that could not be priced.
-/// Every listed rate is above zero, so billed tokens at zero cost mean an unlisted model.
+/// Model-agnostic fallback. Use `is_unpriced_model_response` when the model is known.
 pub fn is_unpriced_usage(cost_usd: f64, tokens: u64) -> bool {
     tokens > 0 && cost_usd <= 0.0
 }
@@ -208,6 +240,11 @@ pub fn is_unpriced_response(route: RouteKind, status: u16, cost_usd: f64, u: Usa
     status >= 200 && status < 300
         && route != RouteKind.AnthropicCountTokens && route != RouteKind.Passthrough
         && is_unpriced_usage(cost_usd, u.input.saturating_add(u.cache_write).saturating_add(u.cache_read).saturating_add(u.output))
+}
+
+/// Explicit free-tier usage has a known zero cost.
+pub fn is_unpriced_model_response(route: RouteKind, status: u16, model: str, cost_usd: f64, u: UsageTokens) -> bool {
+    is_unpriced_response(route, status, cost_usd, u) && !is_free_tier_model(model)
 }
 
 /// Labels a USD total that may leave out unpriced requests. `amount` is the formatted total.

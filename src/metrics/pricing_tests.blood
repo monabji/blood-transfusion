@@ -326,3 +326,74 @@ test "only billable responses with usage and no price are unpriced" {
     assert !is_unpriced_response(RouteKind.AnthropicCountTokens, 200, 0.0, u)
     assert !is_unpriced_response(RouteKind.Passthrough, 200, 0.0, u)
 }
+
+test "gateway model IDs accept known namespaces and tee without dropping variant suffixes" {
+    for (alias, canonical) in [
+        ("OpenRouter/Anthropic/Claude-Sonnet-5.6:TEE", "claude-sonnet-5-6"),
+        ("opencode/claude-sonnet-5.5", "claude-sonnet-5-5"),
+        ("claude-opus-5.6", "claude-opus-5-6"),
+        ("claude-opus-5.5", "claude-opus-5-5"),
+        ("claude-haiku-5.5", "claude-haiku-5-5"),
+        ("google/gemini-helium", "gemini-helium"),
+        ("~google/gemini-helium:tee", "gemini-helium"),
+        ("opencode-go/deepseek/deepseek-v4.1-flash", "deepseek-v4.1-flash"),
+        ("~deepseek/deepseek-v4.1-flash", "deepseek-v4.1-flash"),
+        ("meta/muse-ember-1.1:tee", "muse-ember-1.1"),
+    ] {
+        assert lookup_model_pricing(alias) == lookup_model_pricing(canonical)
+        assert lookup_long_prompt_tier(alias) == lookup_long_prompt_tier(canonical)
+    }
+    assert lookup_model_pricing("unknown/google/gemini-helium") is .None
+    assert lookup_model_pricing("gemini-helium:other") is .None
+}
+
+test "Gemini DeepSeek and Muse list prices include cached input and speed variants" {
+    for model in ["gemini-helium", "gemini-helium-latest", "gemini-4-hydrogen", "gemini-hydrogen-latest"] {
+        assert_rates(model, "1.5 1.5 1.5 0.075 7.5")
+    }
+    assert_rates("gemini-4-neon", "3.0 3.0 3.0 0.15 15.0")
+    for model in ["gemini-4-argon", "gemini-4-carbon"] {
+        assert_rates(model, "4.0 4.0 4.0 0.2 20.0")
+    }
+    for model in ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash"] {
+        assert_rates(model, "0.75 0.75 0.75 0.075 3.75")
+    }
+    assert_rates("gemini-3.5-flash", "1.5 1.5 1.5 0.15 9.0")
+    assert_rates("gemini-3.5-flash-lite", "0.3 0.3 0.3 0.03 2.5")
+    assert_rates("gemini-3-flash", "0.5 0.5 0.5 0.05 3.0")
+    for model in ["deepseek-v4.1-flash", "deepseek-flash", "deepseek-flash-latest", "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1017"] {
+        assert_rates(model, "0.15 0.15 0.15 0.003 0.6")
+    }
+    assert_rates("deepseek-v4.1-flash-fast", "0.6 0.6 0.6 0.012 2.4")
+    assert_rates("deepseek-v4.1-flash-ultra-fast", "1.2 1.2 1.2 0.024 4.8")
+    assert_rates("muse-ember-1.1", "0.07 0.07 0.07 0.002 0.35")
+}
+
+test "Gemini Pro and Muse 1.0 change every rate only above 200k prompt tokens" {
+    let at = UsageTokens { input: 500, cache_write: 500, cache_read: 199_000, output: 100 }
+    let over = UsageTokens { input: 501, cache_write: 500, cache_read: 199_000, output: 100 }
+    for model in ["google/gemini-3.1-pro", "gemini-3.1-pro-preview", "gemini-3-pro"] {
+        assert lookup_request_pricing(model, at) == Option.Some(rates(2.0, 2.0, 2.0, 0.20, 12.0))
+        assert lookup_request_pricing(model, over) == Option.Some(rates(4.0, 4.0, 4.0, 0.40, 18.0))
+    }
+    for model in ["meta/muse-ember-1.0", "muse-ember"] {
+        assert lookup_request_pricing(model, at) == Option.Some(rates(0.10, 0.10, 0.10, 0.004, 0.50))
+        assert lookup_request_pricing(model, over) == Option.Some(rates(0.30, 0.30, 0.30, 0.012, 1.50))
+    }
+}
+
+test "free tiers have known zero cost and savings even on long prompts" {
+    let u = UsageTokens { input: 300_000, cache_read: 400, output: 50 }
+    let route = RouteKind.OpenAiChatCompletions
+    for model in ["deepseek-v4.1-flash-free", "meta/muse-ember-1.1-free", "google/gemini-3.1-pro:FREE",
+        "openrouter/free", "OPENCODE/CLAUDE-SONNET-5.6-FREE", "openai/gpt-6.3-astra:free"] {
+        assert is_free_tier_model(model)
+        assert lookup_model_pricing(model) is .None && lookup_long_prompt_tier(model) is .None
+        let cost = compute_cost_usd(route, 200, model, u)
+        assert cost == 0.0 && format_usd_compact(cost) == "$0.00"
+        assert compute_saved_usd(route, 200, model, u, 1024, 2048) == 0.0
+        assert !is_unpriced_model_response(route, 200, model, cost, u)
+    }
+    assert !is_free_tier_model("unknown-free-preview")
+    assert is_unpriced_model_response(route, 200, "unknown-free-preview", 0.0, u)
+}
