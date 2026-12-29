@@ -118,7 +118,11 @@ pub struct ReceiptSummary {
     pub saved_usd: f64 = 0.0,
     pub saved_cache_usd: f64 = 0.0,
     pub pass_savings: PassSavingsBytes = PassSavingsBytes {},
+    pub saved_text_usd: f64 = 0.0,
+    pub tokens_saved: u64 = 0,
+    pub free_tier_requests: u64 = 0,
     pub models: Vec<str> = [],
+    pub additional_models: u64 = 0,
 }
 
 // ---------------------------------------------------------------------------
@@ -150,10 +154,15 @@ priv fn is_counted_llm_row(row: RequestRow) -> bool {
     row.status >= 200i64 && row.status < 300i64 && is_llm_inference_route(row.route)
 }
 
-/// Whether a recorded model request used tokens at no recorded price.
+priv fn receipt_free_model(model: str) -> bool {
+    model.ends_with("-free") || model.ends_with(":free") || model == "openrouter/free"
+}
+
+/// Whether a recorded model request used tokens without a known price.
 pub fn is_unpriced_row(row: RequestRow) -> bool {
-    let tokens = clamp_pos_u64(row.api_input) + clamp_pos_u64(row.api_cache_read)
-        + clamp_pos_u64(row.api_cache_write) + clamp_pos_u64(row.api_output)
+    if receipt_free_model(row.model) { return false }
+    let tokens = clamp_pos_u64(row.api_input).saturating_add(clamp_pos_u64(row.api_cache_read))
+        .saturating_add(clamp_pos_u64(row.api_cache_write)).saturating_add(clamp_pos_u64(row.api_output))
     is_counted_llm_row(row) && is_unpriced_usage(row.cost_usd, tokens)
 }
 
@@ -515,6 +524,13 @@ priv fn is_public_model_version_suffix(suffix: [u8]) -> bool {
 priv fn sanitize_generic_model_name(raw: str) -> str {
     if raw.len() == 0u64 || raw.len() > 80u64 {
         return ""
+    }
+    // Free billing suffixes alone never authorize displaying a deployment name.
+    match raw {
+        "deepseek-v4.1-flash-free" | "opencode/deepseek-v4.1-flash-free" | "deepseek/deepseek-v4.1-flash:free" => return "deepseek-v4.1-flash-free",
+        "muse-ember-1.1-free" | "opencode/muse-ember-1.1-free" => return "muse-ember-1.1-free",
+        "openrouter/free" | "gemini-helium" | "gemini-4-helium" => return raw.clone(),
+        _ => {},
     }
     let rb: [u8] = raw
     let ri: u64 = 0u64
@@ -1342,10 +1358,15 @@ pub fn build_receipt_summary(rows: [RequestRow], now_ms: i64, opts: ReceiptOptio
     let model_idx = std.Map.new<str, u64>()
     let model_accs: Vec<BucketAcc> = []
 
+    let tokens_saved: u64 = 0u64
+    let free_tier_requests: u64 = 0u64
     let si: u64 = 0u64
     while si < selected.len() {
         let r = selected[si]
         totals_acc_add(mut acc, r)
+        let removed = clamp_pos_u64(r.new_stripped_bytes) + clamp_pos_u64(r.replayed_stripped_bytes)
+        tokens_saved = tokens_saved.saturating_add(removed / 4u64)
+        if receipt_free_model(r.model) { free_tier_requests += 1u64 }
         let clean_model = sanitize_generic_model_name(r.model)
         if clean_model.len() > 0u64 {
             add_to_grouped_buckets(mut model_labels, mut model_idx, mut model_accs, clean_model, r)
@@ -1363,7 +1384,7 @@ pub fn build_receipt_summary(rows: [RequestRow], now_ms: i64, opts: ReceiptOptio
     sort_models_desc(mut model_buckets)
 
     let top_models: Vec<str> = []
-    let cap: u64 = if model_buckets.len() < 6u64 { model_buckets.len() } else { 6u64 }
+    let cap: u64 = std.num.min(model_buckets.len(), 5u64)
     let ti: u64 = 0u64
     while ti < cap {
         top_models.push(model_buckets[ti].label.clone())
@@ -1374,7 +1395,7 @@ pub fn build_receipt_summary(rows: [RequestRow], now_ms: i64, opts: ReceiptOptio
         period_label: label,
         requests: totals.requests,
         sessions: totals.sessions,
-        stripped_bytes: totals.new_stripped_bytes + totals.replayed_stripped_bytes,
+        stripped_bytes: totals.new_stripped_bytes.saturating_add(totals.replayed_stripped_bytes),
         new_stripped_bytes: totals.new_stripped_bytes,
         replayed_stripped_bytes: totals.replayed_stripped_bytes,
         api_input: totals.api_input,
@@ -1391,7 +1412,11 @@ pub fn build_receipt_summary(rows: [RequestRow], now_ms: i64, opts: ReceiptOptio
         saved_usd: totals.saved_usd,
         saved_cache_usd: totals.saved_cache_usd,
         pass_savings: totals.pass_savings,
+        saved_text_usd: totals.saved_usd - totals.saved_cache_usd,
+        tokens_saved,
+        free_tier_requests,
         models: top_models,
+        additional_models: model_buckets.len() - cap,
     }
 }
 
