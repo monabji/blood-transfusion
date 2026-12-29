@@ -231,6 +231,8 @@ priv enum ToolSchemaCtx {
     RootArray,
     ToolObj,
     ToolFuncObj,
+    FuncDeclArray,
+    FuncDecl,
     SchemaObj,
     PropertiesMap,
     LiteralSubtree,
@@ -343,13 +345,15 @@ priv fn write_minified_json_value(
                 } else if ctx == ToolSchemaCtx.ToolObj {
                     if key_str == "function" {
                         child_ctx = ToolSchemaCtx.ToolFuncObj
+                    } else if key_str == "functionDeclarations" && rules != ToolRules.LegacyV1 {
+                        child_ctx = ToolSchemaCtx.FuncDeclArray
                     } else if key_str == "input_schema" || key_str == "parameters" {
                         child_ctx = ToolSchemaCtx.SchemaObj
                     } else if key_str == "description" {
                         child_desc_cap = tool_top_desc_cap(rules)
                     }
-                } else if ctx == ToolSchemaCtx.ToolFuncObj {
-                    if key_str == "parameters" {
+                } else if ctx == ToolSchemaCtx.ToolFuncObj || ctx == ToolSchemaCtx.FuncDecl {
+                    if key_str == "parameters" || (ctx == ToolSchemaCtx.FuncDecl && key_str == "parametersJsonSchema") {
                         child_ctx = ToolSchemaCtx.SchemaObj
                     } else if key_str == "description" {
                         child_desc_cap = tool_top_desc_cap(rules)
@@ -375,6 +379,8 @@ priv fn write_minified_json_value(
             out.push_byte(91u8) // '['
             let elem_ctx: ToolSchemaCtx = if ctx == ToolSchemaCtx.RootArray {
                 ToolSchemaCtx.ToolObj
+            } else if ctx == ToolSchemaCtx.FuncDeclArray {
+                ToolSchemaCtx.FuncDecl
             } else if ctx == ToolSchemaCtx.SchemaObj {
                 ToolSchemaCtx.SchemaObj
             } else {
@@ -430,11 +436,40 @@ priv fn is_emitted_json_valid(emitted: [u8], root_byte: u8) -> bool fails { std.
     vp.at_end()
 }
 
+priv const MIN_GEMINI_TOOLS_SAVED: u64 = 256u64
+
+/// Whether a tool in the `tools_raw` array holds a Gemini `functionDeclarations` array. Only a key of the tool
+/// object itself counts, so a user property of that name does not.
+priv fn has_function_declarations(tools_raw: [u8]) -> bool fails { std.json.Bad } {
+    if !bytes_contains(tools_raw, b"\"functionDeclarations\"") {
+        return false
+    }
+    let p = std.json.Pull.with_surrogates(tools_raw, std.json.Surrogates.Reject)
+    p.enter_array()?
+    while true {
+        let .Some(kind) = p.next_elem_kind()? else { break }
+        if !(kind is .Object) {
+            p.skip_value()?
+            continue
+        }
+        p.enter_object()?
+        while true {
+            let .Some(k) = p.next_field_key()? else { break }
+            if std.json.key_str(k)? == "functionDeclarations" && p.peek_kind()? is .Array {
+                return true
+            }
+            p.skip_value()?
+        }
+    }
+    false
+}
+
 /// Pass 5 — Deterministic Tool-Schema Minifier (`Balanced` and `Aggressive`; `.None` otherwise).
 /// Pure function of `(tools[] bytes, mode)` so output is byte-identical from Turn 1 onward.
 /// Restricts description trimming and annotation dropping strictly to recognized tool/schema
 /// positions, preserves literal subtrees and user property names, rejects duplicate keys, and
-/// fails open on malformed JSON or lone surrogates.
+/// fails open on malformed JSON or lone surrogates. Gemini `functionDeclarations` get the same rules, and are
+/// left alone unless they shrink by 10% and 256 bytes.
 pub fn minify_tools_json_for_mode(tools_raw: [u8], mode: CompressionMode) -> Option<Vec<u8>> {
     if mode == CompressionMode.Passthrough || mode == CompressionMode.Safe {
         return .None
@@ -464,6 +499,12 @@ priv fn minify_tools_json_with_rules(tools_raw: [u8], rules: ToolRules) -> Optio
         }
         let res = out.into_vec()
         if is_emitted_json_valid(res.view_of(), 91u8)? && res.len() < tools_raw.len {
+            let saved: u64 = tools_raw.len - res.len()
+            if (saved < MIN_GEMINI_TOOLS_SAVED || saved * 10u64 < tools_raw.len)
+                && rules != ToolRules.LegacyV1 && has_function_declarations(tools_raw)?
+            {
+                return .None
+            }
             Option.Some(move res)
         } else {
             Option.None

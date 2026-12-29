@@ -375,3 +375,57 @@ test "description whitespace runs collapse to one space without touching single 
     assert compact_description_text("a b  c\td \t e\n#   f  g", 200u64) == "a b c d e\n f g"
     assert compact_description_source("x\t\ty z", "x\t\ty z", 200u64) == "x y z"
 }
+
+priv const GEMINI_TOOLS: str = r####"[
+  {
+    "functionDeclarations": [
+      {
+        "name": "read_file",
+        "description": "### Reads a file from the workspace.\n\nReturns numbered lines from an absolute path. Large files come back in windows, so pass an offset and a limit to continue. Binary files are rejected with an explanation of what was found instead.\n\nExamples:\n- read_file(\"/a/b.ts\")",
+        "parameters": {
+          "type": "OBJECT",
+          "required": ["path"],
+          "properties": {
+            "path": {"type": "STRING", "description": "The absolute path to the file to read from disk, normalized and never relative to the workspace root."},
+            "mode": {"type": "STRING", "enum": ["text", "raw  bytes"], "nullable": true},
+            "functionDeclarations": {"type": "STRING"}
+          }
+        },
+        "response": {"type": "OBJECT", "description": "Keep   this   text."}
+      },
+      {
+        "name": "run",
+        "description": "Runs a command.",
+        "parametersJsonSchema": {"type": "object", "required": ["cmd"], "properties": {"cmd": {"type": "string", "description": "The   command to run."}}}
+      }
+    ],
+    "googleSearch": {}
+  },
+  {"codeExecution": {"description": "a   b"}},
+  {"googleMaps": {"enableWidget": true}}
+]"####
+
+test "Gemini function declarations minify like other tools and keep everything else" {
+    let want = r####"[{"functionDeclarations":[{"name":"read_file","description":"Reads a file from the workspace.\nReturns numbered lines from an absolute path....","parameters":{"type":"OBJECT","required":["path"],"properties":{"path":{"type":"STRING","description":"The absolute path to the file to read from..."},"mode":{"type":"STRING","enum":["text","raw  bytes"],"nullable":true},"functionDeclarations":{"type":"STRING"}}},"response":{"type":"OBJECT","description":"Keep   this   text."}},{"name":"run","description":"Runs a command.","parametersJsonSchema":{"type":"object","required":["cmd"],"properties":{"cmd":{"type":"string","description":"The command to run."}}}}],"googleSearch":{}},{"codeExecution":{"description":"a   b"}},{"googleMaps":{"enableWidget":true}}]"####
+    for _ in 0u64..3u64 {
+        assert tools_min_str(GEMINI_TOOLS, CompressionMode.Aggressive) == want
+    }
+    // Minified bytes are already final, and the frozen v1 rules only strip whitespace here.
+    assert minify_tools_json(want) is .None
+    let .Some(v1) = minify_tools_json_legacy_v1(GEMINI_TOOLS) else { assert false; return }
+    assert std.text.from_utf8_lossy(v1.view_of()).contains("Large files come back in windows")
+}
+
+test "Gemini tools fail open on broken JSON and on savings under 10% or 256 bytes" {
+    assert minify_tools_json(GEMINI_TOOLS.replace("\"googleSearch\": {}", "\"googleSearch\": {")) is .None
+    assert minify_tools_json(GEMINI_TOOLS.replace("\"name\": \"run\",", "\"name\": \"run\", \"name\": \"run\",")) is .None
+    let decl = "{\"name\": \"t\", \"description\": \"ok\"}"
+    assert minify_tools_json("[{\"functionDeclarations\": [$decl]}]") is .None
+    // 300 bytes saved out of 4300 is under 10%.
+    let long = "n".repeat(4000u64)
+    let gap = " ".repeat(300u64)
+    assert minify_tools_json("[{\"functionDeclarations\":[{\"name\":\"$long\"}]$gap}]") is .None
+    assert minify_tools_json("[{\"functionDeclarations\":[{\"name\":\"${"n".repeat(1000u64)}\"}]$gap}]") is .Some(_)
+    // Other providers keep their old rule, even with a property of that name.
+    assert minify_tools_json("[{\"name\": \"t\", \"input_schema\": {\"properties\": {\"functionDeclarations\": {\"type\": \"array\"}}}}]") is .Some(_)
+}
