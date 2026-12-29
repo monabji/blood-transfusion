@@ -47,8 +47,9 @@ pub struct BlockCompression {
     pub pass_ver: i64,
 }
 
-/// Raw JSON string span metadata for one compressible `tool_result` text field.
+/// Original wire span of a quoted tool result or a complete image object.
 pub struct ToolResultTarget {
+    pub is_image: bool = false,
     pub tool_use_id: str,
     pub block_key: str,
     pub tool_name: str,
@@ -173,6 +174,7 @@ pub struct SpanEdit {
 /// Unified edit supporting quoted JSON string replacements (`"..."`) and raw JSON replacements of a
 /// whole array (`[...]`, Pass 5 `tools[]`) or object (`{...}`, Pass 5 `tool_addition`).
 pub struct RawSpanEdit {
+    priv is_image: bool = false,
     pub start: u64,
     pub end: u64,
     pub is_raw_json: bool,
@@ -866,7 +868,88 @@ priv fn parse_tool_input_meta(raw_input: [u8], mut meta: ToolCallMeta) fails { s
     }
 }
 
+/// Hash only decoded base64 characters, never the URI prefix, MIME metadata
+/// or JSON quoting. Plain strings borrow the wire. The nibble tables accept
+/// A-Z, a-z, 0-9, + and /, with at most two trailing padding characters.
+priv fn image_digest(bytes: [u8], uri: bool) -> str {
+    let start = 0u64
+    if uri {
+        if !std.bytes.starts_with(bytes, b"data:image/") { return "" }
+        let sep = std.bytes.find_byte(bytes, 11u64, bytes.len, 59u8)
+        if sep <= 11u64 || !std.bytes.starts_with(bytes[sep..bytes.len], b";base64,") { return "" }
+        start = sep + 8u64
+    }
+    if bytes.len - start < 1024u64 { return "" }
+    let end = bytes.len
+    for _ in 0..2u64 { if bytes[end - 1u64] == 61u8 { end -= 1u64 } }
+    let lo: [u8; 16] = [42, 62, 62, 62, 62, 62, 62, 62, 62, 62, 60, 21, 20, 20, 20, 21]
+    let hi: [u8; 16] = [0, 0, 1, 2, 4, 8, 16, 32, 0, 0, 0, 0, 0, 0, 0, 0]
+    if std.bytes.find_stop_nibble_not(bytes, start, end, lo, hi) != end { return "" }
+    sha256_hex(bytes[start..bytes.len])
+}
+
+/// Read a provider's image source. Reject duplicate fields rather than
+/// hashing one value and replacing an object the upstream interprets differently.
+priv fn scan_image_source(mut p: std.json.Pull, route: RouteKind) -> str fails { std.json.Bad } {
+    let scratch = std.bytes.Bytes.new()
+    if route == .OpenAiResponses {
+        if !(p.peek_kind()? is .Str) { p.skip_value()?; return "" }
+        return image_digest(p.read_str_bytes(mut scratch)?, true)
+    }
+    let chat = route == RouteKind.OpenAiChatCompletions
+    let gemini = route == RouteKind.GoogleGemini
+    let kind = chat || gemini
+    let mime = chat
+    let seen = 0u8
+    let hash = ""
+    if !gemini && !(p.peek_kind()? is .Object) { p.skip_value()?; return "" }
+    p.enter_object()?
+    while true {
+        let .Some(k) = p.next_field_key()? else { break }
+        let field: u8 = if std.json.key_eq(k, if chat { "url" } else { "data" }) { 1u8 }
+            else if !chat && std.json.key_eq(k, if gemini { "mimeType" } else { "media_type" }) { 2u8 }
+            else if !chat && !gemini && std.json.key_eq(k, "type") { 4u8 }
+            else { 0u8 }
+        if field == 0u8 { p.skip_value()?; continue }
+        if (seen & field) != 0u8 { fail std.json.Bad { at: p.offset(), expected: "unique image field", found: .Other } }
+        seen = seen | field
+        let value = p.read_str_bytes(mut scratch)?
+        if field == 1u8 { hash = image_digest(value, chat) }
+        else if field == 2u8 { mime = value.len > 6u64 && std.bytes.starts_with(value, b"image/") }
+        else { kind = value == b"base64" }
+    }
+    if gemini && seen != 3u8 { fail std.json.Bad { at: p.offset(), expected: "inlineData mimeType and data", found: .Other } }
+    if kind && mime { hash } else { "" }
+}
+
+priv fn image_stub(route: RouteKind, hash: str) -> str {
+    let label = "[duplicate image omitted by transfusion: identical to earlier image in this session (sha256:${short_hash8_str(hash)})]"
+    if route == .GoogleGemini { return "{\"text\":\"$label\"}" }
+    let kind = if route == .OpenAiResponses { "input_text" } else { "text" }
+    "{\"type\":\"$kind\",\"text\":\"$label\"}"
+}
+
+/// Retain even small image-bearing conversations so a warm turn never
+/// needs to hash the payload again. The total checkpoint budget still applies.
+priv fn has_image_target(targets: Vec<ToolResultTarget>) -> bool {
+    for t in targets.view_of() { if t.is_image { return true } }
+    false
+}
+
+priv fn add_image_target(
+    mut targets: Vec<ToolResultTarget>, turn: u64, elem: u64, start: u64, end: u64, move hash: str,
+) {
+    // The ordinal also distinguishes parallel tool results and reused call ids.
+    let key = "img:$turn.${targets.len()}:$elem"
+    targets.push(ToolResultTarget {
+        is_image: true, tool_use_id: "image", block_key: key, tool_name: "", file_path: "",
+        meta_known: false, has_explicit_range: false, is_error: false, is_multi_part: true,
+        turn_index: turn, span_start: start, span_end: end, content_hash: hash, orig_bytes: end - start,
+    })
+}
+
 priv fn scan_tool_result_array_content(
+    route: RouteKind,
     body: [u8],
     arr_base: u64,
     arr_raw: [u8],
@@ -894,6 +977,13 @@ priv fn scan_tool_result_array_content(
         }
         if check.next_elem_kind()? is .Some(_) { return true }
     }
+    let user_images = route == .OpenAiChatCompletions && tool_use_id.len() == 0u64
+    let source_key = if route == .AnthropicMessages { "source" } else { "image_url" }
+    let image_type = match route {
+        .AnthropicMessages => "image",
+        .OpenAiChatCompletions => "image_url",
+        _ => "input_image",
+    }
     let codex_header = false
     let first_target = targets.len()
     let elem_idx: u64 = 0u64
@@ -901,6 +991,10 @@ priv fn scan_tool_result_array_content(
         let .Some(kind) = p.next_elem_kind()? else { break }
         if kind is .Object {
             p.enter_object()?
+            let obj_start = arr_base + p.offset() - 1u64
+            let image = ""
+            let source_seen = false
+            let marked = false
             let el_type: str = ""
             let type_count: u64 = 0u64
             let text_count: u64 = 0u64
@@ -919,8 +1013,16 @@ priv fn scan_tool_result_array_content(
                     } else {
                         p.skip_value()?
                     }
+                } else if std.json.key_eq(fk, source_key) {
+                    if source_seen { return false }
+                    source_seen = true
+                    image = scan_image_source(mut p, route)?
+                } else if std.json.key_eq(fk, "cache_control") {
+                    marked = true
+                    p.skip_value()?
                 } else if std.json.key_eq(fk, "text") {
                     text_count += 1u64
+                    if user_images { p.skip_value()?; continue }
                     if p.peek_kind()? is .Str && text_count == 1u64 {
                         save_previous_decode(mut ctx_meta, targets, mut target_scratch)
                         let ls = skip_json_ws(arr_raw, p.offset())
@@ -960,7 +1062,11 @@ priv fn scan_tool_result_array_content(
                 if !is_text_el || el_type != "input_text" { return true }
                 if elem_idx == 0u64 { elem_idx += 1u64; continue }
             }
-            if is_text_el && is_valid_quoted_span(body, t_start, t_end) {
+            if el_type == image_type && image.len() > 0u64 && text_count == 0u64 && !marked
+                && !meta.has_explicit_range && !meta.has_sensitive_path && !meta.ambiguous_path {
+                add_image_target(mut targets, turn_index, elem_idx, obj_start, arr_base + p.offset(), move image)
+            }
+            if !user_images && is_text_el && is_valid_quoted_span(body, t_start, t_end) {
                 targets.push(ToolResultTarget {
                     tool_use_id: tool_use_id.clone(),
                     block_key: make_array_block_key(tool_use_id, elem_idx, meta.has_explicit_range),
@@ -984,7 +1090,7 @@ priv fn scan_tool_result_array_content(
         }
         elem_idx += 1u64
     }
-    if elem_idx == 1u64 && targets.len() > first_target {
+    if elem_idx == 1u64 && targets.len() > first_target && !targets[first_target].is_image {
         ctx_meta.last_decoded_tidx = Option.Some(first_target)
         ctx_meta.last_decoded_span_start = targets[first_target].span_start
         ctx_meta.last_decoded_span_end = targets[first_target].span_end
@@ -1196,7 +1302,7 @@ priv fn scan_anthropic_user_block_pull(
             return true
         } else if content_is_arr && c_local_end > c_local_start && c_local_end <= buf.len {
             return scan_tool_result_array_content(
-                body,
+                .AnthropicMessages, body,
                 base_off + c_local_start,
                 buf[c_local_start..c_local_end],
                 tool_use_id,
@@ -1558,6 +1664,12 @@ priv fn scan_openai_chat_message(
             acc.feed_user_content_raw(body[c_local_start..c_local_end], mut fp_scratch)?
         }
     }
+    if role == "user" && c_is_arr {
+        return scan_tool_result_array_content(
+            .OpenAiChatCompletions, body, c_local_start, body[c_local_start..c_local_end],
+            "", ToolCallMeta {}, false, turn_index, mut target_scratch, mut targets, mut ctx_meta,
+        )?
+    }
     if role == "tool" && id_count == 1u64 && tool_call_id.len() > 0u64 && content_count == 1u64 {
         let meta: ToolCallMeta = tool_calls.lookup(tool_call_id)
         if c_is_str {
@@ -1587,7 +1699,7 @@ priv fn scan_openai_chat_message(
             }
         } else if c_is_arr && c_local_end > c_local_start && c_local_end <= body.len {
             if !scan_tool_result_array_content(
-                body,
+                .OpenAiChatCompletions, body,
                 c_local_start,
                 body[c_local_start..c_local_end],
                 tool_call_id,
@@ -1908,7 +2020,7 @@ priv fn scan_openai_responses_item(
             }
         } else if o_is_arr && o_local_end > o_local_start && o_local_end <= body.len {
             if !scan_tool_result_array_content(
-                body,
+                .OpenAiResponses, body,
                 o_local_start,
                 body[o_local_start..o_local_end],
                 call_id,
@@ -2052,16 +2164,22 @@ priv fn scan_gemini_content(body: [u8], mut p: std.json.Pull, mut st: ScanState)
     if model { st.ctx.last_assistant_end = p.offset() }
     let turn = st.group.next(false)
     let part = 0u64
+    let first_target = st.targets.len()
     parts.enter_array()?
     while true {
         let .Some(_) = parts.next_elem_kind()? else { break }
+        let obj_start = base + skip_json_ws(raw, parts.offset())
         parts.enter_object()?
+        let image = ""
         let seen = false
         while true {
             let .Some(k) = parts.next_field_key()? else { break }
             let call = std.json.key_eq(k, "functionCall")
             if call || std.json.key_eq(k, "functionResponse") {
                 if seen || call != model || !scan_gemini_function(raw, mut parts, mut st, call, turn, part, base)? { return false }
+            } else if std.json.key_eq(k, "inlineData") {
+                if seen { return false }
+                if model { parts.skip_value()? } else { image = scan_image_source(mut parts, .GoogleGemini)? }
             } else if std.json.key_eq(k, "text") {
                 if seen { return false }
                 let start = base + skip_json_ws(raw, parts.offset())
@@ -2076,7 +2194,21 @@ priv fn scan_gemini_content(body: [u8], mut p: std.json.Pull, mut st: ScanState)
             }
             seen = true
         }
+        if image.len() > 0u64 {
+            add_image_target(mut st.targets, turn, part, obj_start, base + parts.offset(), move image)
+        }
         part += 1u64
+    }
+    // Anchor image-only conversations before a later textual follow-up can
+    // change their session id. Reuse the digest instead of hashing pixels twice.
+    if !st.top.acc.has_user() {
+        for at in first_target..st.targets.len() {
+            if st.targets[at].is_image {
+                update_framed(mut st.top.acc.user_h, "usr_img", st.targets[at].content_hash)
+                st.top.acc.has_user = true
+                break
+            }
+        }
     }
     part > 0u64
 }
@@ -2548,11 +2680,15 @@ priv fn splice_with_settled(
     while k < n || j < n_settled {
         if j < n_settled && (k == n || settled.edits[j].start < edits[order[k]].start) {
             let se = settled.edits[j]
-            if se.start < pos || !is_valid_quoted_span(orig, se.start, se.end) {
+            let literal = settled.literals.view_range(se.at, se.at + se.len)
+            let valid = if literal.len > 0u64 && literal[0] == 123u8 {
+                se.end <= orig.len && se.end > se.start && orig[se.start] == 123u8 && orig[se.end - 1u64] == 125u8
+            } else { is_valid_quoted_span(orig, se.start, se.end) }
+            if se.start < pos || !valid {
                 return .None
             }
             out.push_bytes(orig[pos..se.start])
-            out.push_bytes(settled.literals.view_range(se.at, se.at + se.len))
+            out.push_bytes(literal)
             pos = se.end
             j += 1u64
             continue
@@ -2572,6 +2708,7 @@ priv fn splice_with_settled(
                 return .None
             }
             out.push_bytes(orig[pos..ed.start])
+            if ed.is_image { placed.push(PlacedEdit { start: ed.start, end: ed.end, at: out.len(), len: raw.len }) }
             out.push_bytes(raw)
         } else {
             if !is_valid_quoted_span(orig, ed.start, ed.end) {
@@ -3080,7 +3217,7 @@ priv fn process_request_prefix_with_timeout(
         let is_sens = is_sensitive_file_path(t.file_path)
         keys.push(make_block_cache_key(session_id, t.block_key, t.content_hash))
         sensitive_flags.push(is_sens)
-        bypassed.push(t.has_explicit_range || is_sens)
+        bypassed.push(t.is_image || t.has_explicit_range || is_sens)
         pi += 1u64
     }
 
@@ -3660,7 +3797,7 @@ priv fn process_request_prefix_fixed_repair(
             cp.scan = move state
             cp.settled = move settled
             stored_opt = Option.Some(move cp)
-        } else if may_capture {
+        } else if may_capture || has_image_target(state.targets) {
             if capture_checkpoint(move key, body, move state) is .Some(got) {
                 let cp = move got
                 cp.settled = move settled
@@ -3989,13 +4126,16 @@ priv fn resolve_scanned_request(
         }
     }
 
+    let text_miss = false
     let has_any_confirmed_miss: bool = false
     let has_any_hit: bool = n_settled > 0u64
     let hc: u64 = 0u64
     while hc < n_targets {
         if !bypassed[hc] {
-            if (cached_entries[hc] is .None) && (db_resolved[hc] is .None) { has_any_confirmed_miss = true }
-            else { has_any_hit = true }
+            if (cached_entries[hc] is .None) && (db_resolved[hc] is .None) {
+                has_any_confirmed_miss = true
+                if !scan.targets[hc].is_image { text_miss = true }
+            } else { has_any_hit = true }
         }
         hc += 1u64
     }
@@ -4058,7 +4198,7 @@ priv fn resolve_scanned_request(
 
     // Lazily materialize query context only for misses in Balanced and Aggressive modes.
     let need_ctx: bool =
-        has_any_confirmed_miss
+        text_miss
         && (mode == transfusion.compress.CompressionMode.Balanced
             || mode == transfusion.compress.CompressionMode.Aggressive)
     let comp_ctx: transfusion.compress.CompressContext = if need_ctx {
@@ -4102,7 +4242,12 @@ priv fn resolve_scanned_request(
 
     // Step 3: resolve targets in chronological order, tracking strictly transcript-local bases.
     let edits: Vec<RawSpanEdit> = []
-    let block_edits_count: u64 = 0u64
+    // Only earlier images in this session's actual history can be referenced.
+    // A checkpoint already holds their digests, including on a branch rewind.
+    let images = std.Map.new<str, bool>()
+    for at in 0..n_settled {
+        if scan.targets[at].is_image { images.insert(scan.targets[at].content_hash.clone(), true) }
+    }
     let i: u64 = n_settled
     while i < n_targets {
         if bypassed[i] {
@@ -4110,6 +4255,8 @@ priv fn resolve_scanned_request(
             continue
         }
         let t = scan.targets[i]
+        let duplicate = t.is_image && images.contains_str(t.content_hash)
+        if t.is_image && !duplicate { images.insert(t.content_hash.clone(), true) }
         let resolved_opt: Option<BlockCacheEntry> = match cached_entries[i].clone() {
             .Some(e) => Option.Some(e),
             .None => db_resolved[i].clone(),
@@ -4139,10 +4286,13 @@ priv fn resolve_scanned_request(
                     if !is_readonly_route {
                         res.replayed_stripped_bytes += hit.orig_bytes.saturating_sub(hit.comp_bytes)
                     }
-                    block_edits_count += 1u64
+                    if t.is_image && (!duplicate || hit.comp_text != image_stub(route, t.content_hash)) {
+                        return PrefixProcessResult { fail_open: true, orig_bytes: body.len, sent_bytes: body.len, model: res.model, stream: res.stream }
+                    }
                     edits.push(RawSpanEdit {
                         start: t.span_start,
                         end: t.span_end,
+                        is_image: t.is_image,
                         is_raw_json: false,
                         text: hit.comp_text,
                         raw_bytes: [],
@@ -4154,6 +4304,30 @@ priv fn resolve_scanned_request(
                 // A --no-db miss at capacity may already have been sent raw: never compress it.
                 if misses_stay_raw {
                     if memory_only { fresh[i - n_settled].kind = SettledKind.SealedRaw }
+                    i += 1u64
+                    continue
+                }
+                if t.is_image {
+                    let stub = if duplicate { image_stub(route, t.content_hash) } else { "" }
+                    let edit_idx: Option<u64> = if duplicate {
+                        edits.push(RawSpanEdit {
+                            start: t.span_start, end: t.span_end, is_image: true,
+                            is_raw_json: false, text: stub.clone(), raw_bytes: [],
+                        })
+                        Option.Some(edits.len() - 1u64)
+                    } else { Option.None }
+                    if stage_blocks {
+                        staged_blocks.push(StagedBlock {
+                            target_idx: i, key: keys[i].clone(), tool_use_id: eff_block_keys[i].clone(),
+                            content_hash: t.content_hash.clone(), edit_idx, span_start: t.span_start,
+                            span_end: t.span_end, policy_slot: Option.None,
+                            entry: BlockCacheEntry {
+                                pass_ver: transfusion.compress.PIPELINE_PASS_VER, pass_name: "dedup",
+                                orig_bytes: t.orig_bytes, comp_bytes: if duplicate { stub.len() } else { t.orig_bytes },
+                                comp_text: stub, unchanged: !duplicate,
+                            },
+                        })
+                    }
                     i += 1u64
                     continue
                 }
@@ -4297,7 +4471,6 @@ priv fn resolve_scanned_request(
 
                 let edit_idx_opt: Option<u64> = if !unchanged {
                     let eidx = edits.len()
-                    block_edits_count += 1u64
                     edits.push(RawSpanEdit {
                         start: t.span_start,
                         end: t.span_end,
@@ -4442,7 +4615,11 @@ priv fn resolve_scanned_request(
                 policies[slot].inserted = !lost && !is_readonly_route
                 policies[slot].name = win.pass_name.clone()
             } else {
+                let t = scan.targets[sb.target_idx]
                 if lost {
+                    if t.is_image && !win.unchanged && win.comp_text != sb.entry.comp_text {
+                        return PrefixProcessResult { fail_open: true, orig_bytes: body.len, sent_bytes: body.len, model: res.model, stream: res.stream }
+                    }
                     if sb.edit_idx is .Some(eidx) {
                         edits[eidx].text = if win.unchanged { "" } else { win.comp_text.clone() }
                     } else if !win.unchanged && win.comp_text.len() > 0u64 {
@@ -4453,8 +4630,12 @@ priv fn resolve_scanned_request(
                     }
                 }
                 if !is_readonly_route && !win.unchanged && win.comp_text.len() > 0u64 {
-                    let t = scan.targets[sb.target_idx]
-                    if !t.has_sensitive_path {
+                    if t.is_image {
+                        // Never materialize the original image as inspection text.
+                        let saved = t.orig_bytes.saturating_sub(win.comp_bytes)
+                        res.pass_savings.dedup += saved
+                        res.new_stripped_bytes += saved
+                    } else if !t.has_sensitive_path {
                         credit_block(mut res, InspectionSource {
                             idx: sb.target_idx, id: t.tool_use_id, name: t.tool_name, path: t.file_path,
                             pass: win.pass_name, screened: !lost,
@@ -4463,6 +4644,13 @@ priv fn resolve_scanned_request(
                 }
             }
             bi += 1u64
+        }
+    }
+
+    if store_missed && (route == .GoogleGemini || images.len() > 0u64) {
+        return PrefixProcessResult {
+            fail_open: true, store_missed: true, store_wait_ns: res.store_wait_ns,
+            orig_bytes: body.len, sent_bytes: body.len, model: res.model, stream: res.stream,
         }
     }
 
@@ -4583,6 +4771,11 @@ priv fn resolve_scanned_request(
         if ed.is_raw_json || ed.text.len() > 0u64 {
             if !ed.is_raw_json {
                 final_block_mods += 1u64
+            }
+            // Keep staged replacements as text until all SQLite/LRU winners are known.
+            if ed.is_image {
+                ed.is_raw_json = true
+                ed.raw_bytes = std.bytes.of_str(ed.text)
             }
             final_edits.push(ed)
         }

@@ -2744,3 +2744,85 @@ test "Gemini malformed shapes and ambiguous response keys fail open before any e
         assert result.fail_open && result.rewritten is .None
     }
 }
+
+test "image dedup splices whole objects on all four wires and settles exact literals" {
+    let data = "ab+/".repeat(4608u64)
+    let uri = "data:image/png;base64,$data"
+    let chat = "{\"type\":\"image_url\",\"image_url\":{\"url\":\"$uri\"}}"
+    let cases: Vec<(RouteKind, str, str, str)> = [
+        (.AnthropicMessages, r#"{"messages":[{"role":"user","content":"look"},{"role":"user","content":[{"type":"tool_result","tool_use_id":"id","content":["#,
+            "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"$data\"}}", "]}]}]}"),
+        (.OpenAiChatCompletions, r#"{"messages":[{"role":"user","content":"look"},{"role":"tool","tool_call_id":"id","content":["#, chat.clone(), "]}]}"),
+        (.OpenAiChatCompletions, r#"{"messages":[{"role":"user","content":"look"},{"role":"user","content":["#, chat, "]}]}"),
+        (.OpenAiResponses, r#"{"input":[{"role":"user","content":"look"},{"type":"function_call_output","call_id":"id","output":["#,
+            "{\"type\":\"input_image\",\"image_url\":\"$uri\"}", "]}]}"),
+        (.GoogleGemini, r#"{"contents":[{"parts":[{"text":"look"}]},{"parts":["#,
+            "{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"$data\"}}", "]}]}"),
+    ]
+    for (route, head, img, tail) in cases.view_of() {
+        let different = img.replace("ab+/", "cb+/")
+        let body = "$head$img, $different, $img$tail"
+        let hash = sha256_hex(data)
+        let stub = image_stub(route, hash)
+        let expected = "$head$img, $different, $stub$tail"
+        for mode in [transfusion.compress.CompressionMode.Safe, .Balanced, .Aggressive, .Passthrough] {
+            let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+            defer { let _ = std.sync.Mutex.into_inner(move mu) }
+            for i in 0..2u64 {
+                let r = process_request_prefix_mode(route, body, "", "", mode, mu, .None)
+                assert !r.fail_open && r.inspections.len() == 0u64
+                if mode == .Passthrough {
+                    assert r.rewritten is .None && r.blocks_modified == 0u64
+                    continue
+                }
+                assert r.blocks_seen == 3u64 && r.blocks_modified == 1u64
+                let .Some(wire) = r.rewritten else { assert false; return }
+                assert std.text.from_utf8_lossy(wire.view_of()) == expected
+                let saved = img.len() - stub.len()
+                assert r.pass_savings.dedup == (if i == 0u64 { saved } else { 0u64 })
+                assert r.replayed_stripped_bytes == (if i == 1u64 { saved } else { 0u64 })
+            }
+            assert mu.with { mut st => st.checkpoints.resumed } == 1u64
+        }
+    }
+}
+
+test "image dedup requires exact eligible base64 and never crosses sessions" {
+    let data = "a".repeat(1024u64)
+    let head = r#"{"contents":[{"parts":[{"text":"look"}]},{"parts":["#
+    let img = "{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"$data\"}}"
+    let pair = "$head$img,$img]}]}"
+    let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+    defer { let _ = std.sync.Mutex.into_inner(move mu) }
+    for body in [pair.replace(data, "a".repeat(1023u64)), pair.replace(data, "$data!"), pair.replace("image/png", "audio/wav")] {
+        let r = process_request_prefix_mode(.GoogleGemini, body, "", "", .Safe, mu, .None)
+        assert !r.fail_open && r.blocks_seen == 0u64 && r.rewritten is .None
+    }
+    for id in ["one", "two"] {
+        let r = process_request_prefix_mode(.GoogleGemini, pair, "", id, .Safe, mu, .None)
+        assert !r.fail_open && r.blocks_modified == 1u64 && r.cache_misses == 2u64
+    }
+    let bad = pair.replace("\"data\":", "\"data\":\"xxx\",\"data\":")
+    assert process_request_prefix_mode(.GoogleGemini, bad, "", "", .Safe, mu, .None).fail_open
+}
+
+test "image dedup restores raw stubs from SQLite and reuses a 9 MB Gemini screenshot checkpoint" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = dir.join("image.sqlite")?
+        let img = "{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"${"YWJj".repeat(256u64)}\"}}"
+        let body = "{\"contents\":[{\"parts\":[$img,$img]}]}"
+        let first = w4b_lifetime(db, .GoogleGemini, .Safe, [body.clone()])
+        let replay = w4b_lifetime(db, .GoogleGemini, .Aggressive, [body])
+        assert !first[0].fail_open && !replay[0].fail_open && replay[0].text == first[0].text
+        assert first[0].saved.dedup > 0u64 && replay[0].replayed == first[0].saved.dedup && replay[0].fresh == 0u64
+        let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+        defer { let _ = std.sync.Mutex.into_inner(move mu) }
+        let big = "{\"contents\":[{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"${"YWJj".repeat(2_300_000u64)}\"}}]}"
+        let a = process_request_prefix_mode(.GoogleGemini, "$big]}", "", "", .Safe, mu, .None)
+        let b = process_request_prefix_mode(.GoogleGemini, "$big,{\"parts\":[{\"text\":\"continue\"}]}]}", "", "", .Safe, mu, .None)
+        assert !a.fail_open && !b.fail_open && a.session_id == b.session_id && a.cache_misses == 1u64
+        assert b.cache_hits == 1u64 && b.rewritten is .None && mu.with { mut st => st.checkpoints.resumed } == 1u64
+    }
+}
