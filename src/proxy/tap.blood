@@ -577,8 +577,10 @@ priv fn merge_openai_input(
     details_key: str,
     mut usage: UsageTokens,
 ) fails { std.json.Bad } {
+    let cached = 0u64
     if tap_object(u, details_key)? is .Some(det) {
         if det.opt_u64("cached_tokens")? is .Some(c) {
+            cached = c
             usage.cache_read = c
         }
         if det.opt_u64("cache_write_tokens")? is .Some(w) {
@@ -591,7 +593,26 @@ priv fn merge_openai_input(
             }
         }
     }
-    if u.opt_u64(total_key)? is .Some(total) {
+    let total_tokens = u.opt_u64(total_key)?
+    if total_key == "prompt_tokens" {
+        // DeepSeek may also send OpenAI details. Prefer a positive detailed count
+        // and choose the read count before splitting the inclusive prompt total.
+        if cached == 0 {
+            if u.opt_u64("prompt_cache_hit_tokens")? is .Some(hit) {
+                usage.cache_read = hit
+            } else if u.opt_u64("prompt_cache_miss_tokens")? is .Some(miss) {
+                if total_tokens is .Some(total) {
+                    usage.cache_read = total.saturating_sub(miss).saturating_sub(usage.cache_write)
+                }
+            }
+        }
+        if total_tokens is .None {
+            if u.opt_u64("prompt_cache_miss_tokens")? is .Some(miss) {
+                usage.input = miss
+            }
+        }
+    }
+    if total_tokens is .Some(total) {
         usage.input = total.saturating_sub(usage.cache_read).saturating_sub(usage.cache_write)
     }
 }

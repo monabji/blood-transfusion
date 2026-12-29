@@ -320,3 +320,29 @@ test "complete content frames and arbitrary splits preserve usage and event boun
         pos += 1u64
     }
 }
+
+test "DeepSeek cache counters split chat prompt totals exactly once" {
+    for fields in [
+        r#""prompt_tokens":100,"prompt_cache_hit_tokens":80,"prompt_cache_miss_tokens":20"#,
+        r#""prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":80"#,
+        r#""prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":80},"prompt_cache_hit_tokens":40,"prompt_cache_miss_tokens":60"#,
+        r#""prompt_cache_hit_tokens":80,"prompt_cache_miss_tokens":20"#,
+        r#""prompt_tokens":100,"prompt_cache_miss_tokens":20"#,
+    ] {
+        let s = nullable_usage_sse(.OpenAiChatCompletions, "data: {\"usage\":null}\n\ndata: {\"usage\":{$fields,\"completion_tokens\":3}}\n\n")
+        assert s.tap_ok && s.usage == UsageTokens { input: 20, cache_read: 80, output: 3 }
+    }
+}
+
+test "DeepSeek JSON cache hits coexist with cache writes and saturate oversized hits" {
+    let tap = ResponseTap.new(TapConfig {
+        route: .OpenAiChatCompletions, status: 200, is_sse: false, is_json: true,
+        encoding: .Identity, record_body: false, record_max_bytes: 0,
+    })
+    tap.on_chunk(r#"{"model":"deepseek-v4.1-flash","usage":{"prompt_tokens":100,"prompt_cache_hit_tokens":70,"prompt_tokens_details":{"cache_write_tokens":10},"completion_tokens":6}}"#)
+    let s = tap.finish()
+    assert s.tap_ok && s.model == "deepseek-v4.1-flash"
+    assert s.usage == UsageTokens { input: 20, cache_read: 70, cache_write: 10, output: 6 }
+    let big = nullable_usage_sse(.OpenAiChatCompletions, "data: {\"usage\":{\"prompt_tokens\":20,\"prompt_cache_hit_tokens\":30}}\n\n")
+    assert big.tap_ok && big.usage == UsageTokens { cache_read: 30 }
+}
