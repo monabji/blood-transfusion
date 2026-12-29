@@ -1,0 +1,202 @@
+namespace transfusion
+
+/// A signature and header chunk with the given size, enough for the checks here.
+priv fn rpng_fake(width: u32, height: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\x89PNG\r\n\x1a\n")
+    b.push_u32_be(13u32)
+    b.push_bytes(b"IHDR")
+    b.push_u32_be(width)
+    b.push_u32_be(height)
+    b
+}
+
+priv fn rpng_receipt(args: [str]) -> ReceiptArgs {
+    match parse_cli_args(args) {
+        .Ok(.Receipt(r)) => r,
+        _ => { assert false; ReceiptArgs { db_path: "", opts: ReceiptOptions {}, color_choice: .Never, copy: false } },
+    }
+}
+
+test "receipt png: only a real signature and header are accepted" {
+    let .Some(ok) = rpng_parse(rpng_fake(2400u32, 1260u32)) else { assert false; return }
+    assert ok.width == 2400u32 && ok.height == 1260u32 && ok.bytes.len() == 24u64
+    assert rpng_parse(rpng_fake(0u32, 1260u32)) is .None
+    let texts: [str; 4] = ["", "PNG", "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>", "GIF89a, padded to the length of a header"]
+    for text in texts {
+        let b = std.bytes.Bytes.new()
+        b.push_str(text)
+        assert rpng_parse(move b) is .None
+    }
+    let short = std.bytes.Bytes.new()
+    short.push_bytes(b"\x89PNG\r\n\x1a\n")
+    assert rpng_parse(move short) is .None
+    // Each signature byte matters, including the ones a text-mode copy would damage.
+    let i = 0u64
+    while i < 8u64 {
+        let good = rpng_fake(2400u32, 1260u32)
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(good.view_of()[0..i])
+        bad.push_byte(good.view_of()[i] ^ 1u8)
+        bad.push_bytes(good.view_of()[i + 1..])
+        assert rpng_parse(move bad) is .None
+        i += 1
+    }
+}
+
+test "receipt png: the preferred installed converter wins" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", std.r#test.TempDir.path(dir))
+            assert rpng_rasterizers().len() == 0u64
+            let .Err(msg) = render_svg_to_png("<svg/>") else { assert false; return }
+            for word in ["rsvg-convert", "librsvg", "resvg", "magick", "qlmanage", "--svg"] { assert msg.contains(word) }
+            // Installed from least to most preferred, so each one must take over from the last.
+            for name in ["qlmanage", "magick", "resvg", "rsvg-convert"] {
+                std.sys.Fs.symlink("/bin/sh", dir.join(name)?)?
+                assert rpng_rasterizers()[0].name == name
+            }
+            let all = rpng_rasterizers()
+            assert all.len() == 4u64 && all[1].name == "resvg" && all[2].name == "magick" && all[3].name == "qlmanage"
+        }
+    }
+}
+
+test "receipt png: converter arguments match each program" {
+    assert rpng_args("rsvg-convert", "/d") == ["-w", "2400", "-h", "1260", "-f", "png", "-o", "/d/receipt.png", "/d/receipt.svg"]
+    assert rpng_args("resvg", "/d") == ["--width", "2400", "--height", "1260", "/d/receipt.svg", "/d/receipt.png"]
+    assert rpng_args("magick", "/d")
+        == ["-background", "#0a0b0e", "-density", "192", "/d/receipt.svg", "-resize", "2400x1260!", "-strip", "PNG:/d/receipt.png"]
+    assert rpng_args("qlmanage", "/d") == ["-t", "-s", "2400", "-o", "/d", "/d/receipt.svg"]
+}
+
+test "receipt png: failures name the converter, write nothing and leave no temporary files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let bin = dir.join("bin")?
+        let tmp = dir.join("tmp")?
+        std.sys.Fs.create_dir_mode(bin, 448u32)?
+        std.sys.Fs.create_dir_mode(tmp, 448u32)?
+        let out = dir.join("card.png")?
+        std.sys.Fs.write_atomic(out, "previous card")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", bin)
+            std.sys.Env.Test.set("TMPDIR", tmp)
+            let link = std.path.join(bin, "rsvg-convert")
+            // One program that fails, and one that succeeds without writing an image.
+            for target in ["/usr/bin/false", "/usr/bin/true"] {
+                std.sys.Fs.symlink(target, link)?
+                let .Err(msg) = render_svg_to_png("<svg/>") else { assert false; return }
+                assert msg.contains("rsvg-convert")
+                assert run_receipt_png(ReceiptOutput { text: "<svg/>", requests: 1 }, out, false) == 1u8
+                assert std.sys.Fs.list(tmp)?.len() == 0u64
+                std.sys.Fs.remove(link)?
+            }
+            assert std.sys.Fs.read_text(out)? == "previous card"
+            // An empty receipt has nothing to copy, so it needs no converter either.
+            assert run_receipt_png(ReceiptOutput { text: "<svg/>", requests: 0 }, "", true) == 0u8
+        }
+    }
+}
+
+test "receipt png: temporary directories are private and never repeat" {
+    provide { std.sys.Host } {
+        let .Some(a) = rpng_temp_dir() else { assert false; return }
+        defer { let _ = try std.sys.Fs.remove_tree(a) }
+        let .Some(b) = rpng_temp_dir() else { assert false; return }
+        defer { let _ = try std.sys.Fs.remove_tree(b) }
+        assert a != b
+        assert std.sys.Fs.stat(a)?.mode & 511u16 == 448u16
+    }
+}
+
+test "receipt png: AppleScript paths cannot leave their string" {
+    let .Some(plain) = rpng_applescript("/tmp/a b/receipt.png") else { assert false; return }
+    assert plain == "set the clipboard to (read (POSIX file \"/tmp/a b/receipt.png\") as «class PNGf»)"
+    let .Some(odd) = rpng_applescript("/t\"mp\\x") else { assert false; return }
+    assert odd.contains("POSIX file \"/t\\\"mp\\\\x\")")
+    assert rpng_applescript("/tmp/a\nb") is .None
+}
+
+test "receipt png: only image clipboard programs for this session are used" {
+    provide { std.sys.Host } {
+        if std.os.target() is .MacOs { return }
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        for name in ["wl-copy", "xclip", "xsel", "osascript"] { std.sys.Fs.symlink("/bin/sh", dir.join(name)?)? }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", std.r#test.TempDir.path(dir))
+            assert rpng_clipboard_tools().len() == 0u64
+            assert copy_png_to_clipboard(b"x") is .None
+            std.sys.Env.Test.set("DISPLAY", ":0")
+            let x11 = rpng_clipboard_tools()
+            assert x11.len() == 1u64 && x11[0].name == "xclip"
+            std.sys.Env.Test.set("WAYLAND_DISPLAY", "wayland-1")
+            let both = rpng_clipboard_tools()
+            assert both.len() == 2u64 && both[0].name == "wl-copy" && both[1].name == "xclip"
+        }
+    }
+}
+
+test "receipt png: CLI picks the format, path and copy mode" {
+    let plain = rpng_receipt(["receipt", "--png"])
+    assert plain.opts.png && !plain.opts.svg && !plain.copy && plain.svg_out == "receipt.png"
+    let named = rpng_receipt(["receipt", "--png", "--out", "foo.png"])
+    assert named.opts.png && named.svg_out == "foo.png"
+    let other = rpng_receipt(["receipt", "--out=card", "--png"])
+    assert other.opts.png && other.svg_out == "card"
+    let auto = rpng_receipt(["receipt", "--out", "card.png"])
+    assert auto.opts.png && !auto.opts.svg && auto.svg_out == "card.png"
+    assert rpng_receipt(["receipt", "--out=CARD.PnG"]).opts.png
+    let copied = rpng_receipt(["receipt", "--png", "--copy"])
+    assert copied.opts.png && copied.copy && copied.svg_out == ""
+    let both = rpng_receipt(["receipt", "--copy", "--out", "card.png"])
+    assert both.opts.png && both.copy && both.svg_out == "card.png"
+}
+
+test "receipt png: CLI keeps SVG and text output as they were" {
+    let svg = rpng_receipt(["receipt", "--out", "card.svg"])
+    assert svg.opts.svg && !svg.opts.png && svg.svg_out == "card.svg"
+    let forced = rpng_receipt(["receipt", "--svg", "--out", "card.png"])
+    assert forced.opts.svg && !forced.opts.png && forced.svg_out == "card.png"
+    let printed = rpng_receipt(["receipt", "--svg"])
+    assert printed.opts.svg && printed.svg_out == ""
+    let text = rpng_receipt(["receipt"])
+    assert !text.opts.svg && !text.opts.png && text.svg_out == ""
+}
+
+test "receipt png: CLI rejects formats that conflict" {
+    assert parse_cli_args(["receipt", "--svg", "--png"]) is .Err(_)
+    assert parse_cli_args(["receipt", "--png", "--svg", "--out", "card.png"]) is .Err(_)
+    assert parse_cli_args(["receipt", "--md", "--png"]) is .Err(_)
+    assert parse_cli_args(["receipt", "--markdown", "--svg"]) is .Err(_)
+    assert parse_cli_args(["receipt", "--md", "--out", "card.png"]) is .Err(_)
+    assert parse_cli_args(["stats", "--png"]) is .Err(_)
+}
+
+test "receipt png: every installed converter renders the same card twice" {
+    provide { std.sys.Host } {
+        let svg = render_receipt_svg(ReceiptSummary { requests: 3, sessions: 1, cost_usd: 1.0, saved_usd: 0.5, tokens_saved: 2500, models: ["claude-haiku-5-5"] })
+        let dir = std.r#test.TempDir.new()?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let tools = rpng_rasterizers()
+        for tool in tools.view_of() {
+            let .Ok(first) = rpng_render_with(tool, svg) else { assert false; return }
+            let .Ok(second) = rpng_render_with(tool, svg) else { assert false; return }
+            assert first.bytes.len() > 10_000u64
+            assert first.bytes.view_of() == second.bytes.view_of()
+            // Quick Look chooses its own height.
+            if tool.name != "qlmanage" { assert first.width == 2400u32 && first.height == 1260u32 }
+        }
+        if tools.len() > 0u64 {
+            let out = dir.join("card.png")?
+            assert run_receipt_png(ReceiptOutput { text: svg.clone(), requests: 3 }, out, false) == 0u8
+            let .Some(saved) = rpng_load(out) else { assert false; return }
+            let .Ok(again) = render_svg_to_png(svg) else { assert false; return }
+            assert saved.bytes.view_of() == again.bytes.view_of()
+        }
+    }
+}

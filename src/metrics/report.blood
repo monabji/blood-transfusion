@@ -18,6 +18,7 @@ pub struct StatsOptions {
 pub struct ReceiptOptions {
     pub markdown: bool = false,
     pub svg: bool = false,
+    pub png: bool = false,
     pub color: bool = true,
     pub since_days: u64 = 0, // 0 = all-time
     pub last_session_only: bool = false,

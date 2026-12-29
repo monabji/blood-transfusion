@@ -1,0 +1,223 @@
+namespace transfusion
+
+// `transfusion receipt --png`: rasterizes the SVG card with a converter that is already installed
+// and puts the image on the clipboard. The card itself stays pure in `receipt_svg.blood`.
+
+priv const RPNG_TIMEOUT_NS: u64 = 10_000_000_000u64
+priv const RPNG_COPY_TIMEOUT_NS: u64 = 2_000_000_000u64
+/// Far above any real card, so a broken converter cannot exhaust memory.
+priv const RPNG_MAX_BYTES: u64 = 67_108_864u64
+priv const RPNG_NO_TOOL: str = "PNG export needs rsvg-convert (librsvg), resvg, magick (ImageMagick) or qlmanage (macOS). Install one, or use --svg"
+
+priv struct RpngTool {
+    pub name: str,
+    pub path: str,
+}
+
+/// A checked PNG. The size comes from its own header.
+pub struct ReceiptPng {
+    pub bytes: std.bytes.Bytes,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Checks the PNG signature and reads the size from the header chunk behind it.
+priv fn rpng_parse(move bytes: std.bytes.Bytes) -> Option<ReceiptPng> {
+    let b = bytes.view_of()
+    if b.len < 24u64 || !std.bytes.starts_with(b, b"\x89PNG\r\n\x1a\n") || b[12..16] != b"IHDR" { return .None }
+    let width = std.bytes.load_u32_be(b, 16u64)
+    let height = std.bytes.load_u32_be(b, 20u64)
+    if width == 0u32 || height == 0u32 { return .None }
+    .Some(ReceiptPng { bytes: move bytes, width, height })
+}
+
+priv fn rpng_load(path: str) -> Option<ReceiptPng> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, RPNG_MAX_BYTES)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    rpng_parse(move bytes)
+}
+
+/// The installed programs out of `names`, in the same order.
+priv fn rpng_installed(names: [str]) -> Vec<RpngTool> needs { std.sys.Env, std.sys.Fs } {
+    let tools: Vec<RpngTool> = []
+    for name in names {
+        if std.sys.which(name, .BinaryOnly) is .Some(path) { tools.push(RpngTool { name: name.clone(), path }) }
+    }
+    tools
+}
+
+/// Installed converters, preferred first.
+priv fn rpng_rasterizers() -> Vec<RpngTool> needs { std.sys.Env, std.sys.Fs } {
+    rpng_installed(["rsvg-convert", "resvg", "magick", "qlmanage"])
+}
+
+/// Creates a directory only this user can open. The name is random, and an existing path is an error.
+priv fn rpng_temp_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    try {
+        let id = std.text.to_hex(std.sys.Random.bytes(16u64)?)
+        let dir = std.path.join(std.sys.Fs.resolve(std.sys.temp_dir())?, "transfusion-receipt-$id")
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+        .Some(dir)
+    } catch {
+        std.sys.IoError { .. } | std.os.Errno { .. } => .None
+    }
+}
+
+/// Where `tool` leaves the image in `dir`. `qlmanage` picks its own name.
+priv fn rpng_output(tool: str, dir: str) -> str {
+    std.path.join(dir, if tool == "qlmanage" { "receipt.svg.png" } else { "receipt.png" })
+}
+
+/// Arguments that convert `receipt.svg` in `dir`.
+priv fn rpng_args(tool: str, dir: str) -> Vec<str> {
+    let svg = std.path.join(dir, "receipt.svg")
+    let png = rpng_output(tool, dir)
+    match tool {
+        "rsvg-convert" => ["-w", "2400", "-h", "1260", "-f", "png", "-o", png, svg],
+        "resvg" => ["--width", "2400", "--height", "1260", svg, png],
+        // -strip drops the creation times ImageMagick embeds, which would change the bytes on every run.
+        "magick" => ["-background", "#0a0b0e", "-density", "192", svg, "-resize", "2400x1260!", "-strip", "PNG:$png"],
+        _ => ["-t", "-s", "2400", "-o", dir.clone(), svg],
+    }
+}
+
+priv fn rpng_render_with(tool: RpngTool, svg: str) -> Result<ReceiptPng, str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random,
+} {
+    let .Some(dir) = rpng_temp_dir() else { return .Err("could not create a private temporary directory") }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let staged: bool = try { std.sys.Fs.write_atomic(std.path.join(dir, "receipt.svg"), svg)?; true } catch { std.sys.IoError { .. } => false }
+    if !staged { return .Err("could not write to the temporary directory") }
+
+    let cmd = std.sys.command(tool.path)
+    cmd.args = rpng_args(tool.name, dir)
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.timeout_ns = RPNG_TIMEOUT_NS
+    let status = try { std.sys.Process.run_status(cmd)?.status } catch {
+        std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => return .Err("${tool.name} took longer than 10 seconds"),
+        std.sys.IoError { .. } => return .Err("could not run ${tool.name}"),
+    }
+    if status != (std.sys.Exit.Code { code: 0u8 }) { return .Err("${tool.name} could not convert the card") }
+    let .Some(png) = rpng_load(rpng_output(tool.name, dir)) else { return .Err("${tool.name} did not produce a valid PNG") }
+    .Ok(move png)
+}
+
+/// Renders the card at twice its size with the first installed converter.
+pub fn render_svg_to_png(svg: str) -> Result<ReceiptPng, str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random,
+} {
+    let tools = rpng_rasterizers()
+    if tools.len() == 0u64 { return .Err(RPNG_NO_TOOL) }
+    rpng_render_with(tools[0], svg)
+}
+
+/// Clipboard programs that take images and work in this session.
+priv fn rpng_clipboard_tools() -> Vec<RpngTool> needs { std.sys.Env, std.sys.Fs } {
+    let names: Vec<str> = []
+    if std.os.target() is .MacOs {
+        names.push("osascript")
+    } else {
+        if std.sys.Env.var_non_empty("WAYLAND_DISPLAY") is .Some(_) { names.push("wl-copy") }
+        if std.sys.Env.var_non_empty("DISPLAY") is .Some(_) { names.push("xclip") }
+    }
+    rpng_installed(names.view_of())
+}
+
+/// AppleScript that loads the PNG at `path`. Refuses control characters, and escapes the two
+/// characters that could end the string literal.
+priv fn rpng_applescript(path: str) -> Option<str> {
+    let b: [u8] = path
+    for c in b {
+        if c < 32u8 || c == 127u8 { return .None }
+    }
+    let quoted = std.text.replace(std.text.replace(path, "\\", "\\\\"), "\"", "\\\"")
+    .Some("set the clipboard to (read (POSIX file \"$quoted\") as «class PNGf»)")
+}
+
+priv fn rpng_copy_macos(tool: RpngTool, png: [u8]) -> bool needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random,
+} {
+    let .Some(dir) = rpng_temp_dir() else { return false }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let path = std.path.join(dir, "receipt.png")
+    let .Some(script) = rpng_applescript(path) else { return false }
+    let cmd = std.sys.command(tool.path)
+    cmd.args = ["-e", script]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.timeout_ns = RPNG_TIMEOUT_NS
+    try {
+        std.sys.Fs.write_atomic(path, png)?
+        std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Feeds the image over stdin. Both programs stay in the background to serve the clipboard, so
+/// their output must not be a pipe that we would wait on.
+priv fn rpng_copy_stdin(tool: RpngTool, png: [u8]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(tool.path)
+    cmd.args = if tool.name == "xclip" { ["-selection", "clipboard", "-t", "image/png", "-i"] } else { ["--type", "image/png"] }
+    cmd.timeout_ns = RPNG_COPY_TIMEOUT_NS
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    try {
+        let child = std.sys.spawn_stdin(cmd)?
+        let written = try { child.write_all(png)?; true } catch { std.sys.IoError { .. } => false }
+        child.close_stdin()
+        let status = child.close_exit()?
+        written && status == std.sys.Exit.Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Copies a PNG to the clipboard as an image and returns the program that took it.
+pub fn copy_png_to_clipboard(png: [u8]) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random,
+} {
+    let tools = rpng_clipboard_tools()
+    for tool in tools.view_of() {
+        let copied = if tool.name == "osascript" { rpng_copy_macos(tool, png) } else { rpng_copy_stdin(tool, png) }
+        if copied { return .Some(tool.name.clone()) }
+    }
+    .None
+}
+
+/// Saves the card to `path`, copies it, or both. An empty `path` only copies.
+pub fn run_receipt_png(card: ReceiptOutput, path: str, copy: bool) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+} {
+    let copying = copy && card.requests > 0u64
+    if path.len() > 0u64 || copying {
+        let png = match render_svg_to_png(card.text) {
+            .Ok(p) => move p,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("transfusion receipt: $msg")
+                return 1u8
+            },
+        }
+        let size = "${png.width}x${png.height}"
+        if path.len() > 0u64 {
+            let wrote: bool = try { std.sys.Fs.write_atomic(path, png.bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+            if !wrote {
+                std.sys.Stdio.eprintln("transfusion receipt: could not write $path")
+                return 1u8
+            }
+            std.sys.Stdio.eprintln("wrote $size PNG receipt card to $path")
+        }
+        if copying {
+            if copy_png_to_clipboard(png.bytes.view_of()) is .Some(tool) {
+                std.sys.Stdio.eprintln("[copied $size PNG receipt via $tool]")
+            } else {
+                std.sys.Stdio.eprintln("[transfusion] image clipboard unavailable (needs wl-copy, xclip or osascript); use --out PATH to save the card")
+                if path.len() == 0u64 { return 1u8 }
+            }
+        }
+    }
+    if copy && !copying { std.sys.Stdio.eprintln("[transfusion] receipt is empty; nothing copied") }
+    0u8
+}

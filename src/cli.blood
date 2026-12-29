@@ -35,6 +35,7 @@ pub struct ReceiptArgs {
     pub opts: ReceiptOptions,
     pub color_choice: ColorChoice,
     pub copy: bool,
+    /// Where to save the SVG or PNG card. Empty prints or copies it instead.
     pub svg_out: str = "",
 }
 
@@ -221,6 +222,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         if tune && arg == "--disable-unused-mcps" { to.disable_unused_mcps = true; continue }
         if receipt && (arg == "--markdown" || arg == "--md") { ro.markdown = true; continue }
         if receipt && arg == "--svg" { ro.svg = true; continue }
+        if receipt && arg == "--png" { ro.png = true; continue }
 
         // Only named value options can consume the next token. Never echo unknown input.
         let pair = std.text.split_once(arg, "=") ?? std.text.Pair { before: arg.clone(), after: "" }
@@ -325,7 +327,6 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
             },
             "--out" => {
                 svg_out = value.clone()
-                ro.svg = true
             },
             _ => return .Err("unknown option"),
         }
@@ -339,6 +340,12 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         return .Ok(.Stats(StatsArgs { db_path: cfg.db_path, project: cfg.project, opts: so, color_choice }))
     }
     if receipt {
+        if !ro.svg && std.text.ends_with(ascii_to_lower(svg_out), ".png") { ro.png = true }
+        if ro.svg && ro.png { return .Err("receipt cannot combine --svg and --png") }
+        if ro.markdown && (ro.svg || ro.png) { return .Err("receipt cannot combine --markdown with --svg or --png") }
+        if ro.png {
+            if svg_out.len() == 0 && !copy { svg_out = "receipt.png" }
+        } else if svg_out.len() > 0 { ro.svg = true }
         return .Ok(.Receipt(ReceiptArgs { db_path: cfg.db_path, opts: ro, color_choice, copy, svg_out }))
     }
     if lean || audit {

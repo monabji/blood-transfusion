@@ -202,6 +202,11 @@ test "receipt svg: free tier features estimated token savings without dollar cla
     assert svg_shows(render_receipt_svg(sum), "unpriced")
 }
 
+test "receipt svg: known models get clean labels" {
+    let svg = render_receipt_svg(ReceiptSummary { models: ["claude-haiku-5-5", "gpt-6.2-sol", "gpt-6-luna"] })
+    assert svg_shows(svg, "Haiku 5.5") && svg_shows(svg, "GPT-6.2 Sol") && svg_shows(svg, "GPT-6 Luna")
+}
+
 test "receipt svg: repeated calls are byte-identical" {
     assert render_receipt_svg(svg_sample()) == render_receipt_svg(svg_sample())
     assert render_receipt_svg(ReceiptSummary {}) == render_receipt_svg(ReceiptSummary {})
