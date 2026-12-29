@@ -75,6 +75,11 @@ pub struct ResponseTap {
     priv had_parse_err: bool = false,
     priv model: str = "",
     priv usage: UsageTokens = UsageTokens {},
+    // Gemini streams cumulative totals independently. Retain each component
+    // so late cache or thinking counts can revise the normalized totals.
+    priv gemini_prompt: u64 = 0,
+    priv gemini_candidates: u64 = 0,
+    priv gemini_thoughts: u64 = 0,
     priv sse_events: u64 = 0,
     priv ended_with_tool_use: bool = false,
     priv saw_output: bool = false,
@@ -392,6 +397,21 @@ priv fn has_chat_fragment(delta: std.json.Cursor) -> bool fails { std.json.Bad }
 
 priv fn sse_has_output(route: RouteKind, event: str, cur: std.json.Cursor) -> bool fails { std.json.Bad } {
     if !(cur.kind()? is .Object) { return false }
+    if route == RouteKind.GoogleGemini {
+        let .Some(candidates) = cur.opt_field("candidates")? else { return false }
+        let .Some(first) = candidates.next_elem()? else { return false }
+        let .Some(content) = tap_object(first, "content")? else { return false }
+        let .Some(parts) = content.opt_field("parts")? else { return false }
+        while true {
+            let .Some(part) = parts.next_elem()? else { break }
+            if !(part.kind()? is .Object) { continue }
+            if has_fragment(part, "text")? || has_fragment(part, "thought")? { return true }
+            if tap_object(part, "functionCall")? is .Some(call) {
+                if has_fragment(call, "name")? { return true }
+            }
+        }
+        return false
+    }
     if route == RouteKind.OpenAiChatCompletions {
         let .Some(choices) = cur.opt_field("choices")? else { return false }
         while true {
@@ -437,6 +457,7 @@ priv fn ResponseTap.parse_sse_event(mut tap: ResponseTap, ev: http.SseEvent) {
             .AnthropicCountTokens => parse_anthropic_count_tokens(cur, mut tap.usage)?,
             .OpenAiResponses => parse_openai_responses_sse(ev.event, cur, mut tap.model, mut tap.usage)?,
             .OpenAiChatCompletions => parse_openai_chat_obj(cur, mut tap.model, mut tap.usage)?,
+            .GoogleGemini => tap.parse_gemini_obj(cur)?,
             .Passthrough => parse_passthrough_obj(cur, mut tap.model, mut tap.usage)?,
         }
         true
@@ -459,6 +480,7 @@ priv fn ResponseTap.parse_json_body(mut tap: ResponseTap, body: [u8]) {
             .AnthropicCountTokens => parse_anthropic_count_tokens(cur, mut tap.usage)?,
             .OpenAiResponses => parse_openai_responses_obj(cur, mut tap.model, mut tap.usage)?,
             .OpenAiChatCompletions => parse_openai_chat_obj(cur, mut tap.model, mut tap.usage)?,
+            .GoogleGemini => tap.parse_gemini_obj(cur)?,
             .Passthrough => parse_passthrough_obj(cur, mut tap.model, mut tap.usage)?,
         }
         true
@@ -486,6 +508,22 @@ priv fn tap_object(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> fa
     let .Some(child) = cur.opt_field(key)? else { return .None }
     if child.kind()? is .Object { return .Some(child) }
     .None
+}
+
+priv fn ResponseTap.parse_gemini_obj(mut tap: ResponseTap, cur: std.json.Cursor) fails { std.json.Bad } {
+    if !(cur.kind()? is .Object) { return }
+    if cur.opt_field("modelVersion")? is .Some(version) {
+        // A stream often repeats the same model on every event.
+        let raw = version.as_str_raw()?
+        if raw.len > 0 && !std.bytes.eq(raw, tap.model) { tap.model = version.as_str()? }
+    }
+    let .Some(u) = tap_object(cur, "usageMetadata")? else { return }
+    if u.opt_u64("promptTokenCount")? is .Some(n) { tap.gemini_prompt = n }
+    if u.opt_u64("cachedContentTokenCount")? is .Some(n) { tap.usage.cache_read = n }
+    if u.opt_u64("candidatesTokenCount")? is .Some(n) { tap.gemini_candidates = n }
+    if u.opt_u64("thoughtsTokenCount")? is .Some(n) { tap.gemini_thoughts = n }
+    tap.usage.input = tap.gemini_prompt.saturating_sub(tap.usage.cache_read)
+    tap.usage.output = tap.gemini_candidates.saturating_add(tap.gemini_thoughts)
 }
 
 priv fn merge_anthropic_usage(u_cur: std.json.Cursor, mut usage: UsageTokens) fails { std.json.Bad } {

@@ -192,3 +192,41 @@ test "explicit Codex backend preserves queries without sending the API version t
     assert resolve_upstream_url(cfg, "/v1/models?client_version=1", .OpenAi) == "https://chatgpt.com/backend-api/codex/models?client_version=1"
     assert resolve_upstream_url(cfg, "/v1/messages", .Anthropic) == "https://api.anthropic.com/v1/messages"
 }
+
+test "native Gemini RPC targets supply the model and streaming mode without touching the body" {
+    let headers = http.ClientHeaders.new()
+    headers.set("Authorization", "Bearer test")?
+    for version in ["v1", "v1beta"] {
+        for rpc in ["generateContent", "streamGenerateContent"] {
+            let target = "/$version/models/gemini-helium:$rpc?alt=sse&key=secret"
+            let info = classify_route(.Post, target, headers)
+            assert info == RouteInfo { provider: .Google, route: .GoogleGemini }
+            assert provider_name(info.provider) == "google" && route_name(info.route) == "google.gemini"
+            assert resolve_upstream_url(ProxyConfig {}, target, info.provider) == "https://generativelanguage.googleapis.com$target"
+            let meta = extract_request_meta_for_target(info.route, target, "{invalid", "")
+            assert meta == RequestMeta { model: "gemini-helium", stream: rpc == "streamGenerateContent", orig_est_tokens: 2 }
+            assert meta == extract_request_meta_for_target(info.route, target, "anything", "gzip")
+            assert classify_route(.Get, target, headers).route == RouteKind.Passthrough
+        }
+    }
+    for target in ["/v1/models/:generateContent", "/v1beta/models/a/b:generateContent", "/v1/models/a:other:generateContent",
+        "/v1beta/models/a:countTokens", "/v1/models?path=/models/fake:streamGenerateContent"] {
+        assert classify_route(.Post, target, headers).route == RouteKind.Passthrough
+    }
+    assert extract_gemini_model_from_target("/v1/models?path=/models/fake:generateContent") == ""
+    assert !target_is_gemini_stream("/v1/models/a:generateContent?key=:streamGenerateContent")
+    let body = r#"{"model":"gpt-5","stream":true}"#
+    assert extract_request_meta_for_target(.OpenAiResponses, "/v1/responses", body, "") == extract_request_meta(.OpenAiResponses, body, "")
+}
+
+test "Gemini key stays in forwarding URL but never appears in target or header logs" {
+    let headers = http.ClientHeaders.new()
+    headers.set("X-Goog-Api-Key", "sensitive")?
+    headers.set("Authorization", "Bearer sensitive")?
+    headers.set("x-api-key", "sensitive")?
+    assert sanitize_headers_to_json(headers) == "{}"
+    let path = "/v1beta/models/gemini-helium:streamGenerateContent"
+    let target = "$path?key=sensitive&alt=sse&%6Bey=sensitive"
+    assert sanitize_target_for_log(target) == "$path?key=<redacted>&alt=sse&%6Bey=<redacted>"
+    assert resolve_upstream_url(ProxyConfig {}, target, .Google) == "$DEFAULT_GOOGLE_UPSTREAM$target"
+}

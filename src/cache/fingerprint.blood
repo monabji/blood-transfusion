@@ -316,6 +316,7 @@ priv fn fingerprint_provider_tag(route: RouteKind) -> str {
         .AnthropicMessages | .AnthropicCountTokens => "anthropic",
         .OpenAiChatCompletions => "openai_chat",
         .OpenAiResponses => "openai_responses",
+        .GoogleGemini => "google_gemini",
         .Passthrough => "",
     }
 }

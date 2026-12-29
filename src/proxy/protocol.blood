@@ -3,6 +3,7 @@ namespace transfusion
 pub const DEFAULT_PORT: u16 = 7777
 pub const DEFAULT_ANTHROPIC_UPSTREAM: str = "https://api.anthropic.com"
 pub const DEFAULT_OPENAI_UPSTREAM: str = "https://api.openai.com"
+pub const DEFAULT_GOOGLE_UPSTREAM: str = "https://generativelanguage.googleapis.com"
 pub const CHATGPT_CODEX_UPSTREAM: str = "https://chatgpt.com/backend-api/codex"
 pub const MAX_REQUEST_HEAD_BYTES: u64 = 65_536
 pub const MAX_REQUEST_HEADERS: u64 = 128
@@ -28,6 +29,7 @@ pub struct ProxyConfig {
     pub port: u16 = DEFAULT_PORT,
     pub anthropic_upstream: str = DEFAULT_ANTHROPIC_UPSTREAM,
     pub openai_upstream: str = DEFAULT_OPENAI_UPSTREAM,
+    pub google_upstream: str = DEFAULT_GOOGLE_UPSTREAM,
     pub force_upstream: Option<str> = Option.None,
     pub db_path: str = "",
     pub no_db: bool = false,
@@ -54,6 +56,7 @@ pub struct ProxyConfig {
 pub enum Provider {
     Anthropic,
     OpenAi,
+    Google,
     Unknown,
 }
 
@@ -61,6 +64,7 @@ pub fn provider_name(p: Provider) -> str {
     match p {
         .Anthropic => "anthropic",
         .OpenAi => "openai",
+        .Google => "google",
         .Unknown => "unknown",
     }
 }
@@ -71,6 +75,7 @@ pub enum RouteKind {
     AnthropicCountTokens,
     OpenAiResponses,
     OpenAiChatCompletions,
+    GoogleGemini,
     Passthrough,
 }
 
@@ -80,6 +85,7 @@ pub fn route_name(r: RouteKind) -> str {
         .AnthropicCountTokens => "anthropic.count_tokens",
         .OpenAiResponses => "openai.responses",
         .OpenAiChatCompletions => "openai.chat_completions",
+        .GoogleGemini => "google.gemini",
         .Passthrough => "passthrough",
     }
 }
@@ -408,19 +414,43 @@ pub fn sanitize_target_for_log(target: str) -> str {
     }
 }
 
-priv fn target_path_only(target: str) -> str {
-    let tb: [u8] = target
-    let q: u64 = std.bytes.find_byte(tb, 0, tb.len, 63u8) // '?'
-    if q >= tb.len {
-        return target.clone()
-    }
-    std.text.from_utf8_lossy(tb[0..q])
+priv fn target_path_only(target: str) -> view str {
+    let q = std.bytes.find_byte(target, 0, target.len(), 63u8) // '?'
+    target[0..q]
+}
+
+/// The model must be a single nonempty path segment before the RPC name.
+priv fn gemini_model_bounds(path: str) -> Option<(u64, u64)> {
+    let marker = std.text.find(path, "/models/") ?? path.len()
+    if marker == path.len() { return .None }
+    let start = marker + "/models/".len()
+    let end = std.bytes.find_byte2(path, start, path.len(), 47u8, 58u8)
+    if end == start || end == path.len() || path.byte(end) != 58u8 { return .None }
+    .Some((start, end))
+}
+
+priv fn is_gemini_generation(path: str) -> bool {
+    let .Some((_, end)) = gemini_model_bounds(path) else { return false }
+    path[end..path.len()] == ":generateContent" || path[end..path.len()] == ":streamGenerateContent"
+}
+
+pub fn extract_gemini_model_from_target(target: str) -> str {
+    let path = target_path_only(target)
+    let .Some((start, end)) = gemini_model_bounds(path) else { return "" }
+    path[start..end].clone()
+}
+
+pub fn target_is_gemini_stream(target: str) -> bool {
+    target_path_only(target).ends_with(":streamGenerateContent")
 }
 
 /// Classifies the provider and route kind using method, path (query stripped), and header hints.
 pub fn classify_route(method: http.Method, target: str, req_headers: http.ClientHeaders) -> RouteInfo {
     let path = target_path_only(target)
     if method == http.Method.Post {
+        if (path.starts_with("/v1beta/models/") || path.starts_with("/v1/models/")) && is_gemini_generation(path) {
+            return RouteInfo { provider: .Google, route: .GoogleGemini }
+        }
         if path == "/v1/messages" {
             return RouteInfo { provider: .Anthropic, route: .AnthropicMessages }
         }
@@ -469,6 +499,8 @@ pub fn classify_route(method: http.Method, target: str, req_headers: http.Client
 pub fn resolve_upstream_url(cfg: ProxyConfig, target: str, provider: Provider) -> str {
     let base: str = if cfg.force_upstream is .Some(forced) {
         forced.clone()
+    } else if provider == Provider.Google {
+        cfg.google_upstream.clone()
     } else if provider == Provider.OpenAi {
         cfg.openai_upstream.clone()
     } else {
@@ -692,6 +724,18 @@ pub fn build_downstream_response_head(
 /// Passively extracts `model`, `stream`, and `orig_est_tokens` from a request body.
 /// Strictly pure and fail-open: never mutates the body and never fails on malformed JSON or binary blobs.
 pub fn extract_request_meta(route: RouteKind, body: [u8], content_encoding: str) -> RequestMeta {
+    extract_request_meta_for_target(route, "", body, content_encoding)
+}
+
+/// Gemini places both fields in the RPC path. Leave even compressed and malformed bodies untouched.
+pub fn extract_request_meta_for_target(route: RouteKind, target: str, body: [u8], content_encoding: str) -> RequestMeta {
+    if route == RouteKind.GoogleGemini {
+        return RequestMeta {
+            model: extract_gemini_model_from_target(target),
+            stream: target_is_gemini_stream(target),
+            orig_est_tokens: body.len / 4u64,
+        }
+    }
     let meta = RequestMeta {
         orig_est_tokens: body.len / 4u64,
     }

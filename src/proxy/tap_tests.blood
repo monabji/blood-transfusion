@@ -346,3 +346,51 @@ test "DeepSeek JSON cache hits coexist with cache writes and saturate oversized 
     let big = nullable_usage_sse(.OpenAiChatCompletions, "data: {\"usage\":{\"prompt_tokens\":20,\"prompt_cache_hit_tokens\":30}}\n\n")
     assert big.tap_ok && big.usage == UsageTokens { cache_read: 30 }
 }
+
+test "Gemini SSE only counts generated parts in the first candidate as output" {
+    for part in [r#"{"text":"hi"}"#, r#"{"thought":"thinking"}"#, r#"{"functionCall":{"name":"Read"}}"#] {
+        let tap = ResponseTap.new(TapConfig {
+            route: .GoogleGemini, status: 200, is_sse: true, is_json: false,
+            encoding: .Identity, record_body: false, record_max_bytes: 0,
+        })
+        let pre = r#"{"candidates":[{"content":{"parts":[{"text":"","thought":false},{"functionCall":{"name":""}}]}},{"content":{"parts":[{"text":"second"}]}}]}"#
+        feed_in_slices(mut tap, "data: {\"usageMetadata\":null}\n\ndata: $pre\n\n", 1)
+        assert !tap.saw_output
+        feed_in_slices(mut tap, "data: {\"candidates\":[{\"content\":{\"parts\":[{},$part]}}]}\n", 3)
+        assert !tap.saw_output
+        tap.on_chunk("\n")
+        assert tap.saw_output && tap.finish().tap_ok
+    }
+}
+
+test "Gemini SSE merges partial cumulative counters without resetting or adding repeated counts" {
+    let first = r#"{"modelVersion":"gemini-helium","usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":2}}"#
+    let middle = r#"{"modelVersion":"","usageMetadata":{"thoughtsTokenCount":9,"cachedContentTokenCount":30}}"#
+    let last = r#"{"usageMetadata":{"candidatesTokenCount":8},"extra":true}"#
+    let data = "data: $first\n\ndata: $middle\n\ndata: $last\n\ndata: $last\n\n"
+    let s = nullable_usage_sse(.GoogleGemini, data)
+    assert s.tap_ok && s.sse_events == 4 && s.model == "gemini-helium"
+    assert s.usage == UsageTokens { input: 70, cache_read: 30, output: 17 }
+    assert s == nullable_usage_sse(.GoogleGemini, data)
+    let complete = r#"{"modelVersion":"gemini-helium-latest","usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":90,"candidatesTokenCount":6,"thoughtsTokenCount":11}}"#
+    let full = nullable_usage_sse(.GoogleGemini, "data: $first\n\ndata: $complete\n\n")
+    assert full.tap_ok && full.model == "gemini-helium-latest"
+    assert full.usage == UsageTokens { input: 10, cache_read: 90, output: 17 }
+}
+
+test "Gemini JSON bills thoughts as output and removes cached tokens from the prompt" {
+    let tap = ResponseTap.new(TapConfig {
+        route: .GoogleGemini, status: 200, is_sse: false, is_json: true,
+        encoding: .Identity, record_body: false, record_max_bytes: 0,
+    })
+    feed_in_slices(mut tap, r#"{"modelVersion":"gemini-helium","usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":800,"candidatesTokenCount":10,"thoughtsTokenCount":30,"totalTokenCount":1040}}"#, 5)
+    let s = tap.finish()
+    assert s.tap_ok && s.model == "gemini-helium"
+    assert s.usage == UsageTokens { input: 200, cache_read: 800, output: 40 }
+    assert approx_eq(compute_cost_usd(.GoogleGemini, 200, s.model, s.usage), 0.00066, 1e-12)
+    let huge = r#"{"usageMetadata":{"promptTokenCount":2,"cachedContentTokenCount":5,"candidatesTokenCount":18446744073709551615,"thoughtsTokenCount":1}}"#
+    let big = nullable_usage_sse(.GoogleGemini, "data: $huge\n\n")
+    assert big.tap_ok && big.usage == UsageTokens { cache_read: 5, output: std.u64.MAX }
+    let bad = nullable_usage_sse(.GoogleGemini, "data: {broken\n\ndata: {\"usageMetadata\":{\"promptTokenCount\":8}}\n\n")
+    assert !bad.tap_ok && bad.usage.input == 8
+}
