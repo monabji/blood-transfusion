@@ -5,7 +5,7 @@ https://github.com/user-attachments/assets/d5a0cd22-d4d7-4c19-8b4f-f8a081b5e6dd
 [![License](https://img.shields.io/badge/license-Apache--2.0-f0283f?style=flat-square)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/monabji/blood-transfusion?style=flat-square&color=86d8a4)](https://github.com/monabji/blood-transfusion/releases)
 [![Written in Blood](https://img.shields.io/badge/written%20in-Blood%20v0.0.24-bd1a30?style=flat-square)](https://github.com/anomalyco/blood)
-[![Tests](https://img.shields.io/badge/tests-524%20passing-86d8a4?style=flat-square)](BENCHMARKS.md)
+[![Tests](https://img.shields.io/badge/tests-529%20passing-86d8a4?style=flat-square)](BENCHMARKS.md)
 
 Every time you message a coding agent, it resends the whole conversation to the AI. That includes old test logs, repeated file reads, and junk files, and you pay for all of it.
 
@@ -43,10 +43,11 @@ The terminal app handles everything. You can turn filtering on or off, choose a 
 | Claude Haiku 5.5 | 14-turn code reviews | $3.31 | $1.01 | **69.7%** | 111/112 |
 | Claude Sonnet 5.6 | Bug fixes, lean tools | $1.10 | $0.58 | **47.3%** | 6/8 |
 | Claude Haiku 5.5 | Bug fixes, lean tools | $0.07 | $0.04 | **39.2%** | 6/8 |
+| DeepSeek v4.1 Flash | 50 live bug fixes | $0.26 | $0.16 | **38.2%** | 50/50 |
+| Gemini Helium | 12 live bug fixes | $1.31 | $0.90 | **30.8%** | 11/12 |
 | GPT-6 Luna | 14-turn code reviews | $0.10 | $0.07 | **26.8%** | 54/56, up from 49/56 |
-| DeepSeek v4.1 Flash | 50 live bug fixes | $0.24 | $0.21 | **10.6%** | 50/50, up from 49/50 |
+| Muse Ember 1.1 | 50 live bug fixes | $0.16 | $0.13 | **16.7%** | 49/50 |
 | Claude Opus 5.6 | 12 live bug fixes | $4.25 | $3.91 | **8.0%** | 11/12 |
-| Muse Ember 1.1 | 50 live bug fixes | $0.16 | $0.15 | **6.1%** | 50/50 |
 | Claude Sonnet 5.6 | 50 live bug fixes | $8.91 | $8.46 | **5.0%** | 47/50 |
 
 Cleaning a large 200 KB message takes about 0.3 milliseconds the first time and 0.004 milliseconds on repeat turns.
