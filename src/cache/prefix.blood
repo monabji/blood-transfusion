@@ -74,13 +74,15 @@ pub struct ToolResultTarget {
 }
 
 /// Byte span of one session-pinned prompt part: a quoted system text literal or a raw
-/// `tool_addition` object. `is_new` marks content appended after the last assistant output, so its
-/// savings are credited once and count as replayed on every later turn, even across restarts.
+/// `tool_addition` object or a Responses `additional_tools` array. `is_new` marks content appended
+/// after the last assistant output, so savings are credited once even across restarts.
 @derive(Copy)
 pub struct PromptSpan {
     pub start: u64,
     pub end: u64,
     pub is_new: bool,
+    // Older policies never touched skills delivered inside a user message.
+    priv user_reminder: bool = false,
 }
 
 /// Result of a single-pass `std.json.Pull` scan over an LLM request body.
@@ -92,6 +94,7 @@ pub struct ScannedRequest {
     pub tools_span_start: u64 = 0,
     pub tools_span_end: u64 = 0,
     priv tools_raw_digest: Option<[u8; 32]> = Option.None,
+    priv sensitive_prompt: bool = false,
     pub tools_learned: Option<ToolsDigestEntry> = Option.None,
     pub system_spans: Vec<PromptSpan> = [],
     pub tool_addition_spans: Vec<PromptSpan> = [],
@@ -118,8 +121,7 @@ priv struct ScanContextMeta {
     user_spans: Vec<(u64, u64)> = [],
     latest_user_from: u64 = 0,
     latest_user_turn: u64 = 0,
-    top_system_spans: Vec<(u64, u64)> = [],
-    msg_system_spans: Vec<(u64, u64)> = [],
+    msg_system_spans: Vec<PromptSpan> = [],
     tool_addition_spans: Vec<(u64, u64)> = [],
     last_assistant_end: u64 = 0,
     error_spans: Vec<(u64, u64)> = [],
@@ -723,12 +725,12 @@ priv fn ScanContextMeta.set_user_span(mut m: ScanContextMeta, s: u64, e: u64) {
 /// body): the string itself, or each `{"type":"text"|"input_text","text":"..."}` block of an array.
 /// Only the quoted literal is recorded, so sibling fields such as `cache_control` are never touched.
 /// A block with a duplicate `type` or `text` key is ambiguous and stays verbatim.
-priv fn record_system_spans(base: u64, raw: [u8], mut spans: Vec<(u64, u64)>) fails { std.json.Bad } {
+priv fn record_system_spans(base: u64, raw: [u8], mut spans: Vec<PromptSpan>) fails { std.json.Bad } {
     if raw.len < SYS_SPAN_MIN_RAW_BYTES {
         return
     }
     if raw[0] == 34u8 {
-        spans.push((base, base + raw.len))
+        spans.push(PromptSpan { start: base, end: base + raw.len, is_new: false })
         return
     }
     if raw[0] != 91u8 {
@@ -772,7 +774,7 @@ priv fn record_system_spans(base: u64, raw: [u8], mut spans: Vec<(u64, u64)>) fa
             }
         }
         if is_text && type_count == 1u64 && text_count == 1u64 && te >= ts + SYS_SPAN_MIN_RAW_BYTES {
-            spans.push((base + ts, base + te))
+            spans.push(PromptSpan { start: base + ts, end: base + te, is_new: false })
         }
     }
 }
@@ -1196,6 +1198,8 @@ priv fn scan_anthropic_user_block_pull(
     let c_local_end: u64 = 0u64
     let c_hash: str = ""
     let c_orig_bytes: u64 = 0u64
+    let text_count: u64 = 0u64
+    let skill_reminder: bool = false
     let has_non_reminder_text: bool = false
     let text_start: u64 = 0u64
     let text_end: u64 = 0u64
@@ -1249,15 +1253,17 @@ priv fn scan_anthropic_user_block_pull(
                 p.skip_value()?
             }
         } else if std.json.key_eq(k, "text") {
+            text_count += 1u64
             if (type_count == 0u64 || btype == "text" || btype == "input_text") && (p.peek_kind()? is .Str) {
                 let ts = skip_json_ws(buf, p.offset())
                 let tbytes = p.read_str_bytes(mut fp_scratch)?
                 let te = p.offset()
-                if genuine_text_offset(tbytes) is .Some(_) {
-                    has_non_reminder_text = true
-                    text_start = ts
-                    text_end = te
-                }
+                text_start = ts
+                text_end = te
+                has_non_reminder_text = genuine_text_offset(tbytes) is .Some(_)
+                skill_reminder = !has_non_reminder_text && te >= ts + SYS_SPAN_MIN_RAW_BYTES
+                    && (std.bytes.find(tbytes, 0u64, tbytes.len, b"<available_skills>") < tbytes.len
+                        || std.bytes.find(tbytes, 0u64, tbytes.len, b"The following skills are available") < tbytes.len)
             } else {
                 p.skip_value()?
             }
@@ -1325,7 +1331,14 @@ priv fn scan_anthropic_user_block_pull(
     if btype == "tool_addition" {
         ctx_meta.tool_addition_spans.push((base_off + block_start, base_off + p.offset()))
     }
-    if type_count == 1u64 && (btype == "text" || btype == "input_text") && has_non_reminder_text {
+    if type_count == 1u64 && (btype == "text" || btype == "input_text") {
+        if text_count > 1u64 { return false }
+        if text_count == 1u64 && skill_reminder {
+            ctx_meta.msg_system_spans.push(PromptSpan {
+                start: base_off + text_start, end: base_off + text_end, is_new: false, user_reminder: true,
+            })
+        }
+        if !has_non_reminder_text { return true }
         // One message can carry several genuine text blocks; only a later message replaces them.
         if ctx_meta.latest_user_turn != turn_index {
             ctx_meta.latest_user_from = ctx_meta.user_spans.len()
@@ -1871,6 +1884,9 @@ priv fn scan_openai_responses_item(
     let call_id: str = ""
     let call_id_count: u64 = 0u64
     let output_count: u64 = 0u64
+    let tools_count: u64 = 0u64
+    let tools_start: u64 = 0u64
+    let tools_end: u64 = 0u64
     let content_count: u64 = 0u64
     let args_bytes_buf = std.bytes.Bytes.new()
     let has_args: bool = false
@@ -1939,6 +1955,15 @@ priv fn scan_openai_responses_item(
                 c_local_start = ls
                 c_local_end = p.offset()
             }
+        } else if std.json.key_eq(k, "tools") {
+            tools_count += 1u64
+            if p.peek_kind()? is .Array {
+                tools_start = skip_json_ws(body, p.offset())
+                p.skip_value()?
+                tools_end = p.offset()
+            } else {
+                p.skip_value()?
+            }
         } else if std.json.key_eq(k, "output") {
             output_count += 1u64
             let ok = p.peek_kind()?
@@ -1973,6 +1998,13 @@ priv fn scan_openai_responses_item(
     }
     let custom = item_type == "custom_tool_call_output"
     let turn_index: u64 = group.next(item_type == "function_call_output" || custom)
+    if item_type == "additional_tools" {
+        if tools_count > 1u64 { return false }
+        if tools_count == 1u64 && tools_end > tools_start {
+            ctx_meta.tool_addition_spans.push((tools_start, tools_end))
+        }
+        return true
+    }
     if item_type == "custom_tool_call" {
         ctx_meta.last_assistant_end = p.offset()
         if call_id.len() > 0u64 {
@@ -2433,7 +2465,7 @@ priv struct TopFields {
     auto_cache: bool = false,
     tools_span_start: u64 = 0,
     tools_span_end: u64 = 0,
-    system_spans: Vec<(u64, u64)> = [],
+    system_spans: Vec<PromptSpan> = [],
     acc: FingerprintAccumulator,
 }
 
@@ -2625,7 +2657,11 @@ priv fn scan_top_fields(
             if st.top.sys_count > 1u64 { return .Rejected }
             let ss = skip_json_ws(body, p.offset())
             if (gemini || interactions) && (p.peek_kind()? is .Object) {
-                if !feed_gemini_system(mut st.top.acc, mut p, mut st.fp_scratch, body, mut st.top.system_spans)? { return .Rejected }
+                let parts: Vec<(u64, u64)> = []
+                if !feed_gemini_system(mut st.top.acc, mut p, mut st.fp_scratch, body, mut parts)? { return .Rejected }
+                for (start, end) in parts.view_of() {
+                    st.top.system_spans.push(PromptSpan { start, end, is_new: false })
+                }
                 continue
             }
             let recordable: bool = anthropic || interactions || p.peek_kind()? is .Str
@@ -2795,11 +2831,9 @@ priv fn finish_scan(route: RouteKind, client_session_id: str, mut st: ScanState)
         targets: std.mem.replace(mut st.targets, []),
     }
     // Top-level spans are fresh only when this request pins the session policy.
-    for (ss, se) in st.top.system_spans.view_of() {
-        out.system_spans.push(PromptSpan { start: ss, end: se, is_new: false })
-    }
-    for (ss, se) in st.ctx.msg_system_spans.view_of() {
-        out.system_spans.push(PromptSpan { start: ss, end: se, is_new: ss >= st.ctx.last_assistant_end })
+    for sp in st.top.system_spans.view_of() { out.system_spans.push(sp) }
+    for sp in st.ctx.msg_system_spans.view_of() {
+        out.system_spans.push(PromptSpan { is_new: sp.start >= st.ctx.last_assistant_end, ..sp })
     }
     for (ts, te) in st.ctx.tool_addition_spans.view_of() {
         out.tool_addition_spans.push(PromptSpan { start: ts, end: te, is_new: ts >= st.ctx.last_assistant_end })
@@ -3731,11 +3765,8 @@ priv fn credit_block(mut res: PrefixProcessResult, source: InspectionSource, ori
     })
 }
 
-/// Session memo of minified `tools[]` output, used once the pinned policy enables Pass 5.
-/// `tools_hash` is canonical (blind to key order, whitespace and `cache_control`), so an entry is
-/// additionally bound to the SHA-256 of the raw bytes: any raw change re-minifies. Entries live in
-/// the in-memory `SnapshotLru`, whose evictions never influence compression decisions, and are never
-/// sent to the store. Empty `content` marks credential-bearing output, which is never retained.
+/// Pure in-memory tools memo. Canonical tools hashes ignore key order and cache metadata,
+/// so both the key and the entry use the digest of the exact wire bytes.
 priv fn lookup_tools_memo(
     key: str,
     raw_hash: str,
@@ -3787,12 +3818,10 @@ priv fn policy_content_hash(part_hash: str) -> str {
     if part_hash.len() > 0u64 { part_hash.clone() } else { sha256_hex("") }
 }
 
-/// Tools policy pinned by a new session: Balanced uses `tools_bal_v3` across all routes
-/// (260B/96B description caps keeping edit/read semantics intact); Aggressive uses `tools_agg_v2`.
-/// Legacy persisted policies (`tools_minified_v1`, `tools_bal_v2`) stay frozen for replay.
+/// Pin new sessions only. Older policy names retain their original transformations.
 priv fn tools_policy_for_mode(_route: RouteKind, mode: transfusion.compress.CompressionMode) -> str {
     match mode {
-        .Balanced => "tools_bal_v3",
+        .Balanced => "tools_bal_v4",
         .Aggressive => "tools_agg_v2",
         .Safe | .Passthrough => "tools_raw",
     }
@@ -3801,13 +3830,13 @@ priv fn tools_policy_for_mode(_route: RouteKind, mode: transfusion.compress.Comp
 /// Raw system policy used as fallback on save failure or for pre-Pass-6 sessions.
 priv const NEW_SESSION_SYS_POLICY: str = "sys_raw"
 
-/// Safe, prohibition-preserving system policy pinned by a new session (`sys_bal_v2` / `sys_agg_v2`).
+/// Safe, prohibition-preserving system policy pinned by a new session (`sys_bal_v3` / `sys_agg_v3`).
 /// Never compacts `# MCP Server Instructions` bodies; compacts `<available_skills>`, Markdown skill
 /// catalogs, `# Code Mode` JSDoc essays, large `<example>` blocks, and Markdown whitespace.
 priv fn sys_policy_for_mode(mode: transfusion.compress.CompressionMode) -> str {
     match mode {
-        .Balanced => "sys_bal_v2",
-        .Aggressive => "sys_agg_v2",
+        .Balanced => "sys_bal_v3",
+        .Aggressive => "sys_agg_v3",
         .Safe | .Passthrough => "sys_raw",
     }
 }
@@ -3818,8 +3847,8 @@ priv fn sys_policy_for_mode(mode: transfusion.compress.CompressionMode) -> str {
 priv fn policy_mode(name: str) -> transfusion.compress.CompressionMode {
     match name {
         "sys_safe_v1" => .Safe,
-        "tools_bal_v2" | "tools_bal_v3" | "sys_bal_v1" | "sys_bal_v2" => .Balanced,
-        "tools_agg_v2" | "tools_minified_v1" | "sys_agg_v1" | "sys_agg_v2" => .Aggressive,
+        "tools_bal_v2" | "tools_bal_v3" | "tools_bal_v4" | "sys_bal_v1" | "sys_bal_v2" | "sys_bal_v3" => .Balanced,
+        "tools_agg_v2" | "tools_minified_v1" | "sys_agg_v1" | "sys_agg_v2" | "sys_agg_v3" => .Aggressive,
         _ => .Passthrough,
     }
 }
@@ -3832,21 +3861,42 @@ priv struct SpanMin {
     known: bool = false,
 }
 
-/// Compacts one system text literal (`is_system`) or `tool_addition` object under a pinned policy.
-/// Credential-bearing input or output stays verbatim. The result is a pure function of
-/// `(raw, policy)` and is memoized per session in the in-memory `SnapshotLru` only, exactly like
-/// `tools[]`: evictions cost a recompute and nothing reaches the store. `turn_seen` carries the
-/// original byte length for replay accounting. `count_tokens` reads the memo but never writes it.
+priv fn minify_pinned_tools(raw: [u8], policy: str) -> Option<Vec<u8>> {
+    match policy {
+        "tools_bal_v4" => transfusion.compress.minify_tools_json_balanced_v4(raw),
+        "tools_bal_v3" => transfusion.compress.minify_tools_json_balanced_v3(raw),
+        "tools_minified_v1" => transfusion.compress.minify_tools_json_legacy_v1(raw),
+        _ => transfusion.compress.minify_tools_json_for_mode(raw, policy_mode(policy)),
+    }
+}
+
+/// Only resume_checkpoint supplies hashes here, after comparing the entire retained prefix.
+priv fn prompt_raw_hash(sp: PromptSpan, raw: [u8], verified: Vec<PromptHash>) -> str {
+    for h in verified.view_of() {
+        if h.start == sp.start && h.end == sp.end { return h.digest.clone() }
+    }
+    sha256_hex(raw)
+}
+
+priv fn prompt_original(raw: [u8], is_system: bool) -> str {
+    if is_system {
+        decode_json_string_span_strict(raw, 0u64, raw.len) ?? ""
+    } else {
+        std.text.from_utf8_lossy(raw)
+    }
+}
+
+/// Pure memo shared by sessions. Only screened results reach the LRU. The exact wire hash
+/// and frozen policy determine the output, and turn_seen holds the original decoded length.
 priv fn resolve_prompt_span(
     raw: [u8],
     is_system: bool,
-    session_id: str,
+    raw_hash: str,
     policy: str,
     is_readonly_route: bool,
     cache_mu: view std.sync.Mutex<PrefixCacheState>,
 ) -> SpanMin {
-    let raw_hash = sha256_hex(raw)
-    let memo_key = make_snapshot_cache_key(session_id, "$SPAN_MIN_MEMO_KEY:$policy:$raw_hash")
+    let memo_key = make_snapshot_cache_key("", "$SPAN_MIN_MEMO_KEY:$policy:$raw_hash")
     let memo_opt: Option<FileSnapshotEntry> = cache_mu.with { mut st =>
         snapshot_lru_get_latest(mut st.snapshots, memo_key)
     }
@@ -3854,42 +3904,37 @@ priv fn resolve_prompt_span(
         return SpanMin { comp: memo.content.clone(), orig_bytes: memo.turn_seen.to_u64(), known: true }
     }
     let mode = policy_mode(policy)
-    let orig: str = if is_system {
-        decode_json_string_span_strict(raw, 0u64, raw.len) ?? ""
-    } else {
-        std.text.from_utf8_lossy(raw)
+    let orig = prompt_original(raw, is_system)
+    if orig.len() == 0u64 || transfusion.compress.contains_credential_pattern(orig) {
+        return SpanMin {}
     }
     let comp: str = ""
-    if orig.len() > 0u64 && !transfusion.compress.contains_credential_pattern(orig) {
-        if is_system {
-            let sys_out = if policy == "sys_bal_v2" || policy == "sys_agg_v2" {
-                transfusion.compress.compact_system_text_v2(orig, mode)
-            } else {
-                transfusion.compress.compact_system_text(orig, mode)
-            }
-            if sys_out is .Some(out) {
-                comp = out.comp_text.clone()
-            }
+    if is_system {
+        let sys_out = match policy {
+            "sys_bal_v3" | "sys_agg_v3" => transfusion.compress.compact_system_text_v3(orig, mode),
+            "sys_bal_v2" | "sys_agg_v2" => transfusion.compress.compact_system_text_v2(orig, mode),
+            _ => transfusion.compress.compact_system_text(orig, mode),
+        }
+        if sys_out is .Some(out) { comp = out.comp_text.clone() }
+    } else {
+        let add_out = if raw[0] == 91u8 {
+            minify_pinned_tools(raw, policy)
+        } else if policy == "tools_bal_v4" {
+            transfusion.compress.minify_tool_addition_json_balanced_v4(raw)
+        } else if policy == "tools_bal_v3" {
+            transfusion.compress.minify_tool_addition_json_balanced_v3(raw)
         } else {
-            let add_out = if policy == "tools_bal_v3" {
-                transfusion.compress.minify_tool_addition_json_balanced_v3(raw)
-            } else {
-                transfusion.compress.minify_tool_addition_json(raw, mode)
-            }
-            if add_out is .Some(min) {
-                comp = std.text.from_utf8_lossy(min.view_of())
-            }
+            transfusion.compress.minify_tool_addition_json(raw, mode)
         }
-        if comp.len() >= orig.len() || is_ascii_whitespace_only(comp)
-            || transfusion.compress.contains_credential_pattern(comp) {
-            comp = ""
-        }
+        if add_out is .Some(min) { comp = std.text.from_utf8_lossy(min.view_of()) }
     }
+    if transfusion.compress.contains_credential_pattern(comp) { return SpanMin {} }
+    if comp.len() >= orig.len() || is_ascii_whitespace_only(comp) { comp = "" }
     if !is_readonly_route {
         let entry = FileSnapshotEntry {
-            session_id: session_id.clone(),
+            session_id: "",
             file_path: SPAN_MIN_MEMO_KEY,
-            content_hash: raw_hash,
+            content_hash: raw_hash.clone(),
             turn_seen: orig.len().to_i64(),
             content: comp.clone(),
         }
@@ -3931,8 +3976,8 @@ pub enum CacheMarkerPolicy {
 /// - `StorePolicy.Unavailable`: fails open immediately (zero compression, zero `tools[]` minification).
 /// - `StorePolicy.MemoryOnly` (`--no-db`): never evicts a pinned block or policy. Once one does not fit, every
 ///   later miss stays raw while retained entries keep replaying.
-/// - `StorePolicy.Persistent`: new blocks are committed to SQLite before they are sent. If that fails they are sent
-///   whole, with `fail_open` set, and stay whole.
+/// - `StorePolicy.Persistent`: policies and edits commit before forwarding. Known sessions can enqueue
+///   unchanged results when a missing historical row already guarantees verbatim replay.
 /// Pass 2 bases are strictly transcript-local and bound into cache keys (`:b<hash8>`) so cross-conversation
 /// disclosure is structurally impossible. `AnthropicCountTokens` is strictly read-only; under `MemoryOnly` it
 /// plans admission against the remaining capacity so it counts exactly what inference would send.
@@ -4063,7 +4108,7 @@ priv fn process_request_prefix_fixed_repair(
     res.lapsed_tokens = choice.lapsed_tokens
 
     // Put the advanced (or a new) checkpoint back. Any failure discards it: the next turn starts over.
-    let keep: bool = !is_readonly_route && !res.fail_open && scan.fingerprint.valid
+    let keep: bool = !is_readonly_route && !res.fail_open && scan.fingerprint.valid && !scan.sensitive_prompt
     let stored_opt: Option<SessionCheckpoint> = Option.None
     if keep {
         state.targets = std.mem.replace(mut scan.targets, [])
@@ -4449,8 +4494,8 @@ priv fn resolve_scanned_request(
             policies[sl].name = pe.pass_name.clone()
         } else if policies[sl].active && !misses_stay_raw {
             let pinned: str = if sl == POLICY_TOOLS {
-                tools_policy_for_mode(route, mode)
-            } else if predates_sys_policy {
+                if has_any_hit { "tools_raw" } else { tools_policy_for_mode(route, mode) }
+            } else if has_any_hit || predates_sys_policy {
                 NEW_SESSION_SYS_POLICY
             } else {
                 sys_policy_for_mode(mode)
@@ -4831,22 +4876,25 @@ priv fn resolve_scanned_request(
                     content: sn.content.clone(),
                 })
             }
-            let empty_snaps: Vec<FileSnapshotRow> = []
-            let save_start: u64 = std.perf.now_ns()
-            let saved: Option<Vec<CompressedBlockRow>> = if rows.len() == 0u64 {
-                Option.Some([])
-            } else if store_ch_opt is .Some(ch) {
-                save_blocks(ch, rows, move empty_snaps)
-            } else {
-                Option.None
-            }
-            res.store_wait_ns += std.perf.now_ns() - save_start
-            if move saved is .Some(winners) {
-                let at: u64 = 0u64
-                for row in move winners {
-                    stored.push(hydrate_db_block_entry(row, staged_blocks[at].entry.orig_bytes, staged_blocks[at].content_hash))
-                    at += 1u64
+            if store_ch_opt is .Some(ch) {
+                if rows.len() > 0u64 {
+                    let save_start: u64 = std.perf.now_ns()
+                    let saved = save_blocks(ch, move rows, [])
+                    res.store_wait_ns += std.perf.now_ns() - save_start
+                    if move saved is .Some(winners) {
+                        let at: u64 = 0u64
+                        for row in move winners {
+                            stored.push(hydrate_db_block_entry(row, staged_blocks[at].entry.orig_bytes, staged_blocks[at].content_hash))
+                            at += 1u64
+                        }
+                    } else {
+                        save_failed = true
+                    }
                 }
+            } else {
+                save_failed = true
+            }
+            if !save_failed {
                 // Snapshots are advisory diff bases for future turns only; enqueue asynchronously so large
                 // file blobs never block the request hot path.
                 if store_ch_opt is .Some(ch) {
@@ -4856,7 +4904,6 @@ priv fn resolve_scanned_request(
                 }
             } else {
                 // Not saved, so send these whole and keep them whole. Everything saved earlier still replays.
-                save_failed = true
                 for sb in staged_blocks.view_of() {
                     let raw_name: str = if sb.policy_slot == Option.Some(POLICY_TOOLS) { "tools_raw" }
                         else if sb.policy_slot is .Some(_) { NEW_SESSION_SYS_POLICY }
@@ -4889,7 +4936,7 @@ priv fn resolve_scanned_request(
                 bi += 1u64
             }
 
-            // Snapshots only ever describe text whose blocks were saved (or MemoryOnly mode).
+            // Publish advisory snapshots only if the store accepted the batch.
             if !save_failed {
                 for sn in staged_snaps.view_of() {
                     let _ = st.snapshots.put_latest(make_snapshot_cache_key(sn.session_id, sn.file_path), sn.clone())
@@ -4963,48 +5010,41 @@ priv fn resolve_scanned_request(
         && scan.tools_span_end > scan.tools_span_start
     {
         let raw = body[scan.tools_span_start..scan.tools_span_end]
-        let memo_key = make_snapshot_cache_key(session_id, "$TOOLS_MIN_MEMO_KEY:${scan.fingerprint.tools_hash}")
         // The canonical digest ignores field order and cache metadata. Reuse only
         // the digest of the exact JSON array validated by the scanner.
         let raw_hash = match scan.tools_raw_digest {
             .Some(digest) => bytes_to_hex_lower(digest),
             .None => sha256_hex(raw),
         }
+        let memo_key = make_snapshot_cache_key("", "$TOOLS_MIN_MEMO_KEY:${policies[POLICY_TOOLS].name}:$raw_hash")
         let memo_opt = lookup_tools_memo(memo_key, raw_hash, cache_mu)
         let memo_known: bool = memo_opt is .Some(_)
         let memo_text: str = memo_opt ?? ""
         let min_opt: Option<Vec<u8>> = if memo_text.len() > 0u64 {
             Option.Some(std.bytes.of_str(memo_text))
-        } else if policies[POLICY_TOOLS].name == "tools_minified_v1" {
-            // Pre-upgrade sessions replay the frozen v1 bytes they were pinned with.
-            transfusion.compress.minify_tools_json_legacy_v1(raw)
-        } else if policies[POLICY_TOOLS].name == "tools_bal_v3" {
-            transfusion.compress.minify_tools_json_balanced_v3(raw)
         } else {
-            transfusion.compress.minify_tools_json_for_mode(raw, tools_mode)
+            minify_pinned_tools(raw, policies[POLICY_TOOLS].name)
         }
         if move min_opt is .Some(min_tools) {
-            let screened_clean: bool = false
+            let clean = memo_known || (!transfusion.compress.contains_credential_pattern(raw)
+                && !transfusion.compress.contains_credential_pattern(min_tools.view_of()))
+            if !clean { scan.sensitive_prompt = true }
             if raw.len > min_tools.len() {
                 if policies[POLICY_TOOLS].inserted {
-                    let inspected: u64 = res.inspections.len()
                     credit_block(mut res, InspectionSource {
-                        idx: n_targets, id: "tools", name: "tools[]", path: "", pass: "tools", screened: false,
+                        idx: n_targets, id: "tools", name: "tools[]", path: "", pass: "tools", screened: clean,
                     }, std.text.from_utf8_lossy(raw), std.text.from_utf8_lossy(min_tools.view_of()))
-                    // `credit_block` records an inspection only after its full-text credential screen passed.
-                    screened_clean = res.inspections.len() > inspected
                 } else if !is_readonly_route {
                     res.replayed_stripped_bytes += raw.len - min_tools.len()
                 }
             }
-            if !memo_known && !is_readonly_route {
-                let safe: bool = screened_clean || !transfusion.compress.contains_credential_pattern(min_tools.view_of())
+            if clean && !memo_known && !is_readonly_route {
                 let entry = FileSnapshotEntry {
-                    session_id: session_id.clone(),
+                    session_id: "",
                     file_path: TOOLS_MIN_MEMO_KEY,
                     content_hash: raw_hash,
                     turn_seen: 0,
-                    content: if safe { std.text.from_utf8_lossy(min_tools.view_of()) } else { "" },
+                    content: std.text.from_utf8_lossy(min_tools.view_of()),
                 }
                 let _ = cache_mu.with { mut st => st.snapshots.put_latest(memo_key, move entry) }
             }
@@ -5015,9 +5055,13 @@ priv fn resolve_scanned_request(
                 text: "",
                 raw_bytes: move min_tools,
             })
+        } else if transfusion.compress.contains_credential_pattern(raw) {
+            scan.sensitive_prompt = true
         }
     }
 
+    let verified = std.mem.replace(mut settled.prompt_hashes, [])
+    let sys_v3 = policies[POLICY_SYSTEM].name == "sys_bal_v3" || policies[POLICY_SYSTEM].name == "sys_agg_v3"
     let prompt_edits_count: u64 = 0u64
     let prompt_idx: u64 = n_targets
     for slot in [POLICY_TOOLS, POLICY_SYSTEM] {
@@ -5029,14 +5073,31 @@ priv fn resolve_scanned_request(
         }
         let spans: [PromptSpan] = if is_system { scan.system_spans.view_of() } else { scan.tool_addition_spans.view_of() }
         for sp in spans {
+            let raw = body[sp.start..sp.end]
+            let additional = !is_system && raw[0] == 91u8
+            // Prior releases passed these two wire shapes through, even with a compacting policy.
+            if ((sp.user_reminder || additional) && !sys_v3) || (additional && policy != "tools_bal_v4" && policy != "tools_agg_v2") {
+                continue
+            }
             prompt_idx += 1u64
-            let min = resolve_prompt_span(body[sp.start..sp.end], is_system, session_id, policy, is_readonly_route, cache_mu)
+            let hash = prompt_raw_hash(sp, raw, verified)
+            let min = resolve_prompt_span(raw, is_system, hash, policy, is_readonly_route, cache_mu)
+            // A rejected span must not survive in a checkpoint's raw head or messages either.
+            if min.orig_bytes == 0u64 {
+                scan.sensitive_prompt = true
+                continue
+            }
+            if !is_readonly_route && settled.prompt_hashes.len() < MAX_PROMPT_HASHES {
+                settled.prompt_hashes.push(PromptHash { start: sp.start, end: sp.end, digest: move hash })
+            }
             if min.comp.len() == 0u64 {
                 continue
             }
             if !is_readonly_route {
-                if !min.known && (policies[slot].inserted || sp.is_new) {
-                    let label: str = if is_system { "system" } else { "tool_addition" }
+                if policies[slot].inserted || sp.is_new {
+                    // A shared memo hit on a new session is still a first-turn saving.
+                    if min.known { min.orig = prompt_original(raw, is_system) }
+                    let label: str = if is_system { "system" } else if additional { "additional_tools" } else { "tool_addition" }
                     credit_block(mut res, InspectionSource {
                         idx: prompt_idx, id: label, name: label, path: "",
                         pass: if is_system { "system" } else { "tools" }, screened: true,

@@ -66,10 +66,20 @@ priv struct PlacedEdit {
     len: u64,
 }
 
+/// Digest of one exact wire span. Only spans verified in resume_checkpoint can be reused.
+priv struct PromptHash {
+    start: u64,
+    end: u64,
+    digest: str,
+}
+
+priv const MAX_PROMPT_HASHES: u64 = 64u64
+
 /// Leading targets of a session whose wire bytes are already known.
 priv struct SettledPrefix {
     session_id: str = "",
     items: Vec<SettledTarget> = [],
+    prompt_hashes: Vec<PromptHash> = [],
     edits: Vec<PlacedEdit> = [],
     /// Concatenated JSON literals exactly as they were sent.
     literals: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -230,6 +240,15 @@ priv fn shift_spans(mut spans: Vec<(u64, u64)>, from: u64, add: u64, sub: u64) {
     }
 }
 
+priv fn shift_system_spans(mut spans: Vec<PromptSpan>, from: u64, add: u64, sub: u64) {
+    let i: u64 = from
+    while i < spans.len() {
+        spans[i].start = spans[i].start + add - sub
+        spans[i].end = spans[i].end + add - sub
+        i += 1u64
+    }
+}
+
 /// Log lengths separating reused scan state from what the current request adds.
 @derive(Copy)
 priv struct ScanFloors {
@@ -272,7 +291,7 @@ priv fn shift_scan(mut st: ScanState, from: ScanFloors, add: u64, sub: u64) {
         i += 1u64
     }
     shift_spans(mut st.ctx.user_spans, from.user_spans, add, sub)
-    shift_spans(mut st.ctx.msg_system_spans, from.msg_system_spans, add, sub)
+    shift_system_spans(mut st.ctx.msg_system_spans, from.msg_system_spans, add, sub)
     shift_spans(mut st.ctx.tool_addition_spans, from.tool_additions, add, sub)
     shift_spans(mut st.ctx.error_spans, from.errors, add, sub)
     shift_spans(mut st.ctx.tool_arg_spans, from.tool_args, add, sub)
@@ -334,7 +353,8 @@ priv fn resume_checkpoint(
     tools_memo: Option<view ToolsDigestMemo>,
 ) -> ResumeOutcome {
     let anthropic: bool = route == RouteKind.AnthropicMessages
-    let same_head: bool = std.bytes.starts_with(body, cp.head_raw.view_of())
+    let same_head: bool = body.len > cp.head_raw.len() && body[cp.head_raw.len()] == 91u8
+        && std.bytes.starts_with(body, cp.head_raw.view_of())
     let head_opt: Option<(TopFields, u64)> = if same_head {
         match cp.scan.head.clone() {
             .Some(top) => Option.Some((top, cp.head_raw.len())),
@@ -359,6 +379,19 @@ priv fn resume_checkpoint(
 
     rewind_scan(mut cp.scan, marks)
     truncate_settled(mut cp.settled, cp.scan.targets.len())
+    // The head and conversation were compared separately. A changed head invalidates even
+    // same-offset literals. Anything after the retained mark (including trailing fields) is fresh.
+    let old_end = cp.scan.marks[marks - 1u64].end
+    let hashes = std.mem.replace(mut cp.settled.prompt_hashes, [])
+    for h in move hashes {
+        if h.end <= old_start && same_head {
+            cp.settled.prompt_hashes.push(move h)
+        } else if h.start >= old_start && h.end <= old_end {
+            cp.settled.prompt_hashes.push(PromptHash {
+                start: h.start + start - old_start, end: h.end + start - old_start, digest: move h.digest,
+            })
+        }
+    }
     if start != old_start {
         shift_scan(mut cp.scan, ScanFloors { targets: 0, marks: 0, user_spans: 0, msg_system_spans: 0, tool_additions: 0, errors: 0, tool_args: 0 }, start, old_start)
         let i: u64 = 0u64
@@ -451,7 +484,7 @@ priv fn resume_scan_at(
         st.ctx.last_decoded_span_start -= skipped
         st.ctx.last_decoded_span_end -= skipped
     }
-    shift_spans(mut st.top.system_spans, head_system_spans, from, skipped)
+    shift_system_spans(mut st.top.system_spans, head_system_spans, from, skipped)
     if st.top.tools_count > head_tools_count && st.top.tools_span_end > 0u64 {
         st.top.tools_span_start = st.top.tools_span_start + from - skipped
         st.top.tools_span_end = st.top.tools_span_end + from - skipped
@@ -462,7 +495,7 @@ priv fn resume_scan_at(
 
 /// Bytes this checkpoint keeps resident, rounded up by a flat charge per retained record.
 priv fn measure_checkpoint(cp: SessionCheckpoint) -> u64 {
-    let records: u64 = cp.scan.targets.len() + cp.scan.calls.log.len() + cp.scan.marks.len() + cp.settled.items.len()
+    let records: u64 = cp.scan.targets.len() + cp.scan.calls.log.len() + cp.scan.marks.len() + cp.settled.items.len() + cp.settled.prompt_hashes.len()
     let text: u64 = 0u64
     for t in cp.scan.targets.view_of() {
         text += t.tool_use_id.len() + t.block_key.len() + t.tool_name.len() + t.file_path.len()

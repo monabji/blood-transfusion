@@ -414,7 +414,7 @@ priv fn cpt_dump_scan(s: ScannedRequest) -> str {
     for t in s.targets.view_of() {
         b.push_str("\nT ${t.tool_use_id} ${t.block_key} ${t.tool_name} ${t.file_path} ${t.meta_known} ${t.has_explicit_range} ${t.has_sensitive_path} ${t.ambiguous_path} ${t.is_error} ${t.is_multi_part} ${t.turn_index} ${t.span_start}-${t.span_end} ${t.content_hash} ${t.orig_bytes}")
     }
-    for p in s.system_spans.view_of() { b.push_str("\nS ${p.start}-${p.end} ${p.is_new}") }
+    for p in s.system_spans.view_of() { b.push_str("\nS ${p.start}-${p.end} ${p.is_new} ${p.user_reminder}") }
     for p in s.tool_addition_spans.view_of() { b.push_str("\nA ${p.start}-${p.end} ${p.is_new}") }
     cpt_dump_spans(mut b, "user", s.latest_user_spans)
     cpt_dump_spans(mut b, "errors", s.recent_error_spans)
@@ -731,4 +731,62 @@ test "a saturated or unavailable store recovers like the full path" {
         // Failures and recoveries must both have happened.
         assert failed > 3u64 && failed < 20u64
     }
+}
+
+/// Check the hashes independently of the LRU. A stale digest must never select another span's output.
+priv fn cpt_check_prompt_hashes(t: CptTwins, body: [u8], count: u64) needs { std.test.Asserts } {
+    let hashes = t.fast.with { mut st => st.checkpoints.slots[0].settled.prompt_hashes.clone() }
+    assert hashes.len() == count
+    for h in hashes.view_of() {
+        assert h.end <= body.len && h.digest == sha256_hex(body[h.start..h.end])
+    }
+}
+
+test "settled prompt hashes follow only byte-identical heads and retained messages" {
+    let t = cpt_twins(128u64)
+    defer cpt_close(move t)
+    let catalog = w4b_json_str(prefix_skills_catalog("first"))
+    let first = "{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":$catalog},{\"type\":\"text\",\"text\":\"review\"}]}"
+    let assistant = r#"{"role":"assistant","content":"ok"}"#
+    let tail = "{\"role\":\"system\",\"content\":${w4b_json_str(prefix_skills_catalog("older"))}}"
+    let head = "{\"system\":${w4b_json_str(prefix_skills_catalog("alpha").repeat(2u64))},\"messages\":["
+    let a = "$head$first,$assistant,$tail]}"
+    let b = a.replace("alpha", "bravo")
+    let shifted = b.replace("\"messages\":", "\"messages\":    ")
+    let forked = shifted.replace("older", "newer")
+    let rewound = "$head$first]}"
+    for (body, count) in [(a.clone(), 3u64), (a.clone(), 3u64), (b, 3u64), (shifted, 3u64), (forked, 3u64), (rewound, 2u64), (a, 3u64)] {
+        let req = CptRequest { route: RouteKind.AnthropicMessages, body: body.clone() }
+        let .Ok(sent) = cpt_compare(t, req, .MemoryOnly) else { assert false; return }
+        assert sent.len() < body.len() && sent.contains("- first: inspect deployment configuration")
+        assert sent.contains("- bravo:") == body.contains("- bravo:")
+        assert sent.contains("- newer:") == body.contains("- newer:")
+        cpt_check_prompt_hashes(t, body, count)
+    }
+    assert cpt_resumed(t) == 6u64
+}
+
+test "Codex additional_tools matches full scans after appending, replacing and rewinding arrays" {
+    let t = cpt_twins(128u64)
+    defer cpt_close(move t)
+    let first = "{\"input\":[${prefix_codex_item(prefix_codex_tools("shell"))},{\"role\":\"user\",\"content\":\"review\"}"
+    let tail = prefix_codex_item(prefix_codex_tools("search"))
+    let a = "$first]}"
+    let b = "$first,{\"role\":\"assistant\",\"content\":\"ok\"},$tail]}"
+    let c = b.replace("search", "lookup")
+    let state = new_scan_state()
+    assert scan_whole_body(.OpenAiResponses, a, Option.None, mut state)
+    let key = CheckpointKey { route: .OpenAiResponses, mode: .Balanced, store_policy: .MemoryOnly, client_session_id: "" }
+    let .Some(cp) = capture_checkpoint(move key, a, move state) else { assert false; return }
+    for (body, count) in [(a.clone(), 1u64), (b.clone(), 2u64), (b, 2u64), (c, 2u64), (a, 1u64)] {
+        let req = CptRequest { route: RouteKind.OpenAiResponses, body: body.clone() }
+        let .Ok(sent) = cpt_compare(t, req, .MemoryOnly) else { assert false; return }
+        assert sent.len() < body.len() && sent.contains("declare const tools:")
+        assert sent.contains("lookup") == body.contains("lookup")
+        cpt_check_prompt_hashes(t, body, count)
+        assert resume_checkpoint(mut cp, .OpenAiResponses, body, Option.None) == ResumeOutcome.Resumed
+        let scan = finish_scan(.OpenAiResponses, "", mut cp.scan)
+        assert cpt_dump_scan(scan) == cpt_dump_scan(scan_llm_request(.OpenAiResponses, body, ""))
+    }
+    assert cpt_resumed(t) == 4u64
 }
