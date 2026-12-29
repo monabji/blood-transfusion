@@ -612,3 +612,83 @@ test "Codex exec header stays verbatim while its body compacts like plain output
     assert codex_exec_header_len("Script completed\nWall time ") == 0u64
     assert codex_exec_header_len(header) == header.len()
 }
+
+/// `count` JSON event lines of about 550 bytes, as `tail -100` prints them from a provider event log.
+priv fn event_lines(from: u64, count: u64) -> str {
+    let pad = "session stream delta ".repeat(20u64)
+    repeat_lines_from(from, count, "[2026-12-28T06:26:55.684Z] NTIVE: {\"provider\":\"codex\",\"protocol\":\"codex.app-server\",\"seq\":#,\"payload\":{\"text\":\"$pad\"}}")
+}
+
+test "structured JSON logs keep their ends and every failure and count the rest" {
+    let pad = "x".repeat(200u64)
+    let failures: [str; 9] = [
+        "[t] {\"level\":\"error\",\"m\":\"$pad\"}",
+        "[t] {\"level\":\"Error\",\"m\":\"$pad\"}",
+        "[t] {\"level\":\"ERROR\",\"m\":\"$pad\"}",
+        "[t] {\"m\":\"$pad\",\"result\":\"FAIL\"}",
+        "[t] {\"m\":\"$pad thread panicked\"}",
+        "[t] {\"m\":\"$pad\",\"kind\":\"TimeoutException\"}",
+        "[t] {\"m\":\"$pad\",\"kind\":\"fatal\",\"Traceback\":1}",
+        "[t] {\"m\":\"$pad\",\"status\":429}",
+        "[t] {\"m\":\"{\\\"statusCode\\\": 503}$pad\"}",
+    ]
+    for bad in failures {
+        let mid = event_lines(3u64, 47u64)
+        let rest = event_lines(50u64, 45u64)
+        let raw = "${event_lines(0u64, 50u64)}$bad\nplain note\n${event_lines(50u64, 50u64)}"
+        let want = "${event_lines(0u64, 3u64)}[transfusion: 47 repetitive structured log lines omitted (${mid.len()} bytes)]\n$bad\nplain note\n[transfusion: 45 repetitive structured log lines omitted (${rest.len()} bytes)]\n${event_lines(95u64, 5u64)}"
+        assert bash_logs(raw).comp_text == want
+        assert bash_logs("Script completed\nWall time 0.2 seconds\nOutput:\n$raw").comp_text == "Script completed\nWall time 0.2 seconds\nOutput:\n$want"
+        // Pass 3 runs first and must not replace the log with a preview that hides the failure.
+        let piped = run_compression_pipeline(CompressionMode.Safe, CompressInput { tool_name: "bash", meta_known: true, content: raw.clone() }, Option.None, CompressContext {})
+        assert piped.comp_text == want && piped.pass_name == "logs"
+    }
+}
+
+test "a structured log made mostly of failures is kept whole" {
+    let bad = event_lines(0u64, 100u64).replace("stream delta", "stream error")
+    let inp = CompressInput { tool_name: "bash", meta_known: true, content: bad.clone() }
+    assert !compact_logs(inp).changed
+    assert !run_compression_pipeline(CompressionMode.Balanced, inp, Option.None, CompressContext {}).changed
+}
+
+test "structured log compaction leaves file reads, ranges, patches, source tables and small logs alone" {
+    let raw = event_lines(0u64, 100u64)
+    assert bash_logs(raw).changed
+    for inp in [
+        CompressInput { tool_name: "Read", file_path: "events.jsonl", meta_known: true, content: raw.clone() },
+        CompressInput { tool_name: "read", file_path: "events.log", meta_known: true, content: raw.clone() },
+        CompressInput { tool_name: "bash", file_path: "events.jsonl", meta_known: true, content: raw.clone() },
+        CompressInput { tool_name: "bash", file_path: "data.json", meta_known: true, content: raw.clone() },
+        CompressInput { tool_name: "bash", file_path: "src/table.ts", meta_known: true, content: raw.clone() },
+        CompressInput { tool_name: "bash", meta_known: true, has_explicit_range: true, content: raw.clone() },
+        CompressInput { tool_name: "grep", meta_known: true, content: raw.clone() },
+        CompressInput { content: raw.clone() },
+    ] {
+        assert !compact_logs(inp).changed
+    }
+    let pad = "word ".repeat(50u64)
+    for line in [
+        "  {\"id\": #, \"label\": \"$pad\"}",
+        "{\"id\": #, \"label\": \"$pad\"},",
+        "my %h# = (\"k\" => { a => 1 }); # $pad",
+        "{\"id\": #, \"short\": true}",
+    ] {
+        assert !bash_logs(repeat_lines(100u64, line)).changed
+    }
+    assert !bash_logs("diff --git a/e.jsonl b/e.jsonl\n@@ -1,1 +1,99 @@\n${repeat_lines(99u64, "+{\"id\":#,\"m\":\"$pad\"}")}").changed
+    assert !bash_logs(event_lines(0u64, 11u64)).changed
+    assert !bash_logs(repeat_lines(30u64, "{\"id\":#,\"m\":\"${"y".repeat(200u64)}\"}")).changed
+}
+
+test "failure words are found in any case at every offset around the scan width" {
+    for word in ["error", "FATAL", "Exception", "panic", "Traceback", "failed", "status\":4", "status\\\": 5", "status_code=500"] {
+        let pad: u64 = 0u64
+        while pad < 70u64 {
+            let hits = failure_offsets("${"-".repeat(pad)}$word")
+            assert hits.len() == 1u64 && hits[0] == pad
+            pad += 1u64
+        }
+    }
+    assert failure_offsets("status\":200, \"status\":\"ok\", expected start stats train fact pair statusCode").len() == 0u64
+}

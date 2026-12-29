@@ -1334,24 +1334,191 @@ priv fn finish_log_text(header: [u8], orig: [u8], compacted: [u8], had_ansi_or_c
     })
 }
 
+/// Tools whose output is a file or a search result, never a log.
+priv fn is_read_or_search_tool(tool_name: str) -> bool {
+    let low_tool = ascii_lower_str(tool_name)
+    is_file_read_tool_name(low_tool)
+        || low_tool == "grep"
+        || low_tool == "rg"
+        || low_tool == "ripgrep"
+        || low_tool == "grep_search"
+        || low_tool == "search_files"
+        || low_tool == "glob"
+        || low_tool == "find_files"
+        || low_tool == "list_dir"
+}
+
+const MIN_JSON_LOG_BYTES: u64 = 8192u64
+const MIN_JSON_LOG_LINES: u64 = 12u64
+const MIN_JSON_LOG_LINE: u64 = 200u64
+const JSON_LOG_HEAD: u64 = 3u64
+const JSON_LOG_TAIL: u64 = 5u64
+
+/// Whether `inp` may hold a structured log at all. A known path means the command printed that file, so
+/// anything but a plain log file is left alone.
+priv fn may_be_structured_log(inp: CompressInput) -> bool {
+    if inp.has_explicit_range || !inp.meta_known || inp.content.len() < MIN_JSON_LOG_BYTES || is_read_or_search_tool(inp.tool_name) {
+        return false
+    }
+    let ext = path_ext_lower(inp.file_path)
+    ext.len() == 0u64 || ext == ".log" || ext == ".out" || ext == ".txt"
+}
+
+/// A long line carrying a JSON object. Indented lines and lines ending in `,` are rows of a source table.
+priv fn is_json_log_line(line: [u8]) -> bool {
+    if line.len < MIN_JSON_LOG_LINE || line[0] == 32u8 || line[0] == 9u8 {
+        return false
+    }
+    let (_, end) = trim_ascii_bounds(line, 0u64, line.len)
+    if end > 0u64 && line[end - 1u64] == 44u8 {
+        return false
+    }
+    std.bytes.find_byte(line, 0u64, line.len, 123u8) < line.len
+        && std.bytes.find_byte(line, 0u64, line.len, 125u8) < line.len
+        && bytes_contains(line, b"\":")
+}
+
+/// Number of non-empty lines when at least 70% of them are JSON log lines, or 0. Patches never qualify.
+priv fn structured_log_lines(work: [u8], spans: [LineSpan]) -> u64 {
+    let filled: u64 = 0u64
+    let dense: u64 = 0u64
+    for sp in spans {
+        if sp.content_end > sp.start {
+            filled += 1u64
+            if is_json_log_line(work[sp.start..sp.content_end]) { dense += 1u64 }
+        }
+    }
+    if filled < MIN_JSON_LOG_LINES || dense * 10u64 < filled * 7u64
+        || bytes_starts_with(work, b"@@ ") || bytes_contains(work, b"\n@@ ")
+        || bytes_starts_with(work, b"@@@ ") || bytes_contains(work, b"\n@@@ ")
+        || bytes_contains(work, b"diff --git ")
+    {
+        return 0u64
+    }
+    filled
+}
+
+/// Whether Pass 1 owns `inp` as a structured log, so Pass 3 must not replace it with a preview.
+priv fn is_structured_log_output(inp: CompressInput) -> bool {
+    if !may_be_structured_log(inp) {
+        return false
+    }
+    let whole: [u8] = inp.content
+    let body: [u8] = whole[codex_exec_header_len(whole)..whole.len]
+    let spans = split_line_spans(body)
+    structured_log_lines(body, spans.view_of()) > 0u64
+}
+
+/// Whether the `status` at `p` is a key holding a 4xx or 5xx code: `"status":404`, `statusCode: 500`, and the
+/// same inside an escaped JSON string.
+priv fn is_failure_status_at(bytes: [u8], p: u64) -> bool {
+    let i: u64 = p + 6u64
+    if match_exact_at(bytes, i, b"_") { i += 1u64 }
+    if match_ci_at(bytes, i, b"code") { i += 4u64 }
+    while i < bytes.len && (bytes[i] == 92u8 || bytes[i] == 34u8 || bytes[i] == 32u8) { i += 1u64 }
+    if i >= bytes.len || (bytes[i] != 58u8 && bytes[i] != 61u8) {
+        return false
+    }
+    i += 1u64
+    while i < bytes.len && (bytes[i] == 92u8 || bytes[i] == 34u8 || bytes[i] == 32u8) { i += 1u64 }
+    i < bytes.len && (bytes[i] == 52u8 || bytes[i] == 53u8)
+}
+
+/// Whether a word that marks a failed event starts at `p`, in any case.
+priv fn failure_word_at(bytes: [u8], p: u64) -> bool {
+    match bytes[p] | 32u8 {
+        101u8 => match_ci_at(bytes, p, b"error") || match_ci_at(bytes, p, b"exception"),
+        102u8 => match_ci_at(bytes, p, b"fail") || match_ci_at(bytes, p, b"fatal"),
+        112u8 => match_ci_at(bytes, p, b"panic"),
+        116u8 => match_ci_at(bytes, p, b"traceback"),
+        115u8 => match_ci_at(bytes, p, b"status") && is_failure_status_at(bytes, p),
+        _ => false,
+    }
+}
+
+/// Ascending offsets of every failure word. Compares the first three letters 32 offsets at a time and
+/// confirms candidates exactly.
+@overflow(wrap)
+priv fn failure_offsets(bytes: [u8]) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    let n: u64 = bytes.len
+    let fold: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+    let i: u64 = 0u64
+    while n - i >= 34u64 {
+        let a: simd<u8, 32> = std.simd.u8x32.load(bytes, i) | fold
+        let b: simd<u8, 32> = std.simd.u8x32.load(bytes, i + 1u64) | fold
+        let c: simd<u8, 32> = std.simd.u8x32.load(bytes, i + 2u64) | fold
+        let cand: u32 = (((a == 101u8) & (((b == 114u8) & (c == 114u8)) | ((b == 120u8) & (c == 99u8)))) // err exc
+            | ((a == 102u8) & (b == 97u8) & ((c == 105u8) | (c == 116u8))) // fai fat
+            | ((a == 112u8) & (b == 97u8) & (c == 110u8)) // pan
+            | ((a == 116u8) & (b == 114u8) & (c == 97u8)) // tra
+            | ((a == 115u8) & (b == 116u8) & (c == 97u8))).bitmask() // sta
+        while cand != 0u32 {
+            let p: u64 = i + cand.trailing_zeros().to_u64()
+            if failure_word_at(bytes, p) {
+                hits.push(p)
+            }
+            cand = cand & (cand - 1u32)
+        }
+        i += 32u64
+    }
+    while i < n {
+        if failure_word_at(bytes, i) {
+            hits.push(i)
+        }
+        i += 1u64
+    }
+    hits
+}
+
+/// Replaces the middle JSON lines of a structured log with counts. The first 3 and last 5 lines, every line
+/// naming a failure, and every line that is not JSON stay verbatim. No limit applies to failures: when they
+/// leave too little to remove, the caller keeps the whole log.
+priv fn compact_structured_log(work: [u8], spans: [LineSpan]) -> Option<std.bytes.Bytes> {
+    let filled: u64 = structured_log_lines(work, spans)
+    if filled == 0u64 {
+        return .None
+    }
+    let failures: Vec<u64> = failure_offsets(work)
+    let next_failure: u64 = 0u64
+    let out = std.bytes.Bytes.with_capacity(work.len / 2u64)
+    let seen: u64 = 0u64
+    let run_lines: u64 = 0u64
+    let run_bytes: u64 = 0u64
+    for sp in spans {
+        let line: [u8] = work[sp.start..sp.content_end]
+        let inner: bool = seen >= JSON_LOG_HEAD && seen + JSON_LOG_TAIL < filled
+        if line.len > 0u64 { seen += 1u64 }
+        if inner && is_json_log_line(line) && !range_has_alert(failures.view_of(), mut next_failure, sp.start, sp.content_end) {
+            run_lines += 1u64
+            run_bytes += sp.end - sp.start
+            continue
+        }
+        flush_structured_run(mut out, mut run_lines, mut run_bytes)
+        out.push_bytes(work[sp.start..sp.end])
+    }
+    .Some(move out)
+}
+
+priv fn flush_structured_run(mut out: std.bytes.Bytes, mut lines: u64, mut size: u64) {
+    if lines == 0u64 {
+        return
+    }
+    out.push_str("[transfusion: ")
+    out.push_u64(lines)
+    out.push_str(" repetitive structured log lines omitted (")
+    out.push_u64(size)
+    out.push_str(" bytes)]\n")
+    lines = 0u64
+    size = 0u64
+}
+
 priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
     if inp.has_explicit_range || inp.content.len() < 96u64 {
         return .None
     }
-    if inp.meta_known {
-        let low_tool = ascii_lower_str(inp.tool_name)
-        if is_file_read_tool_name(low_tool)
-            || low_tool == "grep"
-            || low_tool == "rg"
-            || low_tool == "ripgrep"
-            || low_tool == "grep_search"
-            || low_tool == "search_files"
-            || low_tool == "glob"
-            || low_tool == "find_files"
-            || low_tool == "list_dir"
-        {
-            return .None
-        }
+    if inp.meta_known && is_read_or_search_tool(inp.tool_name) {
+        return .None
     }
 
     let whole: [u8] = inp.content
@@ -1380,6 +1547,16 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
 
     if compact_a11y_snapshot(work, spans.view_of()) is .Some(snapshot) {
         return finish_log_text(header, orig_bytes, snapshot.view_of(), cleaned.had_ansi_or_cr)
+    }
+
+    if may_be_structured_log(inp) {
+        if compact_structured_log(work, spans.view_of()) is .Some(events) {
+            if finish_log_text(header, orig_bytes, events.view_of(), cleaned.had_ansi_or_cr) is .Some(done) {
+                if done.comp_text.len() * 100u64 <= whole.len * 65u64 {
+                    return .Some(done)
+                }
+            }
+        }
     }
 
     let (kind, has_tp_frames, has_dup_warn, has_consec_dup) = detect_log_kind(work, spans.view_of())

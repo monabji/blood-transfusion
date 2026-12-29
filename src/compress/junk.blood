@@ -1146,8 +1146,11 @@ priv fn guard_junk_blob_opt(inp: CompressInput) -> Option<CompressOutcome> {
         return maybe_commit_junk_opt(orig_len, json_out)
     }
 
-    // 5b. Content-sniffed minified JS / CSS / bundles (skip Markdown/prose extensions)
-    if bytes.len >= 2048u64 && !is_prose_ext(ext) && is_minified_content(bytes.len, line_count, punct_count) {
+    // 5b. Content-sniffed minified JS / CSS / bundles (skip Markdown/prose extensions). Long JSON log lines
+    //     look minified too, but a head and tail preview would drop their errors. Pass 1 compacts those.
+    if bytes.len >= 2048u64 && !is_prose_ext(ext) && is_minified_content(bytes.len, line_count, punct_count)
+        && !is_structured_log_output(inp)
+    {
         return maybe_commit_junk_opt(orig_len, format_minified_summary(inp.file_path, bytes, line_count))
     }
 
@@ -1155,7 +1158,9 @@ priv fn guard_junk_blob_opt(inp: CompressInput) -> Option<CompressOutcome> {
     //     make an accessibility snapshot look like one. Pass 1 compacts those.
     if !is_prose_ext(ext) && !has_snapshot_attrs(bytes, MIN_SNAPSHOT_NODES) {
         if compact_large_csv(bytes, line_count) is .Some(csv_out) {
-            return maybe_commit_junk_opt(orig_len, csv_out)
+            if !is_structured_log_output(inp) {
+                return maybe_commit_junk_opt(orig_len, csv_out)
+            }
         }
     }
 
