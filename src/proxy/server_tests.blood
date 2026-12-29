@@ -1253,3 +1253,22 @@ test "fragmented Responses terminal event accepts inline usage" {
     assert summary.tap_ok && summary.sse_events == 1u64 && summary.model == "gpt-4.1"
     assert summary.usage.input == 11u64 && summary.usage.output == 8u64
 }
+
+test "standard tier is opt-in and only changes the top-level OpenAI service_tier literal" {
+    let cfg = ProxyConfig { standard_tier: true }
+    let nested = r#"{"input":[{"type":"function_call_output","output":"{\"service_tier\":\"fast\"}"}],"metadata":{"service_tier":"fast"}"#
+    let head = "$nested, \"service_tier\" :  "
+    for tier in ["priority", "fast", "ultrafast", r#"f\u0061st"#] {
+        let req = "$head\"$tier\" }\n"
+        assert rewrite_service_tier_default(ProxyConfig {}, .OpenAiResponses, req) is .None
+        assert rewrite_service_tier_default(cfg, .AnthropicMessages, req) is .None
+        for route in [RouteKind.OpenAiResponses, .OpenAiChatCompletions] {
+            let .Some(wire) = rewrite_service_tier_default(cfg, route, req) else { assert false; return }
+            assert wire == std.bytes.of_str("$head\"default\" }\n")
+        }
+    }
+    for req in ["$nested}", "$head\"default\"}", "$head\"auto\"}", "$head\"flex\"}", "$head\"fast\"} trailing",
+        "$head\"priority\",\"service_tier\":\"fast\"}", "$head{} }", "$head\"fast\","] {
+        assert rewrite_service_tier_default(cfg, .OpenAiResponses, req) is .None
+    }
+}

@@ -366,6 +366,38 @@ priv fn decode_request_body(body: [u8], encoding: BodyEncoding, limit: u64) -> O
     }
 }
 
+/// Only a unique top-level field may be changed. Walk through the closing brace and
+/// validate trailing bytes before allocating the replacement, even if the tier comes first.
+priv fn rewrite_service_tier_default(cfg: ProxyConfig, route: RouteKind, body: [u8]) -> Option<Vec<u8>> {
+    if !cfg.standard_tier || (route != .OpenAiResponses && route != .OpenAiChatCompletions) {
+        return .None
+    }
+    try {
+        let p = std.json.Pull.with_surrogates(body, .Reject)
+        p.enter_object()?
+        let start = 0u64
+        let end = 0u64
+        while true {
+            let .Some(k) = p.next_field_key()? else { break }
+            if !std.json.key_eq(k, "service_tier") {
+                p.skip_value()?
+                continue
+            }
+            if end != 0u64 || !(p.peek_kind()? is .Str) { return .None }
+            start = skip_json_ws(body, p.offset())
+            let tier = p.read_str_raw()?
+            if !std.json.key_eq(tier, "priority") && !std.json.key_eq(tier, "fast") && !std.json.key_eq(tier, "ultrafast") {
+                return .None
+            }
+            end = p.offset()
+        }
+        if end == 0u64 || !p.at_end() { return .None }
+        splice_json_string_edits(body, [SpanEdit { start, end, comp_text: "default" }])
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+}
+
 priv fn read_hud_dirty(counter: std.sync.Atomic<u64>) -> u64 { counter.load(.Acquire) }
 
 priv fn mark_hud_dirty(dirty: std.sync.Atomic<u64>) {
@@ -580,6 +612,13 @@ pub fn handle_client_connection(
                     lapsed_tokens = pres.lapsed_tokens
                     if pres.session_id.len() > 0 {
                         derived_session_id = pres.session_id
+                    }
+                    if cfg.standard_tier && !pres.fail_open {
+                        let tier_body = match pres.rewritten {
+                            .Some(nb) => rewrite_service_tier_default(cfg, route_info.route, nb.view_of()),
+                            .None => rewrite_service_tier_default(cfg, route_info.route, plain),
+                        }
+                        if move tier_body is .Some(updated) { pres.rewritten = Option.Some(move updated) }
                     }
                     match move pres.rewritten {
                         .Some(nb) => {

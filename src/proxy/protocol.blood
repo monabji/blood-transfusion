@@ -36,6 +36,8 @@ pub struct ProxyConfig {
     pub allow_http: bool = false,
     pub allow_private_ips: bool = false,
     pub quiet: bool = false,
+    /// Opt in to overriding fast OpenAI request tiers, including on uncompressed prompts.
+    pub standard_tier: bool = false,
     pub cache_max_entries: u64 = DEFAULT_LRU_MAX_ENTRIES,
     pub cache_max_bytes: u64 = DEFAULT_LRU_MAX_BYTES,
     pub warm_load_limit: u64 = 4096,
