@@ -659,3 +659,14 @@ test "1,000 OpenAI Chat deltas tap in well under a millisecond" {
     }
     assert best < 1_000_000u64
 }
+
+test "Google Interactions SSE tap parses total_input_tokens, cached tokens, thought tokens and exact gemini-helium cost" {
+    let stream = "event: interaction.created\ndata: {\"event_type\":\"interaction.created\",\"interaction\":{\"model\":\"gemini-helium\"}}\n\nevent: step.delta\ndata: {\"event_type\":\"step.delta\",\"delta\":{\"text\":\"ok\"}}\n\nevent: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"model\":\"gemini-helium\",\"usage\":{\"total_input_tokens\":17995,\"total_cached_tokens\":15749,\"total_output_tokens\":5,\"total_thought_tokens\":14,\"total_tool_use_tokens\":0}}}\n\nevent: done\ndata: {}\n\n"
+    let tap = sse_tap(.GoogleInteractions)
+    tap.on_chunk(stream)
+    let s = tap.finish()
+    assert s.tap_ok
+    assert s.model == "gemini-helium"
+    assert s.usage == UsageTokens { input: 2246, cache_read: 15749, output: 19 }
+    assert approx_eq(compute_cost_usd(.GoogleInteractions, 200, s.model, s.usage), 0.004692675, 1e-12)
+}

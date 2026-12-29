@@ -214,7 +214,7 @@ priv fn bust_thread(route: RouteKind, body: [u8]) -> str {
                 let .Some(_) = p.next_elem_kind()? else { break }
                 let raw = p.read_raw()?
                 if raw[0] == 34u8 { acc.feed_user_content_raw(raw, mut scratch)?; continue }
-                if bust_str_field(raw, "role") != "user" { continue }
+                if bust_str_field(raw, "role") != "user" && bust_str_field(raw, "type") != "user_input" { continue }
                 let field = if route == .GoogleGemini { "parts" } else { "content" }
                 if bust_field(raw, field) is .Some((at, end)) { acc.feed_user_content_raw(raw[at..end], mut scratch)? }
             }

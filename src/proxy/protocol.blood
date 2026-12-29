@@ -88,6 +88,7 @@ pub enum RouteKind {
     OpenAiResponses,
     OpenAiChatCompletions,
     GoogleGemini,
+    GoogleInteractions,
     Passthrough,
 }
 
@@ -98,6 +99,7 @@ pub fn route_name(r: RouteKind) -> str {
         .OpenAiResponses => "openai.responses",
         .OpenAiChatCompletions => "openai.chat_completions",
         .GoogleGemini => "google.gemini",
+        .GoogleInteractions => "google.interactions",
         .Passthrough => "passthrough",
     }
 }
@@ -486,6 +488,7 @@ priv fn gateway_route(path: str) -> RouteKind {
     if path.ends_with("/messages/count_tokens") { return .AnthropicCountTokens }
     if path.ends_with("/responses") { return .OpenAiResponses }
     if path.ends_with("/chat/completions") { return .OpenAiChatCompletions }
+    if path.ends_with("/interactions") { return .GoogleInteractions }
     if is_gemini_generation(path) { return .GoogleGemini }
     .Passthrough
 }
@@ -499,10 +502,16 @@ pub fn classify_route(method: http.Method, target: str, req_headers: http.Client
         return RouteInfo { provider: gateway, route }
     }
     if path == "/v1beta" || path.starts_with("/v1beta/") {
+        if method == http.Method.Post && path.ends_with("/interactions") {
+            return RouteInfo { provider: .Google, route: .GoogleInteractions }
+        }
         let generation = method == http.Method.Post && is_gemini_generation(path)
         return RouteInfo { provider: .Google, route: if generation { .GoogleGemini } else { .Passthrough } }
     }
     if method == http.Method.Post {
+        if path == "/v1/interactions" {
+            return RouteInfo { provider: .Google, route: .GoogleInteractions }
+        }
         if path.starts_with("/v1/models/") && is_gemini_generation(path) {
             return RouteInfo { provider: .Google, route: .GoogleGemini }
         }
@@ -561,6 +570,9 @@ priv fn opencode_url(base: str, rest: str, go: bool) -> str {
     }
     if rest.starts_with("/v1/messages") { return "$base/anthropic$rest" }
     if rest.starts_with("/v1beta/") { return "$base/google$rest" }
+    if rest.starts_with("/v1/interactions") {
+        return "$base/google/v1beta${rest[3..rest.len()]}"
+    }
     if rest.starts_with("/v1/models/") && is_gemini_generation(target_path_only(rest)) {
         return "$base/google/v1beta${rest[3..rest.len()]}"
     }

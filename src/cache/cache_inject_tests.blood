@@ -115,3 +115,21 @@ test "cache injection skips deferred tools and trailing thinking blocks" {
     assert !wire.contains("\"defer_loading\":true,\"description\":\"$pad\",\"cache_control\"")
     assert !wire.contains("\"thinking\":\"step\",\"cache_control\"")
 }
+
+test "AdaptiveAndInject rewrites 1h tail markers to 5m and injects 5m on unmarked requests" {
+    let mu = lt_cache()
+    defer { let _ = std.sync.Mutex.into_inner(move mu) }
+    // 1. Client-managed 1h tail marker -> rewritten to 5m on active turns.
+    let hour_body = lt_body(2u64, LT_HOUR, ",\"padding\":\"${w4b_repeat("p", 4200u64)}\"")
+    let r1 = process_request_prefix_mode_with_policy(.AnthropicMessages, hour_body, "", "", .Balanced, .MemoryOnly, mu, .None, .AdaptiveAndInject)
+    assert !r1.fail_open && r1.short_cache
+    let .Some(w1) = move r1.rewritten else { assert false; return }
+    let s1 = std.text.from_utf8_lossy(w1.view_of())
+    assert s1.contains("\"ttl\":\"5m\"")
+    // 2. Unmarked request -> injects 5m breakpoints.
+    let unmarked = "{\"model\":\"claude-sonnet-5-6\",\"system\":[{\"type\":\"text\",\"text\":\"${w4b_repeat("x", 4200u64)}\"}],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]}"
+    let r2 = process_request_prefix_mode_with_policy(.AnthropicMessages, unmarked, "", "", .Safe, .MemoryOnly, mu, .None, .AdaptiveAndInject)
+    assert !r2.fail_open && !r2.short_cache
+    let .Some(w2) = move r2.rewritten else { assert false; return }
+    assert std.text.from_utf8_lossy(w2.view_of()).contains(CACHE_INSERT)
+}

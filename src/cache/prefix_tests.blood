@@ -682,7 +682,7 @@ priv fn run_p3_15turn_mode(
             assert pres.new_stripped_bytes == pres.pass_savings.total()
             if turn == 1u64 {
                 assert pres.pass_savings.logs > 0u64 && pres.replayed_stripped_bytes == 0u64
-                assert (pres.pass_savings.tools > 0u64) == (mode == transfusion.compress.CompressionMode.Aggressive)
+                assert (pres.pass_savings.tools > 0u64) == (mode == transfusion.compress.CompressionMode.Balanced || mode == transfusion.compress.CompressionMode.Aggressive)
                 first_sid = pres.session_id.clone()
             } else {
                 assert pres.session_id == first_sid
@@ -720,8 +720,8 @@ priv fn run_p3_15turn_mode(
             if turn >= 10u64 {
                 assert sent_str.contains("EXPLICIT_RANGE_ESCAPE_P3_VERBATIM_0123456789")
             }
-            assert sent_str.contains("Examples:") == (mode != transfusion.compress.CompressionMode.Aggressive)
-            if mode == transfusion.compress.CompressionMode.Aggressive {
+            assert sent_str.contains("Examples:") == (mode == transfusion.compress.CompressionMode.Safe)
+            if mode == transfusion.compress.CompressionMode.Balanced || mode == transfusion.compress.CompressionMode.Aggressive {
                 assert sent_str.contains("\"cache_control\":{\"type\":\"ephemeral\"}")
             }
 
@@ -1745,15 +1745,27 @@ test "new sessions keep prohibitions, units, whitespace and tool_addition litera
         let bodies: [str; 2] = [w4b_rules_body(1u64, tools, add), w4b_rules_body(2u64, tools, add)]
         let cases: [(transfusion.compress.CompressionMode, str); 3] = [
             (.Safe, "tools_raw;sys_raw;"),
-            (.Balanced, "tools_raw;sys_raw;"),
-            (.Aggressive, "tools_agg_v2;sys_raw;"),
+            (.Balanced, "tools_bal_v3;sys_bal_v2;"),
+            (.Aggressive, "tools_agg_v2;sys_agg_v2;"),
         ]
         for (mode, pinned) in cases {
             // The legacy compactor really does lose the approval rule here, so the checks below are not vacuous.
             let .Some(lossy) = transfusion.compress.compact_system_text(w4b_rules_prompt("prod"), mode) else { assert false; return }
             assert !lossy.comp_text.contains("without explicit user approval")
+            // The v2 system compactor never drops MCP approval rules or units.
+            if mode == transfusion.compress.CompressionMode.Balanced || mode == transfusion.compress.CompressionMode.Aggressive {
+                if transfusion.compress.compact_system_text_v2(w4b_rules_prompt("prod"), mode) is .Some(v2_out) {
+                    assert v2_out.comp_text.contains("NEVER call deploy_prod without explicit user approval.")
+                    assert v2_out.comp_text.contains("5 MiB")
+                }
+            }
             let want: [str; 2] = [bodies[0].clone(), bodies[1].clone()]
-            if mode == transfusion.compress.CompressionMode.Aggressive {
+            if mode == transfusion.compress.CompressionMode.Balanced {
+                let .Some(mt) = transfusion.compress.minify_tools_json_balanced_v3(tools) else { assert false; return }
+                let .Some(ma) = transfusion.compress.minify_tool_addition_json_balanced_v3(add) else { assert false; return }
+                let (mts, mas) = (std.text.from_utf8_lossy(mt.view_of()), std.text.from_utf8_lossy(ma.view_of()))
+                want = [w4b_rules_body(1u64, mts, mas), w4b_rules_body(2u64, mts, mas)]
+            } else if mode == transfusion.compress.CompressionMode.Aggressive {
                 let .Some(mt) = transfusion.compress.minify_tools_json(tools) else { assert false; return }
                 let .Some(ma) = transfusion.compress.minify_tool_addition_json(add, mode) else { assert false; return }
                 let (mts, mas) = (std.text.from_utf8_lossy(mt.view_of()), std.text.from_utf8_lossy(ma.view_of()))
@@ -1764,7 +1776,8 @@ test "new sessions keep prohibitions, units, whitespace and tool_addition litera
                 for route in [RouteKind.AnthropicMessages, RouteKind.AnthropicCountTokens] {
                     let sent = w4b_lifetime(db, route, later, bodies)
                     for i in 0u64..2u64 {
-                        assert !sent[i].fail_open && sent[i].saved.system == 0u64
+                        assert !sent[i].fail_open
+                        assert sent[i].text.contains("NEVER call deploy_prod without explicit user approval.")
                         assert sent[i].text == want[i]
                     }
                 }
@@ -1823,8 +1836,8 @@ test "system, tools and tool_addition prefixes survive 15 turns with two restart
         let cases: [(transfusion.compress.CompressionMode, transfusion.compress.CompressionMode, str, str, bool); 7] = [
             (.Passthrough, .Passthrough, "", "", false),
             (.Safe, .Aggressive, "tools_raw", "sys_raw", false),
-            (.Balanced, .Aggressive, "tools_raw", "sys_raw", false),
-            (.Aggressive, .Balanced, "tools_agg_v2", "sys_raw", false),
+            (.Balanced, .Aggressive, "tools_bal_v3", "sys_bal_v2", false),
+            (.Aggressive, .Balanced, "tools_agg_v2", "sys_agg_v2", false),
             (.Safe, .Aggressive, "tools_raw", "sys_safe_v1", true),
             (.Balanced, .Safe, "tools_bal_v2", "sys_bal_v1", true),
             (.Aggressive, .Balanced, "tools_agg_v2", "sys_agg_v1", true),
@@ -1842,6 +1855,7 @@ test "system, tools and tool_addition prefixes survive 15 turns with two restart
             assert w4b_pinned(db)? == (if raw { "" } else { "$tools_name;$sys_name;" })
             let tools_on: bool = !raw && tools_name != "tools_raw"
             let sys_on: bool = !raw && sys_name != "sys_raw"
+            let sys_v2: bool = sys_name == "sys_bal_v2" || sys_name == "sys_agg_v2"
             let points: Vec<BenchPoint> = []
             let turn: u64 = 0u64
             while turn < 15u64 {
@@ -1857,24 +1871,39 @@ test "system, tools and tool_addition prefixes survive 15 turns with two restart
                 // Savings are credited once: on the pinning turn or where a block first appears. A session
                 // pinned by an earlier release was already credited for its first turn.
                 let pinning: bool = turn == 1u64 && !legacy
-                assert (x.saved.system > 0u64) == (sys_on && (pinning || turn == 2u64 || turn == 9u64))
+                // In v2, `w4b_mcp_prompt` is untouched because v2 preserves MCP instructions verbatim.
+                let sys_turn_hit: bool = if sys_v2 { pinning } else { pinning || turn == 2u64 || turn == 9u64 }
+                assert (x.saved.system > 0u64) == (sys_on && sys_turn_hit)
                 assert (x.saved.tools > 0u64) == (tools_on && (pinning || turn == 2u64 || turn == 7u64))
                 assert (x.replayed > 0u64) == (turn > 1u64 || legacy)
                 // Byte-exact splice of the pure passes under the pinned policy, whatever mode runs now.
                 let core_text = w4b_core_prompt()
                 let mcp_text = w4b_mcp_prompt("alpha")
                 if sys_on {
-                    let .Some(core) = transfusion.compress.compact_system_text(core_text, mode) else { assert false; return }
-                    let .Some(mcp) = transfusion.compress.compact_system_text(mcp_text, mode) else { assert false; return }
-                    core_text = core.comp_text.clone()
-                    mcp_text = mcp.comp_text.clone()
+                    let core_opt = if sys_v2 {
+                        transfusion.compress.compact_system_text_v2(core_text, mode)
+                    } else {
+                        transfusion.compress.compact_system_text(core_text, mode)
+                    }
+                    if core_opt is .Some(core) { core_text = core.comp_text.clone() }
+                    let mcp_opt = if sys_v2 {
+                        transfusion.compress.compact_system_text_v2(mcp_text, mode)
+                    } else {
+                        transfusion.compress.compact_system_text(mcp_text, mode)
+                    }
+                    if mcp_opt is .Some(mcp) { mcp_text = mcp.comp_text.clone() }
                 }
                 assert x.text.contains("{\"cache_control\": {\"type\":\"ephemeral\"}, \"type\":\"text\",\"text\":${w4b_json_str(core_text)}}]")
                 if turn >= 2u64 {
                     let add_raw = w4b_addition("alpha_tool")
                     let add: str = add_raw.clone()
                     if tools_on {
-                        let .Some(m) = transfusion.compress.minify_tool_addition_json(add_raw, mode) else { assert false; return }
+                        let m_opt = if tools_name == "tools_bal_v3" {
+                            transfusion.compress.minify_tool_addition_json_balanced_v3(add_raw)
+                        } else {
+                            transfusion.compress.minify_tool_addition_json(add_raw, mode)
+                        }
+                        let .Some(m) = m_opt else { assert false; return }
                         add = std.text.from_utf8_lossy(m.view_of())
                     }
                     assert (add.len() < add_raw.len()) == tools_on
@@ -1996,7 +2025,15 @@ test "OpenAI system text stays literal for new sessions and replays legacy compa
         for fresh_mode in [transfusion.compress.CompressionMode.Safe, .Balanced, .Aggressive] {
             let fresh_mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
             let fresh = process_request_prefix_mode(route, body, "", "", fresh_mode, fresh_mu, Option.None)
-            assert !fresh.fail_open && (fresh.rewritten is .None) && fresh.pass_savings.total() == 0u64
+            assert !fresh.fail_open
+            if fresh_mode == transfusion.compress.CompressionMode.Safe {
+                assert (fresh.rewritten is .None) && fresh.pass_savings.total() == 0u64
+            } else {
+                // Safe v2 compacts core prompt whitespace/examples in Balanced/Aggressive while keeping MCP intact.
+                let .Some(sent_f) = move fresh.rewritten else { assert false; return }
+                let sf = std.text.from_utf8_lossy(sent_f.view_of())
+                assert sf.contains("Skills list for gamma")
+            }
             let _ = std.sync.Mutex.into_inner(move fresh_mu)
         }
         let mu = std.sync.Mutex.new(w4b_legacy_sys_state(route, body, "sys_bal_v1"))
@@ -3091,4 +3128,29 @@ test "waking the writer leaves no trace in the database or in what is sent" {
             assert lookup_compressed_block("", "", "")? is .None
         }
     }
+}
+
+test "GoogleInteractions compresses system_instruction, tools, and function_result with prefix invariance" {
+    let mu = std.sync.Mutex.new(PrefixCacheState.new(128u64, 4_194_304u64))
+    defer { let _ = std.sync.Mutex.into_inner(move mu) }
+    let skill_desc = "Builds generative AI applications on Amazon Bedrock with extensive guidance covering model invocation, RAG Knowledge Bases, Agents, Guardrails, and cost optimization across regions."
+    let sys_raw = "You are an agent.\n<available_skills>\n  <skill>\n    <id>s1</id>\n    <name>s1</name>\n    <description>$skill_desc</description>\n  </skill>\n  <skill>\n    <id>s2</id>\n    <name>s2</name>\n    <description>$skill_desc</description>\n  </skill>\n  <skill>\n    <id>s3</id>\n    <name>s3</name>\n    <description>$skill_desc</description>\n  </skill>\n  <skill>\n    <id>s4</id>\n    <name>s4</name>\n    <description>$skill_desc</description>\n  </skill>\n</available_skills>\n"
+    let tools = "[{\"type\":\"function\",\"name\":\"shell\",\"description\":\"Execute a shell command. ${w4b_repeat("Verbose shell guidance. ", 25u64)}\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}}]"
+    let log = w4b_json_str(make_p3_pytest_log())
+    let t1 = "{\"model\":\"gemini-helium\",\"stream\":true,\"system_instruction\":${w4b_json_str(sys_raw)},\"tools\":$tools,\"input\":[{\"type\":\"user_input\",\"content\":[{\"type\":\"text\",\"text\":\"fix bug\"}]}]}"
+    let t2 = "{\"model\":\"gemini-helium\",\"stream\":true,\"system_instruction\":${w4b_json_str(sys_raw)},\"tools\":$tools,\"input\":[{\"type\":\"user_input\",\"content\":[{\"type\":\"text\",\"text\":\"fix bug\"}]},{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"shell\",\"arguments\":{\"command\":\"pytest\"}},{\"type\":\"function_result\",\"call_id\":\"c1\",\"name\":\"shell\",\"result\":$log}]}"
+    let r1 = process_request_prefix_mode(.GoogleInteractions, t1, "", "", .Balanced, mu, .None)
+    assert !r1.fail_open && r1.model == "gemini-helium" && r1.stream
+    assert r1.pass_savings.system > 0u64 && r1.pass_savings.tools > 0u64
+    let r2 = process_request_prefix_mode(.GoogleInteractions, t2, "", "", .Balanced, mu, .None)
+    assert !r2.fail_open && r2.session_id == r1.session_id
+    assert r2.pass_savings.logs > 0u64 && r2.replayed_stripped_bytes > 0u64
+    let .Some(w1) = move r1.rewritten else { assert false; return }
+    let .Some(w2) = move r2.rewritten else { assert false; return }
+    let s1 = std.text.from_utf8_lossy(w1.view_of())
+    let s2 = std.text.from_utf8_lossy(w2.view_of())
+    assert s2.contains("passing/progress lines omitted")
+    // Prefix up through user_input matches identically between turn 1 and turn 2.
+    let prefix_end = s1.len() - 2u64
+    assert starts_with_bytes(s2, s1[0..prefix_end])
 }

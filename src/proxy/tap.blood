@@ -421,7 +421,7 @@ priv fn ResponseTap.feed_decoded(mut tap: ResponseTap, decoded: [u8]) {
                     .OpenAiChatCompletions | .GoogleGemini => if tap.model.len() > 0u64 {
                         repeated_delta_end(decoded, at, tap.delta_frame.view_of(), tap.delta_holes.view_of())
                     } else { at },
-                    .AnthropicCountTokens | .Passthrough => at,
+                    .AnthropicCountTokens | .GoogleInteractions | .Passthrough => at,
                 }
                 if next > at {
                     tap.sse_events += 1u64
@@ -519,6 +519,10 @@ priv fn sse_has_output(route: RouteKind, event: str, cur: std.json.Cursor) -> bo
         }
         return false
     }
+    if route == RouteKind.GoogleInteractions {
+        let ev_kind = cur.opt_str("event_type")? ?? event
+        return ev_kind == "step.delta" || ev_kind == "content.delta"
+    }
     if route == RouteKind.OpenAiChatCompletions {
         let .Some(choices) = cur.opt_field("choices")? else { return false }
         while true {
@@ -565,6 +569,7 @@ priv fn ResponseTap.parse_sse_event(mut tap: ResponseTap, ev: http.SseEvent) -> 
             .OpenAiResponses => parse_openai_responses_sse(ev.event, cur, mut tap.model, mut tap.usage)?,
             .OpenAiChatCompletions => parse_openai_chat_obj(cur, mut tap.model, mut tap.usage)?,
             .GoogleGemini => tap.parse_gemini_obj(cur)?,
+            .GoogleInteractions => parse_google_interactions_sse(ev.event, cur, mut tap.model, mut tap.usage)?,
             .Passthrough => parse_passthrough_obj(cur, mut tap.model, mut tap.usage)?,
         }
         true
@@ -589,6 +594,7 @@ priv fn ResponseTap.parse_json_body(mut tap: ResponseTap, body: [u8]) {
             .OpenAiResponses => parse_openai_responses_obj(cur, mut tap.model, mut tap.usage)?,
             .OpenAiChatCompletions => parse_openai_chat_obj(cur, mut tap.model, mut tap.usage)?,
             .GoogleGemini => tap.parse_gemini_obj(cur)?,
+            .GoogleInteractions => parse_google_interactions_obj(cur, mut tap.model, mut tap.usage)?,
             .Passthrough => parse_passthrough_obj(cur, mut tap.model, mut tap.usage)?,
         }
         true
@@ -635,6 +641,51 @@ priv fn ResponseTap.parse_gemini_obj(mut tap: ResponseTap, cur: std.json.Cursor)
     if u.opt_u64("thoughtsTokenCount")? is .Some(n) { tap.gemini_thoughts = n }
     tap.usage.input = tap.gemini_prompt.saturating_sub(tap.usage.cache_read)
     tap.usage.output = tap.gemini_candidates.saturating_add(tap.gemini_thoughts)
+}
+
+priv fn parse_google_interactions_obj(
+    cur: std.json.Cursor,
+    mut model: str,
+    mut usage: UsageTokens,
+) fails { std.json.Bad } {
+    if !(cur.kind()? is .Object) { return }
+    update_model(cur, "model", mut model)?
+    let .Some(u) = tap_object(cur, "usage")? else { return }
+    let cached: u64 = u.opt_u64("total_cached_tokens")? ?? usage.cache_read
+    usage.cache_read = cached
+    if u.opt_u64("total_input_tokens")? is .Some(total_in) {
+        usage.input = total_in.saturating_sub(cached)
+    }
+    let out_tok: u64 = u.opt_u64("total_output_tokens")? ?? 0u64
+    let thought_tok: u64 = u.opt_u64("total_thought_tokens")? ?? 0u64
+    let tool_tok: u64 = u.opt_u64("total_tool_use_tokens")? ?? 0u64
+    let sum_out: u64 = out_tok.saturating_add(thought_tok).saturating_add(tool_tok)
+    if sum_out > 0u64 {
+        usage.output = sum_out
+    }
+}
+
+priv fn parse_google_interactions_sse(
+    event_name: str,
+    cur: std.json.Cursor,
+    mut model: str,
+    mut usage: UsageTokens,
+) fails { std.json.Bad } {
+    if !(cur.kind()? is .Object) { return }
+    let ev_type = cur.opt_str("event_type")? ?? event_name
+    if ev_type == "interaction.created"
+        || ev_type == "interaction.completed"
+        || ev_type == "interaction.failed"
+        || event_name == "interaction.created"
+        || event_name == "interaction.completed"
+        || event_name == "interaction.failed"
+    {
+        if tap_object(cur, "interaction")? is .Some(inter) {
+            parse_google_interactions_obj(inter, mut model, mut usage)?
+        } else {
+            parse_google_interactions_obj(cur, mut model, mut usage)?
+        }
+    }
 }
 
 priv fn merge_anthropic_usage(u_cur: std.json.Cursor, mut usage: UsageTokens) fails { std.json.Bad } {

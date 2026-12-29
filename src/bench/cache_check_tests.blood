@@ -75,7 +75,8 @@ test "bench cache-check keeps raw system text and stable tools and tool_addition
             assert c.field("breakpoints_checked")?.as_u64()? > 100
             assert c.field("fail_open_count")?.as_u64()? == 0
             let system = c.field("pass_bytes")?.field("system")?.as_u64()?
-            assert system == 0 // new sessions pin raw system text in every mode
+            let expect_sys = mode == .Balanced || mode == .Aggressive
+            assert (system > 0) == expect_sys
         }
     }
 }

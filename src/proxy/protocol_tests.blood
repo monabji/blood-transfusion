@@ -275,6 +275,8 @@ test "OpenCode and OpenCode Go route explicit and implicit protocol paths exactl
         ("opencode/v1/models/m:generateContent", "google/v1beta/models/m:generateContent", RouteKind.GoogleGemini),
         ("opencode/v1/models/m:streamGenerateContent", "google/v1beta/models/m:streamGenerateContent", RouteKind.GoogleGemini),
         ("opencode/v1beta/models/m:streamGenerateContent", "google/v1beta/models/m:streamGenerateContent", RouteKind.GoogleGemini),
+        ("opencode/v1/interactions", "google/v1beta/interactions", RouteKind.GoogleInteractions),
+        ("opencode/v1beta/interactions", "google/v1beta/interactions", RouteKind.GoogleInteractions),
         ("opencode/v1beta/models", "google/v1beta/models", RouteKind.Passthrough),
         ("opencode/v1/models", "openai/v1/models", RouteKind.Passthrough),
         ("opencode/other", "openai/other", RouteKind.Passthrough),

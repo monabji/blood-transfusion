@@ -2060,6 +2060,197 @@ priv fn scan_openai_responses_item(
     true
 }
 
+/// Consumes one Google Interactions `input[]` item (`user_input`, `function_call`, `function_result`,
+/// `thought`, `text`, etc.) in a single pass.
+priv fn scan_google_interactions_item(
+    body: [u8],
+    mut p: std.json.Pull,
+    mut group: ToolTurnGroup,
+    mut acc: FingerprintAccumulator,
+    mut tool_calls: ToolCallTable,
+    mut fp_scratch: std.bytes.Bytes,
+    mut target_scratch: std.bytes.Bytes,
+    mut targets: Vec<ToolResultTarget>,
+    mut ctx_meta: ScanContextMeta,
+) -> bool fails { std.json.Bad } {
+    p.enter_object()?
+    let item_type: str = ""
+    let type_count: u64 = 0u64
+    let role: str = ""
+    let role_count: u64 = 0u64
+    let id: str = ""
+    let id_count: u64 = 0u64
+    let call_id: str = ""
+    let call_id_count: u64 = 0u64
+    let name: str = ""
+    let result_count: u64 = 0u64
+    let content_count: u64 = 0u64
+    let is_error: bool = false
+    let args_start: u64 = 0u64
+    let args_end: u64 = 0u64
+    let args_is_str: bool = false
+    let args_buf = std.bytes.Bytes.new()
+    let c_start: u64 = 0u64
+    let c_end: u64 = 0u64
+    let r_start: u64 = 0u64
+    let r_end: u64 = 0u64
+    let r_is_str: bool = false
+    let r_is_arr: bool = false
+    let r_hash: str = ""
+    let r_orig_bytes: u64 = 0u64
+
+    while true {
+        let .Some(k) = p.next_field_key()? else { break }
+        if std.json.key_eq(k, "type") {
+            type_count += 1u64
+            if p.peek_kind()? is .Str { item_type = p.read_str()? } else { p.skip_value()? }
+        } else if std.json.key_eq(k, "role") {
+            role_count += 1u64
+            if p.peek_kind()? is .Str { role = p.read_str()? } else { p.skip_value()? }
+        } else if std.json.key_eq(k, "id") {
+            id_count += 1u64
+            if p.peek_kind()? is .Str { id = p.read_str()? } else { p.skip_value()? }
+        } else if std.json.key_eq(k, "call_id") {
+            call_id_count += 1u64
+            if p.peek_kind()? is .Str { call_id = p.read_str()? } else { p.skip_value()? }
+        } else if std.json.key_eq(k, "name") {
+            if p.peek_kind()? is .Str { name = p.read_str()? } else { p.skip_value()? }
+        } else if std.json.key_eq(k, "is_error") {
+            if p.peek_kind()? is .Bool { is_error = p.read_bool()? } else { p.skip_value()? }
+        } else if std.json.key_eq(k, "arguments") {
+            let ak = p.peek_kind()?
+            let ls = skip_json_ws(body, p.offset())
+            if ak is .Str {
+                let ab = p.read_str_bytes(mut fp_scratch)?
+                args_buf.clear()
+                args_buf.push_bytes(ab)
+                args_is_str = true
+                args_start = ls
+                args_end = p.offset()
+            } else {
+                p.skip_value()?
+                args_start = ls
+                args_end = p.offset()
+            }
+        } else if std.json.key_eq(k, "content") {
+            content_count += 1u64
+            let ls = skip_json_ws(body, p.offset())
+            p.skip_value()?
+            if content_count == 1u64 {
+                c_start = ls
+                c_end = p.offset()
+            }
+        } else if std.json.key_eq(k, "result") {
+            result_count += 1u64
+            let rk = p.peek_kind()?
+            if result_count == 1u64 && (rk is .Str) {
+                save_previous_decode(mut ctx_meta, targets, mut target_scratch)
+                let ls = skip_json_ws(body, p.offset())
+                let decoded = p.read_str_bytes(mut target_scratch)?
+                let hash = sha256_hex(decoded)
+                let orig_b = decoded.len
+                let le = p.offset()
+                r_is_str = true
+                r_start = ls
+                r_end = le
+                r_hash = hash
+                r_orig_bytes = orig_b
+            } else {
+                r_is_arr = result_count == 1u64 && (rk is .Array)
+                let ls = skip_json_ws(body, p.offset())
+                p.skip_value()?
+                if result_count == 1u64 {
+                    r_start = ls
+                    r_end = p.offset()
+                }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+
+    if type_count > 1u64 || role_count > 1u64 || id_count > 1u64 || call_id_count > 1u64 || result_count > 1u64 || content_count > 1u64 {
+        return false
+    }
+    let turn_index: u64 = group.next(item_type == "function_result")
+    if item_type == "thought" || item_type == "text" || item_type == "function_call" || role == "model" || role == "assistant" {
+        ctx_meta.last_assistant_end = p.offset()
+    }
+    if item_type == "function_call" {
+        let cid = if call_id.len() > 0u64 { call_id } else { id }
+        if cid.len() > 0u64 {
+            let meta = ToolCallMeta { name, meta_known: true }
+            if args_end > args_start && args_end <= body.len {
+                push_span(mut ctx_meta.tool_arg_spans, args_start, args_end)
+                if args_is_str {
+                    parse_tool_input_meta(args_buf.view_of(), mut meta)?
+                } else {
+                    parse_tool_input_meta(body[args_start..args_end], mut meta)?
+                }
+            }
+            tool_calls.insert(cid, move meta)
+        }
+        return true
+    }
+    if item_type == "function_result" && call_id_count == 1u64 && call_id.len() > 0u64 && result_count == 1u64 {
+        let meta: ToolCallMeta = tool_calls.lookup(call_id)
+        if !meta.meta_known && name.len() > 0u64 {
+            meta.name = name
+            meta.meta_known = true
+        }
+        if r_is_str {
+            if is_valid_quoted_span(body, r_start, r_end) {
+                targets.push(ToolResultTarget {
+                    tool_use_id: call_id.clone(),
+                    block_key: make_scalar_block_key(call_id, meta.has_explicit_range),
+                    tool_name: meta.name,
+                    file_path: meta.file_path,
+                    meta_known: meta.meta_known,
+                    has_explicit_range: meta.has_explicit_range,
+                    has_sensitive_path: meta.has_sensitive_path,
+                    ambiguous_path: meta.ambiguous_path,
+                    is_error,
+                    is_multi_part: false,
+                    turn_index,
+                    span_start: r_start,
+                    span_end: r_end,
+                    content_hash: r_hash,
+                    orig_bytes: r_orig_bytes,
+                })
+                ctx_meta.last_decoded_tidx = Option.Some(targets.len() - 1u64)
+                ctx_meta.last_decoded_span_start = r_start
+                ctx_meta.last_decoded_span_end = r_end
+            }
+        } else if r_is_arr && r_end > r_start && r_end <= body.len {
+            if !scan_tool_result_array_content(
+                .GoogleInteractions, body,
+                r_start,
+                body[r_start..r_end],
+                call_id,
+                meta,
+                is_error,
+                turn_index,
+                mut target_scratch,
+                mut targets,
+                mut ctx_meta,
+            )? {
+                return false
+            }
+        }
+        return true
+    }
+    let is_user: bool = item_type == "user_input" || role == "user"
+    if is_user && content_count == 1u64 && c_end > c_start && c_end <= body.len {
+        if is_non_reminder_user_raw(body[c_start..c_end], mut fp_scratch) {
+            ctx_meta.set_user_span(c_start, c_end)
+        }
+        if !acc.has_user() {
+            acc.feed_user_content_raw(body[c_start..c_end], mut fp_scratch)?
+        }
+    }
+    true
+}
+
 /// Match explicit ids independently of the positional fallback. The call log
 /// and response counter are rewound together at each checkpoint boundary.
 priv fn scan_gemini_function(
@@ -2409,6 +2600,7 @@ priv fn scan_top_fields(
     let chat: bool = route == RouteKind.OpenAiChatCompletions
     let responses: bool = route == RouteKind.OpenAiResponses
     let gemini = route == RouteKind.GoogleGemini
+    let interactions = route == RouteKind.GoogleInteractions
     while true {
         let k_opt = p.next_field_key()?
         let .Some(k) = k_opt else { break }
@@ -2427,15 +2619,16 @@ priv fn scan_top_fields(
                 p.skip_value()?
             }
         } else if (anthropic && std.json.key_eq(k, "system")) || (responses && std.json.key_eq(k, "instructions"))
-            || (gemini && std.json.key_eq(k, "systemInstruction")) {
+            || (gemini && std.json.key_eq(k, "systemInstruction"))
+            || (interactions && std.json.key_eq(k, "system_instruction")) {
             st.top.sys_count += 1u64
             if st.top.sys_count > 1u64 { return .Rejected }
             let ss = skip_json_ws(body, p.offset())
-            if gemini && (p.peek_kind()? is .Object) {
+            if (gemini || interactions) && (p.peek_kind()? is .Object) {
                 if !feed_gemini_system(mut st.top.acc, mut p, mut st.fp_scratch, body, mut st.top.system_spans)? { return .Rejected }
                 continue
             }
-            let recordable: bool = anthropic || p.peek_kind()? is .Str
+            let recordable: bool = anthropic || interactions || p.peek_kind()? is .Str
             if gemini && !recordable { return .Rejected }
             st.top.acc.feed_system_pull(mut p, mut st.fp_scratch)?
             if recordable {
@@ -2462,7 +2655,7 @@ priv fn scan_top_fields(
                 return .Items
             }
             if gemini { return .Rejected }
-            if responses && (kind is .Str) {
+            if (responses || interactions) && (kind is .Str) {
                 let ls = skip_json_ws(body, p.offset())
                 let text = p.read_str_bytes(mut st.fp_scratch)?
                 if genuine_text_offset(text) is .Some(_) {
@@ -2483,7 +2676,7 @@ priv fn scan_top_fields(
 /// Top-level key of the conversation array.
 priv fn items_key(route: RouteKind) -> str {
     if route == .GoogleGemini { return "contents" }
-    if route == RouteKind.OpenAiResponses { "input" } else { "messages" }
+    if route == RouteKind.OpenAiResponses || route == RouteKind.GoogleInteractions { "input" } else { "messages" }
 }
 
 /// Consumes the rest of the conversation array `p` is inside of, marking every element boundary.
@@ -2501,6 +2694,17 @@ priv fn scan_items(
         if is_object {
             let kept: bool = match route {
                 .GoogleGemini => scan_gemini_content(body, mut p, mut st)?,
+                .GoogleInteractions => scan_google_interactions_item(
+                    body,
+                    mut p,
+                    mut st.group,
+                    mut st.top.acc,
+                    mut st.calls,
+                    mut st.fp_scratch,
+                    mut st.target_scratch,
+                    mut st.targets,
+                    mut st.ctx,
+                )?,
                 .OpenAiChatCompletions => scan_openai_chat_message(
                     body,
                     mut p,
@@ -2544,7 +2748,7 @@ priv fn scan_items(
             if route == .GoogleGemini { return false }
             // Anthropic turns count every element, exactly like a non-tool OpenAI item.
             let _ = st.group.next(false)
-            if is_str && route == RouteKind.OpenAiResponses {
+            if is_str && (route == RouteKind.OpenAiResponses || route == RouteKind.GoogleInteractions) {
                 let ls = skip_json_ws(body, p.offset())
                 let text = p.read_str_bytes(mut st.fp_scratch)?
                 if genuine_text_offset(text) is .Some(_) {
@@ -3583,27 +3787,39 @@ priv fn policy_content_hash(part_hash: str) -> str {
     if part_hash.len() > 0u64 { part_hash.clone() } else { sha256_hex("") }
 }
 
-/// Only native Gemini opts into Balanced declaration minification.
-priv fn tools_policy_for_mode(route: RouteKind, mode: transfusion.compress.CompressionMode) -> str {
-    if route == .GoogleGemini && mode == .Balanced { return "tools_bal_v2" }
+/// Tools policy pinned by a new session: Balanced uses `tools_bal_v3` across all routes
+/// (260B/96B description caps keeping edit/read semantics intact); Aggressive uses `tools_agg_v2`.
+/// Legacy persisted policies (`tools_minified_v1`, `tools_bal_v2`) stay frozen for replay.
+priv fn tools_policy_for_mode(_route: RouteKind, mode: transfusion.compress.CompressionMode) -> str {
     match mode {
+        .Balanced => "tools_bal_v3",
         .Aggressive => "tools_agg_v2",
-        .Safe | .Balanced | .Passthrough => "tools_raw",
+        .Safe | .Passthrough => "tools_raw",
     }
 }
 
-/// System policy pinned by a NEW session in every mode: compaction can drop MCP prohibitions. This also
-/// matches sessions whose tools policy predates Pass 6, which already sent their system text verbatim.
+/// Raw system policy used as fallback on save failure or for pre-Pass-6 sessions.
 priv const NEW_SESSION_SYS_POLICY: str = "sys_raw"
 
+/// Safe, prohibition-preserving system policy pinned by a new session (`sys_bal_v2` / `sys_agg_v2`).
+/// Never compacts `# MCP Server Instructions` bodies; compacts `<available_skills>`, Markdown skill
+/// catalogs, `# Code Mode` JSDoc essays, large `<example>` blocks, and Markdown whitespace.
+priv fn sys_policy_for_mode(mode: transfusion.compress.CompressionMode) -> str {
+    match mode {
+        .Balanced => "sys_bal_v2",
+        .Aggressive => "sys_agg_v2",
+        .Safe | .Passthrough => "sys_raw",
+    }
+}
+
 /// Compression mode a pinned policy replays with. Raw and unrecognized names map to `Passthrough`.
-/// `sys_safe_v1`, `sys_bal_v1`, `sys_agg_v1` and `tools_minified_v1` are never pinned
-/// anymore, but must stay here: persisted sessions replay the bytes they already sent.
+/// `sys_safe_v1`, `sys_bal_v1`, `sys_agg_v1`, `tools_bal_v2` and `tools_minified_v1` are frozen:
+/// persisted sessions replay the exact bytes they already sent.
 priv fn policy_mode(name: str) -> transfusion.compress.CompressionMode {
     match name {
         "sys_safe_v1" => .Safe,
-        "tools_bal_v2" | "sys_bal_v1" => .Balanced,
-        "tools_agg_v2" | "tools_minified_v1" | "sys_agg_v1" => .Aggressive,
+        "tools_bal_v2" | "tools_bal_v3" | "sys_bal_v1" | "sys_bal_v2" => .Balanced,
+        "tools_agg_v2" | "tools_minified_v1" | "sys_agg_v1" | "sys_agg_v2" => .Aggressive,
         _ => .Passthrough,
     }
 }
@@ -3646,11 +3862,23 @@ priv fn resolve_prompt_span(
     let comp: str = ""
     if orig.len() > 0u64 && !transfusion.compress.contains_credential_pattern(orig) {
         if is_system {
-            if transfusion.compress.compact_system_text(orig, mode) is .Some(out) {
+            let sys_out = if policy == "sys_bal_v2" || policy == "sys_agg_v2" {
+                transfusion.compress.compact_system_text_v2(orig, mode)
+            } else {
+                transfusion.compress.compact_system_text(orig, mode)
+            }
+            if sys_out is .Some(out) {
                 comp = out.comp_text.clone()
             }
-        } else if transfusion.compress.minify_tool_addition_json(raw, mode) is .Some(min) {
-            comp = std.text.from_utf8_lossy(min.view_of())
+        } else {
+            let add_out = if policy == "tools_bal_v3" {
+                transfusion.compress.minify_tool_addition_json_balanced_v3(raw)
+            } else {
+                transfusion.compress.minify_tool_addition_json(raw, mode)
+            }
+            if add_out is .Some(min) {
+                comp = std.text.from_utf8_lossy(min.view_of())
+            }
         }
         if comp.len() >= orig.len() || is_ascii_whitespace_only(comp)
             || transfusion.compress.contains_credential_pattern(comp) {
@@ -3687,12 +3915,16 @@ priv fn hydrate_db_block_entry(row: CompressedBlockRow, fallback_orig_bytes: u64
     }
 }
 
-/// Live requests leave client-managed breakpoints alone. Offline replay can still
-/// reproduce the earlier adaptive one-hour to five-minute lifetime policy.
+/// Controls how Anthropic `cache_control` markers are handled:
+/// - `AdaptiveLifetime`: rewrites conversation-tail `1h` markers to `5m` until a pause.
+/// - `InjectIfMissing`: injects `5m` breakpoints when the client sent none, leaving existing ones untouched.
+/// - `AdaptiveAndInject`: live default — applies `AdaptiveLifetime` when tail `1h` markers exist and
+///   `InjectIfMissing` when the client sent no `cache_control` markers at all.
 @derive(Copy, std.Eq)
 pub enum CacheMarkerPolicy {
     AdaptiveLifetime,
     InjectIfMissing,
+    AdaptiveAndInject,
 }
 
 /// Production entrypoint with explicit `StorePolicy`:
@@ -3720,7 +3952,7 @@ pub fn process_request_prefix_mode_with_policy(
     )
     // The live proxy alone requests wire metadata. Offline compression, count_tokens and
     // checkpoint literals continue to describe prompt content without synthetic markers.
-    if marker_policy == .InjectIfMissing && route == .AnthropicMessages && !res.fail_open
+    if (marker_policy == .InjectIfMissing || marker_policy == .AdaptiveAndInject) && route == .AnthropicMessages && !res.fail_open
         && (std.text.trim_view(content_encoding).len == 0u64 || ascii_eq_lower(std.text.trim_view(content_encoding), "identity")) {
         let added: Option<Vec<u8>> = try {
             match res.rewritten {
@@ -3815,7 +4047,7 @@ priv fn process_request_prefix_fixed_repair(
     }
     let scan = finish_scan(route, client_session_id, mut state)
     let choice = LifetimeChoice { short: false }
-    if marker_policy == .AdaptiveLifetime && route == RouteKind.AnthropicMessages
+    if (marker_policy == .AdaptiveLifetime || marker_policy == .AdaptiveAndInject) && route == RouteKind.AnthropicMessages
         && mode != transfusion.compress.CompressionMode.Passthrough && scan.fingerprint.valid && !state.top.auto_cache
     {
         let ends: Vec<u64> = Vec.with_capacity<u64>(state.marks.len())
@@ -4209,6 +4441,8 @@ priv fn resolve_scanned_request(
     // Resolve the session-pinned tools and system policies.
     let staged_blocks: Vec<StagedBlock> = []
     let staged_snaps: Vec<FileSnapshotEntry> = []
+    let predates_sys_policy: bool =
+        (policies[POLICY_TOOLS].entry is .Some(_)) && (policies[POLICY_SYSTEM].entry is .None)
     let sl: u64 = 0u64
     while sl < POLICY_REPAIR {
         if policies[sl].entry is .Some(pe) {
@@ -4216,8 +4450,10 @@ priv fn resolve_scanned_request(
         } else if policies[sl].active && !misses_stay_raw {
             let pinned: str = if sl == POLICY_TOOLS {
                 tools_policy_for_mode(route, mode)
-            } else {
+            } else if predates_sys_policy {
                 NEW_SESSION_SYS_POLICY
+            } else {
+                sys_policy_for_mode(mode)
             }
             policies[sl].name = pinned.clone()
             if stage_blocks {
@@ -4595,14 +4831,28 @@ priv fn resolve_scanned_request(
                     content: sn.content.clone(),
                 })
             }
+            let empty_snaps: Vec<FileSnapshotRow> = []
             let save_start: u64 = std.perf.now_ns()
-            let saved: Option<Vec<CompressedBlockRow>> = if store_ch_opt is .Some(ch) { save_blocks(ch, rows, snaps) } else { Option.None }
+            let saved: Option<Vec<CompressedBlockRow>> = if rows.len() == 0u64 {
+                Option.Some([])
+            } else if store_ch_opt is .Some(ch) {
+                save_blocks(ch, rows, move empty_snaps)
+            } else {
+                Option.None
+            }
             res.store_wait_ns += std.perf.now_ns() - save_start
             if move saved is .Some(winners) {
                 let at: u64 = 0u64
                 for row in move winners {
                     stored.push(hydrate_db_block_entry(row, staged_blocks[at].entry.orig_bytes, staged_blocks[at].content_hash))
                     at += 1u64
+                }
+                // Snapshots are advisory diff bases for future turns only; enqueue asynchronously so large
+                // file blobs never block the request hot path.
+                if store_ch_opt is .Some(ch) {
+                    for sn in move snaps {
+                        let _ = send_store_command_nonblocking(ch, StoreCommand.PutSnapshot(move sn))
+                    }
                 }
             } else {
                 // Not saved, so send these whole and keep them whole. Everything saved earlier still replays.
@@ -4728,6 +4978,8 @@ priv fn resolve_scanned_request(
         } else if policies[POLICY_TOOLS].name == "tools_minified_v1" {
             // Pre-upgrade sessions replay the frozen v1 bytes they were pinned with.
             transfusion.compress.minify_tools_json_legacy_v1(raw)
+        } else if policies[POLICY_TOOLS].name == "tools_bal_v3" {
+            transfusion.compress.minify_tools_json_balanced_v3(raw)
         } else {
             transfusion.compress.minify_tools_json_for_mode(raw, tools_mode)
         }
