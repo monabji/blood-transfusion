@@ -420,3 +420,574 @@ pub fn compact_system_text(raw: str, mode: CompressionMode) -> Option<CompressOu
         changed: true,
     })
 }
+
+priv fn sys_skill_desc_cap(mode: CompressionMode) -> u64 {
+    if mode == CompressionMode.Aggressive { 64u64 } else { 96u64 }
+}
+
+/// Appends a single-line, whitespace-normalized summary of `raw` (at most `cap` bytes) directly into
+/// `out` without intermediate allocations. Stops at the first sentence end when >= 20 bytes have been
+/// written, otherwise trims at a UTF-8-safe word boundary outside inline backticks and appends `...`.
+priv fn sys_push_short_desc(mut out: std.bytes.Bytes, raw: [u8], cap: u64) -> bool {
+    let start_out: u64 = out.len()
+    let limit: u64 = if cap > 3u64 { cap - 3u64 } else { cap }
+    let i: u64 = 0u64
+    let n: u64 = raw.len
+    while i < n && (raw[i] == 32u8 || raw[i] == 9u8 || raw[i] == 10u8 || raw[i] == 13u8) {
+        i += 1u64
+    }
+    if i >= n {
+        return false
+    }
+    let last_space: u64 = 0u64
+    let has_space: bool = false
+    let ticks: u64 = 0u64
+    let last_tick: u64 = 0u64
+    let prev_ws: bool = false
+    let truncated: bool = false
+
+    while i < n {
+        let c: u8 = raw[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            prev_ws = true
+            i += 1u64
+            continue
+        }
+        let emitted: u64 = out.len() - start_out
+        if prev_ws {
+            // Stop at a completed first sentence once we have enough context (>= 20 bytes).
+            if emitted >= 20u64 && out.view_of()[out.len() - 1u64] == 46u8 && (ticks & 1u64) == 0u64 {
+                return true
+            }
+            if emitted + 1u64 > cap {
+                truncated = true
+                break
+            }
+            last_space = out.len()
+            has_space = true
+            out.push_byte(32u8)
+            prev_ws = false
+        }
+        // Determine UTF-8 sequence length so we never copy a partial codepoint.
+        let clen: u64 = if c < 128u8 { 1u64 }
+            else if (c & 224u8) == 192u8 { 2u64 }
+            else if (c & 240u8) == 224u8 { 3u64 }
+            else if (c & 248u8) == 240u8 { 4u64 }
+            else { 1u64 }
+        if i + clen > n {
+            clen = n - i
+        }
+        if out.len() - start_out + clen > cap {
+            truncated = true
+            break
+        }
+        if clen == 1u64 && c == 96u8 {
+            ticks += 1u64
+            last_tick = out.len()
+        }
+        out.push_bytes(raw[i..i + clen])
+        i += clen
+    }
+
+    if !truncated {
+        return out.len() > start_out
+    }
+    let max_end: u64 = start_out + limit
+    let cut: u64 = if out.len() > max_end { max_end } else { out.len() }
+    // Back up off any UTF-8 continuation bytes.
+    while cut > start_out && (out.view_of()[cut] & 192u8) == 128u8 {
+        cut -= 1u64
+    }
+    // Prefer a sentence end or word boundary in the second half.
+    if has_space && last_space > start_out + limit / 2u64 && last_space <= cut {
+        cut = last_space
+    }
+    // Never leave an unclosed inline backtick span.
+    if (ticks & 1u64) == 1u64 && last_tick > start_out + 16u64 && last_tick < cut {
+        cut = last_tick
+    }
+    // Trim trailing spaces/punctuation comma before ellipsis.
+    while cut > start_out && (out.view_of()[cut - 1u64] == 32u8 || out.view_of()[cut - 1u64] == 44u8) {
+        cut -= 1u64
+    }
+    if cut <= start_out {
+        return false
+    }
+    out.truncate(cut)
+    out.push_str("...")
+    true
+}
+
+/// True when `line` carries a safety or usage prohibition that must never be dropped.
+priv fn sys_has_prohibition(line: [u8]) -> bool {
+    bytes_contains_ci(line, b"never")
+        || bytes_contains_ci(line, b"must")
+        || bytes_contains_ci(line, b"only ")
+        || bytes_contains_ci(line, b"do not")
+        || bytes_contains_ci(line, b"don't")
+        || bytes_contains_ci(line, b"confirm")
+        || bytes_contains_ci(line, b"forbid")
+        || bytes_contains_ci(line, b"prohibit")
+}
+
+/// Extracts the inner bytes of `<tag>...</tag>` from `block`, returning `(inner_start, inner_end, after_close)`
+/// when the tag appears exactly once and is well-formed.
+priv fn sys_xml_tag_span(block: [u8], open_tag: [u8], close_tag: [u8]) -> Option<(u64, u64, u64)> {
+    let .Some(s) = find_subbytes(block, 0u64, open_tag) else { return .None }
+    let inner_s: u64 = s + open_tag.len
+    let .Some(e) = find_subbytes(block, inner_s, close_tag) else { return .None }
+    let after: u64 = e + close_tag.len
+    // Reject duplicate tags inside one <skill> element so unexpected shapes stay verbatim.
+    if find_subbytes(block, after, open_tag) is .Some(_) {
+        return .None
+    }
+    .Some((inner_s, e, after))
+}
+
+/// True when `block` (inside `<skill>...</skill>`) contains only recognized `<id>`, `<name>`, `<description>` tags.
+priv fn sys_skill_tags_known(block: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < block.len {
+        let lt: u64 = std.bytes.find_byte(block, i, block.len, 60u8)
+        if lt >= block.len {
+            break
+        }
+        let gt: u64 = std.bytes.find_byte(block, lt + 1u64, block.len, 62u8)
+        if gt >= block.len {
+            return false
+        }
+        let tag: [u8] = block[lt..gt + 1u64]
+        let ok: bool = tag == b"<id>" || tag == b"</id>"
+            || tag == b"<name>" || tag == b"</name>"
+            || tag == b"<description>" || tag == b"</description>"
+        if !ok {
+            // Allow angle-bracketed text inside `<description>` (e.g. `<file>`), checked by caller.
+            return false
+        }
+        i = gt + 1u64
+    }
+    true
+}
+
+/// Compacts one `<skill>...</skill>` element directly into `out` as `- <id>: <short_desc>\n`
+/// (including `(<name>)` when `<name>` differs from `<id>`). Returns `false` on any unexpected
+/// structure so the caller keeps the original bytes verbatim.
+priv fn sys_push_compact_skill(mut out: std.bytes.Bytes, block: [u8], desc_cap: u64) -> bool {
+    let .Some((ds, de, dafter)) = sys_xml_tag_span(block, b"<description>", b"</description>") else {
+        return false
+    }
+    // Check tags only OUTSIDE `<description>...</description>` so descriptions mentioning `<tag>` still compact.
+    let before_desc: [u8] = block[0u64..ds - 13u64]
+    let after_desc: [u8] = block[dafter..block.len]
+    if !sys_skill_tags_known(before_desc) || !sys_skill_tags_known(after_desc) {
+        return false
+    }
+    let id_span = sys_xml_tag_span(block, b"<id>", b"</id>")
+    let name_span = sys_xml_tag_span(block, b"<name>", b"</name>")
+    if (id_span is .None) && (name_span is .None) {
+        return false
+    }
+    if id_span is .Some((is0, ie0, _)) {
+        if ie0 >= ds - 13u64 && is0 < dafter { return false }
+    }
+    if name_span is .Some((ns0, ne0, _)) {
+        if ne0 >= ds - 13u64 && ns0 < dafter { return false }
+    }
+    let desc_raw: [u8] = trim_ascii_slice(block[ds..de])
+    if desc_raw.len == 0u64 {
+        return false
+    }
+    let saved_len: u64 = out.len()
+    out.push_str("- ")
+    if id_span is .Some((is0, ie0, _)) {
+        let id_b: [u8] = trim_ascii_slice(block[is0..ie0])
+        out.push_bytes(id_b)
+        if name_span is .Some((ns0, ne0, _)) {
+            let name_b: [u8] = trim_ascii_slice(block[ns0..ne0])
+            if name_b != id_b {
+                out.push_str(" (")
+                out.push_bytes(name_b)
+                out.push_byte(41u8)
+            }
+        }
+    } else if name_span is .Some((ns0, ne0, _)) {
+        out.push_bytes(trim_ascii_slice(block[ns0..ne0]))
+    }
+    out.push_str(": ")
+    if !sys_push_short_desc(mut out, desc_raw, desc_cap) {
+        out.truncate(saved_len)
+        return false
+    }
+    out.push_byte(10u8)
+    true
+}
+
+/// Compacts `<available_skills>...</available_skills>` starting at line `at`.
+/// Returns `(next_line_idx, compacted_bytes)` when closed and smaller, else `.None`.
+priv fn sys_compact_available_skills(
+    bytes: [u8],
+    spans: [LineSpan],
+    kinds: [SysLineKind],
+    at: u64,
+    mode: CompressionMode,
+) -> Option<(u64, std.bytes.Bytes)> {
+    let first = trim_ascii_slice(bytes[spans[at].start..spans[at].content_end])
+    if first != b"<available_skills>" {
+        return .None
+    }
+    let close_idx: u64 = spans.len
+    let scan: u64 = at + 1u64
+    while scan < spans.len {
+        if kinds[scan] != SysLineKind.Fenced {
+            let tr = trim_ascii_slice(bytes[spans[scan].start..spans[scan].content_end])
+            if tr == b"</available_skills>" {
+                close_idx = scan
+                break
+            }
+            if tr == b"<available_skills>" {
+                return .None
+            }
+        }
+        scan += 1u64
+    }
+    if close_idx >= spans.len {
+        return .None
+    }
+    let orig_start: u64 = spans[at].start
+    let orig_end: u64 = spans[close_idx].end
+    let desc_cap: u64 = sys_skill_desc_cap(mode)
+    let out = std.bytes.Bytes.with_capacity((orig_end - orig_start) / 3u64 + 256u64)
+    out.push_str("<available_skills>\n")
+
+    let i: u64 = at + 1u64
+    while i < close_idx {
+        let tr = trim_ascii_slice(bytes[spans[i].start..spans[i].content_end])
+        if tr == b"<skill>" {
+            let sk_end: u64 = close_idx
+            let j: u64 = i + 1u64
+            while j < close_idx {
+                let jtr = trim_ascii_slice(bytes[spans[j].start..spans[j].content_end])
+                if jtr == b"</skill>" {
+                    sk_end = j
+                    break
+                }
+                if jtr == b"<skill>" {
+                    break
+                }
+                j += 1u64
+            }
+            if sk_end < close_idx {
+                let inner: [u8] = bytes[spans[i].end..spans[sk_end].start]
+                if sys_push_compact_skill(mut out, inner, desc_cap) {
+                    i = sk_end + 1u64
+                    continue
+                }
+                out.push_bytes(bytes[spans[i].start..spans[sk_end].end])
+                i = sk_end + 1u64
+                continue
+            }
+        }
+        if tr.len > 0u64 {
+            out.push_bytes(bytes[spans[i].start..spans[i].end])
+        }
+        i += 1u64
+    }
+    out.push_str("</available_skills>")
+    out.push_bytes(bytes[spans[close_idx].content_end..spans[close_idx].end])
+    if out.len() >= orig_end - orig_start {
+        return .None
+    }
+    .Some((close_idx + 1u64, move out))
+}
+
+/// Compacts one Markdown skill-catalog bullet (`- skill-name: <verbose description>`) while keeping
+/// the indentation and `- skill-name: ` prefix verbatim. Returns `.None` if unchanged.
+priv fn sys_compact_md_skill_line(line: [u8], desc_cap: u64) -> Option<std.bytes.Bytes> {
+    let indent: u64 = 0u64
+    while indent < line.len && (line[indent] == 32u8 || line[indent] == 9u8) {
+        indent += 1u64
+    }
+    if indent + 4u64 >= line.len || line[indent] != 45u8 || line[indent + 1u8.to_u64()] != 32u8 {
+        return .None
+    }
+    let name_start: u64 = indent + 2u64
+    let colon: u64 = std.bytes.find_byte(line, name_start, line.len, 58u8)
+    if colon <= name_start || colon >= line.len || colon - name_start > 80u64 {
+        return .None
+    }
+    // Skill identifier must not contain spaces.
+    if std.bytes.find_byte(line, name_start, colon, 32u8) < colon {
+        return .None
+    }
+    let desc_start: u64 = colon + 1u64
+    while desc_start < line.len && (line[desc_start] == 32u8 || line[desc_start] == 9u8) {
+        desc_start += 1u64
+    }
+    let desc_raw: [u8] = trim_ascii_slice(line[desc_start..line.len])
+    if desc_raw.len <= desc_cap + 16u64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(colon + 2u64 + desc_cap)
+    out.push_bytes(line[0u64..colon + 1u64])
+    out.push_byte(32u8)
+    let before_desc: u64 = out.len()
+    if !sys_push_short_desc(mut out, desc_raw, desc_cap) || out.len() - before_desc >= desc_raw.len {
+        return .None
+    }
+    .Some(move out)
+}
+
+/// Compacts one multi-line `/** ... */` JSDoc block inside OpenCode's `# Code Mode` section,
+/// preserving `@...` validation tags and safety/prohibition directives while removing essay bloat.
+priv fn sys_compact_codemode_jsdoc(
+    bytes: [u8],
+    spans: [LineSpan],
+    kinds: [SysLineKind],
+    at: u64,
+    mode: CompressionMode,
+) -> Option<(u64, std.bytes.Bytes)> {
+    let first_line: [u8] = bytes[spans[at].start..spans[at].content_end]
+    let tr0 = trim_ascii_slice(first_line)
+    if !bytes_starts_with(tr0, b"/**") {
+        return .None
+    }
+    // Single-line `/** ... */`: keep as-is unless verbose prose without @tags or prohibitions.
+    if tr0.len >= 5u64 && bytes_ends_with(tr0, b"*/") {
+        if tr0.len <= 96u64 || std.bytes.find_byte(tr0, 3u64, tr0.len - 2u64, 64u8) < tr0.len - 2u64 || sys_has_prohibition(tr0) {
+            return .None
+        }
+        let inner = trim_ascii_slice(tr0[3u64..tr0.len - 2u64])
+        let cap: u64 = if mode == CompressionMode.Aggressive { 56u64 } else { 76u64 }
+        let short = compact_description_text(std.text.from_utf8_lossy(inner), cap)
+        if short.len() + 8u64 >= tr0.len {
+            return .None
+        }
+        let indent_end: u64 = 0u64
+        while indent_end < first_line.len && (first_line[indent_end] == 32u8 || first_line[indent_end] == 9u8) {
+            indent_end += 1u64
+        }
+        let out = std.bytes.Bytes.with_capacity(indent_end + short.len() + 10u64)
+        out.push_bytes(first_line[0u64..indent_end])
+        out.push_str("/** ")
+        out.push_str(short)
+        out.push_str(" */")
+        out.push_bytes(bytes[spans[at].content_end..spans[at].end])
+        return .Some((at + 1u64, move out))
+    }
+
+    // Multi-line `/** ... */`: scan up to 24 lines for closing `*/`.
+    let end_idx: u64 = spans.len
+    let limit: u64 = std.num.min(spans.len, at + 24u64)
+    let j: u64 = at + 1u64
+    while j < limit {
+        if kinds[j] == SysLineKind.Fenced {
+            return .None
+        }
+        let jtr = trim_ascii_slice(bytes[spans[j].start..spans[j].content_end])
+        if bytes_ends_with(jtr, b"*/") {
+            end_idx = j
+            break
+        }
+        j += 1u64
+    }
+    if end_idx >= spans.len {
+        return .None
+    }
+
+    let kept_parts: Vec<str> = []
+    let first_prose: str = ""
+    let k: u64 = at
+    while k <= end_idx {
+        let raw_k = trim_ascii_slice(bytes[spans[k].start..spans[k].content_end])
+        let s: u64 = 0u64
+        let e: u64 = raw_k.len
+        if k == at && bytes_starts_with(raw_k, b"/**") {
+            s = 3u64
+        }
+        if k == end_idx && e >= s + 2u64 && bytes_ends_with(raw_k[s..e], b"*/") {
+            e -= 2u64
+        }
+        let mid = trim_ascii_slice(raw_k[s..e])
+        if mid.len > 0u64 && mid[0] == 42u8 { // leading '*'
+            mid = trim_ascii_slice(mid[1u64..mid.len])
+        }
+        if mid.len > 0u64 {
+            let has_at: bool = std.bytes.find_byte(mid, 0u64, mid.len, 64u8) < mid.len
+            if has_at || sys_has_prohibition(mid) {
+                kept_parts.push(std.text.from_utf8_lossy(mid))
+            } else if first_prose.len() == 0u64 {
+                let pcap: u64 = if mode == CompressionMode.Aggressive { 52u64 } else { 72u64 }
+                first_prose = compact_description_text(std.text.from_utf8_lossy(mid), pcap)
+            }
+        }
+        k += 1u64
+    }
+
+    let indent_end: u64 = 0u64
+    while indent_end < first_line.len && (first_line[indent_end] == 32u8 || first_line[indent_end] == 9u8) {
+        indent_end += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_bytes(first_line[0u64..indent_end])
+    out.push_str("/** ")
+    let wrote: bool = false
+    if kept_parts.len() > 0u64 {
+        let p_i: u64 = 0u64
+        while p_i < kept_parts.len() {
+            if wrote { out.push_byte(32u8) }
+            out.push_str(kept_parts[p_i])
+            wrote = true
+            p_i += 1u64
+        }
+    } else if first_prose.len() > 0u64 {
+        out.push_str(first_prose)
+        wrote = true
+    }
+    if !wrote {
+        return .None
+    }
+    out.push_str(" */")
+    out.push_bytes(bytes[spans[end_idx].content_end..spans[end_idx].end])
+    let orig_bytes: u64 = spans[end_idx].end - spans[at].start
+    if out.len() >= orig_bytes {
+        return .None
+    }
+    .Some((end_idx + 1u64, move out))
+}
+
+/// Pass 6 (v2) — Safe, Prohibition-Preserving System-Prompt Compactor (`sys_bal_v2` / `sys_agg_v2`).
+/// Pure function of `(raw, mode)`, pinned per session from Turn 1 onward.
+/// Unlike v1, NEVER compacts `# MCP Server Instructions` bodies so MCP safety/approval prohibitions
+/// remain 100% verbatim. Compacts `<available_skills>` XML catalogs, Markdown skill catalogs,
+/// OpenCode `# Code Mode` JSDoc essays (preserving signatures, `@tags`, and prohibitions), large
+/// `<example>` blocks, and redundant Markdown whitespace outside fenced code blocks.
+pub fn compact_system_text_v2(raw: str, mode: CompressionMode) -> Option<CompressOutcome> {
+    let bytes: [u8] = raw
+    if mode == CompressionMode.Passthrough || mode == CompressionMode.Safe || bytes.len < SYSTEM_MIN_BYTES {
+        return .None
+    }
+    if bytes_starts_with(trim_ascii_slice(bytes), b"x-anthropic-billing-header:") {
+        return .None
+    }
+    let spans = split_line_spans(bytes)
+    let kinds = sys_classify_lines(bytes, spans)
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let in_mcp_instructions: bool = false
+    let in_code_mode: bool = false
+    let in_md_skills: bool = false
+    let prev_had_cm_comment: bool = false
+    let prev_blank: bool = false
+    let desc_cap: u64 = sys_skill_desc_cap(mode)
+
+    let i: u64 = 0u64
+    while i < spans.len() {
+        let sp = spans[i]
+        let line: [u8] = bytes[sp.start..sp.content_end]
+        let kind = kinds[i]
+        if kind == SysLineKind.Fenced {
+            out.push_bytes(bytes[sp.start..sp.end])
+            prev_blank = false
+            prev_had_cm_comment = false
+            i += 1u64
+            continue
+        }
+        let tr = trim_ascii_slice(line)
+        if kind == SysLineKind.H1 {
+            in_mcp_instructions = bytes_contains_ci(line, b"mcp") && bytes_contains_ci(line, b"instruction")
+            in_code_mode = bytes_starts_with(line, b"# Code Mode")
+            in_md_skills = false
+            prev_had_cm_comment = false
+        } else if in_mcp_instructions && sys_is_mcp_boundary(bytes, spans, i) {
+            in_mcp_instructions = false
+        } else if !in_mcp_instructions {
+            if tr == b"<available_skills>" {
+                in_code_mode = false
+                in_md_skills = false
+                prev_had_cm_comment = false
+                if sys_compact_available_skills(bytes, spans, kinds, i, mode) is .Some((after, block)) {
+                    out.push_bytes(block.view_of())
+                    prev_blank = false
+                    i = after
+                    continue
+                }
+            }
+            if sys_example_block_end(bytes, spans, kinds, i) is .Some(after) {
+                prev_had_cm_comment = false
+                i = after
+                continue
+            }
+            if bytes_starts_with(tr, b"<env>") || bytes_starts_with(tr, b"Today's date:") {
+                in_code_mode = false
+                in_md_skills = false
+                prev_had_cm_comment = false
+            }
+            if in_code_mode {
+                if bytes_starts_with(tr, b"/**") {
+                    if sys_compact_codemode_jsdoc(bytes, spans, kinds, i, mode) is .Some((after, jsdoc)) {
+                        out.push_bytes(jsdoc.view_of())
+                        prev_blank = false
+                        prev_had_cm_comment = false
+                        i = after
+                        continue
+                    }
+                }
+                // Drop pure-prose continuation `  // ...` essay lines inside `# Code Mode` unless they carry prohibitions.
+                if prev_had_cm_comment && bytes_starts_with(tr, b"// ") && !sys_has_prohibition(tr) {
+                    i += 1u64
+                    continue
+                }
+            }
+            // Track Markdown skill catalogs (Claude Code / Codex).
+            if bytes_starts_with(tr, b"The following skills are available")
+                || tr == b"Available skills:"
+                || (kind == SysLineKind.H2 && bytes_contains_ci(tr, b"available skills"))
+            {
+                in_md_skills = true
+            } else if in_md_skills {
+                if kind == SysLineKind.H2 || bytes_starts_with(tr, b"</") {
+                    in_md_skills = false
+                } else if tr.len > 0u64 && !bytes_starts_with(tr, b"- ") {
+                    in_md_skills = false
+                } else if bytes_starts_with(tr, b"- ") {
+                    if sys_compact_md_skill_line(line, desc_cap) is .Some(comp_line) {
+                        out.push_bytes(comp_line.view_of())
+                        out.push_bytes(bytes[sp.content_end..sp.end])
+                        prev_blank = false
+                        prev_had_cm_comment = false
+                        i += 1u64
+                        continue
+                    }
+                }
+            }
+        }
+
+        let is_setext: bool = sys_is_setext_underline(bytes, spans, kinds, i)
+        i += 1u64
+
+        if (is_markdown_hr_line(tr) && !is_setext) || (tr.len == 0u64 && prev_blank) {
+            continue
+        }
+        prev_blank = tr.len == 0u64
+        prev_had_cm_comment = in_code_mode && (bytes_starts_with(tr, b"// ") || find_subbytes(tr, 0u64, b" // ") is .Some(_))
+        sys_push_normalized(mut out, line)
+        out.push_bytes(bytes[sp.content_end..sp.end])
+    }
+
+    let comp_len: u64 = out.len()
+    if comp_len >= bytes.len {
+        return .None
+    }
+    if bytes.len - comp_len < SYSTEM_MIN_SAVED_BYTES && comp_len * 10u64 > bytes.len * 9u64 {
+        return .None
+    }
+    let comp_text = std.text.from_utf8_lossy(out.view_of())
+    if is_ws_only_str(comp_text) {
+        return .None
+    }
+    .Some(CompressOutcome {
+        comp_text,
+        pass_name: "system",
+        pass_ver: PIPELINE_PASS_VER,
+        changed: true,
+    })
+}

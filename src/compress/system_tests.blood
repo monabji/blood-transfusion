@@ -195,3 +195,52 @@ test "system pass keeps setext underlines and drops true rules" {
     let raw = sys_cat(["Core   Title\n---\nBody\n\n---\n\n# Head\n---\nText\n- - -\nEnd\n", sys_pad()])
     assert sys_min_str(raw, CompressionMode.Safe) == "Core Title\n---\nBody\n\n# Head\nText\nEnd\n"
 }
+
+test "system pass v2 compacts available_skills, markdown skills, and Code Mode JSDoc while keeping MCP prohibitions verbatim" {
+    let long_desc = "Builds generative AI applications on Amazon Bedrock. Covers model invocation, RAG with Knowledge Bases, Bedrock Agents, Guardrails, and AgentCore harness loops with extensive guidance across every region and workload."
+    let raw = sys_cat([
+        "# Harness\nHelp the user.\n\n",
+        "# MCP Server Instructions\n## prod\nDeploys services.\n",
+        sys_repeat("Verbose MCP guidance line.\n", 40u64),
+        "NEVER call deploy without explicit user approval.\n\n",
+        "# Code Mode\n## Runtime API\n- tools.generate_image({\n",
+        "  /**\n   * What to create, or for edits, what to change. Be specific about subject, style, composition and any text.\n   * @minLength 1\n   */\n",
+        "  prompt: string,\n",
+        "  /**\n   * NEVER set this unless the user explicitly asks for a particular model.\n   */\n",
+        "  model?: string,\n",
+        "}): Promise<string> // Generates a new image.\n",
+        "  // Only call this when the user asks you to create an image.\n",
+        "  // Each call makes one image for convenience.\n\n",
+        "<available_skills>\n",
+        "  <skill>\n    <id>amazon-bedrock</id>\n    <name>amazon-bedrock</name>\n    <description>", long_desc.clone(), "</description>\n  </skill>\n",
+        "  <skill>\n    <id>custom-id</id>\n    <name>Custom Display</name>\n    <description>", long_desc.clone(), "</description>\n  </skill>\n",
+        "  <skill>\n    <id>weird</id>\n    <extra>keep</extra>\n    <description>Short.</description>\n  </skill>\n",
+        "</available_skills>\n\n",
+        "The following skills are available for use with the Skill tool:\n",
+        "- aws-storage: ", long_desc.clone(), "\n",
+        "- short-skill: Concise description.\n",
+    ])
+    assert compact_system_text_v2(raw, CompressionMode.Safe) is .None
+    assert compact_system_text_v2(raw, CompressionMode.Passthrough) is .None
+    let .Some(bal1) = compact_system_text_v2(raw, CompressionMode.Balanced) else { assert false; return }
+    let .Some(bal2) = compact_system_text_v2(raw, CompressionMode.Balanced) else { assert false; return }
+    assert bal1 == bal2
+    let s = bal1.comp_text
+    assert s.len() < raw.len()
+    // MCP approval prohibition and body survive verbatim.
+    assert s.contains("NEVER call deploy without explicit user approval.")
+    assert s.contains("Verbose MCP guidance line.")
+    // Code Mode keeps signatures, @minLength, and NEVER/Only prohibitions while dropping filler continuation comments.
+    assert s.contains("@minLength 1")
+    assert s.contains("NEVER set this unless the user explicitly asks")
+    assert s.contains("Only call this when the user asks you to create an image.")
+    assert !s.contains("Each call makes one image for convenience.")
+    // <available_skills> keeps IDs, distinct names, unexpected tags verbatim, and trims essays cleanly.
+    assert s.contains("- amazon-bedrock: Builds generative AI applications on Amazon Bedrock.\n")
+    assert s.contains("- custom-id (Custom Display): Builds generative AI applications on Amazon Bedrock.\n")
+    assert !s.contains("extensive guidance across every region")
+    assert s.contains("<extra>keep</extra>")
+    // Markdown skill catalog compacts long items while keeping short ones intact.
+    assert s.contains("- aws-storage: Builds generative AI applications on Amazon Bedrock.\n")
+    assert s.contains("- short-skill: Concise description.\n")
+}

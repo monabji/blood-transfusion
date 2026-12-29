@@ -429,3 +429,29 @@ test "Gemini tools fail open on broken JSON and on savings under 10% or 256 byte
     // Other providers keep their old rule, even with a property of that name.
     assert minify_tools_json("[{\"name\": \"t\", \"input_schema\": {\"properties\": {\"functionDeclarations\": {\"type\": \"array\"}}}}]") is .Some(_)
 }
+
+test "tools BalancedV3 keeps critical 260B edit rules while trimming verbose prose" {
+    let raw = r####"[
+  {
+    "type": "function",
+    "function": {
+      "name": "edit",
+      "description": "Edit the contents of a file by finding and replacing exact text. When editing text from Read output, preserve the exact indentation (tabs or spaces) and omit the line-number prefix, such as `1: `. Never include the prefix in oldString or newString. Write line breaks as \\n; the file's existing CRLF or LF line endings are matched and preserved. If there is no exact match, the edit retries while ignoring typographic variants. Multiple matches FAIL unless replaceAll is true.",
+      "parameters": {
+        "type": "object",
+        "required": ["path", "oldString", "newString"],
+        "properties": {
+          "path": {"type": "string", "description": "Absolute or workspace-relative path to the file that will be modified on disk by this operation."},
+          "oldString": {"type": "string", "description": "The exact text to replace."}
+        }
+      }
+    }
+  }
+]"####
+    let .Some(min1) = minify_tools_json_balanced_v3(raw) else { assert false; return }
+    let .Some(min2) = minify_tools_json_balanced_v3(raw) else { assert false; return }
+    assert min1 == min2 && min1.len() < raw.len()
+    let s = std.text.from_utf8_lossy(min1.view_of())
+    assert s.contains("Never include the prefix in oldString or newString.")
+    assert s.contains("\"required\":[\"path\",\"oldString\",\"newString\"]")
+}

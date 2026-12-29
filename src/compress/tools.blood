@@ -8,6 +8,7 @@ priv const MAX_TOOLS_JSON_DEPTH: u64 = 64u64
 priv enum ToolRules {
     LegacyV1,
     Balanced,
+    BalancedV3,
     Aggressive,
 }
 
@@ -20,6 +21,7 @@ priv fn tool_top_desc_cap(rules: ToolRules) -> u64 {
     match rules {
         .LegacyV1 => 240u64,
         .Balanced => 160u64,
+        .BalancedV3 => 260u64,
         .Aggressive => 100u64,
     }
 }
@@ -29,6 +31,7 @@ priv fn tool_prop_desc_cap(rules: ToolRules) -> u64 {
     match rules {
         .LegacyV1 => 140u64,
         .Balanced => 80u64,
+        .BalancedV3 => 96u64,
         .Aggressive => 50u64,
     }
 }
@@ -483,6 +486,13 @@ pub fn minify_tools_json_legacy_v1(tools_raw: [u8]) -> Option<Vec<u8>> {
     minify_tools_json_with_rules(tools_raw, ToolRules.LegacyV1)
 }
 
+/// Safe Balanced v3 minifier for new Balanced sessions across all routes (`tools_bal_v3`).
+/// Uses 260B top-level / 96B property description caps so edit/read format rules stay intact while
+/// stripping verbose prose, `<example>` blocks, `$comment` annotations, and JSON whitespace.
+pub fn minify_tools_json_balanced_v3(tools_raw: [u8]) -> Option<Vec<u8>> {
+    minify_tools_json_with_rules(tools_raw, ToolRules.BalancedV3)
+}
+
 priv fn minify_tools_json_with_rules(tools_raw: [u8], rules: ToolRules) -> Option<Vec<u8>> {
     if tools_raw.len == 0u64 {
         return .None
@@ -592,10 +602,22 @@ pub fn minify_tool_addition_json(raw_obj: [u8], mode: CompressionMode) -> Option
     if raw_obj.len == 0u64 || mode == CompressionMode.Passthrough || mode == CompressionMode.Safe {
         return .None
     }
+    minify_tool_addition_json_with_rules(raw_obj, tool_rules_for_mode(mode))
+}
+
+/// Balanced v3 (`tools_bal_v3`) minifier for Anthropic `tool_addition` content blocks.
+pub fn minify_tool_addition_json_balanced_v3(raw_obj: [u8]) -> Option<Vec<u8>> {
+    if raw_obj.len == 0u64 {
+        return .None
+    }
+    minify_tool_addition_json_with_rules(raw_obj, ToolRules.BalancedV3)
+}
+
+priv fn minify_tool_addition_json_with_rules(raw_obj: [u8], rules: ToolRules) -> Option<Vec<u8>> {
     let out_opt: Option<Vec<u8>> = try {
         let p = std.json.Pull.with_surrogates(raw_obj, std.json.Surrogates.Reject)
         let out = std.bytes.Bytes.with_capacity(raw_obj.len)
-        if !write_tool_addition_level(mut p, mut out, 0u64, tool_rules_for_mode(mode))? || !p.at_end() {
+        if !write_tool_addition_level(mut p, mut out, 0u64, rules)? || !p.at_end() {
             return .None
         }
         let res = out.into_vec()
