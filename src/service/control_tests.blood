@@ -25,6 +25,53 @@ test "switch links every agent and puts its file back" {
     }
 }
 
+const SWITCH_T_OPENCODE: str = "{\n  \"\u{24}schema\": \"https://opencode.ai/config.json\",\n  \"provider\": {\n    \"deepseek\": {\"options\": {\"apiKey\": \"{env:KEY}\"}},\n    \"mine\": {\"options\": {\"baseURL\": \"https://corp.example/v1\"}}\n  },\n  \"mcp\": {}\n}\n"
+
+test "switch links seven OpenCode providers to their own upstream" {
+    let .Some(on) = link_edit(2, SWITCH_T_OPENCODE, 7801, true) else { assert false; return }
+    let want: [(str, str); 7] = [
+        ("anthropic", "v1"), ("openai", "v1"), ("google", "up/google/v1beta"), ("opencode", "up/opencode/v1"),
+        ("opencode-go", "up/opencode-go/v1"), ("deepseek", "up/deepseek/v1"), ("openrouter", "up/openrouter/v1"),
+    ]
+    for w in want {
+        let (id, path) = w
+        assert json_get(on, ["provider", id.clone(), "options", "baseURL"]) == Option.Some("\"http://127.0.0.1:7801/$path\"")
+    }
+    // Other settings and providers stay, and the same input gives the same text.
+    assert json_get(on, ["provider", "deepseek", "options", "apiKey"]) == Option.Some("\"{env:KEY}\"")
+    assert json_get(on, ["provider", "mine", "options", "baseURL"]) == Option.Some("\"https://corp.example/v1\"")
+    assert link_edit(2, SWITCH_T_OPENCODE, 7801, true) == Option.Some(on.clone())
+    assert link_edit(2, on, 7801, true) == Option.Some(on.clone())
+    assert link_edit(2, on, 7801, false) == Option.Some(SWITCH_T_OPENCODE.clone())
+}
+
+test "switch finishes a config that an older version linked in part" {
+    let half = SWITCH_T_OPENCODE.clone()
+    for p in ["openai", "anthropic"] {
+        let .Some(next) = json_set(half, ["provider", p.clone(), "options", "baseURL"], "http://127.0.0.1:7777/v1") else { assert false; return }
+        half = next
+    }
+    assert link_state_of(2, half, 7777) == .Off
+    let .Some(on) = link_edit(2, half, 7777, true) else { assert false; return }
+    assert link_state_of(2, on, 7777) == .On
+    assert link_edit(2, half, 7777, false) == Option.Some(SWITCH_T_OPENCODE.clone())
+    assert link_edit(2, on, 7777, false) == Option.Some(SWITCH_T_OPENCODE.clone())
+}
+
+test "switch keeps a custom OpenCode address and takes out the rest" {
+    let .Some(on) = link_edit(2, SWITCH_T_OPENCODE, 7777, true) else { assert false; return }
+    for id in ["anthropic", "openai", "google", "opencode", "opencode-go", "deepseek", "openrouter"] {
+        let key: [str; 4] = ["provider", id.clone(), "options", "baseURL"]
+        for other in ["https://gateway.example/v1", "http://127.0.0.1:9999/up/$id/v1", "http://127.0.0.1:7777/other"] {
+            let .Some(mixed) = json_set(on, key, other) else { assert false; return }
+            assert link_state_of(2, mixed, 7777) == .Custom
+            let .Some(out) = link_edit(2, mixed, 7777, false) else { assert false; return }
+            assert json_get(out, key) == Option.Some("\"$other\"")
+            assert !std.text.replace(out, other, "").contains("127.0.0.1:7777")
+        }
+    }
+}
+
 test "switch leaves custom and unreadable configs alone" {
     assert link_state_of(0, "{\"env\":{\"ANTHROPIC_BASE_URL\":\"https://gateway.example\"}}", 7777) == .Custom
     assert link_state_of(1, "model_provider = \"azure\"\n", 7777) == .Custom

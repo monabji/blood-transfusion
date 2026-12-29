@@ -101,6 +101,20 @@ pub fn link_file(ix: u64) -> str needs { std.sys.Env } {
 
 priv fn link_url(ix: u64, port: u16) -> str { if ix == 0 { "http://127.0.0.1:$port" } else { "http://127.0.0.1:$port/v1" } }
 
+/// OpenCode providers the switch points at the proxy, in the order they end up in `opencode.json`.
+priv const OPENCODE_PROVIDERS: [str; 7] = ["anthropic", "openai", "google", "opencode", "opencode-go", "deepseek", "openrouter"]
+
+/// Our address for one OpenCode provider. `/up/<provider>` tells the proxy which upstream to use.
+priv fn opencode_url(provider: str, port: u16) -> str {
+    match provider {
+        "anthropic" | "openai" => link_url(2, port),
+        "google" => "http://127.0.0.1:$port/up/google/v1beta",
+        _ => "http://127.0.0.1:$port/up/$provider/v1",
+    }
+}
+
+priv fn opencode_key(provider: str) -> [str; 4] { ["provider", provider.clone(), "options", "baseURL"] }
+
 /// Reads how one agent's config text relates to our proxy.
 pub fn link_state_of(ix: u64, text: str, port: u16) -> LinkState {
     let url = link_url(ix, port)
@@ -114,18 +128,20 @@ pub fn link_state_of(ix: u64, text: str, port: u16) -> LinkState {
     }
     if text.trim().len() == 0 { return .Off }
     if !json_is_object(text) { return .Unreadable }
-    let seen: Vec<Option<str>> = []
     if ix == 0 {
-        seen.push(json_get(text, ["env", "ANTHROPIC_BASE_URL"]))
-    } else {
-        seen.push(json_get(text, ["provider", "anthropic", "options", "baseURL"]))
-        seen.push(json_get(text, ["provider", "openai", "options", "baseURL"]))
+        return match json_get(text, ["env", "ANTHROPIC_BASE_URL"]) {
+            .None => LinkState.Off,
+            .Some(raw) => if raw == "\"$url\"" { LinkState.On } else { LinkState.Custom },
+        }
     }
     let ours = 0u64
-    for v in seen.view_of() {
-        if v is .Some(raw) { if raw == "\"$url\"" { ours += 1 } else { return .Custom } }
+    for p in OPENCODE_PROVIDERS {
+        if json_get(text, opencode_key(p)) is .Some(raw) {
+            if raw == "\"${opencode_url(p, port)}\"" { ours += 1 } else { return .Custom }
+        }
     }
-    if ours == seen.len() { .On } else { .Off }
+    // An older version linked only the first two. That reads as off, so turning on adds the rest.
+    if ours == OPENCODE_PROVIDERS.len { .On } else { .Off }
 }
 
 /// The config text with our address added or removed, or `None` if it can't be edited safely.
@@ -140,15 +156,19 @@ pub fn link_edit(ix: u64, text: str, port: u16, on: bool) -> Option<str> {
         if on { return json_set(base, ["env", "ANTHROPIC_BASE_URL"], url) }
         return .Some(json_unset(base, ["env", "ANTHROPIC_BASE_URL"]))
     }
-    if on {
-        let .Some(half) = json_set(base, ["provider", "openai", "options", "baseURL"], url) else { return .None }
-        return json_set(half, ["provider", "anthropic", "options", "baseURL"], url)
-    }
-    // Remove only an address that is ours, in case one side was changed by hand.
     let out = base.clone()
-    for side in ["anthropic", "openai"] {
-        let at: [str; 4] = ["provider", side.clone(), "options", "baseURL"]
-        if json_get(out, at) == Option.Some("\"$url\"") { out = json_unset(out, at) }
+    if on {
+        // Each new entry goes in front, so the last provider is set first.
+        for i in 0..OPENCODE_PROVIDERS.len {
+            let p = OPENCODE_PROVIDERS[OPENCODE_PROVIDERS.len - 1 - i]
+            let .Some(next) = json_set(out, opencode_key(p), opencode_url(p, port)) else { return .None }
+            out = next
+        }
+        return .Some(out)
+    }
+    // Remove only an address that is ours, in case one was changed by hand.
+    for p in OPENCODE_PROVIDERS {
+        if json_get(out, opencode_key(p)) == Option.Some("\"${opencode_url(p, port)}\"") { out = json_unset(out, opencode_key(p)) }
     }
     .Some(out)
 }
@@ -180,10 +200,11 @@ pub fn codex_fast() -> bool needs { std.sys.Env, std.sys.Fs } {
 /// Points one agent at the proxy or away from it. Returns whether the file now says what was asked.
 pub fn link_apply(ix: u64, port: u16, on: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let now = link_state(ix, port)
-    if now == .Missing || now == .Custom { return !on }
+    // One custom OpenCode address doesn't stop the others from being taken out again.
+    if now == .Missing || (now == .Custom && (on || ix != 2)) { return !on }
     let path = link_file(ix)
     let .Some(text) = link_read(path) else { return false }
-    if on == (now == .On) && now != .Unreadable && (on || !text.contains(link_url(ix, port))) { return true }
+    if on == (now == .On) && now != .Unreadable && (on || !text.contains("http://127.0.0.1:$port")) { return true }
     let .Some(next) = link_edit(ix, text, port, on) else { return false }
     if next == text { return true }
     // Edit the file a dotfiles symlink points to, not the link.
