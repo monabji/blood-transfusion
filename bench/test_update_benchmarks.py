@@ -328,6 +328,18 @@ class TestRunV3ABHelpers(unittest.TestCase):
         self.assertEqual(ub.NAMES["hy4-flash-free"], "Hy4.1 Flash Free")
         self.assertEqual(run_v3_ab.MODELS["subq-savant"], "opencode/subq-savant-1.5")
         self.assertEqual(ub.NAMES["subq-savant"], "SubQ Savant 1.5")
+        self.assertEqual(run_v3_ab.MODELS["subq-savant-or"], "openrouter/subquadratic/subq-savant-1.5")
+        self.assertEqual(ub.NAMES["subq-savant-or"], "SubQ Savant 1.5 (OpenRouter)")
+        self.assertEqual(run_v3_ab.MODELS["hy4"], "opencode/hy4")
+        self.assertEqual(ub.NAMES["hy4"], "Hy4")
+
+    def test_scoreboard_distinguishes_subq_providers(self):
+        stats = ub.stats([_job(model="subq-savant-or")])
+        board = ub.scoreboard({"subq-savant-or": (stats, stats, 0)}, {}, {})
+        rows = [line for line in board.splitlines() if line.startswith("| SubQ Savant")]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(any("(OpenRouter)" in row and "v3 live" in row for row in rows))
+        self.assertTrue(any("1.5 |" in row and "No paired run" in row for row in rows))
 
     def test_pair_order_alternates(self):
         self.assertEqual(run_v3_ab.pair_order(0), ("vanilla", "transfusion"))

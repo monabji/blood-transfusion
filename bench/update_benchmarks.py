@@ -23,6 +23,8 @@ NAMES = {
     "ember-free": "Muse Ember 1.1 Free",
     "hy4-flash-free": "Hy4.1 Flash Free",
     "subq-savant": "SubQ Savant 1.5",
+    "subq-savant-or": "SubQ Savant 1.5 (OpenRouter)",
+    "hy4": "Hy4",
 }
 PASS_FIELDS = (
     "saved_logs_bytes",

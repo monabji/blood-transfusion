@@ -32,6 +32,8 @@ MODELS = {
     "ember-free": "opencode/muse-ember-1.1-free",
     "hy4-flash-free": "opencode/hy4-flash-free",
     "subq-savant": "opencode/subq-savant-1.5",
+    "subq-savant-or": "openrouter/subquadratic/subq-savant-1.5",
+    "hy4": "opencode/hy4",
     "deepseek": "opencode/deepseek-v4.1-flash",
     "ember": "opencode/muse-ember-1.1",
     "gemini-helium": "opencode/gemini-helium",
