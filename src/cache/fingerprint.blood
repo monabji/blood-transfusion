@@ -50,13 +50,14 @@ priv fn u64_le_bytes(v: u64) -> [u8; 8] {
     ]
 }
 
+priv fn update_frame_header(mut h: std.crypto.Sha256, tag: str, length: u64) {
+    h.update(u64_le_bytes(tag.len()))
+    h.update(tag)
+    h.update(u64_le_bytes(length))
+}
+
 priv fn update_framed(mut h: std.crypto.Sha256, tag: str, data: [u8]) {
-    let tag_bytes: [u8] = tag
-    let tag_len_le: [u8; 8] = u64_le_bytes(tag_bytes.len)
-    let data_len_le: [u8; 8] = u64_le_bytes(data.len)
-    h.update(tag_len_le)
-    h.update(tag_bytes)
-    h.update(data_len_le)
+    update_frame_header(mut h, tag, data.len)
     h.update(data)
 }
 
@@ -113,6 +114,31 @@ priv struct CanonFieldSpan {
     key: str,
     val_start: u64,
     val_end: u64,
+}
+
+/// The parent Pull already validated this entire JSON string. Feed large data fields
+/// directly from the request, including the common escaped-slash spelling of base64.
+/// Preserve the exact decoded length and every byte in the canonical SHA-256 framing.
+/// Other escapes fall back to the ordinary JSON decoder without changing the hash.
+priv fn hash_large_data(raw: [u8], mut h: std.crypto.Sha256) -> bool {
+    let bytes = raw[1u64..raw.len - 1u64]
+    let escapes = std.bytes.count_byte(bytes, 92u8)
+    if escapes == 0u64 {
+        update_framed(mut h, "str", bytes)
+        return true
+    }
+    let candidate = h
+    update_frame_header(mut candidate, "str", bytes.len - escapes)
+    let at = 0u64
+    while at < bytes.len {
+        let slash = std.bytes.find_byte(bytes, at, bytes.len, 92u8)
+        candidate.update(bytes[at..slash])
+        if slash == bytes.len { break }
+        if slash + 1u64 >= bytes.len || bytes[slash + 1u64] != 47u8 { return false }
+        at = slash + 1u64
+    }
+    h = move candidate
+    true
 }
 
 /// Recursively hashes a JSON value in canonical key-sorted order, stripping `"cache_control"`
@@ -233,7 +259,11 @@ priv fn hash_canonical_json(
                 let f = fields[fi]
                 update_framed(mut h, "ok", f.key)
                 if f.val_end >= f.val_start && f.val_end <= raw.len {
-                    hash_canonical_json(raw[f.val_start..f.val_end], mut h, mut scratch, depth + 1u64)?
+                    let val = raw[f.val_start..f.val_end]
+                    if !(val.len >= 65_536u64 && f.key == "data" && val[0] == 34u8
+                        && depth < MAX_CANON_JSON_DEPTH && hash_large_data(val, mut h)) {
+                        hash_canonical_json(val, mut h, mut scratch, depth + 1u64)?
+                    }
                 }
                 fi += 1u64
             }
@@ -381,7 +411,9 @@ priv fn hash_content_block_obj(
     let has_other_field: bool = false
     let text_bytes = std.bytes.Bytes.new()
 
-    while true {
+    // Once the block cannot be plain text, canonical hashing below will validate all
+    // remaining fields. In particular, do not walk a multi-megabyte image source twice.
+    while !has_other_field {
         let k_opt = p_check.next_field_key()?
         let .Some(k) = k_opt else { break }
         if std.json.key_eq(k, "cache_control") {
@@ -409,7 +441,6 @@ priv fn hash_content_block_obj(
                 has_other_field = true
             }
         } else {
-            p_check.skip_value()?
             has_other_field = true
         }
     }

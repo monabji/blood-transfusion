@@ -883,30 +883,24 @@ priv fn scan_tool_result_array_content(
         return true
     }
     p.enter_array()?
-    let elem_spans_s: Vec<u64> = []
-    let elem_spans_e: Vec<u64> = []
-    let elem_is_obj: Vec<bool> = []
-    while true {
-        let ek_opt = p.next_elem_kind()?
-        let .Some(ek) = ek_opt else { break }
-        let es = skip_json_ws(arr_raw, p.offset())
-        p.skip_value()?
-        let ee = p.offset()
-        elem_spans_s.push(es)
-        elem_spans_e.push(ee)
-        elem_is_obj.push(ek is .Object)
+    // Only the Codex cat format needs to know the arity before inspecting the first
+    // element. For multimodal results walk each object once, skipping source.data in
+    // place. An image still counts toward the block index and disables file snapshots.
+    if meta.codex_cat {
+        let check = p
+        for _ in 0..2u64 {
+            if check.next_elem_kind()? is .None { return true }
+            check.skip_value()?
+        }
+        if check.next_elem_kind()? is .Some(_) { return true }
     }
-    if meta.codex_cat && elem_spans_s.len() != 2u64 { return true }
     let codex_header = false
-    let is_multi_part: bool = elem_spans_s.len() != 1u64 && !meta.codex_cat
+    let first_target = targets.len()
     let elem_idx: u64 = 0u64
-    while elem_idx < elem_spans_s.len() {
-        if elem_is_obj[elem_idx] {
-            let el_start = elem_spans_s[elem_idx]
-            let el_end = elem_spans_e[elem_idx]
-            let el_raw = arr_raw[el_start..el_end]
-            let ep = std.json.Pull.with_surrogates(el_raw, std.json.Surrogates.Reject)
-            ep.enter_object()?
+    while true {
+        let .Some(kind) = p.next_elem_kind()? else { break }
+        if kind is .Object {
+            p.enter_object()?
             let el_type: str = ""
             let type_count: u64 = 0u64
             let text_count: u64 = 0u64
@@ -916,21 +910,21 @@ priv fn scan_tool_result_array_content(
             let t_orig_bytes: u64 = 0u64
 
             while true {
-                let fk_opt = ep.next_field_key()?
+                let fk_opt = p.next_field_key()?
                 let .Some(fk) = fk_opt else { break }
                 if std.json.key_eq(fk, "type") {
                     type_count += 1u64
-                    if ep.peek_kind()? is .Str {
-                        el_type = ep.read_str()?
+                    if p.peek_kind()? is .Str {
+                        el_type = p.read_str()?
                     } else {
-                        ep.skip_value()?
+                        p.skip_value()?
                     }
                 } else if std.json.key_eq(fk, "text") {
                     text_count += 1u64
-                    if ep.peek_kind()? is .Str && text_count == 1u64 {
+                    if p.peek_kind()? is .Str && text_count == 1u64 {
                         save_previous_decode(mut ctx_meta, targets, mut target_scratch)
-                        let ls = skip_json_ws(el_raw, ep.offset())
-                        let decoded = ep.read_str_bytes(mut target_scratch)?
+                        let ls = skip_json_ws(arr_raw, p.offset())
+                        let decoded = p.read_str_bytes(mut target_scratch)?
                         if meta.codex_cat {
                             if elem_idx == 0u64 {
                                 if decoded.len > 128u64 { return true }
@@ -942,16 +936,16 @@ priv fn scan_tool_result_array_content(
                         }
                         let hash = sha256_hex(decoded)
                         let orig_b = decoded.len
-                        let le = ep.offset()
-                        t_start = arr_base + el_start + ls
-                        t_end = arr_base + el_start + le
+                        let le = p.offset()
+                        t_start = arr_base + ls
+                        t_end = arr_base + le
                         t_hash = hash
                         t_orig_bytes = orig_b
                     } else {
-                        ep.skip_value()?
+                        p.skip_value()?
                     }
                 } else {
-                    ep.skip_value()?
+                    p.skip_value()?
                 }
             }
 
@@ -977,21 +971,25 @@ priv fn scan_tool_result_array_content(
                     has_sensitive_path: meta.has_sensitive_path,
                     ambiguous_path: meta.ambiguous_path,
                     is_error,
-                    is_multi_part,
+                    is_multi_part: false,
                     turn_index,
                     span_start: t_start,
                     span_end: t_end,
                     content_hash: t_hash,
                     orig_bytes: t_orig_bytes,
                 })
-                if text_count == 1u64 && elem_spans_s.len() == 1u64 {
-                    ctx_meta.last_decoded_tidx = Option.Some(targets.len() - 1u64)
-                    ctx_meta.last_decoded_span_start = t_start
-                    ctx_meta.last_decoded_span_end = t_end
-                }
             }
+        } else {
+            p.skip_value()?
         }
         elem_idx += 1u64
+    }
+    if elem_idx == 1u64 && targets.len() > first_target {
+        ctx_meta.last_decoded_tidx = Option.Some(first_target)
+        ctx_meta.last_decoded_span_start = targets[first_target].span_start
+        ctx_meta.last_decoded_span_end = targets[first_target].span_end
+    } else if !meta.codex_cat {
+        for idx in first_target..targets.len() { targets[idx].is_multi_part = true }
     }
     true
 }
@@ -2544,8 +2542,12 @@ priv fn append_json_strings_bounded(
         .Object => {
             p.enter_object()?
             while out.len() < max_bytes {
-                let .Some(_) = p.next_field_key()? else { break }
+                let .Some(key) = p.next_field_key()? else { break }
+                let is_data = std.json.key_eq(key, "data")
                 let vraw = p.read_raw()?
+                // Do not decode a screenshot into scratch or let it displace the actual error.
+                if is_data && vraw.len >= 65_536u64 && vraw[0] == 34u8
+                    && peek_object_str_eq(raw, "type", "base64") { continue }
                 append_json_strings_bounded(vraw, mut out, mut scratch, max_bytes, depth + 1u64)?
             }
         },
