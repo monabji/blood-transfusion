@@ -363,6 +363,186 @@ priv fn compact_inline_base64_uris(bytes: [u8]) -> Option<str> {
     .Some(std.text.from_utf8_lossy(out.view_of()))
 }
 
+const MIN_INLINE_MEDIA_INPUT: u64 = 2048u64
+const MIN_INLINE_BLOB: u64 = 512u64
+const MIN_INLINE_SVG: u64 = 1024u64
+
+/// For an image or font `data:` URI at `at`: the offset of its base64 payload and its marker name.
+/// The media type may hold no space or quote, so prose such as `data: image` never matches.
+priv fn inline_media_payload(bytes: [u8], at: u64) -> Option<(u64, str)> {
+    let name: str = if match_exact_at(bytes, at, b"data:image/") {
+        "data:image"
+    } else if match_exact_at(bytes, at, b"data:font/") {
+        "data:font"
+    } else {
+        return .None
+    }
+    let limit: u64 = if at + 128u64 < bytes.len { at + 128u64 } else { bytes.len }
+    let i: u64 = at + name.len() + 1u64
+    while i < limit {
+        let c: u8 = bytes[i]
+        if c == 59u8 && match_exact_at(bytes, i, b";base64,") {
+            return .Some((i + 8u64, name))
+        }
+        if !(is_base64_byte(c) || c == 46u8 || c == 59u8) {
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Replaces image and font base64 payloads of at least `MIN_INLINE_BLOB` bytes, keeping `data:<type>;base64,`.
+priv fn strip_media_uris(bytes: [u8]) -> Option<std.bytes.Bytes> {
+    if find_subbytes(bytes, 0u64, b";base64,") is .None {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let kept: u64 = 0u64
+    let at: u64 = std.bytes.find(bytes, 0u64, bytes.len, b"data:")
+    while at < bytes.len {
+        let next: u64 = at + 5u64
+        if inline_media_payload(bytes, at) is .Some((start, name)) {
+            let end: u64 = std.bytes.find_stop_nibble_not(bytes, start, bytes.len, BASE64_LO, BASE64_HI)
+            if end - start >= MIN_INLINE_BLOB {
+                out.push_bytes(bytes[kept..start])
+                push_inline_marker(mut out, name, end - start)
+                kept = end
+            }
+            next = end
+        }
+        at = std.bytes.find(bytes, next, bytes.len, b"data:")
+    }
+    if kept == 0u64 {
+        return .None
+    }
+    out.push_bytes(bytes[kept..bytes.len])
+    .Some(move out)
+}
+
+priv fn push_inline_marker(mut out: std.bytes.Bytes, name: str, size: u64) {
+    out.push_str("[inline ")
+    out.push_str(name)
+    out.push_str(" omitted by transfusion: ")
+    out.push_u64(size)
+    out.push_str(" bytes]")
+}
+
+priv fn is_tag_at(bytes: [u8], at: u64, lower_name: [u8]) -> bool {
+    if !match_ci_at(bytes, at, lower_name) || at + lower_name.len >= bytes.len {
+        return false
+    }
+    let c: u8 = bytes[at + lower_name.len]
+    c == 62u8 || c == 47u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+/// End of the `<svg>` element at `start`, or `.None` when it never closes. The flag reports whether it draws
+/// readable text (`<text>` or `<foreignObject>`).
+priv fn svg_element_end(bytes: [u8], start: u64) -> Option<(u64, bool)> {
+    let depth: u64 = 0u64
+    let has_text: bool = false
+    let at: u64 = start
+    while at < bytes.len {
+        let after: u64 = at + 1u64
+        if is_tag_at(bytes, at, b"<svg") {
+            let close: u64 = std.bytes.find_byte(bytes, at, bytes.len, 62u8)
+            if close >= bytes.len {
+                return .None
+            }
+            if bytes[close - 1u64] != 47u8 {
+                depth += 1u64
+            } else if depth == 0u64 {
+                return .Some((close + 1u64, false))
+            }
+            after = close + 1u64
+        } else if match_ci_at(bytes, at, b"</svg>") {
+            depth -= 1u64
+            if depth == 0u64 {
+                return .Some((at + 6u64, has_text))
+            }
+        } else if is_tag_at(bytes, at, b"<text") || is_tag_at(bytes, at, b"<foreignobject") {
+            has_text = true
+        }
+        at = std.bytes.find_byte(bytes, after, bytes.len, 60u8)
+    }
+    .None
+}
+
+/// Whether the tool returns web pages. Anything else, a shell above all, may be showing source to edit.
+priv fn is_web_tool_name(tool_name: str) -> bool {
+    let lower = ascii_lower_str(tool_name)
+    lower.contains("fetch") || lower.contains("websearch") || lower.contains("web_search")
+}
+
+/// Replaces `<svg>` elements of at least `MIN_INLINE_SVG` bytes. One that draws text is content, not a blob,
+/// and stays. So does a document that is itself an SVG, which `compact_svg_paths` handles. Outside web pages
+/// an element with a line break or a `{` is authored source: removing it would hide code and shift lines.
+priv fn strip_inline_svgs(bytes: [u8], is_web: bool) -> Option<std.bytes.Bytes> {
+    let doc: [u8] = trim_ascii_slice(bytes)
+    if !bytes_contains_ci(bytes, b"<svg") || match_ci_at(doc, 0u64, b"<svg") || match_ci_at(doc, 0u64, b"<?xml")
+        || match_ci_at(doc, 0u64, b"<!doctype svg")
+    {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let kept: u64 = 0u64
+    let at: u64 = std.bytes.find_byte(bytes, 0u64, bytes.len, 60u8)
+    while at < bytes.len {
+        let next: u64 = at + 1u64
+        if is_tag_at(bytes, at, b"<svg") {
+            let .Some((end, has_text)) = svg_element_end(bytes, at) else { break }
+            if end - at >= MIN_INLINE_SVG && !has_text
+                && (is_web || std.bytes.find_byte2(bytes, at, end, 10u8, 123u8) >= end)
+            {
+                out.push_bytes(bytes[kept..at])
+                push_inline_marker(mut out, "svg", end - at)
+                kept = end
+            }
+            next = end
+        }
+        at = std.bytes.find_byte(bytes, next, bytes.len, 60u8)
+    }
+    if kept == 0u64 {
+        return .None
+    }
+    out.push_bytes(bytes[kept..bytes.len])
+    .Some(move out)
+}
+
+/// Replaces embedded images, fonts and drawings in web pages and command output, keeping every other byte.
+/// File reads, numbered source, patches and anything holding a credential are left to the other rules.
+priv fn strip_inline_media_opt(inp: CompressInput) -> Option<CompressOutcome> {
+    let bytes: [u8] = inp.content
+    if inp.has_explicit_range || bytes.len < MIN_INLINE_MEDIA_INPUT || (inp.meta_known && is_file_read_tool_name(inp.tool_name)) {
+        return .None
+    }
+    let svg_out: std.bytes.Bytes = if is_svg_eligible_ext(path_ext_lower(inp.file_path)) {
+        strip_inline_svgs(bytes, is_web_tool_name(inp.tool_name)) ?? std.bytes.Bytes.new()
+    } else {
+        std.bytes.Bytes.new()
+    }
+    let no_svgs: [u8] = if svg_out.len() > 0u64 { svg_out.view_of() } else { bytes }
+    let uri_out: std.bytes.Bytes = strip_media_uris(no_svgs) ?? std.bytes.Bytes.new()
+    let stripped: [u8] = if uri_out.len() > 0u64 { uri_out.view_of() } else { no_svgs }
+    if stripped.len == bytes.len || contains_credential_pattern(bytes) || bytes_contains(bytes, b"diff --git ")
+        || bytes_starts_with(bytes, b"@@ ") || bytes_contains(bytes, b"\n@@ ")
+    {
+        return .None
+    }
+    if may_have_gutter(bytes) {
+        let spans = split_line_spans(bytes)
+        if detect_gutter(bytes, spans.view_of()).has_gutter {
+            return .None
+        }
+    }
+    .Some(CompressOutcome {
+        comp_text: std.text.from_utf8_lossy(stripped),
+        pass_name: "junk",
+        pass_ver: PIPELINE_PASS_VER,
+        changed: true,
+    })
+}
+
 priv fn is_pure_base64_blob(len: u64, line_count: u64, b64_ok_count: u64, space_count: u64) -> bool {
     if len < 2048u64 || line_count == 0u64 || len / line_count < 60u64 {
         return false
@@ -910,7 +1090,12 @@ priv fn guard_junk_blob_opt(inp: CompressInput) -> Option<CompressOutcome> {
         return maybe_commit_junk_opt(orig_len, std.text.from_utf8_lossy(out.view_of()))
     }
 
-    // 3. Inline base64 data URIs & standalone pure base64 blobs
+    // 3. Inline media, base64 data URIs & standalone pure base64 blobs
+    if strip_inline_media_opt(inp) is .Some(media) {
+        if maybe_commit_junk_opt(orig_len, media.comp_text) is .Some(done) {
+            return .Some(done)
+        }
+    }
     if compact_inline_base64_uris(bytes) is .Some(b64_uri_out) {
         return maybe_commit_junk_opt(orig_len, b64_uri_out)
     }
@@ -954,8 +1139,9 @@ priv fn guard_junk_blob_opt(inp: CompressInput) -> Option<CompressOutcome> {
         return maybe_commit_junk_opt(orig_len, format_minified_summary(inp.file_path, bytes, line_count))
     }
 
-    // 6b. Massive CSV / TSV tables (>= 8 KiB, skip Markdown/prose extensions)
-    if !is_prose_ext(ext) {
+    // 6b. Massive CSV / TSV tables (>= 8 KiB, skip Markdown/prose extensions). The commas in `[box=x,y,w,h]`
+    //     make an accessibility snapshot look like one. Pass 1 compacts those.
+    if !is_prose_ext(ext) && !has_snapshot_attrs(bytes, MIN_SNAPSHOT_NODES) {
         if compact_large_csv(bytes, line_count) is .Some(csv_out) {
             return maybe_commit_junk_opt(orig_len, csv_out)
         }
@@ -965,7 +1151,11 @@ priv fn guard_junk_blob_opt(inp: CompressInput) -> Option<CompressOutcome> {
 }
 
 /// Pass 3 — Lockfile, Minified & Binary/Blob Guard (Safe Mode).
-/// Pure single-pass O(n) guard replacing low-signal blobs with structural summaries.
+/// Pure single-pass O(n) guard replacing low-signal blobs with structural summaries. Smaller embedded media is
+/// removed only when no summary applies, matching the order in `run_compression_pipeline`.
 pub fn guard_junk_blob(inp: CompressInput) -> CompressOutcome {
-    guard_junk_blob_opt(inp) ?? unchanged_outcome(inp.content)
+    if guard_junk_blob_opt(inp) is .Some(out) {
+        return out
+    }
+    strip_inline_media_opt(inp) ?? unchanged_outcome(inp.content)
 }

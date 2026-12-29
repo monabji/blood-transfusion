@@ -219,3 +219,12 @@ test "the slicing floor drops only between half of a long-prompt price and that 
         assert balanced_slice_floor(prompt, tier) == floor
     }
 }
+
+test "pipeline sends snapshots to the log pass although their boxes look like CSV columns" {
+    let snapshot = repeat_lines(150u64, "- button \"Save #\" [ref=e#] [cursor=pointer] [box=0,#,20,20]")
+    let inp = CompressInput { tool_name: "preview_snapshot", meta_known: true, content: snapshot }
+    let out = run_compression_pipeline(CompressionMode.Safe, inp, Option.None, CompressContext {})
+    let nodes = repeat_lines(150u64, "- button \"Save #\" [ref=e#] [cursor=pointer]")
+    assert out.pass_name == "logs"
+    assert out.comp_text == "$nodes[transfusion: snapshot compacted, 150 box attributes and 0 unlabeled generic wrappers omitted]\n"
+}

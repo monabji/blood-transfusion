@@ -80,6 +80,11 @@ pub fn run_compression_pipeline(
         return log_out
     }
 
+    // 3b. Embedded media too small for Pass 3's 25% floor. After Pass 1, so a small image never hides a long log.
+    if accept_opt(orig_len, strip_inline_media_opt(inp)) is .Some(media_out) {
+        return media_out
+    }
+
     // 4. Pass 4 (query-aware line-number-preserving code slicer — Balanced / Aggressive only).
     // A nonempty slice cannot save as many bytes as the entire input.
     if mode == CompressionMode.Aggressive || (mode == CompressionMode.Balanced && orig_len > ctx.min_slice_savings) {

@@ -328,3 +328,67 @@ test "Density shortcut preserves binary, SVG and exact base64 boundaries" {
         if width == 59u64 { assert lines == 65u64 && lt }
     }
 }
+
+priv fn filled(size: u64, unit: str) -> str {
+    let b = std.bytes.Bytes.new()
+    while b.len() < size {
+        b.push_str(unit)
+    }
+    std.text.from_utf8_lossy(b.view_of()[0..size])
+}
+
+priv fn fetched(content: str) -> CompressOutcome {
+    let inp = CompressInput { tool_name: "webfetch", meta_known: true, content: content.clone() }
+    let out = guard_junk_blob(inp)
+    assert out == guard_junk_blob(inp)
+    out
+}
+
+priv fn shell_out(content: str) -> CompressInput {
+    CompressInput { tool_name: "Bash", meta_known: true, content: content.clone() }
+}
+
+test "junk removes only embedded images, fonts and drawings from fetched pages" {
+    let prose = filled(6000u64, "Install the package, then call `render()` once.\n")
+    let png = filled(1500u64, "iVBORw0KGgo+/")
+    let font = filled(700u64, "d09GMgABAAAA")
+    let icon = filled(511u64, "R0lGODlh")
+    let svg = "<svg viewBox=\"0 0 9 9\"><g><svg x=\"1\"/>${filled(1800u64, "<path d=\"M0 0L9 9\"/>\n")}</g></svg>"
+    let page = "<h1>Guide</h1>\n$prose<img src=\"data:image/png;base64,$png\" alt=\"logo\">\n<style>src:url(data:font/woff2;charset=utf-8;base64,$font)</style>\n$svg<p>After</p>\n<img src=\"data:image/gif;base64,$icon\">\n<SVG><path/></SVG>\n"
+    let want = "<h1>Guide</h1>\n$prose<img src=\"data:image/png;base64,[inline data:image omitted by transfusion: 1500 bytes]\" alt=\"logo\">\n<style>src:url(data:font/woff2;charset=utf-8;base64,[inline data:font omitted by transfusion: 700 bytes])</style>\n[inline svg omitted by transfusion: ${svg.len()} bytes]<p>After</p>\n<img src=\"data:image/gif;base64,$icon\">\n<SVG><path/></SVG>\n"
+    let out = fetched(page)
+    assert out.pass_name == "junk"
+    assert out.comp_text == want
+
+    // Below the 25% floor of the whole-blob rules it still applies, and logs run first in the pipeline.
+    let small = "${repeat_lines(800u64, "Step #: call `render()` once.")}data:image/png;base64,$png\n"
+    let small_out = fetched(small)
+    assert small_out.comp_text == small.replace(png, "[inline data:image omitted by transfusion: 1500 bytes]")
+    let piped = run_compression_pipeline(CompressionMode.Safe, CompressInput { tool_name: "webfetch", meta_known: true, content: small.clone() }, Option.None, CompressContext {})
+    assert piped == small_out
+}
+
+test "junk keeps media in patches, numbered or read source, credentials and drawings with text" {
+    let prose = filled(9000u64, "Call `render()` once.\n")
+    let uri = "data:image/png;base64,${filled(900u64, "iVBORw0KGgo")}"
+    let shapes = filled(1800u64, "<path d=\"M0 0L9 9\"/>\n")
+    for kept in [
+        "diff --git a/a.css b/a.css\n@@ -1,1 +1,1 @@\n$prose+$uri\n",
+        "$prose<svg><text>Revenue 42</text>$shapes</svg>\n",
+        "$prose<svg>$shapes\n",
+        "$prose$uri\npassword=correcthorse\n",
+        "1\tconst icon = \"$uri\"\n2\tconst a = 1\n3\tconst b = 2\n4\t// ${filled(4000u64, "note ")}\n",
+        "${prose}data: image/png;base64,${filled(900u64, "iVBORw0KGgo")}\n",
+    ] {
+        assert !fetched(kept).changed
+    }
+    let read = CompressInput { tool_name: "Read", file_path: "src/icons.html", meta_known: true, content: "$prose$uri\n<svg>$shapes</svg>\n" }
+    assert !guard_junk_blob(read).changed
+    // A shell may be showing source: only a one-line drawing without JSX goes, so line numbers never shift.
+    let flat = shapes.replace("\n", " ")
+    assert !guard_junk_blob(shell_out("$prose<svg>$shapes</svg>\n")).changed
+    assert !guard_junk_blob(shell_out("$prose<svg>{${flat}}</svg>\n")).changed
+    assert guard_junk_blob(shell_out("$prose<svg>$flat</svg>\n")).comp_text == "$prose[inline svg omitted by transfusion: 1811 bytes]\n"
+    let tsx = CompressInput { tool_name: "Bash", file_path: "src/Icon.tsx", meta_known: true, content: "$prose<svg>$shapes</svg>\n" }
+    assert !guard_junk_blob(tsx).changed
+}
