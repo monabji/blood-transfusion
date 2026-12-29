@@ -394,3 +394,268 @@ test "Gemini JSON bills thoughts as output and removes cached tokens from the pr
     let bad = nullable_usage_sse(.GoogleGemini, "data: {broken\n\ndata: {\"usageMetadata\":{\"promptTokenCount\":8}}\n\n")
     assert !bad.tap_ok && bad.usage.input == 8
 }
+
+priv fn sse_tap(route: RouteKind) -> ResponseTap {
+    ResponseTap.new(TapConfig {
+        route, status: 200, is_sse: true, is_json: false,
+        encoding: .Identity, record_body: true, record_max_bytes: 1_000_000,
+    })
+}
+
+// One byte at a time, no frame is ever complete in a chunk, so only the normal parser runs.
+priv fn assert_same_as_slow_path(route: RouteKind, data: [u8]) -> TapSummary {
+    let slow = sse_tap(route)
+    feed_in_slices(mut slow, data, 1)
+    let saw_output = slow.saw_output
+    let expected = slow.finish()
+    for step in [7u64, 64u64, 333u64, data.len] {
+        let tap = sse_tap(route)
+        feed_in_slices(mut tap, data, step)
+        assert tap.saw_output == saw_output
+        assert tap.finish() == expected
+    }
+    expected
+}
+
+priv fn chat_frame(delta: str, usage: str) -> str {
+    "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1767000000,\"model\":\"deepseek-v4.1-flash\",\"choices\":[{\"index\":0,\"delta\":{$delta},\"finish_reason\":null}]$usage}\n\n"
+}
+
+// Whether the second of two frames is skipped after the normal parser accepts the first.
+priv fn skips_after(first: str, second: str) -> bool {
+    let tap = sse_tap(.OpenAiChatCompletions)
+    tap.on_chunk("data: {\"model\":\"deepseek-v4.1-flash\",\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")
+    tap.on_chunk(first)
+    repeated_delta_end(second, 0u64, tap.delta_frame.view_of(), tap.delta_holes.view_of()) == second.len
+}
+
+test "OpenAI Chat fast path matches the slow path for DeepSeek reasoning, content and usage" {
+    for usage in ["", ",\"usage\":null"] {
+        let stream = concat_sse([
+            chat_frame(r#""role":"assistant","content":null,"reasoning_content":"""#, usage),
+            chat_frame(r#""content":null,"reasoning_content":"Let""#, usage),
+            chat_frame(r#""content":null,"reasoning_content":" me""#, usage),
+            chat_frame(r#""content":null,"reasoning_content":" \"think\"\n""#, usage),
+            chat_frame(r#""content":"Hé","reasoning_content":null"#, usage),
+            chat_frame(r#""content":"llo \u003c","reasoning_content":null"#, usage),
+            chat_frame(r#""content":"","reasoning_content":null"#, usage),
+            chat_frame(r#""tool_calls":[{"index":0,"function":{"arguments":"{\"a"}}]"#, usage),
+            chat_frame(r#""tool_calls":[{"index":0,"function":{"arguments":"\":1}"}}]"#, usage),
+            "data: {\"id\":\"c1\",\"model\":\"deepseek-v4.1-flash\",\"choices\":[],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":25,\"prompt_cache_hit_tokens\":300,\"prompt_cache_miss_tokens\":200}}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        let s = assert_same_as_slow_path(.OpenAiChatCompletions, stream)
+        assert s.tap_ok && s.model == "deepseek-v4.1-flash" && s.sse_events == 11
+        assert s.usage == UsageTokens { input: 200, cache_read: 300, output: 25 }
+        assert s.recorded_body == stream
+        assert skips_after(chat_frame(r#""content":"a""#, usage), chat_frame(r#""content":" \"b\" é\n""#, usage))
+    }
+}
+
+test "OpenAI Chat frames that differ outside generated text take the normal parser" {
+    let first = chat_frame(r#""content":"a""#, "")
+    assert skips_after(first, first)
+    for other in [
+        chat_frame(r#""content":null"#, ""),
+        chat_frame(r#""content":"a","role":"x""#, ""),
+        chat_frame(r#""content":"a""#, ",\"usage\":{\"prompt_tokens\":9}"),
+        chat_frame(r#""content":"a""#, ",\"\\u0075sage\":{\"prompt_tokens\":9}"),
+        chat_frame(r#""content":"a\q""#, ""),
+        chat_frame(r#""content":"a"b""#, ""),
+        chat_frame("\"content\":\"a\tb\"", ""),
+        chat_frame(r#""content":"a"#, ""),
+        first.replace("deepseek-v4.1-flash", "deepseek-v4.1-pro"),
+        first.replace("\n\n", "\r\n\r\n"),
+        first.replace("\n\n", "\n"),
+        first.replace("\n\n", "\ndata: 1\n\n"),
+        ": ping\n\n",
+        "data: [DONE]\n\n",
+    ] {
+        assert !skips_after(first, other)
+        let s = assert_same_as_slow_path(.OpenAiChatCompletions, "$first$first$other$first$first")
+        assert s.sse_events >= 4
+    }
+}
+
+test "OpenAI Chat fast path keeps malformed JSON, invalid UTF-8 and model changes visible" {
+    let first = chat_frame(r#""content":"a""#, "")
+    let bad = assert_same_as_slow_path(.OpenAiChatCompletions, "$first$first${first.replace("null}]", "nul}]")}$first")
+    assert !bad.tap_ok && bad.sse_events == 4
+
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("$first$first")
+    let text_at = std.bytes.find(raw, 0u64, raw.len(), b"\"content\":\"") + 11u64
+    raw.push_bytes(b"data: {\"content\":\"")
+    raw.push_byte(255u8)
+    raw.push_str("\"}\n\n$first")
+    assert !assert_same_as_slow_path(.OpenAiChatCompletions, raw.view_of()).tap_ok
+    // The same shape as the frame before it, with one invalid byte inside the text.
+    let same = std.bytes.Bytes.new()
+    same.push_str("$first$first")
+    same.push_bytes(first[0u64..text_at])
+    same.push_byte(255u8)
+    same.push_bytes(first[text_at..first.len])
+    same.push_str(first)
+    assert !assert_same_as_slow_path(.OpenAiChatCompletions, same.view_of()).tap_ok
+
+    let other = first.replace("deepseek-v4.1-flash", "deepseek-v4.1-pro")
+    assert assert_same_as_slow_path(.OpenAiChatCompletions, "$first$first$other$other").model == "deepseek-v4.1-pro"
+    assert assert_same_as_slow_path(.OpenAiChatCompletions, "$first$other$other$first$first").model == "deepseek-v4.1-flash"
+}
+
+test "An escaped usage key is read on every route even after deltas are being skipped" {
+    let chat = chat_frame(r#""content":"a""#, "")
+    let c = assert_same_as_slow_path(.OpenAiChatCompletions,
+        "$chat$chat${chat_frame(r#""content":"a""#, ",\"\\u0075sage\":{\"prompt_tokens\":9,\"completion_tokens\":2}")}")
+    assert c.tap_ok && c.usage == UsageTokens { input: 9, output: 2 }
+
+    let gemini = "data: {\"modelVersion\":\"gemini-helium\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]}}]}\n\n"
+    let g = assert_same_as_slow_path(.GoogleGemini,
+        "$gemini$gemini${gemini.replace("]}}]}", "]}}],\"\\u0075sageMetadata\":{\"promptTokenCount\":9}}")}")
+    assert g.tap_ok && g.usage == UsageTokens { input: 9 }
+}
+
+test "Usage repeated on every Chat or Gemini delta stays absolute" {
+    let chat = chat_frame(r#""content":"a""#, ",\"usage\":{\"prompt_tokens\":100,\"prompt_cache_miss_tokens\":20,\"completion_tokens\":3}")
+    let grown = chat.replace("\"completion_tokens\":3", "\"completion_tokens\":4")
+    let c = assert_same_as_slow_path(.OpenAiChatCompletions, "$chat$chat$chat$grown$grown")
+    assert c.tap_ok && c.usage == UsageTokens { input: 20, cache_read: 80, output: 4 }
+    let gemini = "data: {\"modelVersion\":\"gemini-helium\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]}}],\"usageMetadata\":{\"promptTokenCount\":50,\"cachedContentTokenCount\":10,\"candidatesTokenCount\":2}}\n\n"
+    let g = assert_same_as_slow_path(.GoogleGemini, "$gemini$gemini$gemini")
+    assert g.tap_ok && g.usage == UsageTokens { input: 40, cache_read: 10, output: 2 }
+}
+
+test "OpenAI Responses fast path matches the slow path with cache write TTLs" {
+    let parts = Vec.with_capacity<str>(16)
+    parts.push("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.3-astra\"}}\n\n")
+    for name in ["response.reasoning_summary_text.delta", "response.output_text.delta", "response.function_call_arguments.delta", "response.refusal.delta"] {
+        let frame = "event: $name\ndata: {\"type\":\"$name\",\"sequence_number\":4,\"delta\":\"é \\\"usage\\\"\"}\n\n"
+        assert complete_responses_delta_end(frame, 0u64) == frame.len
+        for other in [
+            frame.replace("\n\n", "\r\n\r\n"), frame.replace("\n\n", "\n"), frame.replace("\n\n", "\ndata: 1\n\n"),
+            frame.replace("é", "\\u00e9"), frame.replace("sequence_number", "usage"),
+            frame.replace("data: {\"type\":\"response.", "data: {\"type\":\"other."), frame.replace("data: {", "data: { "),
+        ] {
+            assert complete_responses_delta_end(other, 0u64) == 0u64
+        }
+        parts.push("$frame$frame")
+        // The normal parser stops at the type key too, so a broken tail stays invisible to both.
+        parts.push(frame.replace("\"sequence_number\":4", "broken"))
+    }
+    parts.push("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":12000,\"input_tokens_details\":{\"cached_tokens\":4000,\"cache_write_tokens\":7000,\"cache_write_tokens_details\":{\"ttl_30m_tokens\":3000,\"ttl_12h_tokens\":4000}},\"output_tokens\":9}}}\n\n")
+    let stream = concat_sse(parts.view_of())
+    let s = assert_same_as_slow_path(.OpenAiResponses, stream)
+    assert s.tap_ok && s.model == "gpt-6.3-astra" && s.sse_events == 14
+    assert s.usage == UsageTokens { input: 1000, cache_read: 4000, cache_write: 7000, cache_write_1h: 4000, output: 9 }
+
+    // A delta event name on terminal data still reaches the normal parser.
+    let hidden = "event: response.output_text.delta\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":7}}}\n\n"
+    assert assert_same_as_slow_path(.OpenAiResponses, "$stream$hidden").usage.input == 0
+}
+
+test "Gemini fast path matches the slow path with cached and thinking tokens" {
+    let delta = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi\"}],\"role\":\"model\"},\"index\":0}],\"modelVersion\":\"gemini-helium\"}\n\n"
+    let last = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":100,\"cachedContentTokenCount\":30,\"candidatesTokenCount\":8,\"thoughtsTokenCount\":9},\"modelVersion\":\"gemini-helium\"}\n\n"
+    let more = delta.replace("Hi", " there\\n")
+    let s = assert_same_as_slow_path(.GoogleGemini, "$delta$more$more$delta$last")
+    assert s.tap_ok && s.model == "gemini-helium" && s.sse_events == 5
+    assert s.usage == UsageTokens { input: 70, cache_read: 30, output: 17 }
+    let tap = sse_tap(.GoogleGemini)
+    tap.on_chunk("$delta$delta")
+    assert repeated_delta_end(more, 0u64, tap.delta_frame.view_of(), tap.delta_holes.view_of()) == more.len
+
+    // The Gemini API separates events with CRLF, which the normal parser handles.
+    let crlf = assert_same_as_slow_path(.GoogleGemini, "$delta$more$more$last".replace("\n\n", "\r\n\r\n"))
+    assert crlf.tap_ok && crlf.usage == s.usage && crlf.sse_events == 4
+}
+
+test "Chat skipping waits for the first output and a known model" {
+    let role = chat_frame(r#""role":"assistant","content":"""#, "")
+    let text = chat_frame(r#""role":"assistant","content":"a""#, "")
+    let tap = sse_tap(.OpenAiChatCompletions)
+    tap.on_chunk("$role$role")
+    assert tap.model == "deepseek-v4.1-flash" && !tap.saw_output && tap.delta_holes.len() == 0u64
+    tap.on_chunk(text)
+    assert tap.saw_output && tap.delta_holes.len() == 2u64
+    tap.on_chunk("$text$text")
+    assert tap.finish().sse_events == 5
+
+    let nameless = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n"
+    let s = assert_same_as_slow_path(.OpenAiChatCompletions, "$nameless$nameless$text$nameless$nameless")
+    assert s.tap_ok && s.model == "deepseek-v4.1-flash" && s.sse_events == 5
+}
+
+test "Frames that never repeat stop being remembered" {
+    let tap = sse_tap(.OpenAiChatCompletions)
+    for n in 0u64..20u64 {
+        tap.on_chunk(chat_frame(r#""content":"a""#, ",\"n\":$n"))
+        // The first event of a stream has no known boundary before it, so remembering starts at the second.
+        assert (tap.delta_holes.len() > 0u64) == (n > 0u64 && n <= TAP_MAX_DELTA_MISSES)
+    }
+    assert tap.finish().sse_events == 20
+}
+
+test "Every two-chunk split of a skipped Chat stream gives the same summary" {
+    let a = chat_frame(r#""content":"é""#, ",\"usage\":null")
+    let b = chat_frame(r#""content":" \"b\"""#, ",\"usage\":null")
+    let stream: [u8] = "$a$b$a: ping\n\n$b$b${chat_frame(r#""content":"""#, ",\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":6}")}data: [DONE]\n\n"
+    let expected = assert_same_as_slow_path(.OpenAiChatCompletions, stream)
+    assert expected.tap_ok && expected.usage == UsageTokens { input: 5, output: 6 }
+    let pos = 0u64
+    while pos <= stream.len {
+        let tap = sse_tap(.OpenAiChatCompletions)
+        tap.on_chunk(stream[0u64..pos])
+        tap.on_chunk(stream[pos..stream.len])
+        assert tap.finish() == expected
+        pos += 1u64
+    }
+}
+
+test "Single-byte corruption anywhere in a skipped frame gives the same summary as the slow path" {
+    let chat = chat_frame(r#""content":"a\n""#, ",\"usage\":null,\"obfuscation\":\"xy\"")
+    let gemini = "data: {\"modelVersion\":\"gemini-helium\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\\n\"}]}}]}\n\n"
+    let responses = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"a\\n\"}\n\n"
+    let checked = 0u64
+    let expected = 10u64 * (chat.len + gemini.len + responses.len)
+    for (route, frame) in [(RouteKind.OpenAiChatCompletions, chat), (RouteKind.GoogleGemini, gemini), (RouteKind.OpenAiResponses, responses)] {
+        let at = 0u64
+        while at < frame.len {
+            for byte in [34u8, 92u8, 10u8, 13u8, 44u8, 58u8, 125u8, 117u8, 0u8, 255u8] {
+                let data = std.bytes.Bytes.new()
+                data.push_str("$frame$frame")
+                data.push_bytes(frame[0u64..at])
+                data.push_byte(byte)
+                data.push_bytes(frame[at + 1u64..frame.len])
+                data.push_str("$frame$frame")
+                let slow = sse_tap(route)
+                feed_in_slices(mut slow, data.view_of(), 1)
+                let fast = sse_tap(route)
+                fast.on_chunk(data.view_of())
+                assert fast.finish() == slow.finish()
+                checked += 1u64
+            }
+            at += 1u64
+        }
+    }
+    assert checked == expected
+}
+
+test "1,000 OpenAI Chat deltas tap in well under a millisecond" {
+    let frame = chat_frame(r#""content":null,"reasoning_content":" token""#, ",\"usage\":null")
+    let best = std.u64.MAX
+    for _ in 0u64..20u64 {
+        let tap = ResponseTap.new(TapConfig {
+            route: .OpenAiChatCompletions, status: 200, is_sse: true, is_json: false,
+            encoding: .Identity, record_body: false, record_max_bytes: 0,
+        })
+        let start = std.perf.now_ns()
+        let i = 0u64
+        while i < 1000u64 { tap.on_chunk(frame); i += 1u64 }
+        tap.on_chunk(chat_frame("", ",\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1000}"))
+        let s = tap.finish()
+        let elapsed = std.perf.now_ns() - start
+        assert s.tap_ok && s.sse_events == 1001 && s.usage == UsageTokens { input: 5, output: 1000 }
+        if elapsed < best { best = elapsed }
+    }
+    assert best < 1_000_000u64
+}

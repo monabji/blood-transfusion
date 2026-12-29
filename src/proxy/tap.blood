@@ -4,6 +4,8 @@ priv const TAP_STEP_OUT_BYTES: u64 = 65_536
 priv const TAP_MAX_INFLATE_BYTES: u64 = 67_108_864 // 64 MiB
 priv const TAP_MAX_ZSTD_WINDOW_BYTES: u64 = 8_388_608 // 8 MiB
 priv const TAP_MAX_JSON_BUF_BYTES: u64 = 2_097_152 // 2 MiB
+priv const TAP_MAX_DELTA_FRAME_BYTES: u64 = 16_384 // 16 KiB
+priv const TAP_MAX_DELTA_MISSES: u64 = 8
 
 @derive(std.Eq, std.Show, Copy)
 pub enum BodyEncoding {
@@ -84,6 +86,11 @@ pub struct ResponseTap {
     priv ended_with_tool_use: bool = false,
     priv saw_output: bool = false,
     priv at_event_boundary: bool = false,
+    // Last fully parsed Chat or Gemini delta frame, and the start and end of each generated
+    // string value in it. Empty when there is no frame to compare with.
+    priv delta_frame: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv delta_holes: Vec<u64> = [],
+    priv delta_misses: u64 = 0, // remembered frames dropped in a row without a repeat
 }
 
 pub fn ResponseTap.new(cfg: TapConfig) -> ResponseTap {
@@ -290,10 +297,32 @@ pub fn ResponseTap.finish(mut tap: ResponseTap) -> TapSummary {
 
 // Once output has started, an Anthropic event with both names equal to
 // content_block_delta cannot contribute usage (Cursor uses the first key).
+priv fn complete_delta_end(src: [u8], at: u64) -> u64 {
+    complete_named_delta_end(src, at, b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",")
+}
+
+// The Responses parser reads the model and usage only from response.created and the terminal
+// events. It stops at the leading type key of these deltas, so their remaining JSON never
+// affects the summary, even when it is malformed.
+priv fn complete_responses_delta_end(src: [u8], at: u64) -> u64 {
+    let next = complete_named_delta_end(src, at, b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",")
+    if next == at {
+        next = complete_named_delta_end(src, at, b"event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",")
+    }
+    if next == at {
+        next = complete_named_delta_end(src, at, b"event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",")
+    }
+    if next == at {
+        next = complete_named_delta_end(src, at, b"event: response.refusal.delta\ndata: {\"type\":\"response.refusal.delta\",")
+    }
+    // Leave anything that names usage, or could spell it with escapes, to the normal parser.
+    if next > at && (std.bytes.find(src, at, next, b"\"usage\"") < next || std.bytes.find(src, at, next, b"\\u") < next) { return at }
+    next
+}
+
 // Only accept a complete two-line LF frame at a known dispatch boundary.
 // All partial, extended, CRLF and noncanonical frames use the normal parser.
-priv fn complete_delta_end(src: [u8], at: u64) -> u64 {
-    let prefix = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\","
+priv fn complete_named_delta_end(src: [u8], at: u64, prefix: [u8]) -> u64 {
     let rest = at + prefix.len
     if rest >= src.len || src[at..rest] != prefix { return at }
     let end = std.bytes.find_byte2(src, rest, src.len, 13u8, 10u8)
@@ -302,6 +331,65 @@ priv fn complete_delta_end(src: [u8], at: u64) -> u64 {
         return at
     }
     end + 2u64
+}
+
+// Chat and Gemini events can carry the model or usage anywhere, so the normal parser reads and
+// validates the whole object. Skip one only when it repeats `frame`, the last event that parser
+// accepted, byte for byte outside the generated strings in `holes`. Each new string is validated
+// in full, so the event has the same keys, model and usage as `frame` and is equally well formed.
+// Applying the same absolute counts again changes nothing.
+priv fn repeated_delta_end(src: [u8], at: u64, frame: [u8], holes: [u64]) -> u64 {
+    if holes.len == 0u64 { return at }
+    let pos = at
+    let from = 0u64
+    let i = 0u64
+    while i + 1u64 < holes.len {
+        let fixed = frame[from..holes[i]]
+        // `fixed` ends with the opening quote, so the string starts at `end - 1`.
+        let end = pos + fixed.len
+        if end >= src.len || src[pos..end] != fixed { return at }
+        let raw = try { std.json.Cursor.new(src[end - 1u64..src.len]).as_str_raw()? } catch {
+            std.json.Bad { .. } => { return at }
+        }
+        pos = end + raw.len
+        from = holes[i + 1u64]
+        i += 2u64
+    }
+    let tail = frame[from..frame.len]
+    let next = pos + tail.len
+    if next > src.len || src[pos..next] != tail || next - at > http.SSE_LINE_MAX { return at }
+    next
+}
+
+priv fn ends_with_text_key(head: [u8]) -> bool {
+    head.ends_with(b"\"content") || head.ends_with(b"\"reasoning_content") || head.ends_with(b"\"reasoning")
+        || head.ends_with(b"\"arguments") || head.ends_with(b"\"text") || head.ends_with(b"\"obfuscation")
+}
+
+// Keep a frame the normal parser has just accepted. In valid JSON the quote after one of these key
+// names must close a key, so the quote after the colon always opens a string value.
+priv fn learn_delta_frame(src: [u8], mut frame: std.bytes.Bytes, mut holes: Vec<u64>) {
+    if src.len > TAP_MAX_DELTA_FRAME_BYTES || !src.starts_with(b"data: {") { return }
+    // One data line ending in two LFs, with no CR.
+    if std.bytes.find_byte2(src, 0u64, src.len, 13u8, 10u8) + 2u64 != src.len || src[src.len - 2u64] != 10u8 { return }
+    let from = 0u64
+    while true {
+        let colon = std.bytes.find(src, from, src.len, b"\":\"")
+        if colon == src.len { break }
+        let start = colon + 3u64
+        from = start
+        if !ends_with_text_key(src[0u64..colon]) { continue }
+        let raw = try { std.json.Cursor.new(src[start - 1u64..src.len]).as_str_raw()? } catch {
+            std.json.Bad { .. } => { holes.clear(); return }
+        }
+        from = start + raw.len
+        holes.push(start)
+        holes.push(from)
+    }
+    if holes.len() > 0u64 {
+        frame.clear()
+        frame.push_bytes(src)
+    }
 }
 
 priv fn ResponseTap.feed_decoded(mut tap: ResponseTap, decoded: [u8]) {
@@ -325,10 +413,19 @@ priv fn ResponseTap.feed_decoded(mut tap: ResponseTap, decoded: [u8]) {
     if tap.cfg.is_sse {
         let at: u64 = 0
         while at < decoded.len {
-            if tap.at_event_boundary && tap.saw_output && tap.cfg.route == RouteKind.AnthropicMessages {
-                let next = complete_delta_end(decoded, at)
+            let at_boundary = tap.at_event_boundary
+            if at_boundary && tap.saw_output {
+                let next = match tap.cfg.route {
+                    .AnthropicMessages => complete_delta_end(decoded, at),
+                    .OpenAiResponses => complete_responses_delta_end(decoded, at),
+                    .OpenAiChatCompletions | .GoogleGemini => if tap.model.len() > 0u64 {
+                        repeated_delta_end(decoded, at, tap.delta_frame.view_of(), tap.delta_holes.view_of())
+                    } else { at },
+                    .AnthropicCountTokens | .Passthrough => at,
+                }
                 if next > at {
                     tap.sse_events += 1u64
+                    tap.delta_misses = 0
                     at = next
                     continue
                 }
@@ -347,7 +444,17 @@ priv fn ResponseTap.feed_decoded(mut tap: ResponseTap, decoded: [u8]) {
                     tap.at_event_boundary = at > 0u64 && decoded[at - 1u64] == 10u8
                     tap.sse_events += 1
                     if tap.cfg.status >= 200 && tap.cfg.status < 300 {
-                        tap.parse_sse_event(ev)
+                        // This event may change the model or usage, so drop the old frame.
+                        if tap.delta_holes.len() > 0u64 {
+                            tap.delta_holes.clear()
+                            tap.delta_misses += 1u64
+                        }
+                        let ok = tap.parse_sse_event(ev)
+                        // Frames that never repeat, such as Gemini usage on every event, are not worth copying.
+                        if ok && at_boundary && tap.saw_output && tap.delta_misses < TAP_MAX_DELTA_MISSES
+                            && (tap.cfg.route == RouteKind.OpenAiChatCompletions || tap.cfg.route == RouteKind.GoogleGemini) {
+                            learn_delta_frame(decoded[before_at..at], mut tap.delta_frame, mut tap.delta_holes)
+                        }
                     }
                 },
                 .Ok(.None) => break,
@@ -442,10 +549,10 @@ priv fn sse_has_output(route: RouteKind, event: str, cur: std.json.Cursor) -> bo
     false
 }
 
-priv fn ResponseTap.parse_sse_event(mut tap: ResponseTap, ev: http.SseEvent) {
+priv fn ResponseTap.parse_sse_event(mut tap: ResponseTap, ev: http.SseEvent) -> bool {
     let data = std.text.trim_view(ev.data)
     if data.len() == 0 || data == "[DONE]" {
-        return
+        return true
     }
     let ok: bool = try {
         let cur = std.json.Cursor.new(data)
@@ -467,6 +574,7 @@ priv fn ResponseTap.parse_sse_event(mut tap: ResponseTap, ev: http.SseEvent) {
     if !ok {
         tap.had_parse_err = true
     }
+    ok
 }
 
 priv fn ResponseTap.parse_json_body(mut tap: ResponseTap, body: [u8]) {
@@ -510,13 +618,16 @@ priv fn tap_object(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> fa
     .None
 }
 
+// A stream often repeats the same model on every event, so allocate only when it changes.
+priv fn update_model(cur: std.json.Cursor, key: str, mut model: str) fails { std.json.Bad } {
+    let .Some(field) = cur.opt_field(key)? else { return }
+    let raw = field.as_str_raw()?
+    if raw.len > 0u64 && !std.bytes.eq(raw, model) { model = field.as_str()? }
+}
+
 priv fn ResponseTap.parse_gemini_obj(mut tap: ResponseTap, cur: std.json.Cursor) fails { std.json.Bad } {
     if !(cur.kind()? is .Object) { return }
-    if cur.opt_field("modelVersion")? is .Some(version) {
-        // A stream often repeats the same model on every event.
-        let raw = version.as_str_raw()?
-        if raw.len > 0 && !std.bytes.eq(raw, tap.model) { tap.model = version.as_str()? }
-    }
+    update_model(cur, "modelVersion", mut tap.model)?
     let .Some(u) = tap_object(cur, "usageMetadata")? else { return }
     if u.opt_u64("promptTokenCount")? is .Some(n) { tap.gemini_prompt = n }
     if u.opt_u64("cachedContentTokenCount")? is .Some(n) { tap.usage.cache_read = n }
@@ -552,11 +663,7 @@ priv fn parse_anthropic_message_obj(
     mut usage: UsageTokens,
 ) fails { std.json.Bad } {
     if !(cur.kind()? is .Object) { return }
-    if cur.opt_str("model")? is .Some(m) {
-        if m.len() > 0 {
-            model = m
-        }
-    }
+    update_model(cur, "model", mut model)?
     if tap_object(cur, "usage")? is .Some(u) {
         merge_anthropic_usage(u, mut usage)?
     }
@@ -661,11 +768,7 @@ priv fn parse_openai_responses_obj(
     mut usage: UsageTokens,
 ) fails { std.json.Bad } {
     if !(cur.kind()? is .Object) { return }
-    if cur.opt_str("model")? is .Some(m) {
-        if m.len() > 0 {
-            model = m
-        }
-    }
+    update_model(cur, "model", mut model)?
     if tap_object(cur, "usage")? is .Some(u) {
         merge_openai_input(u, "input_tokens", "input_tokens_details", mut usage)?
         if u.opt_u64("output_tokens")? is .Some(out_tok) {
@@ -706,11 +809,7 @@ priv fn parse_openai_chat_obj(
     mut usage: UsageTokens,
 ) fails { std.json.Bad } {
     if !(cur.kind()? is .Object) { return }
-    if cur.opt_str("model")? is .Some(m) {
-        if m.len() > 0 {
-            model = m
-        }
-    }
+    update_model(cur, "model", mut model)?
     if tap_object(cur, "usage")? is .Some(u) {
         merge_openai_input(u, "prompt_tokens", "prompt_tokens_details", mut usage)?
         if u.opt_u64("completion_tokens")? is .Some(comp_tok) {
@@ -725,11 +824,7 @@ priv fn parse_passthrough_obj(
     mut usage: UsageTokens,
 ) fails { std.json.Bad } {
     if cur.kind()? is .Object {
-        if cur.opt_str("model")? is .Some(m) {
-            if m.len() > 0 {
-                model = m
-            }
-        }
+        update_model(cur, "model", mut model)?
         if tap_object(cur, "usage")? is .Some(u) {
             merge_anthropic_usage(u, mut usage)?
         }
