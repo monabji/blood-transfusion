@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import bench.run_agent_eval as run_agent_eval
 import bench.run_v3_ab as run_v3_ab
 import bench.update_benchmarks as ub
 
@@ -236,8 +237,8 @@ class TestUpdateBenchmarks(unittest.TestCase):
     def test_new_paid_models_and_pass_attribution_with_old_jsonl_compat(self):
         self.assertEqual(ub.NAMES["opus"], "Claude Opus 5.6")
         self.assertEqual(ub.NAMES["astra"], "GPT-6.3 Astra")
-        self.assertEqual(ub.NAMES["deepseek-go"], "DeepSeek v4.1 Flash")
-        self.assertEqual(ub.NAMES["ember-go"], "Muse Ember 1.1")
+        self.assertEqual(ub.NAMES["deepseek"], "DeepSeek v4.1 Flash")
+        self.assertEqual(ub.NAMES["ember"], "Muse Ember 1.1")
         self.assertEqual(ub.NAMES["flash-free"], "DeepSeek v4.1 Flash / Free")
         self.assertEqual(ub.NAMES["ember-free"], "Muse Ember 1.1 Free")
 
@@ -253,12 +254,12 @@ class TestUpdateBenchmarks(unittest.TestCase):
             ]) + "\n")
             paths.append(old_sonnet)
 
-            # New JSONL rows with full attribution & latency breakdown for opus, astra, deepseek-go, ember-go
+            # New JSONL rows with full attribution & latency breakdown for opus, astra, deepseek, ember
             for model, van_usd, tf_usd, logs_b, slicer_b in (
                 ("opus", 0.50, 0.40, 4096, 12000),
                 ("astra", 0.25, 0.20, 2048, 8000),
-                ("deepseek-go", 0.04, 0.03, 1024, 3000),
-                ("ember-go", 0.05, 0.04, 512, 1500),
+                ("deepseek", 0.04, 0.03, 1024, 3000),
+                ("ember", 0.05, 0.04, 512, 1500),
             ):
                 p = tmp_dir / f"v3_live_ab_{model}.jsonl"
                 rows = [
@@ -279,7 +280,7 @@ class TestUpdateBenchmarks(unittest.TestCase):
                 paths.append(p)
 
             live = ub.live_results(paths)
-            for model in ("opus", "astra", "deepseek-go", "ember-go"):
+            for model in ("opus", "astra", "deepseek", "ember"):
                 a, b, missing = live[model]
                 self.assertEqual(missing, 0)
                 self.assertIsNotNone(a["usd"])
@@ -344,7 +345,7 @@ class TestRunV3ABHelpers(unittest.TestCase):
         self.assertFalse(args.standard_tier)
         self.assertEqual(args.out, run_v3_ab.ROOT / "bench/results/v3_live_ab_flash-free.jsonl")
 
-        for model in ("opus", "astra", "deepseek-go", "ember-go"):
+        for model in ("opus", "astra", "deepseek", "ember"):
             parsed = run_v3_ab.parse_args(["--model", model, "--max-usd", "1.5", "--standard-tier"])
             self.assertEqual(parsed.model, model)
             self.assertAlmostEqual(parsed.max_usd, 1.5)
@@ -465,8 +466,8 @@ class TestRunV3ABHelpers(unittest.TestCase):
         for model, provider, expected_model_id in (
             ("flash-free", "opencode", "opencode/deepseek-v4.1-flash-free"),
             ("ember-free", "opencode", "opencode/muse-ember-1.1-free"),
-            ("deepseek-go", "opencode", "opencode/deepseek-v4.1-flash"),
-            ("ember-go", "opencode", "opencode/muse-ember-1.1"),
+            ("deepseek", "opencode", "opencode/deepseek-v4.1-flash"),
+            ("ember", "opencode", "opencode/muse-ember-1.1"),
             ("gemini-helium", "openrouter", "openrouter/google/gemini-helium"),
         ):
             cmd_van, env_van = run_v3_ab.agent(model, "vanilla", "http://127.0.0.1:8888", "Fix bug")
@@ -579,6 +580,100 @@ class TestRunV3ABHelpers(unittest.TestCase):
         self.assertIn("savings 20.0%", summary)
         self.assertIn(f"prep p95 {run_v3_ab.DASH} → {run_v3_ab.DASH}", summary)
         self.assertIn(f"store_wait p95 {run_v3_ab.DASH} → {run_v3_ab.DASH}", summary)
+
+    def test_max_usd_stops_on_incomplete_or_unpriced_paid_rows_only(self):
+        tasks = run_v3_ab.DEFAULT_TASKS[:2]
+
+        for label, complete, cost_usd in (
+            ("incomplete", False, 0.05),
+            ("unpriced", True, 0.0),
+        ):
+            calls = []
+
+            def fake_paid(args, task, arm, _complete=complete, _cost=cost_usd):
+                calls.append((task.task_id, arm))
+                return _job(
+                    model=args.model, task=task.task_id, arm=arm, solved=_complete, seconds=2.0,
+                    complete=_complete, requests=[_req(cost_usd=_cost)],
+                )
+
+            with tempfile.TemporaryDirectory() as tmp:
+                out_path = Path(tmp) / f"v3_live_ab_deepseek_{label}.jsonl"
+                stdout = io.StringIO()
+                with mock.patch.object(run_v3_ab, "attempt", side_effect=fake_paid), redirect_stdout(stdout):
+                    run_v3_ab.main([
+                        "--model", "deepseek", "--tasks", *tasks, "--max-usd", "5.0", "--out", str(out_path),
+                    ])
+                self.assertEqual(calls, [(tasks[0], "vanilla"), (tasks[0], "transfusion")], msg=label)
+                self.assertIn(f"Stopping before {tasks[1]}", stdout.getvalue())
+
+        # Free models with $0 cost must NOT trigger the paid unpriced stop
+        free_calls = []
+
+        def fake_free(args, task, arm):
+            free_calls.append((task.task_id, arm))
+            return _job(
+                model=args.model, task=task.task_id, arm=arm, solved=True, seconds=2.0,
+                complete=True, requests=[_req(cost_usd=0.0)],
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "v3_live_ab_flash-free.jsonl"
+            stdout = io.StringIO()
+            with mock.patch.object(run_v3_ab, "attempt", side_effect=fake_free), redirect_stdout(stdout):
+                run_v3_ab.main([
+                    "--model", "flash-free", "--tasks", *tasks, "--max-usd", "5.0", "--out", str(out_path),
+                ])
+            self.assertEqual(len(free_calls), 4)
+            self.assertNotIn("Stopping before", stdout.getvalue())
+
+    def test_stderr_secret_redaction(self):
+        samples = [
+            "error: sk-ant-api03-SecretKey_12345 failed",
+            "google key AIzaSyD-Secret_9876543210 rejected",
+            "Authorization: Bearer eyJhbGciOi.secret.token",
+            "Authorization: Basic dXNlcjpwYXNz",
+            '{"access_token": "tok_secret_123", "refresh_token": "ref_secret_456"}',
+            "x-api-key: my-secret-header",
+            "api_key=super_secret_val api-key: another_secret",
+        ]
+        for raw in samples:
+            redacted = run_v3_ab._redact_stderr(raw)
+            self.assertIn("[REDACTED]", redacted, msg=raw)
+            for secret in (
+                "SecretKey_12345",
+                "AIzaSyD-Secret_9876543210",
+                "eyJhbGciOi.secret.token",
+                "dXNlcjpwYXNz",
+                "tok_secret_123",
+                "ref_secret_456",
+                "my-secret-header",
+                "super_secret_val",
+                "another_secret",
+            ):
+                self.assertNotIn(secret, redacted, msg=raw)
+
+    def test_run_with_process_group_closes_stdin_devnull(self):
+        import subprocess as _sp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, out, err, timed_out = run_agent_eval._run_with_process_group(
+                ["python3", "-c", "import sys; data = sys.stdin.read(); print(repr(data))"],
+                cwd=Path(tmp),
+                timeout_s=5,
+            )
+            self.assertEqual(rc, 0)
+            self.assertFalse(timed_out)
+            self.assertEqual(out.strip(), "''")
+            self.assertEqual(err, "")
+
+            with mock.patch.object(run_agent_eval.subprocess, "Popen") as mock_popen:
+                proc = mock.MagicMock()
+                proc.communicate.return_value = ("ok", "")
+                proc.returncode = 0
+                mock_popen.return_value = proc
+                run_agent_eval._run_with_process_group(["true"], cwd=Path(tmp), timeout_s=5)
+                self.assertEqual(mock_popen.call_args.kwargs.get("stdin"), _sp.DEVNULL)
 
 
 if __name__ == "__main__":

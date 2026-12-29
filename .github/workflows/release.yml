@@ -23,29 +23,34 @@ jobs:
       matrix:
         include:
           - target: linux-x86_64
-            os: ubuntu-latest
+            os: ubuntu-24.04
           - target: linux-aarch64
             os: ubuntu-24.04-arm
           - target: darwin-aarch64
-            os: macos-14
+            os: macos-15
     env:
       BLOOD_VERSION: "v0.0.24"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
       - name: Resolve release tag
         id: meta
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "asset=transfusion-${TAG}-${{ matrix.target }}.tar.gz" >> "$GITHUB_OUTPUT"
+          echo "asset=transfusion-${TAG}-${MATRIX_TARGET}.tar.gz" >> "$GITHUB_OUTPUT"
 
       - name: Install Blood toolchain (${{ env.BLOOD_VERSION }})
         shell: bash
@@ -71,9 +76,10 @@ jobs:
 
       - name: Package release tarball
         shell: bash
+        env:
+          ASSET: ${{ steps.meta.outputs.asset }}
         run: |
           set -euo pipefail
-          ASSET="${{ steps.meta.outputs.asset }}"
           COPYFILE_DISABLE=1 tar -czf "${ASSET}" ./transfusion
           ls -lh "${ASSET}"
 
@@ -94,10 +100,12 @@ jobs:
       - name: Resolve release tag
         id: meta
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
           else
             TAG="${GITHUB_REF_NAME}"
           fi

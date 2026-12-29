@@ -29,8 +29,8 @@ MODELS = {
     "astra": "gpt-6.3-astra",
     "flash-free": "opencode/deepseek-v4.1-flash-free",
     "ember-free": "opencode/muse-ember-1.1-free",
-    "deepseek-go": "opencode/deepseek-v4.1-flash",
-    "ember-go": "opencode/muse-ember-1.1",
+    "deepseek": "opencode/deepseek-v4.1-flash",
+    "ember": "opencode/muse-ember-1.1",
     "gemini-helium": "openrouter/google/gemini-helium",
 }
 CODEX_UPSTREAM = "https://chatgpt.com/backend-api/codex"
@@ -59,8 +59,14 @@ def parse_args(argv=None):
     parser.add_argument("--out", type=Path)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--timeout", type=int, default=180)
-    parser.add_argument("--max-usd", type=float,
-                        help="Stop cleanly before starting the next pair once cumulative billed USD reaches this cap")
+    parser.add_argument(
+        "--max-usd",
+        type=float,
+        help=(
+            "Stop cleanly before starting the next pair once cumulative billed USD reaches this cap "
+            "(an in-flight pair may finish before the cap check)"
+        ),
+    )
     parser.add_argument("--standard-tier", action="store_true",
                         help="Pass --standard-tier to proxy in treatment arm (off by default for fair tier A/B)")
     parser.add_argument("--update-benchmarks", action="store_true")
@@ -286,6 +292,23 @@ def format_summary(model, done, tasks):
     return f"{line1}\n{line2}"
 
 
+_SECRET_RE = re.compile(
+    r"(?i)"
+    r"(?:sk-[A-Za-z0-9_-]+"
+    r"|AIza[0-9A-Za-z_-]+"
+    r"|Authorization:\s*(?:Bearer|Basic)\s+\S+"
+    r"|bearer\s+\S+"
+    r"|\"access_token\"\s*:\s*\"[^\"]+\""
+    r"|\"refresh_token\"\s*:\s*\"[^\"]+\""
+    r"|x-api-key\s*[:=]\s*\S+"
+    r"|api[_-]?key\s*[:=]\s*\S+)"
+)
+
+
+def _redact_stderr(text):
+    return _SECRET_RE.sub("[REDACTED]", text)
+
+
 def attempt(args, task, arm):
     with tempfile.TemporaryDirectory(prefix="tf_pair_") as tmp:
         work, state, db = Path(tmp) / "repo", Path(tmp) / "state", Path(tmp) / "run.sqlite"
@@ -296,13 +319,14 @@ def attempt(args, task, arm):
             rc, _, err, timeout = _run_with_process_group(cmd, work, args.timeout, env)
             seconds = round(time.monotonic() - start, 3)
         if rc != 0 and err:
-            tail = re.sub(r"(?i)(sk-[A-Za-z0-9_-]+|bearer\s+\S+|x-api-key\s*[:=]\s*\S+)", "[REDACTED]", err)[-200:]
+            tail = _redact_stderr(err)[-200:]
             print(f"  [stderr_tail {task.task_id}/{arm} rc={rc}]: {tail!r}", flush=True)
         requests = telemetry(db)
         visible, hidden, tampered, *_ = _run_verification_tests(task, work)
         complete = bool(requests) and all(
             r["status"] == 200 and r["tap_ok"] and r["api_output"] > 0 for r in requests)
-        return dict(model=args.model, task=task.task_id, arm=arm, seconds=seconds,
+        return dict(model=args.model, task=task.task_id, arm=arm,
+                    standard_tier=args.standard_tier, seconds=seconds,
                     rc=rc, timeout=timeout, visible=visible, hidden=hidden, tampered=tampered,
                     solved=rc == 0 and visible and hidden and not tampered,
                     complete=complete, requests=requests)
@@ -322,23 +346,37 @@ def main(argv=None):
                 raise ValueError("incompatible resume file")
             done[key] = row
     spent_usd = sum(row_cost_usd(r) for r in done.values())
+    paid_model = not args.model.endswith("-free")
+    unpriced_stop_reason = None
     with args.out.open("a" if args.resume else "x") as out:
         for i, task_id in enumerate(args.tasks):
             missing_arms = [arm for arm in pair_order(i) if (task_id, arm) not in done]
-            if missing_arms and args.max_usd is not None and spent_usd >= args.max_usd:
-                print(
-                    f"Stopping before {task_id}: cumulative billed USD ${spent_usd:.5f} "
-                    f">= --max-usd ${args.max_usd:.5f}",
-                    flush=True,
-                )
-                break
+            if missing_arms and args.max_usd is not None:
+                if spent_usd >= args.max_usd:
+                    print(
+                        f"Stopping before {task_id}: cumulative billed USD ${spent_usd:.5f} "
+                        f">= --max-usd ${args.max_usd:.5f}",
+                        flush=True,
+                    )
+                    break
+                if unpriced_stop_reason is not None:
+                    print(
+                        f"Stopping before {task_id}: {unpriced_stop_reason} "
+                        f"(cannot enforce --max-usd ${args.max_usd:.5f})",
+                        flush=True,
+                    )
+                    break
             for arm in pair_order(i):
                 key = task_id, arm
                 if key not in done:
                     row = attempt(args, get_task(task_id), arm)
                     print(json.dumps(row, allow_nan=False), file=out, flush=True)
                     done[key] = row
-                    spent_usd += row_cost_usd(row)
+                    cost = row_cost_usd(row)
+                    spent_usd += cost
+                    if args.max_usd is not None and paid_model and (not row["complete"] or cost <= 0):
+                        reason = "incomplete usage" if not row["complete"] else "unpriced/zero cost"
+                        unpriced_stop_reason = f"paid attempt {task_id}/{arm} returned {reason}"
             print(f"{i+1}/{len(args.tasks)} {task_id}", end="")
             for arm in ARMS:
                 row = done[task_id, arm]

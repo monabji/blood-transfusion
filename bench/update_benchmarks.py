@@ -17,8 +17,8 @@ NAMES = {
     "haiku": "Claude Haiku 5.5",
     "gemini-helium": "Gemini Helium",
     "astra": "GPT-6.3 Astra",
-    "deepseek-go": "DeepSeek v4.1 Flash",
-    "ember-go": "Muse Ember 1.1",
+    "deepseek": "DeepSeek v4.1 Flash",
+    "ember": "Muse Ember 1.1",
     "flash-free": "DeepSeek v4.1 Flash / Free",
     "ember-free": "Muse Ember 1.1 Free",
 }

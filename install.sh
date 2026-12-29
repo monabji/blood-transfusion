@@ -224,6 +224,11 @@ try_install_prebuilt() {
     fi
 
     chmod 755 "$out_bin"
+    if ! "$out_bin" --version >/dev/null 2>&1; then
+        warn "downloaded prebuilt binary failed to execute (${asset_name}); incompatible runtime or glibc"
+        rm -f "$out_bin"
+        return 1
+    fi
     return 0
 }
 
@@ -283,11 +288,13 @@ main() {
     STAGE_BIN="${INSTALL_DIR}/.transfusion.tmp.$$"
     cp "$BUILT_BIN" "$STAGE_BIN"
     chmod 755 "$STAGE_BIN"
+
+    if ! installed_ver="$("$STAGE_BIN" --version 2>&1)" || [ -z "$installed_ver" ]; then
+        die "staged binary failed verification (${STAGE_BIN} --version); existing install untouched"
+    fi
+
     mv -f "$STAGE_BIN" "${INSTALL_DIR}/transfusion"
     STAGE_BIN=""
-
-    installed_ver="$("${INSTALL_DIR}/transfusion" --version 2>&1 || true)"
-    [ -n "$installed_ver" ] || die "installed binary failed verification (${INSTALL_DIR}/transfusion --version)"
 
     log "installed ${installed_ver} to ${INSTALL_DIR}/transfusion"
 
