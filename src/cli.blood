@@ -61,6 +61,8 @@ pub enum CliAction {
     Stats(StatsArgs),
     Receipt(ReceiptArgs),
     Lean(LeanArgs),
+    Audit(LeanArgs),
+    Tune(TuneOptions),
     Probe,
     BenchSpike,
     BenchReplay(BenchReplayArgs),
@@ -133,8 +135,10 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
     let stats = first == "stats"
     let receipt = first == "receipt"
     let lean = first == "lean"
+    let audit = first == "audit"
+    let tune = first == "tune"
     let named_proxy = first == "proxy"
-    let proxy = !inspect && !stats && !receipt && !lean
+    let proxy = !inspect && !stats && !receipt && !lean && !audit && !tune
     if first == "probe" || first == "bench-spike" || first == "--version" || first == "demo" || first == "status" {
         if args.len != 1 { return .Err("unexpected argument; see transfusion --help") }
         if first == "probe" { return .Ok(.Probe) }
@@ -151,6 +155,9 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
     let lean_claude_dir = ""
     let lean_codex_dir = ""
     let lean_agents_dir = ""
+    let lean_oc_cfg_dir = ""
+    let lean_oc_data_dir = ""
+    let to = TuneOptions {}
     let short_cache = false
     let no_title = false
     let local_tools = false
@@ -205,7 +212,12 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         if inspect && arg == "--full" { io.full = true; continue }
         if inspect && arg == "--unified" { io.unified = true; continue }
         if stats && arg == "--json" { so.json = true; continue }
-        if lean && arg == "--json" { lo.json = true; continue }
+        if (lean || audit) && arg == "--json" { lo.json = true; continue }
+        if tune && arg == "--json" { to.json = true; continue }
+        if tune && arg == "--apply" { to.apply = true; continue }
+        if tune && arg == "--dry-run" { to.apply = false; continue }
+        if tune && arg == "--undo" { to.undo = true; continue }
+        if tune && arg == "--disable-unused-mcps" { to.disable_unused_mcps = true; continue }
         if receipt && (arg == "--markdown" || arg == "--md") { ro.markdown = true; continue }
         if receipt && arg == "--svg" { ro.svg = true; continue }
 
@@ -219,7 +231,8 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
             "--width" => inspect || stats,
             "--block" => inspect,
             "--days" => stats,
-            "--claude-dir" | "--codex-dir" | "--agents-skills-dir" => lean,
+            "--claude-dir" | "--codex-dir" | "--agents-skills-dir" | "--opencode-config-dir" | "--opencode-data-dir" => lean || audit,
+            "--profile" => tune,
             "--session" | "--since" | "--out" => receipt,
             "--port" | "--mode" | "--record-max-bytes" | "--upstream"
             | "--anthropic-upstream" | "--openai-upstream" => proxy,
@@ -283,6 +296,15 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
             "--claude-dir" => { lean_claude_dir = value.clone() },
             "--codex-dir" => { lean_codex_dir = value.clone() },
             "--agents-skills-dir" => { lean_agents_dir = value.clone() },
+            "--opencode-config-dir" => { lean_oc_cfg_dir = value.clone() },
+            "--opencode-data-dir" => { lean_oc_data_dir = value.clone() },
+            "--profile" => {
+                to.profile = match value {
+                    "balanced" => TuneProfile.Balanced,
+                    "max" => TuneProfile.Max,
+                    _ => return .Err("--profile expects balanced or max"),
+                }
+            },
             "--block" => {
                 let .Some(n) = cli_integer(value, 0, std.u64.MAX) else { return .Err("--block expects a non-negative integer") }
                 io.block_filter = .Some(n)
@@ -318,14 +340,22 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
     if receipt {
         return .Ok(.Receipt(ReceiptArgs { db_path: cfg.db_path, opts: ro, color_choice, copy, svg_out }))
     }
-    if lean {
-        return .Ok(.Lean(LeanArgs {
+    if lean || audit {
+        let la = LeanArgs {
             claude_dir: lean_claude_dir,
             codex_dir: lean_codex_dir,
             agents_skills_dir: lean_agents_dir,
+            opencode_config_dir: lean_oc_cfg_dir,
+            opencode_data_dir: lean_oc_data_dir,
             opts: lo,
             color_choice,
-        }))
+        }
+        return if audit { .Ok(.Audit(la)) } else { .Ok(.Lean(la)) }
+    }
+    if tune {
+        if to.apply && to.undo { return .Err("tune cannot combine --apply and --undo") }
+        to.color = color_choice != ColorChoice.Never
+        return .Ok(.Tune(to))
     }
     if run {
         if i == args.len || args[i].len() == 0 { return .Err("run requires a command, e.g. transfusion run -- claude") }
