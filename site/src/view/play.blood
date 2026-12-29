@@ -1,0 +1,151 @@
+/// The demo on Under the hood. It runs the proxy's own filters, compiled from ../src/compress, on one of
+/// three samples.
+namespace site.view
+
+priv struct Sample {
+    tool: str
+    path: str = ""
+    text: str
+    before: str = ""
+    asked: str
+}
+
+/// Puts the line numbers in front that an agent sees when it reads a file.
+priv fn numbered(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + text.len() / 4)
+    let n: u64 = 0
+    for line in text.lines() {
+        n += 1
+        for _i in "$n".len()..6 { out.push_str(" ") }
+        out.push_str("$n\t")
+        out.push_str(line)
+        out.push_str("\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn test_log() -> str {
+    let areas = ["notes", "search", "export", "calendar", "login", "sync"]
+    let checks = ["opens an empty page", "saves on close", "keeps the title", "handles long names", "sorts by date", "undoes the last edit", "loads in the dark theme", "works offline", "prints", "remembers the cursor"]
+    let out = "> notes-app@2.1.0 test\n> jest\n\n"
+    let ms: u64 = 2
+    for a in areas {
+        out.push("PASS src/$a.test.ts\n")
+        for c in checks {
+            ms = (ms * 7 + 3) % 41
+            out.push("  ✓ $a $c (${ms + 1} ms)\n")
+        }
+    }
+    out.push("FAIL src/reminders.test.ts\n  ✕ reminders fire on the right day (12 ms)\n\n    Expected: \"2026-03-01\"\n    Received: \"2026-02-29\"\n\n      41 |   const day = nextDay(\"2026-02-28\")\n    > 42 |   expect(day).toBe(\"2026-03-01\")\n         |               ^\n\n      at Object.<anonymous> (src/reminders.test.ts:42:15)\n\nTests:       1 failed, 60 passed, 61 total\nTime:        3.482 s\n")
+    out
+}
+
+priv fn study_plan(edited: str) -> str {
+    let days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
+    let topics = ["cell structure", "membranes", "enzymes", "respiration", "photosynthesis", "mitosis", "meiosis", "inheritance", "gene expression", "evolution", "ecosystems", "revision"]
+    let out = "# Biology study plan\n\n"
+    let page: u64 = 12
+    for w in 0..12 {
+        out.push("## Week ${w + 1}: ${topics[w]}\n\n")
+        for d in days {
+            let to = page + 9
+            if edited == "yes" && w == 4 && d == "Thursday" {
+                out.push("- Thursday: practice exam, chapters 1 to 4\n")
+            } else {
+                out.push("- $d: read pages $page to $to, then write five flash cards on ${topics[w]}\n")
+            }
+            page = to + 1
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn pick(which: str) -> Sample {
+    match which {
+        "file" => Sample {
+            tool: "Read", path: "src/cache/bust.blood", text: numbered(site.data.LONG_FILE)
+            asked: "Why does bust_mask_tokens skip some ids?"
+        },
+        "edit" => Sample {
+            tool: "Read", path: "biology/plan.md", text: numbered(study_plan("yes")), before: numbered(study_plan("no"))
+            asked: "I swapped Thursday for a practice exam. Read my study plan again."
+        },
+        _ => Sample { tool: "Bash", text: test_log(), asked: "Run the tests for my notes app." },
+    }
+}
+
+priv fn clean(s: Sample) -> transfusion.compress.CompressOutcome {
+    let inp = transfusion.compress.CompressInput {
+        tool_use_id: "demo", tool_name: s.tool.clone(), file_path: s.path.clone(), meta_known: true, turn_index: 6
+        content: s.text.clone(), content_hash: "51b7a2f3"
+    }
+    let prev: Option<transfusion.compress.FileSnapshotRef> = .None
+    if s.before.len() > 0 {
+        prev = .Some(transfusion.compress.FileSnapshotRef { content_hash: "9d1c44e0", turn_seen: 2, content: s.before.clone() })
+    }
+    transfusion.compress.run_compression_pipeline(.Balanced, inp, prev, transfusion.compress.CompressContext {
+        latest_user_prompt: s.asked.clone()
+    })
+}
+
+priv fn lines(text: str) -> str {
+    let n: u64 = 0
+    for _l in text.lines() { n += 1 }
+    if n == 1 { "1 line" } else { "$n lines" }
+}
+
+priv fn play(s: site.core.State) -> str {
+    let which = s.get("sample", "log")
+    let sample = pick(which)
+    let done = clean(sample)
+    let left = site.core.fixed(done.comp_text.len().to_f64() * 100.0 / sample.text.len().to_f64(), 0)
+    let out = "<div class='play'><div class='bar'>"
+    out.push(choices("sample", which, [("log", "A test run"), ("file", "A long file"), ("edit", "Notes I just edited")]))
+    out.push("<p>The AI reads $left percent of it.</p></div>")
+    out.push(panes(sample.text, done.comp_text))
+    out.push("</div>")
+    out
+}
+
+/// Both versions side by side. On the left, lines that did not survive are dimmed. On the
+/// right, the notes Transfusion left behind are red.
+priv fn panes(before: str, after: str) -> str {
+    let kept: Set<str> = Set.new()
+    for l in after.lines() { kept.insert(l.clone()) }
+    let left = ""
+    let cutting = false
+    for l in before.lines() {
+        let gone = !kept.contains(l) && l.len() > 0
+        if gone != cutting && l.len() > 0 {
+            left.push(if gone { "<s>" } else { "</s>" })
+            cutting = gone
+        }
+        left.push(site.core.esc(l))
+        left.push("\n")
+    }
+    if cutting { left.push("</s>") }
+    let right = ""
+    for l in after.lines() {
+        let text = site.core.esc(l)
+        let note = l.contains("[transfusion:") || l.contains("omitted by transfusion") || l.contains("rows omitted")
+        right.push(if note { "<mark>$text</mark>\n" } else { "$text\n" })
+    }
+    let a = lines(before)
+    let b = lines(after)
+    "<div class='panes'><section><h3>What your agent collected</h3><p>$a</p><pre tabindex='0'>$left</pre></section><section><h3>What the AI reads</h3><p>$b</p><pre tabindex='0'>$right</pre></section></div>"
+}
+
+test "an edited note comes back as a short diff" {
+    let s = pick("edit")
+    let done = clean(s)
+    assert(done.changed)
+    assert(done.comp_text.contains("practice exam"))
+    assert(!done.comp_text.contains("unchanged since"))
+}
+
+test "the long file keeps the function you asked about" {
+    let done = clean(pick("file"))
+    assert(done.comp_text.contains("bust_mask_tokens"))
+    assert(done.comp_text.contains("omitted by transfusion"))
+}

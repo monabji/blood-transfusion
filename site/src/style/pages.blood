@@ -1,0 +1,53 @@
+/// What belongs to a single page, and the colour of each tab.
+namespace site.style
+
+priv const PAGES: str = r##"
+/* Under the hood */
+.under-the-hood{--page:#200106;--soft:#cdb9b8;--rule:rgba(244,214,214,.2)}
+.under-the-hood .choices [aria-pressed=true],.under-the-hood .tone [aria-pressed=true]{color:#200106}
+.where{margin:0;display:grid;grid-template-columns:1fr 1fr;column-gap:clamp(2rem,5vw,6rem)}
+.where div{display:grid;grid-template-columns:8rem minmax(0,1fr);gap:1rem;align-items:baseline;padding:.75rem 0;border-top:1px solid var(--rule)}
+.where dt{font:500 1.25rem/1.2 var(--serif)}
+.where dd{margin:0;overflow-wrap:anywhere}
+
+/* Questions */
+.questions{--page:var(--art);--soft:#ffe3e0;--rule:rgba(255,235,232,.38);--pop:var(--bone)}
+.questions .tone [aria-pressed=true]{color:var(--art)}
+.x-ask{display:block;padding:0 var(--edge)}
+.search input{width:100%;border:0;border-bottom:2px solid var(--bone);border-radius:0;background:none;font:500 clamp(1.5rem,2.4vw,2.1rem)/1.2 var(--serif);padding:.2rem 0 .5rem;outline:0}
+.search input::placeholder{color:rgba(255,235,232,.62)}
+.search input:focus{border-bottom-width:4px;margin-bottom:-2px}
+.search input::-webkit-search-cancel-button{display:none}
+html:not(.alive) .x-ask form{display:none}
+.faq{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0 clamp(2rem,5vw,6rem)}
+.half:empty{display:none}
+.faq h2{padding:2rem 0 .8rem}
+.faq details{border-top:1px solid var(--rule)}
+.faq details:last-child{border-bottom:1px solid var(--rule)}
+.faq summary{cursor:pointer;list-style:none;font:500 1.32rem/1.15 var(--serif);padding:.72rem 2.4rem .72rem 0;position:relative}
+.faq summary::-webkit-details-marker{display:none}
+.faq summary::after{content:"";position:absolute;right:.4rem;top:.95rem;width:1rem;height:1rem;background:linear-gradient(currentColor,currentColor) 50%/100% 2px no-repeat,linear-gradient(currentColor,currentColor) 50%/2px 100% no-repeat;transition:transform .3s}
+.faq [open] summary::after{transform:rotate(45deg)}
+.faq summary:hover{color:var(--clot)}
+.faq details>div{padding:0 2.4rem 1.3rem 0}
+.faq details p{max-width:36em}
+.faq code{background:rgba(43,2,7,.55);padding:.1em .38em;overflow-wrap:anywhere}
+.faq .say{padding-top:3rem}
+.questions #sheet{background:var(--clot)}
+.questions #sheet [aria-current]{color:var(--bright)}
+
+/* Install */
+.setup{list-style:none;margin:0;padding:0 var(--edge)}
+.setup>li{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:1.2rem clamp(2rem,5vw,6rem);padding:1.8rem 0;border-top:1px solid var(--rule)}
+.setup .cmd+p,.extras p{margin:1rem 0 0}
+.setup p+.cmd,.extras p+.cmd{margin-top:1.2rem}
+.setup .choices{margin-bottom:1.2rem}
+.extras{display:grid;grid-template-columns:1fr 1fr;gap:2rem clamp(2rem,5vw,6rem);margin:0 var(--edge);padding:1.8rem 0 1rem;border-top:1px solid var(--rule)}
+.extras section{min-width:0}
+
+@media(max-width:820px){
+  .faq,.where,.where div,.setup>li,.extras{grid-template-columns:minmax(0,1fr)}
+  .where div{gap:.2rem}
+  .faq details>div{padding-right:0}
+}
+"##

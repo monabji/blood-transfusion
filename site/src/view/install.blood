@@ -1,0 +1,15 @@
+namespace site.view
+
+/// The ways to install, one at a time.
+priv fn install(s: site.core.State) -> str {
+    let by = s.get("by", "script")
+    let (text, note) = match by {
+        "source" => (site.data.SOURCE, "Builds it on your own machine. You need Blood v0.0.24."),
+        "agent" => (site.data.ASK_AGENT, "Paste this into Claude Code, Codex, OpenCode or Gemini and let it do the work."),
+        _ => (site.data.SCRIPT, "Open the Terminal app, paste this in and press enter. It checks the download before installing it."),
+    }
+    let out = choices("by", by, [("script", "One command"), ("agent", "Ask your agent"), ("source", "From source")])
+    let code = site.core.esc(text)
+    out.push("<div class='cmd' data-copybox><code>$code</code><button type='button' data-copy>Copy</button></div><p class='gloss'>$note</p>")
+    out
+}

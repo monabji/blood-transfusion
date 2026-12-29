@@ -1,0 +1,15 @@
+/// What the browser may call. Everything here is compiled to WebAssembly.
+namespace site.web
+
+/// Renders view `name` for `state` and `body`. Returns the full length of the HTML. When that
+/// is more than `out` can hold, nothing is written and the caller retries with a larger buffer.
+@export("bt_render")
+pub fn bt_render(name: [u8], state: [u8], body: [u8], mut out: [u8]) -> u32 {
+    let n = name.to_str() ?? ""
+    let q = state.to_str() ?? ""
+    let b = std.bytes.of_str(site.view.render(n, site.core.State.new(q, body.to_str() ?? "")))
+    if b.len() <= out.len() {
+        for i in 0..b.len() { out[i] = b[i] }
+    }
+    b.len().to_u32()
+}

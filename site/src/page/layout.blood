@@ -1,0 +1,124 @@
+/// The frame around every page: head, tabs, footer, and the pieces pages share.
+namespace site.page
+
+@derive(Copy, Eq)
+pub enum Tab { Home, How, Hood, Questions, Benchmarks, Install }
+
+priv const TABS: [Tab; 6] = [.Home, .How, .Hood, .Questions, .Benchmarks, .Install]
+
+/// Folder of the page below the site root. Home has none.
+pub fn Tab.slug(t: Tab) -> str {
+    match t {
+        .Home => "",
+        .How => "how",
+        .Hood => "under-the-hood",
+        .Questions => "questions",
+        .Benchmarks => "benchmarks",
+        .Install => "install",
+    }
+}
+
+fn Tab.label(t: Tab) -> str {
+    match t {
+        .Home => "Home",
+        .How => "How it works",
+        .Hood => "Under the hood",
+        .Questions => "Questions",
+        .Benchmarks => "Benchmarks",
+        .Install => "Install",
+    }
+}
+
+/// Relative path from page `from` to page `to`, so the site works in any folder.
+pub fn href(from: Tab, to: Tab) -> str {
+    let up = if from == .Home { "./" } else { "../" }
+    if to == .Home { up } else { "$up${to.slug()}/" }
+}
+
+/// Relative path from page `from` to the site root.
+pub fn root(from: Tab) -> str {
+    if from == .Home { "" } else { "../" }
+}
+
+priv fn links(at: Tab) -> str {
+    let out = ""
+    for t in TABS {
+        let here = if t == at { r#" aria-current="page""# } else { "" }
+        let to = href(at, t)
+        out.push("<a href=\"$to\"$here>${t.label()}</a>")
+    }
+    out
+}
+
+/// A command with a button that copies it.
+pub fn command(text: str) -> str {
+    let code = site.core.esc(text)
+    "<div class=\"cmd\" data-copybox><code>$code</code><button type=\"button\" data-copy>Copy</button></div>"
+}
+
+/// The switch between everyday wording and technical wording.
+pub fn tone_switch() -> str {
+    r##"<div class="tone" role="group" aria-label="Wording"><button type="button" data-tone-set="plain" aria-pressed="true">Plain English</button><button type="button" data-tone-set="dev" aria-pressed="false">For developers</button></div>"##
+}
+
+/// One explanation written twice. The switch decides which is shown.
+pub fn both(plain: str, dev: str) -> str {
+    "<div class=\"plain\">$plain</div><div class=\"dev\">$dev</div>"
+}
+
+/// An interactive exhibit. `controls` goes in the form that holds the state, and `state` is
+/// what the first frame is drawn from.
+pub fn exhibit(view: str, state: str, controls: str) -> str {
+    let first = site.view.render(view, site.core.State.new(state))
+    "<div class=\"exhibit x-$view\" data-view=\"$view\"><form autocomplete=\"off\">$controls</form><div data-out>$first</div></div>"
+}
+
+/// The opening of a page.
+fn lead(title: str, words: str) -> str {
+    "<header class=\"lead\"><h1>$title</h1><p>$words</p></header>\n"
+}
+
+/// Where to go from here.
+fn next(to: [(str, str)]) -> str {
+    let out = "<nav class=\"next\" aria-label=\"Next\">"
+    for (url, label) in to { out.push("<a href=\"$url\">$label</a>") }
+    out.push("</nav>")
+    out
+}
+
+pub struct Page {
+    pub tab: Tab
+    pub title: str
+    pub about: str
+    pub main: str
+}
+
+pub fn document(p: Page) -> str {
+    let up = root(p.tab)
+    let kind = if p.tab == .Home { "home" } else { p.tab.slug() }
+    let title = site.core.esc(p.title)
+    let about = site.core.esc(p.about)
+    let menu = links(p.tab)
+    let early = site.web.BEFORE_PAINT
+    let repo = site.data.REPO
+    let home_url = href(p.tab, .Home)
+    let get = href(p.tab, .Install)
+    let ask = href(p.tab, .Questions)
+    let out = "<!doctype html>\n<html lang=\"en\" data-base=\"$up\" data-tone=\"plain\">\n<head>\n<meta charset=\"utf-8\">\n"
+    out.push("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>$title</title>\n")
+    out.push("<meta name=\"description\" content=\"$about\">\n<meta name=\"theme-color\" content=\"#000000\">\n")
+    out.push("<meta property=\"og:title\" content=\"$title\">\n<meta property=\"og:description\" content=\"$about\">\n<meta property=\"og:image\" content=\"${up}og.png\">\n")
+    out.push("<link rel=\"icon\" href=\"${up}icon.svg\" type=\"image/svg+xml\">\n")
+    out.push("<link rel=\"preload\" href=\"${up}fonts/caslon-condensed.woff2\" as=\"font\" type=\"font/woff2\" crossorigin>\n")
+    out.push("<link rel=\"preload\" href=\"${up}fonts/archivo.woff2\" as=\"font\" type=\"font/woff2\" crossorigin>\n")
+    out.push("<link rel=\"stylesheet\" href=\"${up}site.css\">\n<script>$early</script>\n<script src=\"${up}bridge.js\" defer></script>\n</head>\n")
+    out.push("<body class=\"$kind\">\n<a class=\"skip\" href=\"#main\">Skip to the page</a>\n")
+    out.push("<header class=\"top\"><a class=\"mark\" href=\"$home_url\">Blood Transfusion</a><nav class=\"tabs\" aria-label=\"Main\">$menu</nav>")
+    out.push("<button class=\"menu\" type=\"button\" popovertarget=\"sheet\">Menu</button></header>\n")
+    out.push("<nav id=\"sheet\" popover aria-label=\"Main\"><button type=\"button\" popovertarget=\"sheet\" popovertargetaction=\"hide\">Close</button>$menu</nav>\n")
+    out.push("<main id=\"main\">\n${p.main}\n</main>\n")
+    out.push("<footer class=\"foot\"><p>Blood Transfusion is free and open source under Apache 2.0. The program and this website are both written in <a href=\"https://blood-lang.org\">Blood</a>.</p>")
+    out.push("<p><a href=\"$repo\">Source on GitHub</a><a href=\"$get\">Install</a><a href=\"$ask\">Questions</a></p></footer>\n")
+    out.push("</body>\n</html>\n")
+    out
+}

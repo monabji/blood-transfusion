@@ -1,0 +1,30 @@
+namespace site.page
+
+fn hidden(name: str, value: str) -> str {
+    "<input type=\"hidden\" name=\"$name\" value=\"$value\">"
+}
+
+pub fn hood() -> Page {
+    let ask = href(.Hood, .Questions)
+    let repo = site.data.REPO
+    let main = lead("Under the hood", "Pick something your agent might read and see what is left. This page runs the same filters you install. Red lines are the notes left where something was taken out.")
+    main.push("<section class=\"part\" id=\"filters\">${exhibit("play", "", hidden("sample", "log"))}</section>\n")
+    main.push("<section class=\"part split\"><div id=\"cache\"><h2>Why old text never changes</h2><p>AI companies remember the start of your conversation and charge very little for it. If one letter changes, everything after it goes back to full price. Transfusion never edits what it has already sent.</p>${site.view.prefix()}</div>")
+    main.push("<div id=\"faults\"><h2>Why it can't block you</h2><p>The original message is kept until the clean one is ready. If a filter fails or the disk is full, the original goes out as if Transfusion wasn't there.</p>${site.view.bypass()}</div></section>\n")
+    main.push(r##"<section class="part" id="map"><h2>Where everything lives</h2><dl class="where">
+<div><dt>The program</dt><dd>One 11 MB file, <code>~/.local/bin/transfusion</code></dd></div>
+<div><dt>Its address</dt><dd><code>127.0.0.1:7777</code>, which only your computer can reach</dd></div>
+<div><dt>Its memory</dt><dd><code>~/.transfusion/transfusion.sqlite</code></dd></div>
+<div><dt>Your keys</dt><dd>Passed along with the message and never written down</dd></div>
+<div><dt>AI companies</dt><dd>Anthropic, OpenAI, Google, DeepSeek, OpenRouter, OpenCode Zen, OpenCode Go</dd></div>
+<div><dt>Protocols</dt><dd>Anthropic Messages, OpenAI Chat, OpenAI Responses, native Gemini</dd></div>
+</dl></section>
+"##)
+    main.push(next([(ask, "Questions and answers"), (repo.clone(), "Read the source")]))
+    Page {
+        tab: .Hood
+        title: "Under the hood of Blood Transfusion"
+        about: "Run Blood Transfusion's real filters in your browser and see how it keeps your costs low and your messages moving."
+        main
+    }
+}

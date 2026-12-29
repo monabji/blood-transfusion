@@ -1,0 +1,66 @@
+/// Every measurement drawn on the site. Each one is copied from BENCHMARKS.md and
+/// bench/results/ in the repository. Change it here and every chart follows.
+namespace site.data
+
+/// One paired study. Costs are dollars for the whole study.
+pub struct Study {
+    pub model: str
+    pub job: str
+    pub cost_alone: f64
+    pub cost_with: f64
+}
+
+pub const STUDIES: [Study; 8] = [
+    Study { model: "Claude Haiku 5.5", job: "14-question code reviews", cost_alone: 3.31190, cost_with: 1.00509 },
+    Study { model: "Claude Sonnet 5.6", job: "Quick fixes, with fewer tools", cost_alone: 1.09598, cost_with: 0.57762 },
+    Study { model: "DeepSeek v4.1 Flash", job: "50 coding tasks", cost_alone: 0.26316, cost_with: 0.16266 },
+    Study { model: "Gemini Helium", job: "12 coding tasks", cost_alone: 1.30524, cost_with: 0.90372 },
+    Study { model: "GPT-6 Luna", job: "14-question code reviews", cost_alone: 0.09724, cost_with: 0.07119 },
+    Study { model: "Muse Ember 1.1", job: "50 coding tasks", cost_alone: 0.15812, cost_with: 0.13169 },
+    Study { model: "Claude Opus 5.6", job: "12 coding tasks", cost_alone: 4.25030, cost_with: 3.91233 },
+    Study { model: "Claude Sonnet 5.6", job: "50 coding tasks", cost_alone: 8.91237, cost_with: 8.46350 },
+]
+
+/// The same filters written in three languages and run over the same messages.
+/// Median time for one message of 100 to 250 KB, in microseconds.
+@derive(Copy)
+pub struct Race {
+    pub blood: u64
+    pub node: u64
+    pub python: u64
+}
+
+pub const RACE: Race = Race { blood: 280, node: 3197, python: 10641 }
+
+/// Answers marked against a key, for the agent alone and with Transfusion.
+pub struct Quiz {
+    pub model: str
+    pub job: str
+    pub total: u64
+    pub alone: u64
+    pub with: u64
+}
+
+pub const QUIZZES: [Quiz; 7] = [
+    Quiz { model: "Claude Haiku 5.5", job: "review questions", total: 112, alone: 111, with: 111 },
+    Quiz { model: "GPT-6 Luna", job: "review questions", total: 56, alone: 49, with: 54 },
+    Quiz { model: "DeepSeek v4.1 Flash", job: "coding tasks", total: 50, alone: 50, with: 50 },
+    Quiz { model: "Muse Ember 1.1", job: "coding tasks", total: 50, alone: 50, with: 49 },
+    Quiz { model: "Gemini Helium", job: "coding tasks", total: 12, alone: 11, with: 11 },
+    Quiz { model: "Claude Sonnet 5.6", job: "coding tasks", total: 50, alone: 47, with: 47 },
+    Quiz { model: "Claude Opus 5.6", job: "coding tasks", total: 12, alone: 11, with: 11 },
+]
+
+/// Installed size in megabytes, largest first. Measured with `du` on Linux in December 2026.
+pub struct App {
+    pub name: str
+    pub mb: f64
+    pub label: str
+}
+
+pub const APPS: [App; 4] = [
+    App { name: "VS Code", mb: 1137.0, label: "1,137 MB" },
+    App { name: "Chromium", mb: 452.0, label: "452 MB" },
+    App { name: "Spotify", mb: 409.0, label: "409 MB" },
+    App { name: "Blood Transfusion", mb: 11.59, label: "11 MB" },
+]

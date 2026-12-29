@@ -1,0 +1,93 @@
+/// Home is pictures and film from edge to edge, with a few words on each.
+namespace site.style
+
+priv const HOME: str = r##"
+.home h2{font-size:clamp(2.7rem,5vw,5rem);line-height:.92}
+.home h2+p{margin-top:1.4rem}
+.home section p{font-size:clamp(1.1rem,1.35vw,1.3rem);line-height:1.42}
+
+/* The press */
+.hero{position:relative;height:100svh;min-height:38rem;max-height:70rem;display:flex;align-items:center;overflow:hidden}
+.hero video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:80% 60%}
+.hero::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,rgba(0,0,0,.72),rgba(0,0,0,.3) 42%,transparent 60%),linear-gradient(rgba(0,0,0,.7),transparent 14%,transparent 80%,#000)}
+.hero>div{position:relative;z-index:1;width:min(48rem,56%);padding:4rem 0 0 var(--edge)}
+.hero h1{font-size:clamp(4.6rem,10.4vw,11.5rem);line-height:.87;letter-spacing:-.025em}
+.pitch{max-width:27em;margin:2.2rem 0 1.8rem}
+.hero .cmd{max-width:min(35rem,38vw)}
+.home section .under{margin-top:.9rem;color:var(--ash);font-size:1rem}
+
+/* The film */
+.film{position:relative;aspect-ratio:16/9;max-height:100svh;width:100%;background:#000;overflow:hidden}
+.film video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.film .full{object-fit:contain;background:#000}
+.js .film:not(.on) .full{visibility:hidden}
+.film.on .tease,.film.on button,html:not(.js) .film .tease,html:not(.js) .film button{display:none}
+.film button{position:absolute;left:50%;bottom:7%;transform:translateX(-50%);border:0;background:var(--bone);color:#000;font:600 clamp(1.3rem,2vw,1.8rem)/1 var(--serif);padding:1.05rem 2.2rem 1.1rem;transition:background .25s,color .25s}
+.film button:hover{background:var(--art);color:var(--bone)}
+
+/* Paper */
+.paper{position:relative}
+.paper img{display:block;width:100%;height:auto;-webkit-mask:linear-gradient(transparent,#000 14%,#000 88%,transparent);mask:linear-gradient(transparent,#000 14%,#000 88%,transparent)}
+.paper>div{position:absolute;left:var(--edge);top:50%;transform:translateY(-50%);width:min(37rem,46%)}
+.home .paper .tag{position:absolute;margin:0;font:500 clamp(1rem,1.5vw,1.5rem)/1 var(--serif);white-space:nowrap}
+.tag.tall{right:41.4%;top:9.4%}
+.tag.short{left:73.4%;bottom:26.6%;transform:translateX(-50%)}
+.tag.door{left:80.6%;bottom:46.6%;transform:translateX(-50%)}
+
+/* Size */
+.tiny{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.45fr);gap:3rem clamp(2rem,5vw,6rem);align-items:center;padding:clamp(4rem,9vw,8rem) var(--edge)}
+.tiny ul{list-style:none;margin:2rem 0 0;padding:0}
+.tiny li{font:500 clamp(1.4rem,1.9vw,1.85rem)/1.15 var(--serif);padding:.95rem 0;border-top:1px solid var(--rule)}
+.sizes{margin:0;container-type:inline-size}
+.sizes>div{display:flex;align-items:flex-end;justify-content:space-between;gap:.4rem}
+.home .sizes p{margin:0;position:relative;font-size:1rem;line-height:1.2}
+.sizes i{display:block;width:calc(var(--s)*38cqw);aspect-ratio:1;background:linear-gradient(150deg,#3d3634,#1d1817)}
+.sizes p:not(.us) span{position:absolute;left:.9rem;top:.8rem}
+.sizes em{display:block;font-style:normal;color:var(--ash)}
+.sizes .us{display:flex;flex-direction:column-reverse;gap:.7rem}
+.sizes .us i{background:var(--bright);box-shadow:0 0 2.4rem 0 rgba(255,51,68,.65)}
+.sizes figcaption{color:var(--ash);margin-top:1rem;font-size:1rem}
+
+/* The bill */
+.end{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);align-items:center;background:#000;overflow:hidden}
+.end>div:last-child{padding:3rem var(--edge) 4rem 0}
+.end .cmd{margin-top:2rem}
+.tubes{position:relative;aspect-ratio:1.18;overflow:hidden}
+.tubes video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:translateY(-5%)}
+.tubes::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent 80%,#000),linear-gradient(transparent 74%,#000 88%)}
+.home .tubes p{position:absolute;z-index:1;margin:0;bottom:3.5%;transform:translateX(-50%);text-align:center;font-size:1.05rem;line-height:1.2;white-space:nowrap;text-shadow:0 0 1rem #000}
+.tubes b{display:block;font:500 clamp(2.2rem,4.4vw,4.2rem)/1 var(--serif)}
+.tubes .was{left:31.5%}
+.tubes .now{left:69.5%}
+.more{display:flex;flex-wrap:wrap;gap:.4rem 1.8rem;margin-top:1.6rem}
+.home section .more{font-size:1rem}
+
+@media(max-width:820px){
+  .hero{height:auto;min-height:0;max-height:none;display:block}
+  .hero>div{width:auto;padding:6rem var(--edge) 0}
+  .hero h1{font-size:clamp(4.4rem,22vw,7rem)}
+  .pitch{margin:1.4rem 0}
+  .hero video{position:relative;display:block;height:54svh;margin-top:1.4rem;object-position:88% 50%}
+  .hero{display:flex;flex-direction:column-reverse;align-items:stretch}
+  .hero::after{background:linear-gradient(transparent 85%,#000)}
+  .hero .cmd{max-width:none}
+  .film:not(.on){aspect-ratio:auto}
+  .film .tease{position:static;display:block;height:auto}
+  .film button{position:static;transform:none;display:block;margin:-.4rem auto 0}
+  .film.on{aspect-ratio:16/9}
+  .paper{padding-top:3.5rem}
+  .paper>div{position:static;transform:none;width:auto;padding:0 var(--edge) 1rem}
+  .paper{display:flex;flex-direction:column-reverse}
+  .paper img{height:auto;aspect-ratio:.9;object-fit:cover;object-position:88% 50%}
+  .home .paper .tag{font-size:1.1rem;top:auto;right:auto;transform:none}
+  .home .paper .tall{left:41vw;bottom:94vw}
+  .home .paper .short{left:59vw;bottom:30vw;transform:translateX(-50%)}
+  .home .paper .door{left:74vw;bottom:52vw;transform:translateX(-50%)}
+  .tiny,.end{grid-template-columns:minmax(0,1fr)}
+  .sizes i{width:calc(var(--s)*32cqw)}
+  .sizes p:not(.us) span{left:.5rem;top:.5rem;font-size:.82rem}
+  .home .sizes p{font-size:.86rem}
+  .end>div:last-child{padding:0 var(--edge) 3rem}
+  .end .tubes{order:2}
+}
+"##

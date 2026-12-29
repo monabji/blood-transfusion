@@ -1,0 +1,24 @@
+/// Every interactive exhibit is a pure function from its state to HTML. The generator calls it
+/// to write the first frame into the page, and the browser calls the same compiled function
+/// each time the reader moves something.
+namespace site.view
+
+pub fn render(name: str, s: site.core.State) -> str {
+    match name {
+        "play" => play(s),
+        "ask" => ask(s),
+        "install" => install(s),
+        _ => "",
+    }
+}
+
+/// A row of buttons that write `key` into the form. The one that is on is marked as pressed.
+priv fn choices(key: str, now: str, options: [(str, str)]) -> str {
+    let out = "<div class='choices' role='group'>"
+    for (value, label) in options {
+        let on = value == now
+        out.push("<button type='button' data-set='$key=$value' aria-pressed='$on'>$label</button>")
+    }
+    out.push("</div>")
+    out
+}

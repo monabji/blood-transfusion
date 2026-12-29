@@ -1,0 +1,7 @@
+# Made by build.sh
+dist/
+bin/site
+src/compress/
+src/data/long_file.blood
+# Local copy of LLD
+.tools/

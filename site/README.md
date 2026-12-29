@@ -1,0 +1,27 @@
+# Blood Transfusion website
+
+Six pages written in Blood. `src/page` and `src/view` produce the HTML, `src/style` produces the CSS, and the few buttons run as WebAssembly built from the same code. The charts are drawn at build time. The demo on Under the hood runs the filters from `../src/compress`.
+
+A browser can't start WebAssembly or touch the page without JavaScript, so there is one small script. It lives in `src/web/bridge.blood`.
+
+## Run it
+
+```sh
+sh build.sh       # writes dist/
+bin/site serve    # http://127.0.0.1:4321
+```
+
+`dist/` is a plain static site and can be hosted anywhere.
+
+The WebAssembly step needs `wasm-ld` from LLD 23, on your PATH or unpacked into `.tools/lld`.
+
+## Where things are
+
+| To change | Edit |
+| --- | --- |
+| Install commands | `src/data/install.blood` (the Homebrew one is a placeholder) |
+| Benchmark figures | `src/data/bench.blood`, taken from `../BENCHMARKS.md` |
+| Questions and answers | `src/data/faq.blood` |
+| Charts | `src/view/charts.blood`, with every number in `src/data/bench.blood` |
+| Pictures and film | `public/media/`, made by `art/render.sh` and `art/media.sh` |
+| Share image | `public/og.png`, a 1200 by 630 picture of the home page |

@@ -1,0 +1,9 @@
+#!/bin/sh
+# Blood 0.0.24 emits LLVM 23 bitcode, so WebAssembly needs wasm-ld from LLD 23.
+# Uses a copy unpacked into .tools/lld if there is one, then whatever is on PATH.
+here=$(cd "$(dirname "$0")/.." && pwd)
+if [ -x "$here/.tools/lld/usr/bin/wasm-ld" ]; then
+  LD_LIBRARY_PATH="$here/.tools/lld/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    exec "$here/.tools/lld/usr/bin/wasm-ld" "$@"
+fi
+exec wasm-ld "$@"

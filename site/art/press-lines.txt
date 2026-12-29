@@ -1,0 +1,22 @@
+   Compiling serde v1.0.219
+PASS  login test 1
+PASS  login test 2
+PASS  login test 3
+Downloading  47% [=========>          ]
+Downloading  48% [=========>          ]
+FAIL  checkout test
+PASS  search test 1
+PASS  search test 2
+09:14:02  heartbeat ok
+09:14:03  heartbeat ok
+      should cost  $42.00
+      charged      $4200.00
+09:14:04  heartbeat ok
+npm warn deprecated inflight@1.0.6
+Downloading  49% [==========>         ]
+PASS  profile test 1
+PASS  profile test 2
+      see cart.ts, line 42
+PASS  settings test 1
+09:14:05  heartbeat ok
+09:14:06  heartbeat ok

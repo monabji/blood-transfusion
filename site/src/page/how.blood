@@ -1,0 +1,26 @@
+namespace site.page
+
+priv fn step(picture: str, alt: str, title: str, words: str) -> str {
+    "<li><img src=\"../media/$picture.webp\" width=\"900\" height=\"1000\" alt=\"$alt\"><h2>$title</h2><p>$words</p></li>"
+}
+
+/// Three pictures of a message on its way out, one real example, and the two rules behind it.
+pub fn how() -> Page {
+    let hood = href(.How, .Hood)
+    let bench = href(.How, .Benchmarks)
+    let main = lead("How it works", "AI has no memory. So every time you press enter, your agent sends the whole conversation again, with every log and file it has opened. That's what you keep paying for.")
+    main.push("<ol class=\"steps\">")
+    main.push(step("step-send", "A tall stack of printed log lines, nearly all of it noise", "Your agent sends everything", "One question from you goes out with thousands of lines of old output stuck to it."))
+    main.push(step("step-crush", "The same stack flattened under a steel press, with four red lines still readable", "Transfusion crushes the junk", "It runs on your computer and catches the message on its way out. The noise gets flattened. The lines that matter stay."))
+    main.push(step("step-read", "A long hall of servers with red lights", "The AI reads what's left", "It has less to read, so it costs you less. The answer comes straight back, word by word."))
+    main.push("</ol>\n<section class=\"part\"><h2>One test run, before and after</h2>${site.view.squeeze()}</section>\n")
+    main.push("<section class=\"part split\"><div><h2>You get the discount on repeats</h2><p>AI companies charge far less for text they have seen before, as long as every letter matches. Transfusion crushes each piece once and sends that same copy every time, so the discount sticks.</p></div>")
+    main.push("<div><h2>Your message always gets through</h2><p>Transfusion holds on to your original message. If anything goes wrong, it sends that one instead, and your agent keeps working.</p></div></section>\n")
+    main.push(next([(hood, "Try the filters yourself"), (bench, "See what it saves")]))
+    Page {
+        tab: .How
+        title: "How Blood Transfusion works"
+        about: "Your agent sends the whole conversation every time. See what Blood Transfusion takes out before the AI reads it."
+        main
+    }
+}

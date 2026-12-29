@@ -1,0 +1,17 @@
+namespace site.page
+
+pub fn benchmarks() -> Page {
+    let repo = site.data.REPO
+    let get = href(.Benchmarks, .Install)
+    let main = lead("Benchmarks", "We gave agents the same work twice, once on their own and once with Blood Transfusion. The bars show what each job cost.")
+    main.push("<section class=\"part\" id=\"cost\"><h2>It costs less</h2>${site.view.costs()}</section>\n")
+    main.push("<section class=\"part split\"><div id=\"answers\"><h2>The answers stay right</h2><p>We marked every answer against a key. The number is how many were right.</p>${site.view.answers()}</div>")
+    main.push("<div id=\"speed\"><h2>You won't feel it</h2><p>This is the time to clean one message about the size of a long build log. A blink takes about 100 milliseconds.</p>${site.view.speed()}</div></section>\n")
+    main.push(next([("$repo/blob/main/BENCHMARKS.md", "Read every run on GitHub"), (get, "Install it")]))
+    Page {
+        tab: .Benchmarks
+        title: "Blood Transfusion benchmarks"
+        about: "What Blood Transfusion saves, how often the answers stay right, and how fast it runs."
+        main
+    }
+}

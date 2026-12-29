@@ -1,0 +1,52 @@
+namespace site.view
+
+priv fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for b in std.bytes.of_str(s) {
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+/// True when every word of `query` appears somewhere in the question, its id or either answer.
+priv fn matches(q: site.data.Qa, query: str) -> bool {
+    let hay = lower("${q.id} ${q.ask} ${q.plain} ${q.dev}")
+    for word in lower(query).split(" ") {
+        if word.len() > 0 && !hay.contains(word) { return false }
+    }
+    true
+}
+
+/// The questions, filtered as the reader types.
+priv fn ask(s: site.core.State) -> str {
+    let query = s.get("q", "")
+    // The question a link such as questions/#break points at arrives already open.
+    let linked = s.get("hash", "")
+    let out = "<div class='faq'>"
+    let found: u64 = 0
+    // Two columns on a wide screen, with two groups in each.
+    for g in 0..4 {
+        if g % 2 == 0 { out.push("<div class='half'>") }
+        let list = ""
+        for q in site.data.FAQ {
+            if q.group != g || !matches(q, query) { continue }
+            found += 1
+            let open = if q.id == linked || query.len() > 2 && found == 1 { " open" } else { "" }
+            list.push("<details id='${q.id}'$open><summary>${q.ask}</summary>${site.page.both(q.plain, q.dev)}</details>")
+        }
+        if list.len() > 0 { out.push("<section><h2>${site.data.GROUPS[g]}</h2><div>$list</div></section>") }
+        if g % 2 == 1 { out.push("</div>") }
+    }
+    if found == 0 { out.push("<p class='say'>Nothing here matches that yet. Try fewer words.</p>") }
+    out.push("</div>")
+    out
+}
+
+test "search needs every word" {
+    assert matches(site.data.FAQ[0], "small PROGRAM")
+    assert !matches(site.data.FAQ[0], "small giraffe")
+    // The example shown in the search box has to find something.
+    let hits: u64 = 0
+    for q in site.data.FAQ { if matches(q, "privacy") { hits += 1 } }
+    assert hits > 0
+}

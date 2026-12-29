@@ -1,0 +1,10 @@
+namespace site.style
+
+/// The whole stylesheet, base rules first.
+pub fn sheet() -> str {
+    let out = BASE
+    out.push(HOME)
+    out.push(FIGURES)
+    out.push(PAGES)
+    out
+}

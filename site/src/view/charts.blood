@@ -1,0 +1,107 @@
+/// The charts. They are drawn once when the site is built and don't move.
+namespace site.view
+
+priv const KEY: str = "<p class='key'><span class='ash'>Agent on its own</span><span class='red'>With Transfusion</span></p>"
+
+priv fn usd(x: f64) -> str {
+    let n = site.core.fixed(x, 2)
+    "$$$n"
+}
+
+/// What each job cost with Transfusion, as a share of what it cost without.
+pub fn costs() -> str {
+    let out = "$KEY<ol class='bars'>"
+    for t in site.data.STUDIES {
+        let level = site.core.pct(t.cost_with, t.cost_alone)
+        let less = site.core.fixed((1.0 - t.cost_with / t.cost_alone) * 100.0, 0)
+        out.push("<li><span class='who'>${t.job}<em>${t.model}</em></span><span class='pipe'><i style='width:$level'></i></span><span class='val'><b>$less% less</b><em>${usd(t.cost_alone)} down to ${usd(t.cost_with)}</em></span></li>")
+    }
+    out.push("</ol>")
+    out
+}
+
+/// Right answers out of all answers, one pair of bars for each model.
+pub fn answers() -> str {
+    let out = "$KEY<ol class='pairs'>"
+    for q in site.data.QUIZZES {
+        let a = site.core.pct(q.alone.to_f64(), q.total.to_f64())
+        let w = site.core.pct(q.with.to_f64(), q.total.to_f64())
+        out.push("<li><span class='who'>${q.model}<em>${q.total} ${q.job}</em></span><span class='two'><span class='pipe ash'><i style='width:$a'></i></span><b>${q.alone}</b><span class='pipe'><i style='width:$w'></i></span><b>${q.with}</b></span></li>")
+    }
+    out.push("</ol>")
+    out
+}
+
+/// Time to clean one message, for the same filters in three languages.
+pub fn speed() -> str {
+    let r = site.data.RACE
+    let out = "<ol class='pairs'>"
+    for (name, us, kind) in [("Transfusion", r.blood, ""), ("The same filters in Node.js", r.node, " ash"), ("The same filters in Python", r.python, " ash")] {
+        let level = site.core.pct(us.to_f64(), r.python.to_f64())
+        let ms = site.core.fixed(us.to_f64() / 1000.0, 1)
+        out.push("<li><span class='who'>$name</span><span class='two'><span class='pipe$kind'><i style='width:$level'></i></span><b>$ms ms</b></span></li>")
+    }
+    out.push("</ol>")
+    out
+}
+
+/// One piece of a message going through the filters. The pipes are as thick as the text is
+/// long, so the right one shows what is left of the left one.
+/// One test run, whole and tiny on the left, and what the real filter leaves of it on the right.
+pub fn squeeze() -> str {
+    let sample = pick("log")
+    let done = clean(sample)
+    let kept: Set<str> = Set.new()
+    for l in done.comp_text.lines() { kept.insert(l.clone()) }
+    let all = ""
+    for l in sample.text.lines() {
+        let text = site.core.esc(l)
+        all.push(if l.len() > 0 && kept.contains(l) { "<b>$text</b>\n" } else { "$text\n" })
+    }
+    let left = ""
+    for l in done.comp_text.lines() {
+        let text = site.core.esc(l)
+        left.push(if l.contains("[transfusion:") { "<i>$text</i>\n" } else { "$text\n" })
+    }
+    let before = lines(sample.text)
+    let after = lines(done.comp_text)
+    "<div class='squeeze'><figure><figcaption>Your agent sends $before</figcaption><pre>$all</pre></figure><figure><figcaption>The AI reads $after</figcaption><pre>$left</pre></figure></div>"
+}
+
+/// Squares drawn to scale. The area of each one is the space the program takes on disk.
+pub fn sizes() -> str {
+    let out = "<figure class='sizes'><div>"
+    let most = site.data.APPS[0].mb
+    for a in site.data.APPS {
+        let side = site.core.fixed(std.f64.sqrt(a.mb / most), 4)
+        let us = if a.name == "Blood Transfusion" { " class='us'" } else { "" }
+        out.push("<p$us><i style='--s:$side'></i><span>${a.name}<em>${a.label}</em></span></p>")
+    }
+    out.push("</div><figcaption>The space each app takes up, drawn to scale.</figcaption></figure>")
+    out
+}
+
+/// Twelve blocks of one conversation and what the next message costs.
+/// Ten thousand tokens a block, at Claude Sonnet 5.6 prices of $0.10 cached and $2.00 fresh.
+priv fn row(name: str, changed: u64) -> str {
+    let cells = ""
+    for i in 1..13 {
+        let kind = if changed > 0 && i >= changed { " class='full'" } else { "" }
+        cells.push("<i$kind></i>")
+    }
+    let fresh = if changed == 0 { 0 } else { 13 - changed }
+    let cost = site.core.fixed((12 - fresh).to_f64() * 0.1 + fresh.to_f64() * 2.0, 1)
+    "<div class='blocks'><span>$name</span><b>$cost cents</b><div>$cells</div></div>"
+}
+
+pub fn prefix() -> str {
+    let out = row("Nothing earlier has changed", 0)
+    out.push(row("One letter changed in block 5", 5))
+    out.push("<p class='key'><span class='red'>Low price, already seen</span><span class='ash'>Full price</span></p>")
+    out
+}
+
+/// A message takes the outer tube when a filter fails.
+pub fn bypass() -> str {
+    "<svg class='bypass' viewBox='0 0 600 210' role='img' aria-label='A tube from your agent to the AI, with a second tube that goes around the filters'><path class='wall' d='M10 140H590M10 140H120C150 140 140 40 190 40H410C460 40 450 140 480 140H590'/><path class='by' d='M120 140C150 140 140 40 190 40H410C460 40 450 140 480 140'/><path class='main' d='M10 140H590'/><rect x='215' y='106' width='170' height='68'/><text x='300' y='148'>Filters</text><text class='end' x='300' y='24'>If anything fails, the original goes this way</text><text class='end first' x='10' y='184'>Your agent</text><text class='end last' x='590' y='184'>The AI</text></svg>"
+}

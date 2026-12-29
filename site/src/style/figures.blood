@@ -1,0 +1,110 @@
+/// Page openings, the charts and the filter demo.
+namespace site.style
+
+priv const FIGURES: str = r##"
+:root{--liquid:linear-gradient(90deg,#4a040c,#c5102a 26%,#e2283f 38%,#b3091a 62%,#43030a);--flow:linear-gradient(#e2283f,#b3091a 45%,#5c0610);--haze:linear-gradient(#c9c1be,#8f8784 45%,#4b4543)}
+
+.lead{padding:7rem var(--edge) 2.2rem;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:1.2rem clamp(2rem,5vw,6rem);align-items:end}
+.lead p{font-size:clamp(1.1rem,1.3vw,1.25rem);line-height:1.45;max-width:34em}
+.lead .tone{margin-top:1.1rem}
+.part{padding:2.2rem var(--edge)}
+.part+.part{border-top:1px solid var(--rule)}
+.part>h2{margin-bottom:1.2rem}
+.part p{color:var(--soft)}
+.split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:2.4rem clamp(2rem,5vw,6rem)}
+.split h2+p{margin:.8rem 0 1.4rem}
+.next{display:flex;flex-wrap:wrap;gap:.6rem 2rem;max-width:none;padding:1.8rem var(--edge) 2.6rem}
+.next a:hover{color:var(--pop)}
+.say{font:500 clamp(1.5rem,2.3vw,2.1rem)/1.18 var(--serif)}
+.gloss{color:var(--soft);font-size:1rem;margin-top:1rem}
+.key{display:flex;flex-wrap:wrap;gap:.4rem 1.8rem;font-size:.95rem;color:var(--soft)}
+.key span::before{content:"";display:inline-block;width:1.5rem;height:.7rem;margin-right:.55rem;background:var(--flow)}
+.key .ash::before{background:var(--haze)}
+
+.choices{display:flex;flex-wrap:wrap;border:1px solid var(--rule);width:fit-content;max-width:100%}
+.choices button{border:0;background:none;color:var(--soft);padding:.62rem 1.15rem;transition:background .25s,color .25s}
+.choices button+button{border-left:1px solid var(--rule)}
+.choices button:hover{color:var(--ink)}
+.choices [aria-pressed=true],.choices [aria-pressed=true]:hover{background:var(--ink);color:var(--page)}
+.exhibit form:not(:has(label)){display:none}
+html:not(.alive) .choices{opacity:.35;pointer-events:none}
+
+/* Bars */
+.pipe{display:block;position:relative;height:1.35rem;border-radius:3px;background:var(--haze);overflow:hidden}
+.pipe i{display:block;height:100%;background:var(--flow);border-right:2px solid var(--page)}
+.bars,.pairs{list-style:none;margin:.9rem 0 0;padding:0}
+.bars li{display:grid;grid-template-columns:minmax(0,20rem) minmax(0,1fr) 11rem;gap:.4rem 1.8rem;align-items:center;padding:.62rem 0}
+.who em,.val em{display:block;font-style:normal;color:var(--soft);font-size:.92rem;line-height:1.3}
+.val b{font:500 1.55rem/1.1 var(--serif)}
+.pairs li{display:grid;grid-template-columns:minmax(0,13rem) minmax(0,1fr);gap:.4rem 1.6rem;align-items:center;padding:.55rem 0}
+.two{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px .9rem;align-items:center}
+.two b{font-weight:500;line-height:1.2;min-width:3.2em}
+.two .pipe{height:1.05rem;background:rgba(255,255,255,.07)}
+.two .pipe.ash i{background:var(--haze)}
+.two .pipe i{border-right:0;border-radius:0 3px 3px 0}
+
+/* Three steps */
+.steps{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+.steps img{display:block;width:100%;height:min(56svh,38rem);object-fit:cover}
+.steps h2,.steps p{padding-inline:var(--edge) 1.4rem}
+.steps h2{margin-top:1.4rem}
+.steps p{margin:.6rem 0 2rem;color:var(--soft)}
+
+/* A real test run, whole and crushed */
+.squeeze{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:1.4rem clamp(2rem,5vw,6rem);align-items:end}
+.squeeze figure{margin:0}
+.squeeze figcaption{font:500 1.45rem/1.1 var(--serif);margin-bottom:.8rem}
+.squeeze pre{margin:0;overflow:hidden}
+.squeeze figure:first-child pre{columns:2;column-gap:1.5rem;font-size:.5rem;line-height:1.36;color:#8d8380}
+.squeeze pre b{font-weight:inherit;color:#ff6b74}
+.squeeze figure+figure pre{background:var(--clot);border:1px solid var(--deep);padding:1rem 1.2rem;font-size:.8rem;line-height:1.5;color:#ffb3b5;overflow-x:auto}
+.squeeze i{font-style:normal;color:var(--ash)}
+
+/* Twelve blocks and their price */
+.blocks{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.4rem 1rem;align-items:end;margin-bottom:1.1rem}
+.blocks div{grid-column:1/-1;display:grid;grid-template-columns:repeat(12,1fr);gap:3px}
+.blocks i{height:2.6rem;background:var(--flow);border-radius:2px}
+.blocks .full{background:var(--haze)}
+.blocks b{font:500 1.45rem/1 var(--serif)}
+.bypass{display:block;width:100%;max-width:38rem}
+.bypass path{fill:none}
+.bypass .wall{stroke:rgba(244,242,241,.24);stroke-width:24}
+.bypass .main{stroke:#c5102a;stroke-width:14}
+.bypass .by{stroke:#a89f9c;stroke-width:4;stroke-dasharray:14 9}
+.bypass rect{fill:var(--clot);stroke:rgba(244,242,241,.45)}
+.bypass text{fill:var(--bone);font:500 22px var(--serif);text-anchor:middle}
+.bypass .end{font:400 15px var(--sans);fill:var(--soft)}
+.bypass .first{text-anchor:start}
+.bypass .last{text-anchor:end}
+
+/* The filter demo */
+.bar{display:flex;flex-wrap:wrap;gap:.8rem 2rem;align-items:center;justify-content:space-between}
+.part .bar p{font:500 1.6rem/1.1 var(--serif);color:var(--ink)}
+.panes{display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--rule);border:1px solid var(--rule);margin-top:1.1rem}
+.panes section{background:#000;min-width:0;display:grid;grid-template-columns:1fr auto;align-items:baseline}
+.panes h3,.panes p{padding:.8rem 1.1rem .7rem}
+.panes h3{font-size:1.3rem}
+.panes p{font-size:.95rem}
+.panes pre{grid-column:1/-1;margin:0;height:clamp(15rem,40vh,22rem);overflow:auto;padding:.6rem 1.1rem 1rem;font-size:.78rem;line-height:1.55;tab-size:4;border-top:1px solid var(--rule);scrollbar-color:#5c0610 transparent;scrollbar-width:thin}
+.panes s{text-decoration:none;color:#857b78}
+.panes mark{background:var(--art);color:var(--bone);padding:.1em .3em;margin-left:-.3em}
+
+@media(max-width:820px){
+  .lead,.split,.panes{grid-template-columns:minmax(0,1fr)}
+  .lead{padding:6rem var(--edge) 1.6rem}
+  .bars li{grid-template-columns:minmax(0,1fr) auto}
+  .bars .pipe{grid-row:2;grid-column:1/-1}
+  .val{text-align:right}
+  .val em{white-space:nowrap}
+  .pairs li{grid-template-columns:minmax(0,1fr)}
+  .steps{grid-template-columns:minmax(0,1fr)}
+  .steps img{height:38svh}
+  .steps p{margin-bottom:1.4rem}
+  .squeeze{grid-template-columns:minmax(0,1fr)}
+  .squeeze figure:first-child pre{font-size:.36rem}
+  .squeeze figure+figure pre{font-size:.62rem;padding:.8rem}
+  .panes pre{height:13rem}
+  .choices{width:100%}.choices button{flex:1;padding:.62rem .5rem;font-size:.95rem}
+  .bypass .end{font-size:19px}.bypass text{font-size:25px}
+}
+"##
