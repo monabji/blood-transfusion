@@ -4,6 +4,9 @@ pub const DEFAULT_PORT: u16 = 7777
 pub const DEFAULT_ANTHROPIC_UPSTREAM: str = "https://api.anthropic.com"
 pub const DEFAULT_OPENAI_UPSTREAM: str = "https://api.openai.com"
 pub const DEFAULT_GOOGLE_UPSTREAM: str = "https://generativelanguage.googleapis.com"
+pub const DEFAULT_DEEPSEEK_UPSTREAM: str = "https://api.deepseek.com"
+pub const DEFAULT_OPENROUTER_UPSTREAM: str = "https://openrouter.ai/api"
+pub const DEFAULT_OPENCODE_UPSTREAM: str = "https://opencode.ai/inference"
 pub const CHATGPT_CODEX_UPSTREAM: str = "https://chatgpt.com/backend-api/codex"
 pub const MAX_REQUEST_HEAD_BYTES: u64 = 65_536
 pub const MAX_REQUEST_HEADERS: u64 = 128
@@ -30,6 +33,9 @@ pub struct ProxyConfig {
     pub anthropic_upstream: str = DEFAULT_ANTHROPIC_UPSTREAM,
     pub openai_upstream: str = DEFAULT_OPENAI_UPSTREAM,
     pub google_upstream: str = DEFAULT_GOOGLE_UPSTREAM,
+    pub deepseek_upstream: str = DEFAULT_DEEPSEEK_UPSTREAM,
+    pub openrouter_upstream: str = DEFAULT_OPENROUTER_UPSTREAM,
+    pub opencode_upstream: str = DEFAULT_OPENCODE_UPSTREAM,
     pub force_upstream: Option<str> = Option.None,
     pub db_path: str = "",
     pub no_db: bool = false,
@@ -57,6 +63,9 @@ pub enum Provider {
     Anthropic,
     OpenAi,
     Google,
+    DeepSeek,
+    OpenRouter,
+    OpenCode,
     Unknown,
 }
 
@@ -65,6 +74,9 @@ pub fn provider_name(p: Provider) -> str {
         .Anthropic => "anthropic",
         .OpenAi => "openai",
         .Google => "google",
+        .DeepSeek => "deepseek",
+        .OpenRouter => "openrouter",
+        .OpenCode => "opencode",
         .Unknown => "unknown",
     }
 }
@@ -444,9 +456,39 @@ pub fn target_is_gemini_stream(target: str) -> bool {
     target_path_only(target).ends_with(":streamGenerateContent")
 }
 
+/// Return the provider and the slash starting its upstream path. Only complete,
+/// known prefix segments are consumed. Unknown targets retain their original path.
+priv fn upstream_prefix(path: str) -> (Provider, u64) {
+    if !path.starts_with("/up/") { return (.Unknown, 0) }
+    let slash = std.bytes.find_byte(path, 4, path.len(), 47u8)
+    if slash == path.len() { return (.Unknown, 0) }
+    match path[4..slash] {
+        "google" => (.Google, slash),
+        "deepseek" => (.DeepSeek, slash),
+        "openrouter" => (.OpenRouter, slash),
+        "opencode" | "opencode-go" => (.OpenCode, slash),
+        _ => (.Unknown, 0),
+    }
+}
+
+/// The gateway determines the upstream host independently of the wire protocol.
+priv fn gateway_route(path: str) -> RouteKind {
+    if path.ends_with("/messages") { return .AnthropicMessages }
+    if path.ends_with("/messages/count_tokens") { return .AnthropicCountTokens }
+    if path.ends_with("/responses") { return .OpenAiResponses }
+    if path.ends_with("/chat/completions") { return .OpenAiChatCompletions }
+    if is_gemini_generation(path) { return .GoogleGemini }
+    .Passthrough
+}
+
 /// Classifies the provider and route kind using method, path (query stripped), and header hints.
 pub fn classify_route(method: http.Method, target: str, req_headers: http.ClientHeaders) -> RouteInfo {
     let path = target_path_only(target)
+    let (gateway, offset) = upstream_prefix(path)
+    if gateway != Provider.Unknown {
+        let route = if method == http.Method.Post { gateway_route(path[offset..path.len()]) } else { RouteKind.Passthrough }
+        return RouteInfo { provider: gateway, route }
+    }
     if method == http.Method.Post {
         if (path.starts_with("/v1beta/models/") || path.starts_with("/v1/models/")) && is_gemini_generation(path) {
             return RouteInfo { provider: .Google, route: .GoogleGemini }
@@ -496,31 +538,51 @@ pub fn classify_route(method: http.Method, target: str, req_headers: http.Client
     RouteInfo { provider: .Anthropic, route: .Passthrough }
 }
 
-pub fn resolve_upstream_url(cfg: ProxyConfig, target: str, provider: Provider) -> str {
-    let base: str = if cfg.force_upstream is .Some(forced) {
-        forced.clone()
-    } else if provider == Provider.Google {
-        cfg.google_upstream.clone()
-    } else if provider == Provider.OpenAi {
-        cfg.openai_upstream.clone()
-    } else {
-        cfg.anthropic_upstream.clone()
+priv fn opencode_url(base: str, rest: str, go: bool) -> str {
+    if go {
+        if rest.starts_with("/v1/") { return "$base/go/openai$rest" }
+        return "$base/go$rest"
     }
-    let clean_base: str = if base.ends_with("/") {
-        let b: [u8] = base
-        std.text.from_utf8_lossy(b[0..b.len - 1])
+    if rest.starts_with("/openai/") || rest.starts_with("/anthropic/") || rest.starts_with("/google/") {
+        return "$base$rest"
+    }
+    if rest.starts_with("/v1/messages") { return "$base/anthropic$rest" }
+    if rest.starts_with("/v1beta/") { return "$base/google$rest" }
+    if rest.starts_with("/v1/models/") && is_gemini_generation(target_path_only(rest)) {
+        return "$base/google/v1beta${rest[3..rest.len()]}"
+    }
+    "$base/openai$rest"
+}
+
+pub fn resolve_upstream_url(cfg: ProxyConfig, target: str, provider: Provider) -> str {
+    let (gateway, offset) = upstream_prefix(target_path_only(target))
+    let upstream = if gateway == Provider.Unknown { provider } else { gateway }
+    // A forced origin still receives the same path and query as the real upstream.
+    let base = if cfg.force_upstream is .Some(forced) {
+        forced.clone()
     } else {
-        base
+        match upstream {
+            .Google => cfg.google_upstream.clone(),
+            .DeepSeek => cfg.deepseek_upstream.clone(),
+            .OpenRouter => cfg.openrouter_upstream.clone(),
+            .OpenCode => cfg.opencode_upstream.clone(),
+            .OpenAi => cfg.openai_upstream.clone(),
+            .Anthropic | .Unknown => cfg.anthropic_upstream.clone(),
+        }
+    }
+    let end = if base.ends_with("/") { base.len() - 1u64 } else { base.len() }
+    let clean_base = base[0..end]
+    let rest = target[offset..target.len()]
+    if gateway == Provider.OpenCode {
+        return opencode_url(clean_base, rest, target.starts_with("/up/opencode-go/"))
     }
     // The explicitly selected ChatGPT Codex backend serves Responses without the API's /v1 prefix.
-    if provider == Provider.OpenAi && clean_base == CHATGPT_CODEX_UPSTREAM && target.starts_with("/v1/") {
-        let bytes: [u8] = target
-        let suffix = std.text.from_utf8_lossy(bytes[3u64..bytes.len])
-        "$clean_base$suffix"
-    } else if target.starts_with("/") {
-        "$clean_base$target"
+    if upstream == Provider.OpenAi && clean_base == CHATGPT_CODEX_UPSTREAM && rest.starts_with("/v1/") {
+        "$clean_base${rest[3..rest.len()]}"
+    } else if rest.starts_with("/") {
+        "$clean_base$rest"
     } else {
-        "$clean_base/$target"
+        "$clean_base/$rest"
     }
 }
 

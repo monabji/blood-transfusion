@@ -230,3 +230,82 @@ test "Gemini key stays in forwarding URL but never appears in target or header l
     assert sanitize_target_for_log(target) == "$path?key=<redacted>&alt=sse&%6Bey=<redacted>"
     assert resolve_upstream_url(ProxyConfig {}, target, .Google) == "$DEFAULT_GOOGLE_UPSTREAM$target"
 }
+
+test "explicit upstream prefixes select the host independently of wire format or auth hints" {
+    let headers = http.ClientHeaders.new()
+    headers.set("anthropic-version", "2023-06-01")?
+    let cfg = ProxyConfig {}
+    let forced = ProxyConfig { force_upstream: Option.Some("http://127.0.0.1:9999/") }
+    for (prefix, kind, base, path, wire) in [
+        ("google", Provider.Google, "https://generativelanguage.googleapis.com", "/v1beta/models/gemini-helium:streamGenerateContent", RouteKind.GoogleGemini),
+        ("google", Provider.Google, "https://generativelanguage.googleapis.com", "/v1beta/openai/chat/completions", RouteKind.OpenAiChatCompletions),
+        ("deepseek", Provider.DeepSeek, "https://api.deepseek.com", "/chat/completions", RouteKind.OpenAiChatCompletions),
+        ("deepseek", Provider.DeepSeek, "https://api.deepseek.com", "/v1/chat/completions", RouteKind.OpenAiChatCompletions),
+        ("deepseek", Provider.DeepSeek, "https://api.deepseek.com", "/anthropic/v1/messages", RouteKind.AnthropicMessages),
+        ("openrouter", Provider.OpenRouter, "https://openrouter.ai/api", "/v1/messages/count_tokens", RouteKind.AnthropicCountTokens),
+        ("openrouter", Provider.OpenRouter, "https://openrouter.ai/api", "/v1/responses", RouteKind.OpenAiResponses),
+        ("openrouter", Provider.OpenRouter, "https://openrouter.ai/api", "/v1/chat/completions", RouteKind.OpenAiChatCompletions),
+        ("openrouter", Provider.OpenRouter, "https://openrouter.ai/api", "/v1/models", RouteKind.Passthrough),
+    ] {
+        let rest = "$path?alt=sse&key=secret"
+        let target = "/up/$prefix$rest"
+        let info = classify_route(.Post, target, headers)
+        assert info.provider == kind && info.route == wire && provider_name(kind) == prefix
+        assert classify_route(.Get, target, headers) == RouteInfo { provider: kind, route: .Passthrough }
+        assert resolve_upstream_url(cfg, target, info.provider) == "$base$rest"
+        assert resolve_upstream_url(forced, target, info.provider) == "http://127.0.0.1:9999$rest"
+    }
+    let meta = extract_request_meta_for_target(.GoogleGemini, "/up/google/v1beta/models/gemini-helium:streamGenerateContent?alt=sse&key=secret", "", "")
+    assert meta.model == "gemini-helium" && meta.stream
+}
+
+test "OpenCode and OpenCode Go route explicit and implicit protocol paths exactly once" {
+    let empty = http.ClientHeaders.new()
+    let forced = ProxyConfig { force_upstream: Option.Some("http://127.0.0.1:9999/mock/") }
+    assert provider_name(.OpenCode) == "opencode"
+    for (path, forwarded, wire) in [
+        ("opencode/openai/v1/responses", "openai/v1/responses", RouteKind.OpenAiResponses),
+        ("opencode/anthropic/v1/messages", "anthropic/v1/messages", RouteKind.AnthropicMessages),
+        ("opencode/google/v1/models/m:generateContent", "google/v1/models/m:generateContent", RouteKind.GoogleGemini),
+        ("opencode/v1/messages", "anthropic/v1/messages", RouteKind.AnthropicMessages),
+        ("opencode/v1/messages/count_tokens", "anthropic/v1/messages/count_tokens", RouteKind.AnthropicCountTokens),
+        ("opencode/v1/chat/completions", "openai/v1/chat/completions", RouteKind.OpenAiChatCompletions),
+        ("opencode/v1/responses", "openai/v1/responses", RouteKind.OpenAiResponses),
+        ("opencode/v1/responses/abc", "openai/v1/responses/abc", RouteKind.Passthrough),
+        ("opencode/v1/models/m:generateContent", "google/v1beta/models/m:generateContent", RouteKind.GoogleGemini),
+        ("opencode/v1/models/m:streamGenerateContent", "google/v1beta/models/m:streamGenerateContent", RouteKind.GoogleGemini),
+        ("opencode/v1beta/models/m:streamGenerateContent", "google/v1beta/models/m:streamGenerateContent", RouteKind.GoogleGemini),
+        ("opencode/v1beta/models", "google/v1beta/models", RouteKind.Passthrough),
+        ("opencode/v1/models", "openai/v1/models", RouteKind.Passthrough),
+        ("opencode/other", "openai/other", RouteKind.Passthrough),
+        ("opencode-go/openai/v1/chat/completions", "go/openai/v1/chat/completions", RouteKind.OpenAiChatCompletions),
+        ("opencode-go/v1/responses", "go/openai/v1/responses", RouteKind.OpenAiResponses),
+        ("opencode-go/anthropic/v1/messages", "go/anthropic/v1/messages", RouteKind.AnthropicMessages),
+        ("opencode-go/other", "go/other", RouteKind.Passthrough),
+    ] {
+        let target = "/up/$path?alt=sse&key=secret"
+        let info = classify_route(.Post, target, empty)
+        assert info == RouteInfo { provider: .OpenCode, route: wire }
+        assert resolve_upstream_url(ProxyConfig {}, target, info.provider) == "https://opencode.ai/inference/$forwarded?alt=sse&key=secret"
+        assert resolve_upstream_url(forced, target, info.provider) == "http://127.0.0.1:9999/mock/$forwarded?alt=sse&key=secret"
+    }
+}
+
+test "custom gateway origins preserve path boundaries and unknown URLs pass through" {
+    let cfg = ProxyConfig {
+        google_upstream: "https://example.org/g/", deepseek_upstream: "https://example.org/d/",
+        openrouter_upstream: "https://example.org/r/", opencode_upstream: "https://example.org/o/",
+    }
+    let empty = http.ClientHeaders.new()
+    for (prefix, base) in [("google","g"), ("deepseek","d"), ("openrouter","r"), ("opencode","o/openai"), ("opencode-go","o/go/openai")] {
+        let target = "/up/$prefix/v1/models?next=/messages"
+        let info = classify_route(.Get, target, empty)
+        assert resolve_upstream_url(cfg, target, info.provider) == "https://example.org/$base/v1/models?next=/messages"
+    }
+    for target in ["/up/", "/up/google", "/up/google?next=/messages", "/up/google-other/v1/messages",
+        "/up/opencode-goo/v1/responses", "/other?target=/up/google/v1/models/m:generateContent"] {
+        let info = classify_route(.Post, target, empty)
+        assert info == RouteInfo { provider: .Anthropic, route: .Passthrough }
+        assert resolve_upstream_url(cfg, target, info.provider) == "$DEFAULT_ANTHROPIC_UPSTREAM$target"
+    }
+}
