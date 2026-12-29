@@ -100,34 +100,39 @@ test "CLI rejects invalid values, trailing arguments and options for other comma
 test "CLI child environment replaces proxy URLs and rejects malformed entries" {
     let env = build_child_env([
         ("PATH", "/bin"), ("EMPTY", ""), ("WITH_EQUALS", "a=b"),
-        ("ANTHROPIC_BASE_URL", "old"), ("OPENAI_BASE_URL", "old"), ("TRANSFUSION_PROXY_URL", "old"),
+        ("ANTHROPIC_BASE_URL", "old"), ("OPENAI_BASE_URL", "old"),
+        ("GOOGLE_GEMINI_BASE_URL", "old"), ("GEMINI_API_BASE_URL", "old"),
+        ("DEEPSEEK_BASE_URL", "old"), ("TRANSFUSION_PROXY_URL", "old"),
         ("", "empty"), ("A=B", "bad"), ("A\x00B", "bad"), ("BAD", "x\x00"),
         ("ENABLE_TOOL_SEARCH", "auto:5"),
     ], 4321, ProxyConfig {})
-    assert env.len() == 7
+    assert env.len() == 10
     assert env[0] == "PATH=/bin" && env[1] == "EMPTY=" && env[2] == "WITH_EQUALS=a=b"
     // A tool search setting the user chose is never replaced or duplicated.
     assert env[3] == "ENABLE_TOOL_SEARCH=auto:5"
     assert env[4] == "ANTHROPIC_BASE_URL=http://127.0.0.1:4321"
     assert env[5] == "OPENAI_BASE_URL=http://127.0.0.1:4321"
-    assert env[6] == "TRANSFUSION_PROXY_URL=http://127.0.0.1:4321"
+    assert env[6] == "GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:4321/up/google"
+    assert env[7] == "GEMINI_API_BASE_URL=http://127.0.0.1:4321/up/google"
+    assert env[8] == "DEEPSEEK_BASE_URL=http://127.0.0.1:4321/up/deepseek"
+    assert env[9] == "TRANSFUSION_PROXY_URL=http://127.0.0.1:4321"
 }
 
 test "CLI preserves native tool search only for the official Anthropic upstream" {
     let base = "export ANTHROPIC_BASE_URL=http://127.0.0.1:4321 OPENAI_BASE_URL=http://127.0.0.1:4321"
     let official = ProxyConfig {}
     let env = build_child_env([("PATH", "/bin")], 4321, official)
-    assert env.len() == 5 && env[4] == "ENABLE_TOOL_SEARCH=true"
+    assert env.len() == 8 && env[7] == "ENABLE_TOOL_SEARCH=true"
     assert build_export_line([("PATH", "/bin")], 4321, official) == "$base ENABLE_TOOL_SEARCH=true"
     for value in ["", "true", "false", "auto"] {
-        assert build_child_env([("ENABLE_TOOL_SEARCH", value.clone())], 4321, official).len() == 4
+        assert build_child_env([("ENABLE_TOOL_SEARCH", value.clone())], 4321, official).len() == 7
         assert build_export_line([("ENABLE_TOOL_SEARCH", value.clone())], 4321, official) == base
     }
     // A custom upstream may reject deferred tools, and older clients do not retry without them.
     let forced = ProxyConfig { force_upstream: .Some("https://gateway.example") }
     let custom = ProxyConfig { anthropic_upstream: "https://gateway.example" }
-    assert build_child_env([("PATH", "/bin")], 4321, forced).len() == 4
-    assert build_child_env([("PATH", "/bin")], 4321, custom).len() == 4
+    assert build_child_env([("PATH", "/bin")], 4321, forced).len() == 7
+    assert build_child_env([("PATH", "/bin")], 4321, custom).len() == 7
     assert build_export_line([("PATH", "/bin")], 4321, forced) == base
 }
 
@@ -327,8 +332,10 @@ test "Short cache applies only to the wrapped conversation and only on explicit 
     assert !b.short_cache && b.cmd[1] == "--short-cache"
     let vars: Vec<(str, str)> = [("CLAUDE_CODE_PROMPT_CACHE_TTL", "1h"), ("CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL", "1h")]
     let env = child_env_with_cache(vars.view_of(), 4321, a.cfg, a.short_cache, a.no_title)
-    assert env.len() == 6 && env[5] == "CLAUDE_CODE_PROMPT_CACHE_TTL=5m"
+    assert env.len() == 9 && env[8] == "CLAUDE_CODE_PROMPT_CACHE_TTL=5m"
     assert env[0] == "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=1h"
+    assert env.contains("GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:4321/up/google")
+    assert env.contains("DEEPSEEK_BASE_URL=http://127.0.0.1:4321/up/deepseek")
     assert build_child_env(vars.view_of(), 4321, b.cfg)[0] == "CLAUDE_CODE_PROMPT_CACHE_TTL=1h"
 }
 
@@ -419,9 +426,18 @@ test "title suppression belongs to the print child only and preserves tools" {
     assert a.no_title && a.cmd.len() == 6 && a.cmd[2] == "--mcp-config"
     let vars: Vec<(str, str)> = [("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "0"), ("ENABLE_TOOL_SEARCH", "auto")]
     let env = child_env_with_cache(vars.view_of(), 4321, a.cfg, false, true)
-    assert env.len() == 5 && env[0] == "ENABLE_TOOL_SEARCH=auto" && env[4] == "CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1"
+    assert env.len() == 8 && env[0] == "ENABLE_TOOL_SEARCH=auto" && env[7] == "CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1"
     assert build_child_env(vars.view_of(), 4321, a.cfg)[0] == "CLAUDE_CODE_DISABLE_TERMINAL_TITLE=0"
     assert parse_cli_args(["run", "--no-title", "claude"]) is .Err(_)
     assert parse_cli_args(["run", "--no-title", "codex", "exec", "task"]) is .Err(_)
     assert parse_cli_args(["--no-title"]) is .Err(_)
+}
+
+test "run --lean picks model-specific Claude compaction windows for Sonnet and Haiku" {
+    let .Ok(.Run(s)) = parse_cli_args(["run", "--lean", "--", "claude", "--model", "claude-sonnet-5-6"]) else { assert false; return }
+    assert s.cmd[1] == "--autocompact" && s.cmd[2] == "160000"
+    let .Ok(.Run(h)) = parse_cli_args(["run", "--lean", "--", "claude", "--model=claude-haiku-5-5"]) else { assert false; return }
+    assert h.cmd[1] == "--autocompact" && h.cmd[2] == "90000"
+    let .Ok(.Run(o)) = parse_cli_args(["run", "--lean", "--", "claude", "--model", "claude-opus-5-6"]) else { assert false; return }
+    assert o.cmd[1] == "--autocompact" && o.cmd[2] == "200000"
 }

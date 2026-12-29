@@ -414,14 +414,23 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
             let prog = std.path.file_name(args[i]) ?? ""
             if prog == "claude" {
                 let has_ac = false
-                for opt in args[i..] {
+                let lean_model = ""
+                let oi: u64 = i
+                while oi < args.len {
+                    let opt = args[oi]
                     if opt == "--" { break }
-                    if opt == "--autocompact" || opt.starts_with("--autocompact=") { has_ac = true; break }
+                    if opt == "--autocompact" || opt.starts_with("--autocompact=") { has_ac = true }
+                    if opt == "--model" && oi + 1 < args.len { lean_model = ascii_to_lower(args[oi + 1]) }
+                    else if opt.starts_with("--model=") { lean_model = ascii_to_lower(opt[8..opt.len()].clone()) }
+                    oi += 1
                 }
                 if !has_ac {
+                    let window = if lean_model.contains("haiku") { "90000" }
+                        else if lean_model.contains("sonnet") { "160000" }
+                        else { "200000" }
                     cmd.push(args[i].clone())
                     cmd.push("--autocompact")
-                    cmd.push("200000")
+                    cmd.push(window)
                     i += 1
                 }
             } else if prog == "codex" {
@@ -582,11 +591,13 @@ pub fn build_child_env(vars: [(str, str)], port: u16, cfg: ProxyConfig) -> Vec<s
 
 // Select the lifetime in the client before turn one. The proxy never rewrites cache breakpoints.
 priv fn child_env_with_cache(vars: [(str, str)], port: u16, cfg: ProxyConfig, short_cache: bool, no_title: bool) -> Vec<str> {
-    let entries: Vec<str> = Vec.with_capacity(vars.len + 6)
+    let entries: Vec<str> = Vec.with_capacity(vars.len + 9)
     for pair in vars {
         let (key, value) = pair
         if key.len() == 0 || key.contains("=") || key.contains("\x00") || value.contains("\x00")
-            || key == "ANTHROPIC_BASE_URL" || key == "OPENAI_BASE_URL" || key == "TRANSFUSION_PROXY_URL" {
+            || key == "ANTHROPIC_BASE_URL" || key == "OPENAI_BASE_URL"
+            || key == "GOOGLE_GEMINI_BASE_URL" || key == "GEMINI_API_BASE_URL"
+            || key == "DEEPSEEK_BASE_URL" || key == "TRANSFUSION_PROXY_URL" {
             continue
         }
         if no_title && key == "CLAUDE_CODE_DISABLE_TERMINAL_TITLE" { continue }
@@ -595,6 +606,9 @@ priv fn child_env_with_cache(vars: [(str, str)], port: u16, cfg: ProxyConfig, sh
     }
     entries.push("ANTHROPIC_BASE_URL=http://127.0.0.1:$port")
     entries.push("OPENAI_BASE_URL=http://127.0.0.1:$port")
+    entries.push("GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:$port/up/google")
+    entries.push("GEMINI_API_BASE_URL=http://127.0.0.1:$port/up/google")
+    entries.push("DEEPSEEK_BASE_URL=http://127.0.0.1:$port/up/deepseek")
     entries.push("TRANSFUSION_PROXY_URL=http://127.0.0.1:$port")
     if needs_tool_search_default(vars, cfg) { entries.push("ENABLE_TOOL_SEARCH=true") }
     if no_title { entries.push("CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1") }
