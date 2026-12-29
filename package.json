@@ -1,0 +1,23 @@
+{
+  "name": "blood-transfusion",
+  "version": "0.1.0",
+  "description": "Local, sub-millisecond, prompt-cache-aware LLM proxy for AI coding agents",
+  "license": "Apache-2.0",
+  "homepage": "https://monabji.github.io/blood-transfusion/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/monabji/blood-transfusion.git"
+  },
+  "bin": {
+    "transfusion": "./scripts/npm/transfusion.js"
+  },
+  "files": [
+    "scripts/npm/transfusion.js",
+    "install.sh",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

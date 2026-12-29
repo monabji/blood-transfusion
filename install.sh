@@ -308,6 +308,7 @@ main() {
     esac
 
     printf '\nGetting started:\n'
+    printf '  transfusion                         # Open the terminal app\n'
     printf '  transfusion audit                   # Offline cost & cache-bust audit\n'
     printf '  transfusion on --mode=balanced      # Enable local sub-ms proxy\n'
     printf '  transfusion receipt --png --copy    # Export & copy shareable receipt card\n'

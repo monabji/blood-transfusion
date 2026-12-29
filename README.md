@@ -7,6 +7,8 @@ https://github.com/user-attachments/assets/d5a0cd22-d4d7-4c19-8b4f-f8a081b5e6dd
 [![Written in Blood](https://img.shields.io/badge/written%20in-Blood%20v0.0.24-bd1a30?style=flat-square)](https://github.com/anomalyco/blood)
 [![Tests](https://img.shields.io/badge/tests-561%20passing-86d8a4?style=flat-square)](BENCHMARKS.md)
 
+**[Visit the website](https://monabji.github.io/blood-transfusion/)**
+
 Every time you message a coding agent, it resends the whole conversation to the AI. That includes old test logs, repeated file reads, and junk files, and you pay for all of it.
 
 Blood Transfusion runs on your computer and strips that clutter before the message leaves. It keeps your prompt cache working, so you keep the discount on repeated text.
@@ -19,13 +21,22 @@ It is a free, 11 MB native program written in [Blood](https://github.com/anomaly
 curl -fsSL https://raw.githubusercontent.com/monabji/blood-transfusion/main/install.sh | sh
 ```
 
-Then run one command in your terminal:
+- **Node.js 18+** · `npx --yes github:monabji/blood-transfusion`
+- **Windows** · Run the curl command inside WSL.
+- **Homebrew on Linux** · `brew install monabji/tap/transfusion`
+- **macOS** · The installer falls back to a [source build](#build-from-source) with Blood v0.0.24 and Git.
+
+## Try it
 
 ```sh
-transfusion
+transfusion audit           # Check past usage offline
+transfusion run -- claude   # Proxy one Claude Code session
+transfusion                 # Open the terminal app
 ```
 
-The terminal app handles everything. You can turn filtering on or off, choose a mode, connect your agents, watch live requests, and see what you saved.
+The first two commands leave your agent settings alone. In the terminal app you can connect agents, switch filtering on or off, watch requests, and see what you saved.
+
+To remove the default install, run `transfusion off && rm -f ~/.local/bin/transfusion`. [Local data](SECURITY.md#local-data) stays on disk.
 
 <img src="assets/app-home.png" alt="Home screen with the on and off switch, filter modes, connected agents, and money saved" width="100%" />
 
@@ -64,6 +75,13 @@ Full results and raw logs are in [`BENCHMARKS.md`](BENCHMARKS.md).
 - It cuts noisy test logs, lockfiles, and repeated file reads. It keeps errors and line numbers untouched. When an agent asks for a specific line range, it gets the full text.
 - If anything goes wrong, it sends your original message unchanged.
 - It spots silent cache breaks and shows the exact text that changed.
+
+## Security & limitations
+
+- The proxy listens on your machine at `127.0.0.1:7777` by default.
+- API keys in authentication headers go to your provider and are never stored. [See what stays on disk](SECURITY.md).
+- Blood v0.0.24 is pre-alpha. Its TLS and cryptography have had no formal independent security audit.
+- For requests over 250 KiB, p95 processing time exceeded 1 ms in [our replay](BENCHMARKS.md).
 
 ## Build from source
 
