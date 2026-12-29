@@ -15,7 +15,7 @@ Blood Transfusion is a local, sub-millisecond, prompt-cache-aware proxy for **Cl
 curl -fsSL https://raw.githubusercontent.com/monabji/blood-transfusion/main/install.sh | sh
 ```
 
-<sub>Prebuilt SHA-256 verified binaries for **macOS Apple Silicon (`darwin-aarch64`)**, **Linux x86_64**, and **Linux ARM64 (`linux-aarch64`)**. Falls back automatically to building from source with [Blood](https://github.com/anomalyco/blood) `v0.0.24`.</sub>
+<sub>Prebuilt SHA-256 verified binaries for **Linux x86_64** and **Linux ARM64 (`linux-aarch64`)**. On macOS or other platforms, the installer falls back automatically to building from source with [Blood](https://github.com/anomalyco/blood) `v0.0.24`.</sub>
 
 ```sh
 transfusion audit --png --copy         # 100% offline Billing Autopsy card from your local agent logs
