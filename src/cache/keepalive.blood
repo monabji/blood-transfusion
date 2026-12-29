@@ -103,6 +103,12 @@ pub fn KeepaliveTable.cancel(mut t: KeepaliveTable, session_id: str) {
     }
 }
 
+pub fn KeepaliveTable.shutdown(mut t: KeepaliveTable) {
+    t.policy.enabled = false
+    t.rows.clear()
+    t.live.clear()
+}
+
 pub fn KeepaliveTable.begin_turn(mut t: KeepaliveTable, session_id: str, generation: u64) {
     t.cancel(session_id)
     for i in 0..t.live.len() {
@@ -202,6 +208,7 @@ pub fn KeepaliveTable.take_due(mut t: KeepaliveTable, now_ms: i64, limit: u64 = 
         t.rows.clear()
         return due
     }
+    if t.len() == 0 { return due }
     let keep: Vec<KeepaliveSession> = []
     let old = std.mem.take(mut t.rows)
     for row in move old {

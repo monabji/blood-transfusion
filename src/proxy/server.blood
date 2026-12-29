@@ -444,6 +444,62 @@ priv fn publish_completed_request(
     }
 }
 
+priv fn keepalive_body(req: http.ClientRequest, encoding: BodyEncoding) -> Option<Vec<u8>> {
+    let .Bytes { data } = req.body else { return .None }
+    if encoding == BodyEncoding.Identity { return build_keepalive_ping_body(data.view_of()) }
+    let .Some(plain) = decode_request_body(data.view_of(), encoding, KEEPALIVE_MAX_BODY_BYTES) else { return .None }
+    build_keepalive_ping_body(plain.view_of())
+}
+
+// The worker never records a trace, URL, headers, response text or transport error.
+priv fn send_keepalive(
+    move due: KeepaliveDue, id: str, cfg: ProxyConfig,
+    store_ch: std.sync.Channel<StoreCommand>, store_healthy: std.sync.Atomic<bool>,
+    live: Option<view std.sync.Mutex<LiveMetricsState>>, dirty: Option<view std.sync.Atomic<u64>>,
+) -> bool needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { http.ClientError } {
+    let start = std.perf.now_ns()
+    let ts_ms = std.time.wall_ns() / 1_000_000i64
+    let req_bytes = due.ping_body.len()
+    let req = http.ClientRequest.new(.Post, due.upstream_url)
+        .with_timeout(http.ClientTimeout { total_ms: 10_000 })
+        .with_bytes_body(move due.ping_body)
+    req.headers = move due.headers
+    req.max_response_bytes = 2_097_152
+    let opened = http.Client.open(req)?
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    if status < 200 || status >= 300 { return false }
+    let tap = ResponseTap.new(TapConfig {
+        route: .AnthropicMessages, status, is_sse: false, is_json: true,
+        encoding: parse_content_encoding(headers.get("content-encoding")),
+        record_body: false, record_max_bytes: 0,
+    })
+    let received = 0u64
+    while true {
+        let chunk = http.Client.read_body(mut body, UPSTREAM_READ_CHUNK_BYTES)?
+        received += chunk.data.len()
+        tap.on_chunk(chunk.data.view_of())
+        if chunk.done { break }
+    }
+    let summary = tap.finish()
+    let model = if summary.model.len() > 0 { summary.model } else { due.model.clone() }
+    let u = summary.usage
+    let cost = compute_cost_usd(.AnthropicMessages, status, model, u)
+    let ok = summary.tap_ok && (u.input > 0 || u.output > 0 || u.cache_read > 0 || u.cache_write > 0)
+    let event = TelemetryEvent {
+        id: id.clone(), ts_ms, session_id: due.session_id.clone(), provider: "anthropic",
+        route: "anthropic.keepalive", method: "POST", path: "/v1/messages", status, model,
+        stream: false, req_bytes, resp_bytes: received, sse_events: 0,
+        orig_est_tokens: 0, sent_est_tokens: 0, api_input: u.input, api_cache_read: u.cache_read,
+        api_cache_write: u.cache_write, api_output: u.output, proxy_us: 0, ttft_ms: 0,
+        total_ms: (std.perf.now_ns() - start) / 1_000_000u64,
+        cost_usd: cost, saved_usd: 0.0 - cost, tap_ok: ok, fail_open: false,
+        trace: Option.None, project: cfg.project.clone(),
+    }
+    publish_completed_request(move event, store_ch, store_healthy.load(.Acquire), cfg.quiet, live, dirty)
+    ok
+}
+
 /// Handles one local TCP client connection with HTTP/1.1 keep-alive, zero-buffer SSE streaming,
 /// passive gzip/zstd/identity usage tapping, fail-open forwarding, and non-blocking telemetry emit.
 pub fn handle_client_connection(
@@ -455,6 +511,7 @@ pub fn handle_client_connection(
     stop_flag: std.sync.Atomic<bool>,
     store_healthy: std.sync.Atomic<bool>,
     cache_mu: view std.sync.Mutex<PrefixCacheState>,
+    parked: view std.sync.Mutex<KeepaliveTable>,
     store_ch: std.sync.Channel<StoreCommand>,
     live_metrics_opt: Option<view std.sync.Mutex<LiveMetricsState>>,
     hud_dirty_opt: Option<view std.sync.Atomic<u64>>,
@@ -643,6 +700,13 @@ pub fn handle_client_connection(
                     body
                 }
 
+                let track = cfg.keepalive && route_info.route == RouteKind.AnthropicMessages && derived_session_id.len() > 0
+                if track {
+                    parked.with { mut t => t.begin_turn(derived_session_id, seq) }
+                }
+                defer {
+                    if track { let _ = parked.with { mut t => t.finish_turn(seq) } }
+                }
                 let up_req = build_upstream_request(
                     cfg,
                     head,
@@ -924,6 +988,24 @@ pub fn handle_client_connection(
                 // the upstream stream reached EOF and the passive usage tap parsed cleanly
                 // (clients like OpenCode may RST right after `data: [DONE]` before `0\r\n\r\n`).
                 let tap_ok_final: bool = summary.tap_ok && upstream_eof
+
+                if track && !meta_fail_open && tap_ok_final && stream_ok && up_status >= 200 && up_status < 300
+                    && (short_cache || summary.usage.cache_write_1h == 0)
+                {
+                    let cached = summary.usage.cache_read.saturating_add(summary.usage.cache_write)
+                    if cached >= cfg.keepalive_min_tokens && keepalive_body(up_req, req_enc) is .Some(ping) {
+                        let headers = up_req.headers.clone()
+                        headers.remove("content-encoding")
+                        headers.remove("idempotency-key")
+                        let now = (std.perf.now_ns() / 1_000_000u64).to_i64()
+                        parked.with { mut t =>
+                            if t.finish_turn(seq) && !stop_flag.load(.Acquire) {
+                                let _ = t.arm(derived_session_id, final_model, now, cached, summary.ended_with_tool_use,
+                                    move ping, up_req.url, headers, seq)
+                            }
+                        }
+                    }
+                }
 
                 if !cfg.quiet {
                     let unpriced: u64 = if is_unpriced_response(route_info.route, up_status, cost_usd, summary.usage) { 1u64 } else { 0u64 }
@@ -1290,6 +1372,10 @@ priv fn serve_connections(
     }
     let cache_mu = std.sync.Mutex.new(move cache_state)
 
+    let parked = std.sync.Mutex.new(KeepaliveTable.new(KeepalivePolicy {
+        enabled: cfg.keepalive && cfg.keepalive_interval_ms > 0, interval_ms: cfg.keepalive_interval_ms, min_cached_tokens: cfg.keepalive_min_tokens,
+    }))
+    let wake = std.sync.Channel.new<bool>(1)
     let updates = std.sync.Channel.new<StartupUpdate>(2)
     let pending = 0u64
     let tick = 0u64
@@ -1315,6 +1401,28 @@ priv fn serve_connections(
         }
 
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // Coalesce ticks. Only this worker claims pings, one at a time, so queued
+        // sessions stay cancellable and no network I/O holds the table lock.
+        if cfg.keepalive {
+            let worker = fork {
+                while wake.recv() ?? false {
+                    let now = (std.perf.now_ns() / 1_000_000u64).to_i64()
+                    while !stop_flag.load(.Acquire) {
+                        let batch = parked.with { mut t => t.take_due(now, 1) }
+                        let item: Option<KeepaliveDue> = try { Option.Some(batch.pop()?) } catch { std.NotFound { .. } => Option.None }
+                        let .Some(due) = move item else { break }
+                        let session_id = due.session_id.clone()
+                        let generation = due.generation
+                        let id = make_req_id(boot_nonce, req_seq.fetch_add(1u64, .Relaxed) + 1u64)
+                        let ok = send_keepalive(move due, id, resolved, store_ch, store_healthy, live, dirty) ?? false
+                        if !ok {
+                            parked.with { mut t => t.cancel_generation(session_id, generation) }
+                        }
+                    }
+                }
+            }
+            workers.push_linear(move worker)
+        }
         let w: u64 = 0
         while w < WORKER_COUNT {
             let t = fork {
@@ -1335,6 +1443,7 @@ priv fn serve_connections(
                         stop_flag,
                         store_healthy,
                         cache_mu,
+                        parked,
                         store_ch,
                         live,
                         dirty,
@@ -1351,6 +1460,7 @@ priv fn serve_connections(
         let last_draw = start
         let last_seen = 0u64
         let last_control = start
+        let last_ping_check = start
         bound_port_out.store(bound_port.to_u64(), .Release)
         let running: bool = true
         while running {
@@ -1379,6 +1489,10 @@ priv fn serve_connections(
                 break
             }
 
+            if cfg.keepalive && (cfg.keepalive_interval_ms < 1000 || std.perf.now_ns() - last_ping_check >= 1_000_000_000u64) {
+                last_ping_check = std.perf.now_ns()
+                let _ = wake.try_send(true)
+            }
             if cfg.control_path.len() > 0 && std.perf.now_ns() - last_control >= 200_000_000u64 {
                 last_control = std.perf.now_ns()
                 // A missing or half-written file keeps the current mode.
@@ -1431,6 +1545,10 @@ priv fn serve_connections(
         }
 
         stop_flag.store(true, .Release)
+        if cfg.keepalive {
+            parked.with { mut t => t.shutdown() }
+        }
+        std.sync.Channel.close(wake)
         // Shutdown order: stop workers first, then close & drain store DB worker.
         std.sync.Channel.close(fd_ch)
         workers.drain_with { move task =>
@@ -1445,6 +1563,8 @@ priv fn serve_connections(
         }
     }
     let _ = collect_startup_updates(updates, mut pending, mut hud, resolved)
+    let _ = std.sync.Mutex.into_inner(move parked)
+    std.sync.Channel.close_drain(move wake) { move tick => let _ = tick }
     std.sync.Channel.release(move updates)
     std.sync.Channel.release(move fd_ch)
     std.sync.Channel.close_drain(move store_ch) { move cmd =>
