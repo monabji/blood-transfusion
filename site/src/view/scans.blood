@@ -1,0 +1,90 @@
+/// The drawing on Under the hood: four samples, as bars, red where the text reaches the AI.
+namespace site.view
+
+/// The lines of the clean text as they would look in the original. A diff puts one sign in front of a line
+/// and a summary puts two spaces.
+priv fn survivors(after: str) -> Set<str> {
+    let kept: Set<str> = Set.new()
+    for l in after.lines() {
+        kept.insert(l.clone())
+        if l.starts_with("+") || l.starts_with(" ") { kept.insert(l[1..].clone()) }
+        if l.starts_with("  ") { kept.insert(l[2..].clone()) }
+    }
+    kept
+}
+
+/// A line without the line number an agent sees in front of it. A diff leaves those out.
+priv fn unnumbered(l: str) -> str {
+    for i in 0..l.len() {
+        let b = l.byte(i)
+        if b == 9u8 { return l[i + 1..].clone() }
+        if b != 32u8 && (b < 48u8 || b > 57u8) { break }
+    }
+    l.clone()
+}
+
+/// One bar, as far in and as long as its line, or nothing for a blank line.
+priv fn bar(l: str, y: u64) -> str {
+    if unnumbered(l).trim().len() == 0 { return "" }
+    let from: u64 = 0
+    let to: u64 = 0
+    let started = false
+    for i in 0..l.len() {
+        let b = l.byte(i)
+        if b == 9u8 { to += 3 } else if b != 32u8 { started = true } else if !started { from += 1 }
+        to += 1
+    }
+    if to > 88 { to = 88 }
+    if !started || to <= from { "" } else { "M$from ${y}h${to - from}" }
+}
+
+/// Draws a text as a column of bars. A long text gets one bar for every few lines, so the bars stay sharp,
+/// and a line that was kept always wins its bar.
+priv fn scan(before: str, after: str, alt: str) -> str {
+    let kept = survivors(after)
+    let total: u64 = 0
+    for _l in before.lines() { total += 1 }
+    let each = total / 130 + 1
+    let gone = ""
+    let stays = ""
+    let y: u64 = 1
+    let n: u64 = 0
+    let grey = ""
+    let red = ""
+    for l in before.lines() {
+        let b = bar(l, y)
+        if b.len() > 0 {
+            if kept.contains(l) || kept.contains(unnumbered(l)) {
+                if red.len() == 0 { red = b }
+            } else if grey.len() == 0 {
+                grey = b
+            }
+        }
+        n += 1
+        if n % each == 0 || n == total {
+            if red.len() > 0 { stays.push(red) } else { gone.push(grey) }
+            grey = ""
+            red = ""
+            y += 1
+        }
+    }
+    "<svg viewBox='0 0 88 $y' preserveAspectRatio='none' role='img' aria-label='$alt'><path d='$gone'/><path class='kept' d='$stays'/></svg>"
+}
+
+priv fn scanned(which: str, name: str, alt: str, words: str) -> str {
+    let sample = pick(which)
+    let done = clean(sample)
+    let a = lines(sample.text)
+    let b = lines(done.comp_text)
+    "<li>${scan(sample.text, done.comp_text, alt)}<div><h3>$name</h3><p class='count'>$a in, <b>$b out</b></p><p>$words</p></div></li>"
+}
+
+pub fn scans() -> str {
+    let out = "<p class='key'><span class='dim'>Taken out</span><span class='lit'>Sent to the AI</span></p><ul class='scans'>"
+    out.push(scanned("log", "A test run", "Test output with only the failed test in red", "Sixty tests passed and one failed. The passes become one line. The failure stays whole."))
+    out.push(scanned("file", "A long code file", "A code file with the start, the end and one function in red", "The function you asked about stays. The others become a note with their names and line numbers."))
+    out.push(scanned("edit", "A file it has read before", "A study plan with a few red lines where it changed", "One day in the plan was edited. The AI gets that line and the ones around it."))
+    out.push(scanned("lock", "A lockfile", "A lockfile with only its first and last lines in red", "Over a thousand lines a computer wrote for itself. The AI gets the size, the package count and a few names."))
+    out.push("</ul>")
+    out
+}

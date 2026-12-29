@@ -4,7 +4,6 @@ namespace site.style
 priv const PAGES: str = r##"
 /* Under the hood */
 .under-the-hood{--page:#200106;--soft:#cdb9b8;--rule:rgba(244,214,214,.2)}
-.under-the-hood .choices [aria-pressed=true]{color:#200106}
 .where{margin:0;display:grid;grid-template-columns:1fr 1fr;column-gap:clamp(2rem,5vw,6rem)}
 .where div{display:grid;grid-template-columns:8rem minmax(0,1fr);gap:1rem;align-items:baseline;padding:.75rem 0;border-top:1px solid var(--rule)}
 .where dt{font:500 1.25rem/1.2 var(--serif)}

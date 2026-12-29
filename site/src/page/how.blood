@@ -16,7 +16,7 @@ pub fn how() -> Page {
     main.push("</ol>\n<section class=\"part\"><h2>One test run, before and after</h2>${site.view.squeeze()}</section>\n")
     main.push("<section class=\"part split\"><div><h2>You get the discount on repeats</h2><p>AI companies charge far less for text they have seen before, as long as every letter matches. Transfusion crushes each piece once and sends that same copy every time, so the discount sticks.</p></div>")
     main.push("<div><h2>Your message always gets through</h2><p>Transfusion holds on to your original message. If anything goes wrong, it sends that one instead, and your agent keeps working.</p></div></section>\n")
-    main.push(next([(hood, "Try the filters yourself"), (bench, "See what it saves")]))
+    main.push(next([(hood, "See what it takes out"), (bench, "See what it saves")]))
     Page {
         tab: .How
         title: "How Blood Transfusion works"

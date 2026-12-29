@@ -5,7 +5,6 @@ namespace site.view
 
 pub fn render(name: str, s: site.core.State) -> str {
     match name {
-        "play" => play(s),
         "ask" => ask(s),
         "install" => install(s),
         _ => "",

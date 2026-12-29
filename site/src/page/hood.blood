@@ -7,8 +7,17 @@ fn hidden(name: str, value: str) -> str {
 pub fn hood() -> Page {
     let ask = href(.Hood, .Questions)
     let repo = site.data.REPO
-    let main = lead("Under the hood", "Pick something your agent might read and see what is left. This page runs the same filters you install. Red lines are the notes left where something was taken out.")
-    main.push("<section class=\"part\" id=\"filters\">${exhibit("play", "", hidden("sample", "log"))}</section>\n")
+    let main = lead("Under the hood", "Most of what your agent reads is repeats and filler. Here are four things it reads all day, drawn from top to bottom. The red parts are what the AI gets.")
+    main.push("<section class=\"part\" id=\"filters\">${site.view.scans()}</section>\n")
+    main.push(r##"<section class="part" id="rules"><h2>The rules it follows</h2><dl class="where">
+<div><dt>Errors</dt><dd>A failed test, its message and the line that caused it stay in full</dd></div>
+<div><dt>Line numbers</dt><dd>Code keeps its original line numbers, so edits land right</dd></div>
+<div><dt>Gaps</dt><dd>Each cut leaves a short note that says what was there</dd></div>
+<div><dt>Requests</dt><dd>When your agent asks for certain lines of a file, it gets all of them</dd></div>
+<div><dt>Results</dt><dd>Fixed rules, so the same text always comes out the same way</dd></div>
+<div><dt>Speed</dt><dd>About 0.3 milliseconds for a large 200 KB message</dd></div>
+</dl></section>
+"##)
     main.push("<section class=\"part split\"><div id=\"cache\"><h2>Why old text never changes</h2><p>AI companies remember the start of your conversation and charge very little for it. If one letter changes, everything after it goes back to full price. Transfusion never edits what it has already sent.</p>${site.view.prefix()}</div>")
     main.push("<div id=\"faults\"><h2>Why it can't block you</h2><p>The original message is kept until the clean one is ready. If a filter fails or the disk is full, the original goes out as if Transfusion wasn't there.</p>${site.view.bypass()}</div></section>\n")
     main.push(r##"<section class="part" id="map"><h2>Where everything lives</h2><dl class="where">
@@ -24,7 +33,7 @@ pub fn hood() -> Page {
     Page {
         tab: .Hood
         title: "Under the hood of Blood Transfusion"
-        about: "Run Blood Transfusion's real filters in your browser and see how it keeps your costs low and your messages moving."
+        about: "See what Blood Transfusion takes out of a test run, a long file, a repeat read and a lockfile, and the rules it follows."
         main
     }
 }

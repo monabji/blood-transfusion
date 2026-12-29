@@ -109,6 +109,6 @@ pub const FAQ: [Qa; 25] = [
     },
     Qa {
         id: "blood", group: 3, ask: "Why is it written in Blood?"
-        answer: "<p>Blood is a programming language that makes small, fast programs. It also checks that the part doing the cleaning can never open your files or go online.</p><p>This website is written in it too, and the demo under the hood runs the same filters as the real thing.</p>"
+        answer: "<p>Blood is a programming language that makes small, fast programs. It also checks that the part doing the cleaning can never open your files or go online.</p><p>This website is written in it too, and the pictures <a href=\"../under-the-hood/\">under the hood</a> are drawn by the same filters you install.</p>"
     },
 ]

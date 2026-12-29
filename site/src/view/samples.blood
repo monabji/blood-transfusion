@@ -1,5 +1,5 @@
-/// The demo on Under the hood. It runs the proxy's own filters, compiled from ../src/compress, on one of
-/// three samples.
+/// The samples that the pictures are drawn from, and the proxy's own filters, compiled from ../src/compress,
+/// that clean them.
 namespace site.view
 
 priv struct Sample {
@@ -61,6 +61,29 @@ priv fn study_plan(edited: str) -> str {
     out
 }
 
+/// A lockfile as npm writes it, with 160 made-up packages.
+priv fn lockfile() -> str {
+    let firsts = ["json", "path", "date", "color", "fetch", "stream", "cache", "event", "string", "async"]
+    let lasts = ["utils", "parse", "core", "loader", "types", "merge", "helper", "format"]
+    let out = "{\n  \"name\": \"notes-app\",\n  \"version\": \"2.1.0\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n"
+    let n: u64 = 0
+    for a in firsts {
+        for b in lasts {
+            for tail in ["", "-lite"] {
+                n += 1
+                let v = "${n % 7 + 1}.${n * 5 % 13}.${n * 3 % 10}"
+                let end = if n == 160 { "" } else { "," }
+                out.push("    \"node_modules/$a-$b$tail\": {\n      \"version\": \"$v\",\n      \"resolved\": \"https://registry.npmjs.org/$a-$b$tail/-/$a-$b$tail-$v.tgz\",\n      \"integrity\": \"sha512-${n * 7919}${n * 104729}${n * 1299709}==\",\n")
+                if n % 3 == 0 { out.push("      \"dev\": true,\n") }
+                if n % 4 == 0 { out.push("      \"dependencies\": {\n        \"$a-core\": \"^$v\"\n      },\n") }
+                out.push("      \"license\": \"MIT\"\n    }$end\n")
+            }
+        }
+    }
+    out.push("  }\n}\n")
+    out
+}
+
 priv fn pick(which: str) -> Sample {
     match which {
         "file" => Sample {
@@ -71,6 +94,7 @@ priv fn pick(which: str) -> Sample {
             tool: "Read", path: "biology/plan.md", text: numbered(study_plan("yes")), before: numbered(study_plan("no"))
             asked: "I swapped Thursday for a practice exam. Read my study plan again."
         },
+        "lock" => Sample { tool: "Read", path: "package-lock.json", text: lockfile(), asked: "Which packages does this use?" },
         _ => Sample { tool: "Bash", text: test_log(), asked: "Run the tests for my notes app." },
     }
 }
@@ -95,47 +119,6 @@ priv fn lines(text: str) -> str {
     if n == 1 { "1 line" } else { "$n lines" }
 }
 
-priv fn play(s: site.core.State) -> str {
-    let which = s.get("sample", "log")
-    let sample = pick(which)
-    let done = clean(sample)
-    let left = site.core.fixed(done.comp_text.len().to_f64() * 100.0 / sample.text.len().to_f64(), 0)
-    let out = "<div class='play'><div class='bar'>"
-    out.push(choices("sample", which, [("log", "A test run"), ("file", "A long file"), ("edit", "Notes I just edited")]))
-    out.push("<p>The AI reads $left percent of it.</p></div>")
-    out.push(panes(sample.text, done.comp_text))
-    out.push("</div>")
-    out
-}
-
-/// Both versions side by side. On the left, lines that did not survive are dimmed. On the
-/// right, the notes Transfusion left behind are red.
-priv fn panes(before: str, after: str) -> str {
-    let kept: Set<str> = Set.new()
-    for l in after.lines() { kept.insert(l.clone()) }
-    let left = ""
-    let cutting = false
-    for l in before.lines() {
-        let gone = !kept.contains(l) && l.len() > 0
-        if gone != cutting && l.len() > 0 {
-            left.push(if gone { "<s>" } else { "</s>" })
-            cutting = gone
-        }
-        left.push(site.core.esc(l))
-        left.push("\n")
-    }
-    if cutting { left.push("</s>") }
-    let right = ""
-    for l in after.lines() {
-        let text = site.core.esc(l)
-        let note = l.contains("[transfusion:") || l.contains("omitted by transfusion") || l.contains("rows omitted")
-        right.push(if note { "<mark>$text</mark>\n" } else { "$text\n" })
-    }
-    let a = lines(before)
-    let b = lines(after)
-    "<div class='panes'><section><h3>What your agent collected</h3><p>$a</p><pre tabindex='0'>$left</pre></section><section><h3>What the AI reads</h3><p>$b</p><pre tabindex='0'>$right</pre></section></div>"
-}
-
 test "an edited note comes back as a short diff" {
     let s = pick("edit")
     let done = clean(s)
@@ -148,4 +131,10 @@ test "the long file keeps the function you asked about" {
     let done = clean(pick("file"))
     assert(done.comp_text.contains("bust_mask_tokens"))
     assert(done.comp_text.contains("omitted by transfusion"))
+}
+
+test "a lockfile becomes a short summary" {
+    let done = clean(pick("lock"))
+    assert(done.comp_text.contains("lockfile compacted"))
+    assert(done.comp_text.contains("entries: 160"))
 }
