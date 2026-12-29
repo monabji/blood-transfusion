@@ -25,6 +25,8 @@ priv const COMPACT_CLAUDE_LEFT: u64 = 62_000u64
 priv const COMPACT_CLAUDE_KEPT: u64 = 24_000u64
 /// Where Sonnet 5.6 compacts in the balanced profile of `transfusion tune`, about 33K below its 193K window.
 pub const COMPACT_SONNET_TOKENS: u64 = 160_000u64
+/// Configured `autoCompactWindow` for Sonnet 5.6 in the balanced profile (~33K above `COMPACT_SONNET_TOKENS`).
+pub const COMPACT_SONNET_WINDOW: u64 = 193_000u64
 priv const COMPACT_CODEX_LEFT: u64 = 45_000u64
 priv const COMPACT_CODEX_KEPT: u64 = 12_000u64
 priv const COMPACT_SUMMARY_TOKENS: u64 = 8_000u64
@@ -2248,7 +2250,7 @@ pub fn build_audit_report(lean: LeanReport, claude_settings_text: str, codex_con
                 if m.kind != kind || m.requests == 0u64 { continue }
                 let shown = m.clone()
                 if linked || shown.hour_write_usd < 0.0 { shown.hour_write_usd = 0.0 }
-                if (!claude_off && !config_over(sonnet_window, COMPACT_SONNET_TOKENS)) || shown.compact_usd < 0.0 { shown.compact_usd = 0.0 }
+                if (!claude_off && !config_over(sonnet_window, COMPACT_SONNET_WINDOW)) || shown.compact_usd < 0.0 { shown.compact_usd = 0.0 }
                 r.models.push(shown)
             }
         }

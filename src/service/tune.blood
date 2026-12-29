@@ -53,7 +53,7 @@ priv struct TuneModelWindow {
 // 100,000 is the smallest window Claude Code accepts. It ignores a lower one, and the model then falls back to the
 // top-level window. Compaction starts about 33K below the window, so Sonnet targets ~160K (Balanced) or ~140K (Max).
 priv const TUNE_CLAUDE_MODELS: [TuneModelWindow; 2] = [
-    TuneModelWindow { model: "claude-sonnet-5-6", balanced: 193_000, max: 173_000, impact: "Claude Code compacts about 33K below the window, near 160K on Balanced or 140K on Max" },
+    TuneModelWindow { model: "claude-sonnet-5-6", balanced: COMPACT_SONNET_WINDOW, max: 173_000, impact: "Claude Code compacts about 33K below the window, near 160K on Balanced or 140K on Max" },
     TuneModelWindow { model: "claude-haiku-5-5", balanced: 100_000, max: 100_000, impact: "stays below Haiku 5.5's 100K 5x price cliff" },
 ]
 

@@ -174,6 +174,8 @@ test "receipt png: CLI rejects formats that conflict" {
     assert parse_cli_args(["receipt", "--md", "--png"]) is .Err(_)
     assert parse_cli_args(["receipt", "--markdown", "--svg"]) is .Err(_)
     assert parse_cli_args(["receipt", "--md", "--out", "card.png"]) is .Err(_)
+    assert parse_cli_args(["receipt", "--md", "--out", "notes.md"]) is .Err(_)
+    assert parse_cli_args(["receipt", "--markdown", "--out", "card.svg"]) is .Err(_)
     assert parse_cli_args(["stats", "--png"]) is .Err(_)
 }
 

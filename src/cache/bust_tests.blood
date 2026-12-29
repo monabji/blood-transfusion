@@ -206,6 +206,15 @@ test "bust tracker: no alert for compaction, a huge append, a subagent, a failed
     let _ = std.sync.Mutex.into_inner(move t)
     let .Some(b) = got else { assert false; return }
     assert b.culprit == "Timestamp drift in messages[0]"
+    // An older overlapping turn finishing after a newer warm turn must not erase the newer snapshot.
+    let ooo = std.sync.Mutex.new(BustTracker {})
+    let warm_body = "{\"system\":\"v2\",\"messages\":[$BUST_T_USER]}"
+    assert observe_cache_turn(ooo, bust_t_next(2_000, UsageTokens { input: 500, cache_read: 9_500 }), warm_body) is .None
+    assert observe_cache_turn(ooo, bust_t_next(1_000, UsageTokens { input: 10_000 }), BUST_T_ONE) is .None
+    let after = observe_cache_turn(ooo, bust_t_next(3_000, UsageTokens { input: 10_000 }), "{\"system\":\"v3\",\"messages\":[$BUST_T_USER]}")
+    let _ = std.sync.Mutex.into_inner(move ooo)
+    let .Some(kept) = after else { assert false; return }
+    assert kept.prev_request_id == "req_2000" && kept.before_snippet.contains("v2") && kept.after_snippet.contains("v3")
 }
 
 priv fn bust_t_big(filler: str, tail: str) -> str {
@@ -217,7 +226,7 @@ test "bust tracker: keeps 16 conversations and 512 KiB each, with tools and syst
     for i in 0..20u64 {
         bust_put(mut t, BustSnap { turn: BustTurn { key: "k$i", at_ms: 100 + i.to_i64() } })
     }
-    assert t.snaps.len() == 16 && (bust_take(mut t, BustTurn { key: "k3" }, "") is .None) && (bust_take(mut t, BustTurn { key: "k4" }, "") is .Some(_))
+    assert t.snaps.len() == 16 && (bust_take(mut t, BustTurn { key: "k3", at_ms: 200 }, "") is .None) && (bust_take(mut t, BustTurn { key: "k4", at_ms: 200 }, "") is .Some(_))
     // Claude Code sends messages before system and tools.
     let filler = std.text.repeat("word ", 150_000)
     let wire = bust_capture(.AnthropicMessages, bust_t_big(filler, "one"))

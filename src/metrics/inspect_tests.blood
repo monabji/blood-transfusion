@@ -180,6 +180,11 @@ test "cache diff card points at the first difference in wide and narrow terminal
     r.busts[0].penalty_x = 0.0
     assert render_cache_diff_report(r, .{ width: 100, color: false }).contains("unpriced model")
     assert render_cache_diff_json(r).contains("\"wasted_usd\":null")
+    r.busts[0].penalty_x = 1.0 / 0.0
+    r.busts[0].wasted_usd = 0.0 / 0.0
+    let nonfinite = render_cache_diff_json(r)
+    assert nonfinite.contains("\"wasted_usd\":null") && nonfinite.contains("\"penalty_x\":null")
+    let _ = std.json.decode<std.json.Value>(nonfinite)?
 }
 
 test "cache diff command: empty, legacy and full databases, ids and prefixes" {
@@ -213,6 +218,7 @@ test "cache diff command: empty, legacy and full databases, ids and prefixes" {
                     bust.request_id = "req-$i"
                     bust.ts = i.to_i64()
                     if i == 504 { bust.before_snippet = "Cookie: a=b"; bust.culprit = "x-api-key: abcdef" }
+                    if i == 502 { bust.culprit = "\x1b[31mSystem prompt drift" }
                     ev.bust = Option.Some(move bust)
                     insert_telemetry_event(ev)?
                 }
@@ -221,12 +227,17 @@ test "cache diff command: empty, legacy and full databases, ids and prefixes" {
             let .Ok(all) = read_cache_busts_ro(path, "last", 500) else { assert false; return }
             assert all.len() == 500 && all[0].request_id == "req-504" && all[499].request_id == "req-5"
             assert all[0].before_snippet == BUST_WITHHELD && all[0].culprit == "Change in system"
+            assert !all[2].culprit.contains("\x1b") && all[2].culprit == "System prompt drift"
             let want = cache_diff_fixture()
             want.request_id = "req-503"
             want.ts = 503
             assert all[1] == want
             assert run_inspect_cache_diff_command(path, "req-77", opts) == 0
             assert run_inspect_cache_diff_command(path, "req-7", opts) == 0
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_inspect_cache_diff_command(path, "req-7", .{ json: true, ..opts }) == 0
+            let exact_json = std.sys.Stdio.Capture.stdout_text()?
+            assert exact_json.contains("\"request_id\":\"req-7\"") && !exact_json.contains("\"request_id\":\"req-77\"")
             assert run_inspect_cache_diff_command(path, "req-", opts) == 1
             assert run_inspect_cache_diff_command(path, "absent", opts) == 1
             std.sys.Stdio.Capture.clear_stdout()

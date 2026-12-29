@@ -114,7 +114,10 @@ priv fn bust_take(mut t: BustTracker, turn: BustTurn, thread: str) -> Option<Bus
     let newest = -1i64
     for i in 0..t.snaps.len() {
         if t.snaps[i].turn.key != turn.key { continue }
-        if t.snaps[i].thread == thread { return try { .Some(t.snaps.swap_remove(i)?) } catch { std.NotFound { .. } => .None } }
+        if t.snaps[i].thread == thread {
+            if t.snaps[i].turn.at_ms > turn.at_ms { return .None }
+            return try { .Some(t.snaps.swap_remove(i)?) } catch { std.NotFound { .. } => .None }
+        }
         if t.snaps[i].turn.at_ms > newest {
             newest = t.snaps[i].turn.at_ms
             other = Option.Some(i)

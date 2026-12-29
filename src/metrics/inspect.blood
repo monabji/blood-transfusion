@@ -374,9 +374,11 @@ pub fn render_cache_diff_json(r: CacheDiffReport) -> str {
         cache_diff_json_num(mut out, "curr_hit_pct", show_tenths(b.curr_hit_tenths))
         cache_diff_json_num(mut out, "gap_ms", "${b.gap_ms}")
         cache_diff_json_num(mut out, "missed_tokens", "${b.missed_tokens}")
-        let priced = b.penalty_x > 0.0
-        cache_diff_json_num(mut out, "wasted_usd", if priced { std.json.encode(b.wasted_usd) } else { "null" })
-        cache_diff_json_num(mut out, "penalty_x", if priced { std.json.encode(b.penalty_x) } else { "null" })
+        let penalty = safe_f64(b.penalty_x)
+        let wasted = safe_f64(b.wasted_usd)
+        let priced = penalty > 0.0
+        cache_diff_json_num(mut out, "wasted_usd", if priced { std.json.encode(wasted) } else { "null" })
+        cache_diff_json_num(mut out, "penalty_x", if priced { std.json.encode(penalty) } else { "null" })
         cache_diff_json_str(mut out, "before_snippet", inspect_clean(b.before_snippet))
         cache_diff_json_str(mut out, "after_snippet", inspect_clean(b.after_snippet))
         cache_diff_json_str(mut out, "fix", cache_bust_fix(b.kind))
@@ -400,9 +402,12 @@ pub fn run_inspect_cache_diff_command(db_path: str, target: str, opts: InspectOp
             std.sys.Stdio.eprintln("transfusion inspect: no cache bust recorded for that request. List them with transfusion inspect --cache-diff --all")
             return 1u8
         }
-        if busts.len() > 1u64 && busts[0].request_id != target {
-            std.sys.Stdio.eprintln("transfusion inspect: ambiguous request prefix. Try a longer ID.")
-            return 1u8
+        if busts.len() > 1u64 {
+            if busts[0].request_id != target {
+                std.sys.Stdio.eprintln("transfusion inspect: ambiguous request prefix. Try a longer ID.")
+                return 1u8
+            }
+            busts = [busts[0].clone()]
         }
     }
     let report = CacheDiffReport { totals, total_busts, busts }

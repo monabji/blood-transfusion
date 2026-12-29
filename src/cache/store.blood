@@ -513,12 +513,13 @@ pub fn insert_telemetry_event(ev: TelemetryEvent) needs { sql.Db } fails { sql.E
 /// Stores one bust and keeps the newest 500. Text that still looks sensitive is dropped, never the measurement.
 priv fn insert_cache_bust(b: CacheBust) needs { sql.Db } fails { sql.Error } {
     let hide = unsafe_inspection_text(b.before_snippet) || unsafe_inspection_text(b.after_snippet)
-    let culprit = if unsafe_inspection_text(b.culprit) { "Change in ${b.section}" } else { b.culprit.clone() }
+    let section = sanitize_terminal_text(b.section)
+    let culprit = sanitize_terminal_text(if unsafe_inspection_text(b.culprit) { "Change in $section" } else { b.culprit.clone() })
     let _ = sql.exec(
         "INSERT INTO cache_busts(request_id, prev_request_id, ts, session_id, provider, model, kind, section, byte_offset, culprit, prev_hit_tenths, curr_hit_tenths, gap_ms, missed_tokens, wasted_usd, penalty_x, before_snippet, after_snippet) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             sql.text(b.request_id), sql.text(b.prev_request_id), sql.int(b.ts), sql.text(b.session_id),
-            sql.text(b.provider), sql.text(b.model), sql.text(b.kind), sql.text(b.section),
+            sql.text(b.provider), sql.text(sanitize_terminal_text(b.model)), sql.text(b.kind), sql.text(section),
             sql.int(u64_to_i64_clamped(b.byte_offset)), sql.text(culprit),
             sql.int(u64_to_i64_clamped(b.prev_hit_tenths)), sql.int(u64_to_i64_clamped(b.curr_hit_tenths)),
             sql.int(u64_to_i64_clamped(b.gap_ms)), sql.int(u64_to_i64_clamped(b.missed_tokens)),

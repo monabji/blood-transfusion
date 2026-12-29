@@ -351,11 +351,10 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
     }
     if receipt {
         if !ro.svg && std.text.ends_with(ascii_to_lower(svg_out), ".png") { ro.png = true }
+        else if !ro.png && svg_out.len() > 0 { ro.svg = true }
         if ro.svg && ro.png { return .Err("receipt cannot combine --svg and --png") }
-        if ro.markdown && (ro.svg || ro.png) { return .Err("receipt cannot combine --markdown with --svg or --png") }
-        if ro.png {
-            if svg_out.len() == 0 && !copy { svg_out = "receipt.png" }
-        } else if svg_out.len() > 0 { ro.svg = true }
+        if ro.markdown && (ro.svg || ro.png) { return .Err("receipt cannot combine --markdown with --svg, --png or --out") }
+        if ro.png && svg_out.len() == 0 && !copy { svg_out = "receipt.png" }
         return .Ok(.Receipt(ReceiptArgs { db_path: cfg.db_path, opts: ro, color_choice, copy, svg_out }))
     }
     if lean || audit {
@@ -443,7 +442,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
                 }
                 if !has_ac {
                     let window = if lean_model.contains("haiku") { "100000" }
-                        else if lean_model.contains("sonnet") { "193000" }
+                        else if lean_model.contains("sonnet") { "$COMPACT_SONNET_WINDOW" }
                         else { "200000" }
                     cmd.push(args[i].clone())
                     cmd.push("--autocompact")
