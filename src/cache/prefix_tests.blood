@@ -2649,7 +2649,7 @@ test "large screenshot scan preserves fingerprints and metadata" {
             let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
             defer { let _ = std.sync.Mutex.into_inner(move mu) }
             for _ in 0..2u64 {
-                let r = process_request_prefix_mode_with_policy(.AnthropicMessages, b.view_of(), "", "", .Safe, .MemoryOnly, mu, .None, true)
+                let r = process_request_prefix_mode_with_policy(.AnthropicMessages, b.view_of(), "", "", .Safe, .MemoryOnly, mu, .None, .InjectIfMissing)
                 assert !r.fail_open && r.model == "claude-opus" && r.stream && r.rewritten is .None
                 assert r.session_id == (if first { "sess_f7d20082779a54fff7c159b9" } else { "sess_384541e332f4d0e68387dda6" })
             }

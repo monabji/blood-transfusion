@@ -104,6 +104,7 @@ priv fn mock_handle_conn(move fd: std.os.Fd, client_closed: std.sync.Atomic<bool
             let sent = std.text.from_utf8_lossy(decoded.view_of())
             ok = enc == (if target.contains("packed=zstd") { BodyEncoding.Zstd } else { BodyEncoding.Gzip })
                 && sent.contains("passing/progress lines omitted") && sent.contains("FAILED")
+                && (if path == "/v1/messages" { sent.contains(CACHE_INSERT) } else { sent.contains(r#""service_tier":"default""#) })
         }
         if !ok {
             let _ = send_error_response(fd, 400, "wrong encoding or unfiltered body")
@@ -335,8 +336,8 @@ priv fn run_e2e_requests(proxy_port: u16) -> str needs { http.Tls, http.HostLook
         if st3 != 200 { return "r3 status=$st3" }
 
         let log = w4b_json_str(make_p3_pytest_log())
-        let ant = "{\"model\":\"claude-sonnet-4-20250514\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"test\"},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"a\",\"content\":$log}]}]}"
-        let resp = "{\"model\":\"gpt-4.1\",\"input\":[{\"role\":\"user\",\"content\":\"test\"},{\"type\":\"function_call_output\",\"call_id\":\"a\",\"output\":$log}]}"
+        let ant = "{\"model\":\"claude-sonnet-4-20250514\",\"system\":\"${w4b_repeat("a", 4100u64)}\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"test\"},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"a\",\"content\":$log}]}]}"
+        let resp = "{\"model\":\"gpt-4.1\",\"service_tier\":\"priority\",\"input\":[{\"role\":\"user\",\"content\":\"test\"},{\"type\":\"function_call_output\",\"call_id\":\"a\",\"output\":$log}]}"
         for (route, codec, payload) in [("messages", "gzip", ant), ("responses", "gzip", resp.clone()), ("responses", "zstd", resp), ("responses", "broken", "")] {
             let wire = match codec {
                 "broken" => std.bytes.of_str("broken frame"),
@@ -453,6 +454,7 @@ test "loopback E2E proxy verifies gzip SSE tap, OpenAI normalization, fail-open,
             db_path: db_path.clone(),
             no_db: false,
             record: true,
+            standard_tier: true,
             record_max_bytes: DEFAULT_RECORD_MAX_BYTES,
             allow_http: true,
             allow_private_ips: true,

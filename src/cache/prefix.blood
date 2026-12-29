@@ -3355,6 +3355,14 @@ priv fn hydrate_db_block_entry(row: CompressedBlockRow, fallback_orig_bytes: u64
     }
 }
 
+/// Live requests leave client-managed breakpoints alone. Offline replay can still
+/// reproduce the earlier adaptive one-hour to five-minute lifetime policy.
+@derive(Copy, std.Eq)
+pub enum CacheMarkerPolicy {
+    AdaptiveLifetime,
+    InjectIfMissing,
+}
+
 /// Production entrypoint with explicit `StorePolicy`:
 /// - `StorePolicy.Unavailable`: fails open immediately (zero compression, zero `tools[]` minification).
 /// - `StorePolicy.MemoryOnly` (`--no-db`): never evicts a pinned block or policy. Once one does not fit, every
@@ -3373,14 +3381,15 @@ pub fn process_request_prefix_mode_with_policy(
     store_policy: StorePolicy,
     cache_mu: view std.sync.Mutex<PrefixCacheState>,
     store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
-    inject_cache: bool = false,
+    marker_policy: CacheMarkerPolicy = .AdaptiveLifetime,
 ) -> PrefixProcessResult {
     let res = process_request_prefix_fixed_repair(
-        route, body, content_encoding, client_session_id, mode, store_policy, cache_mu, store_ch_opt, false,
+        route, body, content_encoding, client_session_id, mode, store_policy, cache_mu, store_ch_opt, false, marker_policy,
     )
     // The live proxy alone requests wire metadata. Offline compression, count_tokens and
     // checkpoint literals continue to describe prompt content without synthetic markers.
-    if inject_cache && route == .AnthropicMessages && !res.fail_open && content_encoding.len() == 0u64 {
+    if marker_policy == .InjectIfMissing && route == .AnthropicMessages && !res.fail_open
+        && (std.text.trim_view(content_encoding).len == 0u64 || ascii_eq_lower(std.text.trim_view(content_encoding), "identity")) {
         let added: Option<Vec<u8>> = try {
             match res.rewritten {
                 .Some(sent) => inject_cache_breakpoints(body, sent.view_of(), mode)?,
@@ -3412,6 +3421,7 @@ priv fn process_request_prefix_fixed_repair(
     cache_mu: view std.sync.Mutex<PrefixCacheState>,
     store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
     preserve_repair_targets: bool,
+    marker_policy: CacheMarkerPolicy = .AdaptiveLifetime,
 ) -> PrefixProcessResult {
     let res = PrefixProcessResult {
         orig_bytes: body.len,
@@ -3467,8 +3477,8 @@ priv fn process_request_prefix_fixed_repair(
     }
     let scan = finish_scan(route, client_session_id, mut state)
     let choice = LifetimeChoice { short: false }
-    if route == RouteKind.AnthropicMessages && mode != transfusion.compress.CompressionMode.Passthrough
-        && scan.fingerprint.valid && !state.top.auto_cache
+    if marker_policy == .AdaptiveLifetime && route == RouteKind.AnthropicMessages
+        && mode != transfusion.compress.CompressionMode.Passthrough && scan.fingerprint.valid && !state.top.auto_cache
     {
         let ends: Vec<u64> = Vec.with_capacity<u64>(state.marks.len())
         for m in state.marks.view_of() { ends.push(m.end) }

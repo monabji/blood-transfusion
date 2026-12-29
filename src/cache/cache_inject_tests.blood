@@ -5,7 +5,7 @@ priv fn cache_test_wire(
     body: str,
     mode: transfusion.compress.CompressionMode = .Safe,
 ) -> str {
-    let r = process_request_prefix_mode_with_policy(.AnthropicMessages, body, "", "", mode, .MemoryOnly, mu, .None, true)
+    let r = process_request_prefix_mode_with_policy(.AnthropicMessages, body, "", "", mode, .MemoryOnly, mu, .None, .InjectIfMissing)
     assert !r.fail_open
     let wire = if r.rewritten is .Some(nb) { std.text.from_utf8_lossy(nb.view_of()) } else { body.clone() }
     assert r.sent_bytes == wire.len()
@@ -39,7 +39,7 @@ test "cache injection respects threshold, passthrough, scalar prompts and count_
     assert cache_test_wire(mu, small) == small
     assert cache_test_wire(mu, body, .Passthrough) == body
     assert cache_test_wire(mu, body) == std.text.replace(body, "\"hi\"", "\"hi\"$CACHE_INSERT")
-    let ct = process_request_prefix_mode_with_policy(.AnthropicCountTokens, body, "", "", .Safe, .MemoryOnly, mu, .None, true)
+    let ct = process_request_prefix_mode_with_policy(.AnthropicCountTokens, body, "", "", .Safe, .MemoryOnly, mu, .None, .InjectIfMissing)
     assert !ct.fail_open && ct.rewritten is .None
     let scalar = "{\"system\":\"literal\",\"tools\":[],\"messages\":[{\"role\":\"user\",\"content\":\"${w4b_repeat("x", 4096u64)}\"}]}"
     assert cache_test_wire(mu, scalar) == scalar
@@ -91,7 +91,15 @@ test "cache injection fails open on malformed, duplicate or incomplete input" {
     let head = "{\"system\":[{\"type\":\"text\",\"text\":\"${w4b_repeat("x", 4096u64)}\"}],"
     for tail in [r#""messages":[]} trailing"#, r#""messages":[{"content":[],"content":[]}]}"#, r#""tools":[],"tools":[]}"#, r#""messages":[{}"#] {
         let body = "$head$tail"
-        let r = process_request_prefix_mode_with_policy(.AnthropicMessages, body, "", "", .Safe, .MemoryOnly, mu, .None, true)
+        let r = process_request_prefix_mode_with_policy(.AnthropicMessages, body, "", "", .Safe, .MemoryOnly, mu, .None, .InjectIfMissing)
         assert r.fail_open && r.rewritten is .None
     }
+}
+
+test "live marker policy leaves a client-managed one-hour message tail alone" {
+    let mu = lt_cache()
+    defer { let _ = std.sync.Mutex.into_inner(move mu) }
+    let body = lt_body(2u64, LT_HOUR, ",\"padding\":\"${w4b_repeat("p", 4200u64)}\"")
+    assert cache_test_wire(mu, body) == body
+    assert cache_test_wire(mu, body) == body
 }
