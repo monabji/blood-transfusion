@@ -103,3 +103,15 @@ test "live marker policy leaves a client-managed one-hour message tail alone" {
     assert cache_test_wire(mu, body) == body
     assert cache_test_wire(mu, body) == body
 }
+
+test "cache injection skips deferred tools and trailing thinking blocks" {
+    let pad = w4b_repeat("x", 4200u64)
+    let body = "{\"model\":\"claude-opus-5-6\",\"tools\":[{\"name\":\"search\",\"description\":\"find\"},{\"name\":\"mcp_deferred\",\"defer_loading\":true,\"description\":\"$pad\"}],\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"step\"}]}]}"
+    let mu = lt_cache()
+    defer { let _ = std.sync.Mutex.into_inner(move mu) }
+    let wire = cache_test_wire(mu, body)
+    // Tool breakpoint lands on non-deferred `search`, never on `mcp_deferred`, and never on `thinking`.
+    assert wire.contains("\"name\":\"search\",\"description\":\"find\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"5m\"}")
+    assert !wire.contains("\"defer_loading\":true,\"description\":\"$pad\",\"cache_control\"")
+    assert !wire.contains("\"thinking\":\"step\",\"cache_control\"")
+}

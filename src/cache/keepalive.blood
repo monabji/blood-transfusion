@@ -211,8 +211,14 @@ pub fn KeepaliveTable.take_due(mut t: KeepaliveTable, now_ms: i64, limit: u64 = 
     if t.len() == 0 { return due }
     let keep: Vec<KeepaliveSession> = []
     let old = std.mem.take(mut t.rows)
+    let max_overdue_ms: i64 = if t.policy.interval_ms >= 60_000i64 { 25_000i64 } else { t.policy.interval_ms * 4i64 }
     for row in move old {
         if row.pings_sent >= row.max_pings {
+            continue
+        }
+        // If wall-clock time jumped well past the 5m TTL (e.g. long thinking turn or laptop sleep),
+        // drop the row rather than firing a cold rewrite ping.
+        if now_ms >= row.next_ping_ms + max_overdue_ms {
             continue
         }
         if now_ms >= row.next_ping_ms && due.len() < limit {
@@ -230,6 +236,7 @@ pub fn KeepaliveTable.take_due(mut t: KeepaliveTable, now_ms: i64, limit: u64 = 
             if next_sent < row.max_pings {
                 let updated = row
                 updated.pings_sent = next_sent
+                updated.last_activity_ms = now_ms
                 updated.next_ping_ms = now_ms + t.policy.interval_ms
                 keep.push(move updated)
             }

@@ -485,7 +485,9 @@ priv fn send_keepalive(
     let model = if summary.model.len() > 0 { summary.model } else { due.model.clone() }
     let u = summary.usage
     let cost = compute_cost_usd(.AnthropicMessages, status, model, u)
-    let ok = summary.tap_ok && (u.input > 0 || u.output > 0 || u.cache_read > 0 || u.cache_write > 0)
+    let warm_hit = u.cache_write <= 2_000u64
+        && (due.cached_tokens == 0u64 || u.cache_read.saturating_mul(2u64) >= due.cached_tokens)
+    let ok = summary.tap_ok && warm_hit && (u.input > 0 || u.output > 0 || u.cache_read > 0 || u.cache_write > 0)
     let event = TelemetryEvent {
         id: id.clone(), ts_ms, session_id: due.session_id.clone(), provider: "anthropic",
         route: "anthropic.keepalive", method: "POST", path: "/v1/messages", status, model,
@@ -997,10 +999,11 @@ pub fn handle_client_connection(
                         let headers = up_req.headers.clone()
                         headers.remove("content-encoding")
                         headers.remove("idempotency-key")
-                        let now = (std.perf.now_ns() / 1_000_000u64).to_i64()
+                        // Schedule from request start (`ts_ms`) using wall clock, matching Anthropic's 5m TTL
+                        // and detecting laptop sleep automatically.
                         parked.with { mut t =>
                             if t.finish_turn(seq) && !stop_flag.load(.Acquire) {
-                                let _ = t.arm(derived_session_id, final_model, now, cached, summary.ended_with_tool_use,
+                                let _ = t.arm(derived_session_id, final_model, ts_ms, cached, summary.ended_with_tool_use,
                                     move ping, up_req.url, headers, seq)
                             }
                         }
@@ -1406,7 +1409,7 @@ priv fn serve_connections(
         if cfg.keepalive {
             let worker = fork {
                 while wake.recv() ?? false {
-                    let now = (std.perf.now_ns() / 1_000_000u64).to_i64()
+                    let now = std.time.wall_ns() / 1_000_000i64
                     while !stop_flag.load(.Acquire) {
                         let batch = parked.with { mut t => t.take_due(now, 1) }
                         let item: Option<KeepaliveDue> = try { Option.Some(batch.pop()?) } catch { std.NotFound { .. } => Option.None }

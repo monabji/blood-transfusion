@@ -190,8 +190,8 @@ test "lean: hour-long cache writes are replayed as five-minute ones until the se
     // Only the second write counts: 10K tokens at $8 instead of $5 per million.
     assert steady.leaks.hour_write_usd > 0.0299 && steady.leaks.hour_write_usd < 0.0301
     let paused = ClaudeAcc {}
-    fold_claude_session_jsonl("${lean_t_turn(1, "claude-opus-5-6", 0, 40000, 0)}${lean_t_turn(2, "claude-opus-5-6", 40000, 10000, 20)}", 1u64, mut paused)
-    // After a 20-minute pause the 40K tokens would have been written again.
+    fold_claude_session_jsonl("${lean_t_turn(1, "claude-opus-5-6", 0, 40000, 0)}${lean_t_turn(2, "claude-opus-5-6", 40000, 10000, 1)}${lean_t_turn(3, "claude-opus-5-6", 50000, 5000, 20)}", 1u64, mut paused)
+    // After a 20-minute pause following a 5m tail write, the 50K cached prefix would have been written again.
     assert paused.leaks.hour_write_usd < -0.3
 }
 

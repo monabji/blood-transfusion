@@ -524,8 +524,11 @@ priv fn strip_inline_media_opt(inp: CompressInput) -> Option<CompressOutcome> {
     let no_svgs: [u8] = if svg_out.len() > 0u64 { svg_out.view_of() } else { bytes }
     let uri_out: std.bytes.Bytes = strip_media_uris(no_svgs) ?? std.bytes.Bytes.new()
     let stripped: [u8] = if uri_out.len() > 0u64 { uri_out.view_of() } else { no_svgs }
-    if stripped.len == bytes.len || contains_credential_pattern(bytes) || bytes_contains(bytes, b"diff --git ")
+    if stripped.len == bytes.len || contains_credential_pattern(bytes)
+        || bytes_contains(bytes, b"diff --git ") || bytes_contains(bytes, b"diff --cc ")
+        || bytes_contains(bytes, b"diff --combined ")
         || bytes_starts_with(bytes, b"@@ ") || bytes_contains(bytes, b"\n@@ ")
+        || bytes_starts_with(bytes, b"@@@ ") || bytes_contains(bytes, b"\n@@@ ")
     {
         return .None
     }

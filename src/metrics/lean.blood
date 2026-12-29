@@ -240,8 +240,8 @@ priv fn HourReplay.step(mut r: HourReplay, first: bool, at_ms: i64, u: UsageToke
             r.usd -= lost.to_f64() * (p.cache_write_1h_per_mtok - p.cache_read_per_mtok) / 1_000_000.0
         }
     }
-    r.short = !r.paused && u.cache_write_1h > 0u64
-    if r.short && !first {
+    r.short = !first && !r.paused && u.cache_write_1h > 0u64
+    if r.short {
         r.usd += u.cache_write_1h.to_f64() * (p.cache_write_1h_per_mtok - p.cache_write_5m_per_mtok) / 1_000_000.0
     }
     r.last_ms = at_ms

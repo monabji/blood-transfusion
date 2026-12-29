@@ -96,3 +96,12 @@ test "keepalive superseded responses and late failures cannot replace a newer tu
     t.begin_turn("s", 3)
     assert(t.len() == 0)
 }
+
+test "keepalive drops overdue entries after sleep instead of firing cold rewrites" {
+    let t = KeepaliveTable.new(KeepalivePolicy { enabled: true })
+    let headers = http.ClientHeaders.new()
+    assert(t.arm("s-sleep", "claude-opus-5-6", 1000i64, 150_000u64, true, [123u8, 125u8], "https://api.anthropic.com/v1/messages", headers, 1))
+    // 310s later (> 270s + 25s overdue cap): cache already expired, so drop without pinging.
+    assert(t.take_due(311_000i64).len() == 0u64)
+    assert(t.len() == 0u64)
+}

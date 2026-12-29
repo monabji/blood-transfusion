@@ -26,9 +26,59 @@ priv fn has_escaped_cache_key(mut p: std.json.Pull) -> bool fails { std.json.Bad
     false
 }
 
-/// Offset of the final object's closing brace. Zero means no eligible block. Mixed arrays,
+/// True if a tool object declares `"defer_loading": true` (Anthropic rejects `cache_control` on deferred tools).
+priv fn obj_is_deferred_tool(raw: [u8]) -> bool {
+    let hit: bool = try {
+        let p = std.json.Pull.with_surrogates(raw, .Reject)
+        if !(p.peek_kind()? is .Object) { return false }
+        p.enter_object()?
+        while true {
+            let .Some(k) = p.next_field_key()? else { break }
+            if std.json.key_eq(k, "defer_loading") {
+                if p.peek_kind()? is .Bool && p.read_bool()? { return true }
+            } else {
+                p.skip_value()?
+            }
+        }
+        false
+    } catch {
+        std.json.Bad { .. } => true
+    }
+    hit
+}
+
+/// True if a message content block has `"type": "thinking"` or `"redacted_thinking"`
+/// (Anthropic rejects `cache_control` on thinking blocks).
+priv fn obj_is_thinking_block(raw: [u8]) -> bool {
+    let hit: bool = try {
+        let p = std.json.Pull.with_surrogates(raw, .Reject)
+        if !(p.peek_kind()? is .Object) { return false }
+        p.enter_object()?
+        while true {
+            let .Some(k) = p.next_field_key()? else { break }
+            if std.json.key_eq(k, "type") {
+                if p.peek_kind()? is .Str {
+                    let t = p.read_str()?
+                    if t == "thinking" || t == "redacted_thinking" { return true }
+                } else {
+                    p.skip_value()?
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+        false
+    } catch {
+        std.json.Bad { .. } => true
+    }
+    hit
+}
+
+/// Offset of the final eligible object's closing brace. Zero means no eligible block. Mixed arrays,
 /// scalar prompts and empty objects are left alone, never converted to another shape.
-priv fn cache_array_tail(mut p: std.json.Pull) -> u64 fails { std.json.Bad } {
+/// When `skip_deferred` is true (`tools[]`), marks the last non-deferred tool object.
+/// When `skip_thinking` is true (message `content[]`), skips trailing thinking blocks.
+priv fn cache_array_tail(mut p: std.json.Pull, skip_deferred: bool, skip_thinking: bool) -> u64 fails { std.json.Bad } {
     if !(p.peek_kind()? is .Array) { p.skip_value()?; return 0u64 }
     p.enter_array()?
     let eligible = true
@@ -37,8 +87,21 @@ priv fn cache_array_tail(mut p: std.json.Pull) -> u64 fails { std.json.Bad } {
         let .Some(kind) = p.next_elem_kind()? else { break }
         if !(kind is .Object) { eligible = false }
         let raw = p.read_raw()?
-        if eligible && raw[skip_json_ws(raw, 1u64)] != 125u8 { end = p.offset() - 1u64 }
-        else { end = 0u64 }
+        if !eligible {
+            end = 0u64
+            continue
+        }
+        if raw[skip_json_ws(raw, 1u64)] == 125u8 {
+            if !skip_deferred { end = 0u64 }
+            continue
+        }
+        if skip_deferred {
+            if !obj_is_deferred_tool(raw) { end = p.offset() - 1u64 }
+        } else if skip_thinking && obj_is_thinking_block(raw) {
+            end = 0u64
+        } else {
+            end = p.offset() - 1u64
+        }
     }
     end
 }
@@ -65,7 +128,7 @@ priv fn cache_message_tails(mut p: std.json.Pull, mut offsets: Vec<u64>) fails {
             } else if std.json.key_eq(k, "content") {
                 if content_seen { fail std.json.Bad { at: p.offset(), expected: "unique content", found: .Other } }
                 content_seen = true
-                last = cache_array_tail(mut p)?
+                last = cache_array_tail(mut p, false, true)?
             } else { p.skip_value()? }
         }
         if is_user { previous_user = user; user = last }
@@ -105,7 +168,7 @@ priv fn inject_cache_breakpoints(
         if field == 4u8 {
             cache_message_tails(mut p, mut offsets)?
         } else {
-            let tail = cache_array_tail(mut p)?
+            let tail = cache_array_tail(mut p, field == 1u8, false)?
             if tail > 0u64 { offsets.push(tail) }
         }
     }

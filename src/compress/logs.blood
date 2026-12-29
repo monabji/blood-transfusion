@@ -828,7 +828,8 @@ priv fn is_passing_test_line(tr: [u8]) -> bool {
             || bytes_starts_with(tr, b"PASSED ") || tr == b"PASS",
         91u8 => bytes_starts_with(tr, b"[PASS] "),
         45u8 => bytes_starts_with(tr, b"--- PASS:"),
-        111u8 => bytes_starts_with(tr, b"ok ") && !bytes_starts_with(tr, b"ok listed="),
+        111u8 => bytes_starts_with(tr, b"ok ") && !bytes_starts_with(tr, b"ok listed=")
+            && tr[tr.len - 1u64] != 59u8 && !bytes_contains(tr, b"$") && !bytes_contains(tr, b"=>"),
         226u8 => bytes_starts_with(tr, b"\xE2\x9C\x93 ") // "✓ "
             || bytes_starts_with(tr, b"\xE2\x9C\x94 ") // "✔ "
             || bytes_starts_with(tr, b"\xE2\x88\x9A "), // "√ "
