@@ -119,8 +119,8 @@ priv fn recv_cancellable(
     .None
 }
 
-/// Reads one complete HTTP/1.1 request (head + body, supporting Content-Length up to 20 MiB,
-/// chunked transfer encoding up to 20 MiB, and Expect: 100-continue) from `fd` with bounded,
+/// Reads one complete HTTP/1.1 request (head + body, supporting Content-Length up to 512 MiB,
+/// chunked transfer encoding up to 512 MiB, and Expect: 100-continue) from `fd` with bounded,
 /// shutdown-cancellable reads.
 priv fn read_one_request_poll(
     fd: std.os.Fd,
@@ -189,7 +189,7 @@ priv fn read_one_request_poll(
                     dec.feed_bounded(rx, mut body_out, MAX_REQUEST_BODY_BYTES)?
                 } catch {
                     http.BadReply { .. } => return .Error { status: 400, msg: "malformed chunked request body" },
-                    http.BodyTooLarge { .. } => return .Error { status: 413, msg: "request body exceeds 20 MiB limit" },
+                    http.BodyTooLarge { .. } => return .Error { status: 413, msg: "request body exceeds 512 MiB limit" },
                 }
                 if consumed > 0 {
                     rx.consume(consumed)
@@ -207,7 +207,7 @@ priv fn read_one_request_poll(
     }
 
     if head.content_length > MAX_REQUEST_BODY_BYTES {
-        return .Error { status: 413, msg: "request body exceeds 20 MiB limit" }
+        return .Error { status: 413, msg: "request body exceeds 512 MiB limit" }
     }
 
     let need: u64 = head.content_length
@@ -291,7 +291,7 @@ priv fn read_one_request(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> ReadReqResul
                     dec.feed_bounded(rx, mut body_out, MAX_REQUEST_BODY_BYTES)?
                 } catch {
                     http.BadReply { .. } => return .Error { status: 400, msg: "malformed chunked request body" },
-                    http.BodyTooLarge { .. } => return .Error { status: 413, msg: "request body exceeds 20 MiB limit" },
+                    http.BodyTooLarge { .. } => return .Error { status: 413, msg: "request body exceeds 512 MiB limit" },
                 }
                 if consumed > 0 {
                     rx.consume(consumed)
@@ -311,7 +311,7 @@ priv fn read_one_request(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> ReadReqResul
     }
 
     if head.content_length > MAX_REQUEST_BODY_BYTES {
-        return .Error { status: 413, msg: "request body exceeds 20 MiB limit" }
+        return .Error { status: 413, msg: "request body exceeds 512 MiB limit" }
     }
 
     let need: u64 = head.content_length
@@ -372,6 +372,16 @@ priv fn snapshot_req_body_for_record(
     }
 }
 
+/// Plain bytes of a zstd request body. On an error the caller forwards the original untouched. Codex compresses
+/// its requests when it is signed in with ChatGPT.
+priv fn decode_zstd_request(body: [u8]) -> Result<Vec<u8>, std.compress.zstd.Error> {
+    try {
+        Result<Vec<u8>, std.compress.zstd.Error>.Ok { value: std.compress.zstd.decompress(body, MAX_REQUEST_BODY_BYTES)? }
+    } catch {
+        e => Result<Vec<u8>, std.compress.zstd.Error>.Err { error: e }
+    }
+}
+
 priv fn read_hud_dirty(counter: std.sync.Atomic<u64>) -> u64 { counter.load(.Acquire) }
 
 priv fn mark_hud_dirty(dirty: std.sync.Atomic<u64>) {
@@ -396,6 +406,7 @@ priv fn publish_completed_request(
             api_input: ev.api_input, api_cache_read: ev.api_cache_read, api_cache_write: ev.api_cache_write,
             api_output: ev.api_output, proxy_us: ev.proxy_us, ttft_ms: ev.ttft_ms, total_ms: ev.total_ms,
             cost_usd: ev.cost_usd, saved_usd: ev.saved_usd, fail_open: ev.fail_open, tap_ok: ev.tap_ok,
+            warning: ev.warning.clone(),
             pass_savings: PassSavingsBytes {
                 logs: ev.saved_logs_bytes, dedup: ev.saved_dedup_bytes, junk: ev.saved_junk_bytes,
                 slicer: ev.saved_slicer_bytes, tools: ev.saved_tools_bytes,
@@ -540,19 +551,29 @@ pub fn handle_client_connection(
                 let orig_est_tokens: u64 = req_len / 4u64
                 let sent_est_tokens: u64 = orig_est_tokens
                 let derived_session_id: str = req_session_id.clone()
-                let final_body: Vec<u8> = if route_info.route != RouteKind.Passthrough
-                    && req_enc == BodyEncoding.Identity
-                    && req_len > 0u64
-                {
+                let short_cache: bool = false
+                let lapsed_tokens: u64 = 0u64
+                let filterable: bool = route_info.route != RouteKind.Passthrough && req_len > 0u64
+                let decoded: Vec<u8> = []
+                let was_zstd: bool = false
+                if filterable && req_enc == BodyEncoding.Zstd && decode_zstd_request(body.view_of()) is .Ok(d) {
+                    decoded = d
+                    was_zstd = true
+                }
+                let final_body: Vec<u8> = if filterable && (req_enc == BodyEncoding.Identity || was_zstd) {
+                    let plain: [u8] = if was_zstd { decoded.view_of() } else { body.view_of() }
+                    orig_est_tokens = plain.len / 4u64
+                    sent_est_tokens = orig_est_tokens
                     let store_opt: Option<view std.sync.Channel<StoreCommand>> = if db_enabled {
                         Option.Some(store_ch)
                     } else {
                         Option.None
                     }
+                    cache_mu.with { mut st => st.lifetimes.now_ms = ts_ms }
                     let pres = process_request_prefix_mode_with_policy(
                         route_info.route,
-                        body.view_of(),
-                        req_enc_str,
+                        plain,
+                        "",
                         req_session_id,
                         mode,
                         store_policy,
@@ -567,13 +588,16 @@ pub fn handle_client_connection(
                     meta_stream = pres.stream
                     meta_fail_open = pres.fail_open
                     store_wait_ns = pres.store_wait_ns
+                    short_cache = pres.short_cache
+                    lapsed_tokens = pres.lapsed_tokens
                     if pres.session_id.len() > 0 {
                         derived_session_id = pres.session_id
                     }
                     match move pres.rewritten {
                         .Some(nb) => {
                             sent_est_tokens = nb.len() / 4u64
-                            nb
+                            // The request keeps its `content-encoding` header, so it goes out as it came in.
+                            if was_zstd { std.compress.zstd.compress(nb.view_of()) } else { nb }
                         },
                         .None => body,
                     }
@@ -834,8 +858,35 @@ pub fn handle_client_connection(
                 let local_us: u64 = (parse_prep_ns + stream_local_ns) / 1000u64
                 let ttft_ms: u64 = ttft_ns / 1_000_000u64
                 let total_ms: u64 = total_ns / 1_000_000u64
-                let saved_usd = compute_saved_usd(route_info.route, up_status, final_model, summary.usage,
+                let saved_cache_usd = compute_lifetime_saved_usd(route_info.route, up_status, final_model, summary.usage,
+                    short_cache, lapsed_tokens)
+                let saved_usd = saved_cache_usd + compute_saved_usd(route_info.route, up_status, final_model, summary.usage,
                     new_stripped_bytes, replayed_stripped_bytes)
+                let prev_info: Option<(i64, u64)> = if up_status >= 200u16 && up_status < 300u16 && derived_session_id.len() > 0u64 {
+                    cache_mu.with { mut st =>
+                        let prev = st.lifetimes.peek_prev(derived_session_id)
+                        if route_info.route == RouteKind.AnthropicMessages {
+                            let cached: u64 = summary.usage.cache_read + summary.usage.cache_write
+                            st.lifetimes.note(derived_session_id, ts_ms, cached, short_cache)
+                        }
+                        prev
+                    }
+                } else {
+                    Option.None
+                }
+                let req_prompt_tokens: u64 = summary.usage.input.saturating_add(summary.usage.cache_read).saturating_add(summary.usage.cache_write)
+                let (prev_idle_ms, prev_cached_tok): (i64, u64) = match prev_info {
+                    .Some((last_ms, pc)) => (if ts_ms > last_ms { ts_ms - last_ms } else { 0i64 }, pc),
+                    .None => (0i64, 0u64),
+                }
+                let req_warnings: Vec<CostWarning> = if up_status >= 200u16 && up_status < 300u16
+                    && route_info.route != RouteKind.AnthropicCountTokens && route_info.route != RouteKind.Passthrough
+                {
+                    evaluate_request_warnings(final_model, req_prompt_tokens, prev_cached_tok, prev_idle_ms)
+                } else {
+                    []
+                }
+                let first_warning: str = if req_warnings.len() > 0u64 { format_warning_oneline(req_warnings[0]) } else { "" }
                 // Keep `stream_ok` controlling socket reuse, while `tap_ok` tracks whether
                 // the upstream stream reached EOF and the passive usage tap parsed cleanly
                 // (clients like OpenCode may RST right after `data: [DONE]` before `0\r\n\r\n`).
@@ -849,7 +900,9 @@ pub fn handle_client_connection(
                         let size = format_bytes_short(reduction)
                         let tokens = format_tokens_short(reduction / 4u64)
                         let pct = format_pct_tenths(orig_est_tokens.saturating_sub(sent_est_tokens), orig_est_tokens)
-                        " | stripped=$size (~$tokens tok, $pct) est.saved=${mark_unpriced(format_usd_compact(saved_usd), cost_usd, unpriced)}"
+                        " | stripped=$size (~$tokens tok, $pct) est.saved=${mark_unpriced(format_saved_usd(saved_usd), cost_usd, unpriced)}"
+                    } else if saved_cache_usd != 0.0 {
+                        " | cache.saved=${format_saved_usd(saved_cache_usd)}"
                     } else { "" }
                     let m_disp: str = if final_model.len() > 0 { sanitize_terminal_text(final_model) } else { "-" }
                     let log_ct_clean = sanitize_terminal_text(log_ct)
@@ -857,6 +910,9 @@ pub fn handle_client_connection(
                     std.sys.Stdio.eprintln(
                         "[transfusion] $method_str $safe_path_clean -> $up_status | $m_disp | ct=$log_ct_clean enc=$enc_name | tok=${summary.usage.input}/${summary.usage.cache_read}/${summary.usage.cache_write}/${summary.usage.output} | $cost_str | local=${local_us}us ttft=${ttft_ms}ms total=${format_duration_ms(total_ms)}$savings"
                     )
+                    for w in req_warnings.view_of() {
+                        std.sys.Stdio.eprintln("[transfusion] advisory: ${format_warning_oneline(w)}")
+                    }
                 }
 
                 if db_enabled || live_metrics_opt is .Some(_) || hud_dirty_opt is .Some(_) {
@@ -914,6 +970,8 @@ pub fn handle_client_connection(
                         inspections: move inspections,
                         prep_us: parse_prep_ns / 1000u64,
                         store_wait_us: store_wait_ns / 1000u64,
+                        saved_cache_usd,
+                        warning: first_warning,
                     }
                     publish_completed_request(move event, store_ch, db_enabled, cfg.quiet, live_metrics_opt, hud_dirty_opt)
                 }

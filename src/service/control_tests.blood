@@ -69,3 +69,11 @@ test "Codex with a ChatGPT login is routed to the ChatGPT backend" {
     let forced = ProxyConfig { openai_upstream: "https://gateway.example" }
     assert build_upstream_request(forced, head, raw, move chat, Provider.OpenAi, []).url == "https://gateway.example/v1/responses"
 }
+
+test "a Codex config that asks for a faster tier is noticed" {
+    assert codex_fast_of("model = \"gpt-6.3-astra\"\nservice_tier = \"fast\"\n")
+    assert codex_fast_of("service_tier = 'priority'\n")
+    assert !codex_fast_of("service_tier = \"flex\"\n") && !codex_fast_of("") && !codex_fast_of("model = \"fast\"\n")
+    // A profile's own tier is not the default one.
+    assert !codex_fast_of("[profiles.quick]\nservice_tier = \"fast\"\n")
+}

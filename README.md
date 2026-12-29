@@ -53,6 +53,16 @@ Turning filtering on starts a user service at login and sets the proxy address i
 | `--mode=aggressive` | Also shortens tool schemas once per session. |
 | `--passthrough` | Records usage and forwards the original payload. |
 
+Every mode except passthrough also shortens the cache lifetime of the newest messages when Claude Code asks for an hour. A one-hour cache write costs 2x the input price and a five-minute write costs 1.25x, while agent requests usually follow each other within seconds. If a session pauses for more than about five minutes, it goes back to one hour. That pause can cost more than the session has saved so far, and the reported savings subtract it.
+
+Expect little text to be removed when an agent reads code in small ranges, because explicit ranges always pass through whole. In those sessions the cache lifetime is where most of the savings come from.
+
+### Codex
+
+Codex reads code in small ranges, so the filters remove little from its requests: almost nothing in replays of recorded GPT-6.3 Astra runs. Leaving out old command output was tried as well. It [saved nothing and fixed fewer bugs](bench/OLD-OUTPUT.md), so it is not included.
+
+What changes the cost is Codex's Fast mode. It [uses 2x as much](https://learn.chatgpt.com/docs/pricing#speed-multipliers) on Astra and changes only its speed. `transfusion status` tells you when it is on, and `/fast` in Codex turns it off.
+
 ## Cache and privacy
 
 Transfusion stores each compressed tool result in memory and local SQLite, then reuses the exact bytes on later turns to keep the prompt prefix stable. Code excerpts keep their original line numbers and indentation. Explicit range reads pass through unchanged.

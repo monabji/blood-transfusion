@@ -308,6 +308,7 @@ pub struct LiveRequestUpdate {
     pub pass_savings: PassSavingsBytes = PassSavingsBytes {},
     pub fail_open: bool = false,
     pub tap_ok: bool = true,
+    pub warning: str = "",
 }
 
 pub struct LiveMetricsState {
@@ -351,6 +352,25 @@ pub fn compute_saved_usd(route: RouteKind, status: u16, model: str, u: UsageToke
     let replay_rate = if u.cache_read > 0u64 { p.cache_read_per_mtok } else { p.input_per_mtok }
     ((new_stripped_bytes / 4u64).to_f64() * new_rate
         + (replayed_stripped_bytes / 4u64).to_f64() * replay_rate) / 1_000_000.0
+}
+
+/// What a five-minute lifetime changed about one request's bill, from its reported usage. `short` marks a request
+/// whose tail asked for five minutes in place of an hour. `lapsed_tokens` are tokens an hour would have kept: those
+/// the provider did not read back were written again, which counts against the savings, so this can be negative.
+pub fn compute_lifetime_saved_usd(route: RouteKind, status: u16, model: str, u: UsageTokens, short: bool, lapsed_tokens: u64) -> f64 {
+    if status < 200 || status >= 300 || route != RouteKind.AnthropicMessages { return 0.0 }
+    let .Some(p) = lookup_request_pricing(model, u) else { return 0.0 }
+    let short_writes: u64 = if short { u.cache_write.saturating_sub(u.cache_write_1h) } else { 0u64 }
+    let prompt: u64 = u.input + u.cache_write + u.cache_read
+    let rewritten: u64 = std.num.min(lapsed_tokens, prompt).saturating_sub(u.cache_read)
+    let write_rate = if u.cache_write_1h * 2u64 >= u.cache_write { p.cache_write_1h_per_mtok } else { p.cache_write_5m_per_mtok }
+    (short_writes.to_f64() * (p.cache_write_1h_per_mtok - p.cache_write_5m_per_mtok)
+        - rewritten.to_f64() * (write_rate - p.cache_read_per_mtok)) / 1_000_000.0
+}
+
+/// `format_usd_compact` for savings, which a cache pause can turn into a loss.
+pub fn format_saved_usd(saved: f64) -> str {
+    if saved < 0.0 { "-${format_usd_compact(0.0 - saved)}" } else { format_usd_compact(saved) }
 }
 
 priv fn show_tenths(n: u64) -> str {

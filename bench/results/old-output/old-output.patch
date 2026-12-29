@@ -1,0 +1,1425 @@
+diff --git a/src/cache/lru.blood b/src/cache/lru.blood
+index c21a909..e42b835 100644
+--- a/src/cache/lru.blood
++++ b/src/cache/lru.blood
+@@ -538,6 +538,7 @@ pub struct PrefixCacheState {
+     pub tools_digests: ToolsDigestMemo = ToolsDigestMemo {},
+     pub checkpoints: CheckpointStore = CheckpointStore {},
+     pub lifetimes: LifetimeTable = LifetimeTable {},
++    pub old_notes: OldNoteMemo = OldNoteMemo {},
+ }
+ 
+ pub fn PrefixCacheState.new(max_entries: u64, max_bytes: u64) -> PrefixCacheState {
+diff --git b/src/cache/old_files.blood b/src/cache/old_files.blood
+new file mode 100644
+index 0000000..6c1138b
+--- /dev/null
++++ b/src/cache/old_files.blood
+@@ -0,0 +1,179 @@
++namespace transfusion
++
++// Files for old command output. The plan in `transfusion.compress.plan_old_outputs` picks what a request leaves out.
++// Before a text is left out, all of it is written to a file in the conversation's own folder, named by step. The note in
++// its place names that file, and a reminder at the end of the request says how to search the folder. If the file can't be
++// written, or the text may hold a credential, the text stays in the request.
++
++priv const OLD_FILES_KEEP_NS: i64 = 2_592_000_000_000_000
++priv const OLD_NOTES_MAX: u64 = 16_384
++
++/// The note of every old output seen since the proxy started. Empty for one that stays in the request.
++pub struct OldNoteMemo {
++    notes: std.Map<str, str> = std.Map.new<str, str>(),
++}
++
++pub struct OldOutputCut {
++    pub body: Vec<u8>,
++    /// Bytes left out for the first time by this request, and again after an earlier one.
++    pub new_bytes: u64 = 0,
++    pub replayed_bytes: u64 = 0,
++    /// Upper estimate of the prompt tokens this request makes the provider read afresh.
++    pub resent_tokens: u64 = 0,
++    /// Length of the reminder at the end, which no cache holds.
++    pub reminder_bytes: u64 = 0,
++    pub result: PrefixProcessResult,
++}
++
++/// The folder next to the database that holds old outputs, one folder per conversation. Conversations that saved nothing
++/// for 30 days are removed. Empty when it can't be used, which leaves every output in place.
++pub fn prepare_old_files(db_path: str, now_ns: i64) -> str needs { std.sys.Fs } {
++    let at = if parent_dir_of(db_path).len() > 0u64 { parent_dir_of(db_path) } else { "." }
++    let root: str = try {
++        std.sys.Fs.make_dir_all(at)?
++        "${std.sys.Fs.resolve(at)?}/outputs"
++    } catch { std.sys.IoError { .. } => return "" }
++    if !private_dir(root) { return "" }
++    let _ = try {
++        for e in std.sys.Fs.list(root)?.view_of() {
++            if !old_dir_name(e.name) { continue }
++            let path = "$root/${e.name}"
++            let st = std.sys.Fs.lstat(path)?
++            if st.kind == std.sys.FileKind.Dir && st.modified.ns < now_ns - OLD_FILES_KEEP_NS { std.sys.Fs.remove_tree(path)? }
++        }
++        true
++    } catch { std.sys.IoError { .. } => false }
++    root
++}
++
++/// Creates `path` if needed. False unless it is a real folder that nobody else may open.
++priv fn private_dir(path: str) -> bool needs { std.sys.Fs } {
++    let _ = try { std.sys.Fs.create_dir_mode(path, 448u32)?; true } catch { std.sys.IoError { .. } => false }
++    try {
++        let st = std.sys.Fs.lstat(path)?
++        st.kind == std.sys.FileKind.Dir && (st.mode & 63u16) == 0u16
++    } catch { std.sys.IoError { .. } => false }
++}
++
++/// Twelve hex digits, the only names this module gives a conversation's folder.
++priv fn old_dir_name(name: str) -> bool {
++    let b: [u8] = name
++    for c in b { if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) { return false } }
++    b.len == 12u64
++}
++
++priv fn short_digest(text: str, bytes: u64) -> str {
++    let digest = std.hash.blake3(text)
++    bytes_to_hex_lower(digest[0..bytes])
++}
++
++/// `012-1f3a9c42.txt`: the step in the conversation, then what the text hashes to.
++priv fn old_file_path(dir: str, turn: u64, text: str) -> str {
++    let pad = if turn < 10u64 { "00" } else if turn < 100u64 { "0" } else { "" }
++    "$dir/$pad$turn-${short_digest(text, 4u64)}.txt"
++}
++
++/// Saves `text` at `path` and returns whether it had to be written, or nothing when that failed. Not synced to disk: a
++/// file cut short by a power loss has the wrong length and is written again.
++priv fn save_old_text(path: str, text: str) -> Option<bool> needs { std.sys.Fs } {
++    let there = try {
++        let st = std.sys.Fs.lstat(path)?
++        st.kind == std.sys.FileKind.File && st.len == text.len()
++    } catch { std.sys.IoError { .. } => false }
++    if there { return .Some(false) }
++    try {
++        std.sys.Fs.write_atomic(path, text)?
++        .Some(true)
++    } catch { std.sys.IoError { .. } => .None }
++}
++
++/// The note for `text`, and whether its file is new.
++priv fn old_note_for(dir: str, turn: u64, text: str) -> (str, bool) needs { std.sys.Fs } {
++    if transfusion.compress.contains_credential_pattern(text) { return ("", false) }
++    let path = old_file_path(dir, turn, text)
++    let .Some(note) = transfusion.compress.old_output_note(text, path) else { return ("", false) }
++    let .Some(wrote) = save_old_text(path, text) else { return ("", false) }
++    (note, wrote)
++}
++
++/// Whether `cut_old_outputs` applies to a request.
++pub fn cuts_old_outputs(route: RouteKind, mode: transfusion.compress.CompressionMode) -> bool {
++    route == RouteKind.OpenAiResponses
++        && (mode == transfusion.compress.CompressionMode.Balanced || mode == transfusion.compress.CompressionMode.Aggressive)
++}
++
++/// The request with its old tool outputs replaced by notes. `None` when nothing changes, for whatever reason.
++pub fn cut_old_outputs(
++    body: [u8],
++    model: str,
++    root: str,
++    session_id: str,
++    cache_mu: view std.sync.Mutex<PrefixCacheState>,
++) -> Option<OldOutputCut> needs { std.sys.Fs } {
++    if root.len() == 0u64 || session_id.len() == 0u64 { return .None }
++    let .Some(p) = lookup_model_pricing(model) else { return .None }
++    let ratio = (p.cache_write_5m_per_mtok - p.cache_read_per_mtok) * 10.0 / p.cache_read_per_mtok
++    let plan = transfusion.compress.plan_old_outputs(body, if ratio > 0.0 { (ratio + 0.5).to_u64() } else { 0u64 })
++    let n = plan.texts.len()
++    if n == 0u64 { return .None }
++    // Two runs that start with the same words still get a folder each.
++    let session = short_digest("$session_id ${plan.cache_key}", 6u64)
++    let dir = "$root/$session"
++    if !private_dir(dir) { return .None }
++    let keys: Vec<str> = Vec.with_capacity<str>(n)
++    for t in plan.texts.view_of() {
++        keys.push("$session:${t.turn}:${std.hash.xxh64(body[t.start..t.end], 0u64)}:${t.end - t.start}")
++    }
++    let notes: Vec<Option<str>> = cache_mu.with { mut st =>
++        let found: Vec<Option<str>> = Vec.with_capacity<Option<str>>(n)
++        for k in keys.view_of() { found.push(st.old_notes.notes.get_cloned_str(k)) }
++        found
++    }
++    let res = PrefixProcessResult {}
++    let edits: Vec<RawSpanEdit> = []
++    let replayed = 0u64
++    let resent = 0u64
++    let i = 0u64
++    while i < n {
++        let t = plan.texts[i]
++        // Counts as new after a switch from another mode too, when this conversation was sent whole until now.
++        let is_new = i >= plan.new_from
++        let known = notes[i].clone()
++        let text = if known is .Some(_) && !is_new { "" } else { decode_json_string_span_strict(body, t.start, t.end) ?? "" }
++        let note = if known is .Some(k) { k } else {
++            let (made, wrote) = old_note_for(dir, t.turn, text)
++            if wrote && !is_new {
++                is_new = true
++                resent = std.num.max(resent, (body.len - t.start) / 4u64)
++            }
++            cache_mu.with { mut st =>
++                if st.old_notes.notes.len() >= OLD_NOTES_MAX { st.old_notes.notes.clear() }
++                st.old_notes.notes.insert(keys[i].clone(), made.clone())
++            }
++            made
++        }
++        if note.len() > 0u64 {
++            if is_new {
++                resent = std.num.max(resent, plan.resent_tokens)
++                credit_block(mut res, InspectionSource { idx: i, pass: "old_output", id: "", name: "", path: "", screened: true }, text, note)
++            } else {
++                replayed += (t.end - t.start).saturating_sub(note.len())
++            }
++            edits.push(RawSpanEdit { start: t.start, end: t.end, is_raw_json: false, text: note, raw_bytes: [] })
++        }
++        i += 1u64
++    }
++    let .Some(cut) = splice_json_raw_edits(body, move edits) else { return .None }
++    let close = cut.len() - (body.len - plan.input_end)
++    let out = std.bytes.Bytes.with_capacity(cut.len() + 1024u64)
++    out.push_bytes(cut.view_of()[0..close])
++    out.push_str(",{\"type\":\"message\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":")
++    std.json.push_str(mut out, transfusion.compress.old_output_reminder(dir))
++    out.push_str("}]}")
++    let reminder_bytes = out.len() - close
++    out.push_bytes(cut.view_of()[close..cut.len()])
++    let new_bytes = res.new_stripped_bytes
++    .Some(OldOutputCut {
++        body: out.into_vec(), new_bytes, replayed_bytes: replayed, resent_tokens: resent, reminder_bytes, result: res,
++    })
++}
+diff --git b/src/cache/old_files_tests.blood b/src/cache/old_files_tests.blood
+new file mode 100644
+index 0000000..dd2c61c
+--- /dev/null
++++ b/src/cache/old_files_tests.blood
+@@ -0,0 +1,182 @@
++namespace transfusion
++
++priv fn old_run_body(steps: u64, first_output: str = "") -> str {
++    let w = std.text.Builder.new()
++    w.push_str("{\"model\":\"gpt-6.3-astra\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"go\"}")
++    for i in 0..steps {
++        let text = std.text.Builder.new()
++        if i == 0u64 { text.push_str(first_output) }
++        for l in 1..160u64 { text.push_str("file $i line $l\\twith a tab and \\\"quotes\\\" in it\\n") }
++        w.push_str(",{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"input\":\"cat $i\",\"call_id\":\"c$i\"}")
++        w.push_str(",{\"type\":\"custom_tool_call_output\",\"call_id\":\"c$i\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\"},{\"type\":\"input_text\",\"text\":\"${text.finish()}\"}]}")
++    }
++    w.push_str("]}")
++    w.finish()
++}
++
++test "old files: every removed text is on disk word for word, and a restart repeats the same bytes" {
++    provide { std.sys.Host } {
++        let tmp = std.r#test.TempDir.with_prefix("transfusion-old-")?
++        defer std.r#test.TempDir.close(move tmp)?
++        let home = std.r#test.TempDir.path(tmp)
++        let dir = prepare_old_files("$home/deep/t.db", 0i64)
++        assert dir == "$home/deep/outputs"
++        let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 1_000_000u64))
++        defer { let _ = std.sync.Mutex.into_inner(move mu) }
++        let body = old_run_body(80u64)
++        let .Some(cut) = cut_old_outputs(body, "gpt-6.3-astra", dir, "s1", mu) else { assert false; return }
++        assert cut.body.len() < body.len()
++        assert cut.new_bytes + cut.replayed_bytes == body.len() - cut.body.len() || cut.new_bytes > 0u64 || cut.replayed_bytes > 0u64
++        let out = std.text.from_utf8_lossy(cut.body.view_of())
++        assert std.sys.Fs.list(dir)?.len() == 1u64
++        let own = "$dir/${short_digest("s1 ", 6u64)}"
++        let files = std.sys.Fs.list(own)?
++        assert files.len() > 20u64
++        for f in files.view_of() {
++            let path = "$own/${f.name}"
++            assert out.contains(path)
++            let text = std.sys.Fs.read_text(path)?
++            // Named after the step that printed it, counted from 1.
++            let i = 0u64
++            while i < 80u64 && !text.starts_with("file $i line 1\t") { i += 1u64 }
++            assert i < 80u64 && f.name.starts_with(if i < 9u64 { "00${i + 1u64}-" } else { "0${i + 1u64}-" })
++            assert std.text.lines(text).len() == 159u64
++            assert text.ends_with("file $i line 159\twith a tab and \"quotes\" in it\n")
++        }
++        // The reminder is the last item, and nothing else changed after the newest cut.
++        assert out.ends_with("Don't mention this reminder.\"}]}]}")
++        assert out.contains("grep -rn 'TEXT' $own.")
++        // Still valid JSON for the provider.
++        let p = std.json.Pull.new(cut.body.view_of())
++        p.skip_value()?
++        assert p.at_end()
++
++        // Same request again, then with an empty memory as after a restart.
++        let .Some(again) = cut_old_outputs(body, "gpt-6.3-astra", dir, "s1", mu) else { assert false; return }
++        assert again.body == cut.body
++        let fresh = std.sync.Mutex.new(PrefixCacheState.new(64u64, 1_000_000u64))
++        defer { let _ = std.sync.Mutex.into_inner(move fresh) }
++        let .Some(restarted) = cut_old_outputs(body, "gpt-6.3-astra", dir, "s1", fresh) else { assert false; return }
++        assert restarted.body == cut.body
++        // The files show that all but this request's own cuts were made before.
++        assert again.resent_tokens == restarted.resent_tokens && restarted.new_bytes == again.new_bytes
++        assert std.sys.Fs.list(own)?.len() == files.len()
++        // Another conversation never shares the folder.
++        let .Some(other) = cut_old_outputs(body, "gpt-6.3-astra", dir, "s2", fresh) else { assert false; return }
++        assert !std.text.from_utf8_lossy(other.body.view_of()).contains(own)
++    }
++}
++
++test "old files: the request stays whole when a text can't be saved" {
++    provide { std.sys.Host } {
++        let tmp = std.r#test.TempDir.with_prefix("transfusion-old-")?
++        defer std.r#test.TempDir.close(move tmp)?
++        let home = std.r#test.TempDir.path(tmp)
++        let body = old_run_body(80u64)
++        let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 1_000_000u64))
++        defer { let _ = std.sync.Mutex.into_inner(move mu) }
++        assert cut_old_outputs(body, "gpt-6.3-astra", "", "s1", mu) is .None
++        assert cut_old_outputs(body, "gpt-6.3-astra", "$home/missing", "s1", mu) is .None
++        // No price, no plan.
++        assert cut_old_outputs(body, "some-local-model", home, "s1", mu) is .None
++        // Something that isn't ours is in the way.
++        std.sys.Fs.write_atomic("$home/outputs", "x")?
++        assert prepare_old_files("$home/t.db", 0i64) == ""
++    }
++}
++
++test "old files: a text that may hold a credential is neither saved nor removed" {
++    provide { std.sys.Host } {
++        let tmp = std.r#test.TempDir.with_prefix("transfusion-old-")?
++        defer std.r#test.TempDir.close(move tmp)?
++        let home = std.r#test.TempDir.path(tmp)
++        let dir = prepare_old_files("$home/t.db", 0i64)
++        let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 1_000_000u64))
++        defer { let _ = std.sync.Mutex.into_inner(move mu) }
++        let secret = "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz0123456789abcdefghij"
++        let .Some(cut) = cut_old_outputs(old_run_body(80u64, "$secret\\n"), "gpt-6.3-astra", dir, "s1", mu) else { assert false; return }
++        let out = std.text.from_utf8_lossy(cut.body.view_of())
++        assert out.contains(secret)
++        assert out.contains("file 0 line 90")
++        assert !out.contains("file 1 line 90")
++        let own = "$dir/${short_digest("s1 ", 6u64)}"
++        for f in std.sys.Fs.list(own)?.view_of() { assert !std.sys.Fs.read_text("$own/${f.name}")?.contains("sk-proj") }
++    }
++}
++
++test "old files: a damaged file is written again and old ones are cleaned up" {
++    provide { std.sys.Host } {
++        let tmp = std.r#test.TempDir.with_prefix("transfusion-old-")?
++        defer std.r#test.TempDir.close(move tmp)?
++        let home = std.r#test.TempDir.path(tmp)
++        let dir = prepare_old_files("$home/t.db", 0i64)
++        let own = "$dir/0123456789ab"
++        assert private_dir(own)
++        let path = "$own/001-00000000.txt"
++        assert save_old_text(path, "hello\nworld\n") == Option.Some(true)
++        assert save_old_text(path, "hello\nworld\n") == Option.Some(false)
++        std.sys.Fs.write_atomic(path, "")?
++        assert save_old_text(path, "hello\nworld\n") == Option.Some(true)
++        assert std.sys.Fs.read_text(path)? == "hello\nworld\n"
++        // Only folders this module named are ever removed.
++        std.sys.Fs.write_atomic("$dir/notes.txt", "mine")?
++        assert private_dir("$dir/my-folder")
++        assert prepare_old_files("$home/t.db", 0i64) == dir
++        assert std.sys.Fs.list(dir)?.len() == 3u64
++        assert prepare_old_files("$home/t.db", i64.MAX) == dir
++        let left = std.sys.Fs.list(dir)?
++        assert left.len() == 2u64 && !std.sys.Fs.exists(own)?
++    }
++}
++
++priv fn near_usd(a: f64, b: f64) -> bool { a - b < 0.000001 && b - a < 0.000001 }
++
++test "old output savings: cached reads avoided, minus what a new cut makes the provider read again" {
++    let u = UsageTokens { input: 20_000, cache_read: 30_000, output: 100 }
++    // 400 KB is about 100,000 tokens at $$0.40 per million.
++    assert near_usd(compute_old_output_saved_usd(.OpenAiResponses, 200u16, "gpt-6.3-astra", u, 400_000u64, 0u64, 0u64), 0.04)
++    // The cut re-sent up to 15,000 tokens at $$8.00 instead of $$0.40.
++    assert near_usd(compute_old_output_saved_usd(.OpenAiResponses, 200u16, "gpt-6.3-astra", u, 400_000u64, 0u64, 15_000u64), 0.04 - 0.114)
++    // A 400-byte reminder is about 100 tokens at the input price.
++    assert near_usd(compute_old_output_saved_usd(.OpenAiResponses, 200u16, "gpt-6.3-astra", u, 400_000u64, 400u64, 0u64), 0.04 - 0.0008)
++    assert near_usd(compute_old_output_saved_usd(.OpenAiResponses, 200u16, "gpt-6.3-astra", u, 400_000u64, 400u64, 15_000u64), 0.04 - 0.114 - 0.0008)
++    // Never more than the request's own uncached tokens.
++    assert near_usd(compute_old_output_saved_usd(.OpenAiResponses, 200u16, "gpt-6.3-astra", u, 400_000u64, 0u64, 90_000u64), 0.04 - 0.152)
++    assert compute_old_output_saved_usd(.OpenAiResponses, 500u16, "gpt-6.3-astra", u, 400_000u64, 0u64, 15_000u64) == 0.0
++    assert compute_old_output_saved_usd(.OpenAiResponses, 200u16, "gpt-6.3-astra", u, 0u64, 0u64, 0u64) == 0.0
++}
++
++/// A conversation that reads `a.py`, runs `between` other commands, then reads it again.
++priv fn reread_body(between: u64) -> str {
++    let file = std.text.Builder.new()
++    for l in 1..120u64 { file.push_str("value_$l = compute($l)\\n") }
++    let text = file.finish()
++    let w = std.text.Builder.new()
++    w.push_str("{\"model\":\"gpt-6.3-astra\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"go\"}")
++    let read = "{\"type\":\"function_call\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.py\\\"}\",\"call_id\""
++    w.push_str(",$read:\"r1\"},{\"type\":\"function_call_output\",\"call_id\":\"r1\",\"output\":\"$text\"}")
++    for i in 0..between {
++        w.push_str(",{\"type\":\"function_call\",\"name\":\"exec_command\",\"arguments\":\"{}\",\"call_id\":\"c$i\"},{\"type\":\"function_call_output\",\"call_id\":\"c$i\",\"output\":\"ok $i\"}")
++    }
++    w.push_str(",$read:\"r2\"},{\"type\":\"function_call_output\",\"call_id\":\"r2\",\"output\":\"$text\"}]}")
++    w.finish()
++}
++
++priv fn reread_sent(between: u64, mode: transfusion.compress.CompressionMode) -> str {
++    let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 1_000_000u64))
++    defer { let _ = std.sync.Mutex.into_inner(move mu) }
++    let body = reread_body(between)
++    let res = process_request_prefix_mode_with_policy(.OpenAiResponses, body, "", "s", mode, .MemoryOnly, mu, .None)
++    if res.rewritten is .Some(out) { std.text.from_utf8_lossy(out.view_of()) } else { body }
++}
++
++test "a repeated read never points to a text that may have been cut" {
++    let mark = "unchanged since turn"
++    assert reread_sent(3u64, .Balanced).contains(mark)
++    // The first read stays in the conversation as long as it is less than `OLD_KEEP_TURNS` tool turns old.
++    assert reread_sent(6u64, .Balanced).contains(mark)
++    assert !reread_sent(7u64, .Balanced).contains(mark)
++    assert !reread_sent(20u64, .Balanced).contains(mark)
++    // Safe mode cuts nothing, so any distance is fine.
++    assert reread_sent(20u64, .Safe).contains(mark)
++}
+diff --git a/src/cache/prefix.blood b/src/cache/prefix.blood
+index adec9f8..8e33c49 100644
+--- a/src/cache/prefix.blood
++++ b/src/cache/prefix.blood
+@@ -3158,6 +3158,7 @@ priv fn credit_block(mut res: PrefixProcessResult, source: InspectionSource, ori
+         "slicer" => PassSavingsBytes { slicer: saved },
+         "tools" => PassSavingsBytes { tools: saved },
+         "system" => PassSavingsBytes { system: saved },
++        "old_output" => PassSavingsBytes { old: saved },
+         _ => PassSavingsBytes {},
+     }
+     res.pass_savings = res.pass_savings.add(delta)
+@@ -3914,6 +3915,7 @@ priv fn resolve_scanned_request(
+     }
+ 
+     // Step 3: resolve targets in chronological order, tracking strictly transcript-local bases.
++    let cuts_old: bool = cuts_old_outputs(route, mode)
+     let edits: Vec<RawSpanEdit> = []
+     let block_edits_count: u64 = 0u64
+     let i: u64 = n_settled
+@@ -4029,7 +4031,10 @@ priv fn resolve_scanned_request(
+                         if transcript_bases.get_cloned_str(t.file_path) is .Some(live_pidx) {
+                             if live_pidx == bound_pidx {
+                                 let pt = scan.targets[live_pidx]
+-                                if pt.turn_index < t.turn_index {
++                                // `cut_old_outputs` may take an older text out of the conversation, so nothing points to one.
++                                // It counts tool turns, and each of those moves this index by at least two.
++                                let may_be_cut: bool = cuts_old && t.turn_index - pt.turn_index >= 2u64 * transfusion.compress.OLD_KEEP_TURNS
++                                if pt.turn_index < t.turn_index && !may_be_cut {
+                                     if decode_json_string_span_strict(body, pt.span_start, pt.span_end) is .Some(prev_text) {
+                                         // Same body, span and surrogate policy as `scan_llm_request`, which already
+                                         // hashed exactly these decoded bytes into `pt.content_hash`.
+diff --git a/src/cache/store.blood b/src/cache/store.blood
+index 8b2feb6..06f98fb 100644
+--- a/src/cache/store.blood
++++ b/src/cache/store.blood
+@@ -53,6 +53,7 @@ pub struct TelemetryEvent {
+     pub saved_slicer_bytes: u64 = 0,
+     pub saved_tools_bytes: u64 = 0,
+     pub saved_system_bytes: u64 = 0,
++    pub saved_old_bytes: u64 = 0,
+     pub inspections: Vec<BlockInspection> = [],
+     /// Time before the request went upstream, and the part of it spent waiting for SQLite.
+     pub prep_us: u64 = 0,
+@@ -100,6 +101,7 @@ pub struct RequestRow {
+     pub saved_slicer_bytes: i64 = 0,
+     pub saved_tools_bytes: i64 = 0,
+     pub saved_system_bytes: i64 = 0,
++    pub saved_old_bytes: i64 = 0,
+     pub saved_cache_usd: f64 = 0.0,
+ }
+ 
+@@ -294,7 +296,8 @@ pub fn init_telemetry_schema() needs { sql.Db } fails { sql.Error } {
+             saved_system_bytes INTEGER NOT NULL DEFAULT 0,
+             prep_us INTEGER NOT NULL DEFAULT 0,
+             store_wait_us INTEGER NOT NULL DEFAULT 0,
+-            saved_cache_usd REAL NOT NULL DEFAULT 0.0
++            saved_cache_usd REAL NOT NULL DEFAULT 0.0,
++            saved_old_bytes INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);
+         CREATE INDEX IF NOT EXISTS idx_requests_provider_model ON requests(provider, model);
+@@ -368,7 +371,7 @@ pub fn init_telemetry_schema() needs { sql.Db } fails { sql.Error } {
+     // before the first time-bounded cache read on an already upgraded database.
+     let current = try {
+         let _ = sql.query_as<StoreCountRow>(
+-            "SELECT 1 AS n FROM requests WHERE project IS NULL OR mode IS NULL OR new_stripped_bytes IS NULL OR replayed_stripped_bytes IS NULL OR saved_logs_bytes IS NULL OR saved_dedup_bytes IS NULL OR saved_junk_bytes IS NULL OR saved_slicer_bytes IS NULL OR saved_tools_bytes IS NULL OR saved_system_bytes IS NULL OR prep_us IS NULL OR store_wait_us IS NULL OR saved_cache_usd IS NULL LIMIT 0", [],
++            "SELECT 1 AS n FROM requests WHERE project IS NULL OR mode IS NULL OR new_stripped_bytes IS NULL OR replayed_stripped_bytes IS NULL OR saved_logs_bytes IS NULL OR saved_dedup_bytes IS NULL OR saved_junk_bytes IS NULL OR saved_slicer_bytes IS NULL OR saved_tools_bytes IS NULL OR saved_system_bytes IS NULL OR prep_us IS NULL OR store_wait_us IS NULL OR saved_cache_usd IS NULL OR saved_old_bytes IS NULL LIMIT 0", [],
+         )?
+         true
+     } catch {
+@@ -403,7 +406,7 @@ pub fn init_telemetry_schema() needs { sql.Db } fails { sql.Error } {
+ 
+ priv fn migrate_request_columns() needs { sql.Db } fails { sql.Error } {
+     // Only migrate absent columns. Propagate failures on a required ALTER.
+-    let columns: [(str, str); 13] = [
++    let columns: [(str, str); 14] = [
+         ("project", "project TEXT NOT NULL DEFAULT ''"),
+         ("mode", "mode TEXT NOT NULL DEFAULT ''"),
+         ("new_stripped_bytes", "new_stripped_bytes INTEGER NOT NULL DEFAULT 0"),
+@@ -417,6 +420,7 @@ priv fn migrate_request_columns() needs { sql.Db } fails { sql.Error } {
+         ("prep_us", "prep_us INTEGER NOT NULL DEFAULT 0"),
+         ("store_wait_us", "store_wait_us INTEGER NOT NULL DEFAULT 0"),
+         ("saved_cache_usd", "saved_cache_usd REAL NOT NULL DEFAULT 0.0"),
++        ("saved_old_bytes", "saved_old_bytes INTEGER NOT NULL DEFAULT 0"),
+     ]
+     let i = 0u64
+     while i < columns.len {
+@@ -484,7 +488,7 @@ pub fn insert_telemetry_event(ev: TelemetryEvent) needs { sql.Db } fails { sql.E
+ 
+ priv fn insert_request_and_trace(ev: TelemetryEvent) needs { sql.Db } fails { sql.Error } {
+     let _ = sql.exec(
+-        "INSERT OR REPLACE INTO requests(id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open, project, mode, new_stripped_bytes, replayed_stripped_bytes, saved_logs_bytes, saved_dedup_bytes, saved_junk_bytes, saved_slicer_bytes, saved_tools_bytes, saved_system_bytes, prep_us, store_wait_us, saved_cache_usd) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
++        "INSERT OR REPLACE INTO requests(id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open, project, mode, new_stripped_bytes, replayed_stripped_bytes, saved_logs_bytes, saved_dedup_bytes, saved_junk_bytes, saved_slicer_bytes, saved_tools_bytes, saved_system_bytes, prep_us, store_wait_us, saved_cache_usd, saved_old_bytes) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         [
+             sql.text(ev.id),
+             sql.int(ev.ts_ms),
+@@ -525,6 +529,7 @@ priv fn insert_request_and_trace(ev: TelemetryEvent) needs { sql.Db } fails { sq
+             sql.int(u64_to_i64_clamped(ev.prep_us)),
+             sql.int(u64_to_i64_clamped(ev.store_wait_us)),
+             sql.real(ev.saved_cache_usd),
++            sql.int(u64_to_i64_clamped(ev.saved_old_bytes)),
+         ],
+     )?
+ 
+@@ -1342,6 +1347,8 @@ priv fn ro_requests_select_sql(cols: std.Map<str, bool>) -> str {
+     b.push_str(ro_col_expr(cols, "saved_system_bytes", "0"))
+     b.push_str(", ")
+     b.push_str(ro_col_expr(cols, "saved_cache_usd", "0.0"))
++    b.push_str(", ")
++    b.push_str(ro_col_expr(cols, "saved_old_bytes", "0"))
+     b.push_str(" FROM requests")
+     std.text.from_utf8_lossy(b.view_of())
+ }
+@@ -1385,6 +1392,7 @@ priv fn ro_decode_request_row(rows: bsqlite.RowSet, row: u64) -> RequestRow {
+         saved_tools_bytes: ro_val_i64(rows, row, 34u64),
+         saved_system_bytes: ro_val_i64(rows, row, 35u64),
+         saved_cache_usd: ro_val_f64(rows, row, 36u64),
++        saved_old_bytes: ro_val_i64(rows, row, 37u64),
+     }
+ }
+ 
+diff --git b/src/compress/old_output.blood b/src/compress/old_output.blood
+new file mode 100644
+index 0000000..d42adf7
+--- /dev/null
++++ b/src/compress/old_output.blood
+@@ -0,0 +1,316 @@
++namespace transfusion.compress
++
++// Old command output. An agent sends its whole conversation again with every request, so output it read fifty steps
++// ago is paid for fifty times. In a long Codex run that is most of the bill.
++//
++// This plan picks outputs that are at least `OLD_KEEP_TURNS` tool turns old and worth removing. Removing them changes
++// the prompt from that point on, and the provider charges for reading the rest afresh once. How long a run will still
++// go on is unknown, so the plan makes a cut once re-reading those same outputs has already cost as much as the cut
++// will. A cut then never costs more than waiting for it already has, whatever the workload.
++//
++// The plan is a pure function of the conversation and goes through it in order: every decision depends only on the
++// items before it. A longer conversation therefore repeats all earlier decisions, and nothing has to be stored.
++
++/// Newest tool turns that always stay whole.
++pub const OLD_KEEP_TURNS: u64 = 8
++/// Shorter texts stay: the note that replaces one is about this long itself.
++priv const OLD_MIN_TEXT_BYTES: u64 = 1_300
++priv const OLD_NOTE_TOKENS: u64 = 150
++/// Smallest cut worth restarting part of the provider's cache for.
++priv const OLD_MIN_CUT_TOKENS: u64 = 10_000
++priv const OLD_IMAGE_TOKENS: u64 = 1_000
++priv const OLD_HEAD_LINES: u64 = 2
++priv const OLD_TAIL_LINES: u64 = 4
++priv const OLD_EDGE_BYTES: u64 = 300
++
++/// One quoted text literal of the request body whose content is to be replaced.
++@derive(Copy, std.Eq, std.Show)
++pub struct OldText {
++    pub start: u64,
++    pub end: u64,
++    /// Which of the conversation's tool turns it belongs to, counted from 1.
++    pub turn: u64,
++}
++
++/// What to leave out of a request.
++@derive(std.Eq, std.Show)
++pub struct OldOutputPlan {
++    /// In body order.
++    pub texts: Vec<OldText> = [],
++    /// Texts from this index on were still sent with the previous request.
++    pub new_from: u64 = 0,
++    /// Estimated prompt tokens after the first new cut, which the provider has to read afresh.
++    pub resent_tokens: u64 = 0,
++    /// Where the `input` array closes.
++    pub input_end: u64 = 0,
++    /// The request's `prompt_cache_key`, which Codex sets to its thread ID.
++    pub cache_key: str = "",
++}
++
++priv struct OldOutput {
++    turn: u64,
++    /// Estimated prompt tokens ahead of this output, without what earlier cuts removed.
++    at: u64,
++    gain: u64,
++    texts: Vec<OldText>,
++}
++
++/// What the plan needs from one `input` item.
++priv struct OldItem {
++    kind: str = "",
++    role: str = "",
++    name: str = "",
++    call_id: str = "",
++    texts: Vec<OldText> = [],
++    text_bytes: u64 = 0,
++    images: u64 = 0,
++}
++
++priv fn old_skip_ws(b: [u8], at: u64) -> u64 {
++    let i = at
++    while i < b.len && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) { i += 1u64 }
++    i
++}
++
++/// Whether the agent has a tool that can open a local file, without which a removed text is out of its reach.
++priv fn old_opens_files(name: str) -> bool {
++    match ascii_lower_str(name) {
++        "exec" | "exec_command" | "shell" | "shell_command" | "local_shell" | "container.exec" | "bash" | "read" | "read_file" => true,
++        _ => false,
++    }
++}
++
++/// Instructions an agent opened stay in view for the whole run.
++priv fn old_reads_instructions(call: [u8]) -> bool {
++    for name in ["SKILL.md", "AGENTS.md", "CLAUDE.md"] {
++        if std.bytes.find(call, 0u64, call.len, std.bytes.of_str(name).view_of()) < call.len { return true }
++    }
++    false
++}
++
++/// Whether this output is a pointer or a diff that the dedup pass left in place of a repeated read.
++priv fn points_back(output: [u8]) -> bool {
++    std.bytes.find(output, 0u64, output.len, b"[transfusion: unchanged since turn ") < output.len
++        || std.bytes.find(output, 0u64, output.len, b"[transfusion: modified since turn ") < output.len
++}
++
++priv fn old_read_text(mut p: std.json.Pull, body: [u8], mut it: OldItem) fails { std.json.Bad } {
++    let start = old_skip_ws(body, p.offset())
++    p.skip_value()?
++    let end = p.offset()
++    it.text_bytes += end - start
++    if end - start >= OLD_MIN_TEXT_BYTES { it.texts.push(OldText { start, end, turn: 0u64 }) }
++}
++
++priv fn old_read_output(mut p: std.json.Pull, body: [u8], mut it: OldItem) fails { std.json.Bad } {
++    let kind = p.peek_kind()?
++    if kind is .Str { return old_read_text(mut p, body, mut it)? }
++    if !(kind is .Array) { p.skip_value()?; return }
++    p.enter_array()?
++    while true {
++        let .Some(part) = p.next_elem_kind()? else { break }
++        if !(part is .Object) { p.skip_value()?; continue }
++        p.enter_object()?
++        let has_text = false
++        while true {
++            let .Some(k) = p.next_field_key()? else { break }
++            if std.json.key_eq(k, "text") && p.peek_kind()? is .Str {
++                has_text = true
++                old_read_text(mut p, body, mut it)?
++            } else {
++                p.skip_value()?
++            }
++        }
++        if !has_text { it.images += 1u64 }
++    }
++}
++
++priv fn old_read_item(mut p: std.json.Pull, body: [u8]) -> OldItem fails { std.json.Bad } {
++    let it = OldItem {}
++    let outputs = 0u64
++    p.enter_object()?
++    while true {
++        let .Some(k) = p.next_field_key()? else { break }
++        if std.json.key_eq(k, "type") && p.peek_kind()? is .Str { it.kind = p.read_str()? }
++        else if std.json.key_eq(k, "role") && p.peek_kind()? is .Str { it.role = p.read_str()? }
++        else if std.json.key_eq(k, "name") && p.peek_kind()? is .Str { it.name = p.read_str()? }
++        else if std.json.key_eq(k, "call_id") && p.peek_kind()? is .Str { it.call_id = p.read_str()? }
++        else if std.json.key_eq(k, "output") { outputs += 1u64; old_read_output(mut p, body, mut it)? }
++        else { p.skip_value()? }
++    }
++    // Which of two outputs counts is the provider's choice.
++    if outputs > 1u64 { it.texts.clear() }
++    it
++}
++
++priv struct OldPlan {
++    ratio_tenths: u64,
++    turn: u64 = 0,
++    after_output: bool = false,
++    /// Length of the prompt so far as it is sent.
++    tokens: u64 = 0,
++    can_open: bool = false,
++    waiting: Vec<OldOutput> = [],
++    cut: Vec<OldText> = [],
++    new_from: u64 = 0,
++    resent: u64 = 0,
++}
++
++/// Cuts every waiting output that is old enough, once that pays.
++priv fn OldPlan.settle(mut s: OldPlan) {
++    let n = 0u64
++    let gain = 0u64
++    let carried = 0u64
++    while n < s.waiting.len() && s.waiting[n].turn + OLD_KEEP_TURNS <= s.turn {
++        gain += s.waiting[n].gain
++        carried += s.waiting[n].gain * (s.turn - s.waiting[n].turn)
++        n += 1u64
++    }
++    if gain < OLD_MIN_CUT_TOKENS { return }
++    let after = s.tokens.saturating_sub(s.waiting[0].at).saturating_sub(gain)
++    if carried * 10u64 <= after * s.ratio_tenths { return }
++    s.resent = std.num.max(s.resent, after)
++    let removed = 0u64
++    let kept: Vec<OldOutput> = []
++    let i = 0u64
++    while i < s.waiting.len() {
++        let o = s.waiting[i].clone()
++        if i < n {
++            removed += o.gain
++            for t in o.texts.view_of() { s.cut.push(OldText { start: t.start, end: t.end, turn: o.turn }) }
++        } else {
++            kept.push(OldOutput { turn: o.turn, at: o.at.saturating_sub(removed), gain: o.gain, texts: o.texts })
++        }
++        i += 1u64
++    }
++    s.waiting = move kept
++    s.tokens = s.tokens.saturating_sub(removed)
++}
++
++priv fn old_plan_items(mut p: std.json.Pull, body: [u8], mut s: OldPlan) fails { std.json.Bad } {
++    let pinned: Vec<str> = []
++    p.enter_array()?
++    while true {
++        let .Some(kind) = p.next_elem_kind()? else { break }
++        if !(kind is .Object) { p.skip_value()?; s.after_output = false; continue }
++        let start = old_skip_ws(body, p.offset())
++        let it = old_read_item(mut p, body)?
++        let raw: [u8] = body[start..p.offset()]
++        let is_output = it.kind.ends_with("_call_output")
++        if !is_output {
++            s.after_output = false
++            // The previous request ended before anything the model has written since.
++            if it.kind == "reasoning" || it.kind.ends_with("_call") || it.role == "assistant" {
++                s.new_from = s.cut.len()
++                s.resent = 0u64
++            }
++            // Replayed reasoning and compacted history are encrypted, and far longer than what it is billed as.
++            s.tokens += if it.kind == "reasoning" || it.kind.contains("compaction") { raw.len / 20u64 }
++                else if raw.len > 20_000u64 && std.bytes.find(raw, 0u64, raw.len, b"\"input_image\"") < raw.len { 2u64 * OLD_IMAGE_TOKENS }
++                else { raw.len / 4u64 }
++            if it.kind.ends_with("_call") {
++                if old_opens_files(it.name) || it.kind == "local_shell_call" { s.can_open = true }
++                if old_reads_instructions(raw) { pinned.push(it.call_id) }
++            }
++            continue
++        }
++        if !s.after_output { s.turn += 1u64 }
++        s.after_output = true
++        // A repeated read can stand as a pointer to the earlier one, which then has to stay. It is never older than
++        // the outputs that always stay.
++        if points_back(raw) {
++            let turn = s.turn
++            s.waiting.retain { o => o.turn + OLD_KEEP_TURNS <= turn }
++        }
++        if s.can_open && it.texts.len() > 0u64 && !pinned.contains(it.call_id) {
++            let gain = 0u64
++            for t in it.texts.view_of() { gain += (t.end - t.start) / 4u64 - OLD_NOTE_TOKENS }
++            s.waiting.push(OldOutput { turn: s.turn, at: s.tokens, gain, texts: it.texts })
++        }
++        s.tokens += it.text_bytes / 4u64 + it.images * OLD_IMAGE_TOKENS + 20u64
++        s.settle()
++    }
++}
++
++/// Plans which old tool outputs to leave out of a Responses request. `ratio_tenths` is ten times
++/// (cache write price - cache read price) / cache read price. Empty for any request that isn't plainly a whole
++/// conversation.
++pub fn plan_old_outputs(body: [u8], ratio_tenths: u64) -> OldOutputPlan {
++    let s = OldPlan { ratio_tenths: std.num.min(ratio_tenths, 10_000u64) }
++    let inputs = 0u64
++    let input_end = 0u64
++    let cache_key = ""
++    let ok: bool = try {
++        let p = std.json.Pull.with_surrogates(body, std.json.Surrogates.Reject)
++        if !(p.peek_kind()? is .Object) { return OldOutputPlan {} }
++        p.enter_object()?
++        while true {
++            let .Some(k) = p.next_field_key()? else { break }
++            if std.json.key_eq(k, "input") && p.peek_kind()? is .Array {
++                inputs += 1u64
++                // The instructions, and the tools when they come first.
++                s.tokens += p.offset() / 4u64
++                old_plan_items(mut p, body, mut s)?
++                input_end = p.offset() - 1u64
++            } else if std.json.key_eq(k, "prompt_cache_key") && p.peek_kind()? is .Str {
++                cache_key = p.read_str()?
++            } else if std.json.key_eq(k, "previous_response_id") {
++                // The provider holds the rest of this conversation, so its length is unknown here.
++                if !(p.peek_kind()? is .Null) { return OldOutputPlan {} }
++                p.skip_value()?
++            } else {
++                p.skip_value()?
++            }
++        }
++        p.at_end()
++    } catch {
++        std.json.Bad { .. } => false
++    }
++    if !ok || inputs != 1u64 { return OldOutputPlan {} }
++    OldOutputPlan { texts: s.cut, new_from: s.new_from, resent_tokens: s.resent, input_end, cache_key }
++}
++
++/// Goes at the very end of a request with old outputs left out, after everything the provider has cached. The next
++/// request carries it at its own end instead. `dir` holds the outputs of this conversation only. Without this, small
++/// models answer from what is left in view, and one search over all outputs fails far less than opening them one by one.
++pub fn old_output_reminder(dir: str) -> str {
++    "Automatic reminder: to save context, older command output in this conversation shows only its first and last lines. The full text of those outputs is in files under ${shell_word(dir)}, named by step. Newer output is still complete above and is not in those files. Before you use or report anything from a shortened output, look it up in the files. One search covers all of them: grep -rn 'TEXT' ${shell_word(dir)}. Don't guess, and don't call anything missing before you have checked both the files and the newer output above. If you don't need older output, just carry on. Don't mention this reminder."
++}
++
++/// `path` as one word of a shell command.
++priv fn shell_word(path: str) -> str {
++    let b: [u8] = path
++    let plain = true
++    for c in b {
++        let ok = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 45u8 && c <= 57u8) || c == 95u8
++        if !ok { plain = false }
++    }
++    if plain { return path.clone() }
++    "'${path.replace("'", "'\\''")}'"
++}
++
++/// The text left in place of an old output: its first and last lines as they were, and a command that prints the rest.
++/// `None` when that would not be shorter.
++pub fn old_output_note(text: str, saved_at: str) -> Option<str> {
++    let b: [u8] = text
++    let spans = split_line_spans(b)
++    let n = spans.len()
++    if n == 0u64 { return .None }
++    let head = 0u64
++    while head < OLD_HEAD_LINES && head < n && spans[head].content_end <= OLD_EDGE_BYTES { head += 1u64 }
++    let tail = n
++    while tail > head && n - tail < OLD_TAIL_LINES && b.len - spans[tail - 1u64].start <= OLD_EDGE_BYTES { tail -= 1u64 }
++    if tail <= head { return .None }
++    let out = std.text.Builder.new()
++    if head > 0u64 { out.push_str(std.text.from_utf8_lossy(b[0..spans[head].start])) }
++    let first = head + 1u64
++    let range = if first == tail { "line $tail" } else { "lines $first-$tail" }
++    // An agent uses a ready command far more reliably than a file name. An explicit range also passes the filters whole.
++    out.push_str("... [$range of $n omitted by transfusion, saved and still readable. To see them run: sed -n '$first,${tail}p' ${shell_word(saved_at)}] ...")
++    if tail < n {
++        out.push_str("\n")
++        out.push_str(std.text.from_utf8_lossy(b[spans[tail].start..b.len]))
++    }
++    let note = out.finish()
++    if note.len() >= text.len() { .None } else { .Some(note) }
++}
+diff --git b/src/compress/old_output_tests.blood b/src/compress/old_output_tests.blood
+new file mode 100644
+index 0000000..7b215ec
+--- /dev/null
++++ b/src/compress/old_output_tests.blood
+@@ -0,0 +1,157 @@
++namespace transfusion.compress
++
++priv struct FakeRun { items: Vec<str> = [], n: u64 = 0 }
++
++priv fn quote(s: str) -> str {
++    let w = std.json.Writer.new()
++    w.str(s)
++    w.finish()
++}
++
++priv fn listing(lines: u64, tag: str) -> str {
++    let out = std.text.Builder.new()
++    for i in 1..lines + 1u64 { out.push_str("$tag line $i \"quoted\" some text to fill it up\n") }
++    out.finish()
++}
++
++/// One model step that runs a command and gets `output` back.
++priv fn FakeRun.step(mut s: FakeRun, command: str, output: str, name: str = "exec_command") {
++    s.n += 1u64
++    s.items.push("{\"type\":\"reasoning\",\"id\":\"rs_${s.n}\",\"summary\":[],\"encrypted_content\":\"${"A".repeat(800)}\"}")
++    s.items.push("{\"type\":\"function_call\",\"name\":\"$name\",\"arguments\":${quote(command)},\"call_id\":\"c${s.n}\"}")
++    s.items.push("{\"type\":\"function_call_output\",\"call_id\":\"c${s.n}\",\"output\":${quote(output)}}")
++}
++
++/// The request after the first `upto` items.
++priv fn FakeRun.request(s: FakeRun, upto: u64, extra: str = "") -> str {
++    let out = std.text.Builder.new()
++    out.push_str("{\"model\":\"gpt-6.3-astra\",\"instructions\":\"work\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"fix it\"}]}")
++    for i in 0..upto { out.push_str(","); out.push_str(s.items[i]) }
++    out.push_str("]$extra,\"stream\":true}")
++    out.finish()
++}
++
++priv fn long_run(steps: u64, lines: u64, name: str = "exec_command") -> FakeRun {
++    let r = FakeRun {}
++    for i in 0..steps { r.step("cat src/file_$i.c", listing(lines, "file $i"), name) }
++    r
++}
++
++test "old outputs: a longer conversation repeats every earlier cut" {
++    let r = long_run(120u64, 120u64)
++    let before: Vec<str> = []
++    let cuts = 0u64
++    let n = 3u64
++    while n <= r.items.len() {
++        let body = r.request(n)
++        let plan = plan_old_outputs(body, 240u64)
++        assert plan == plan_old_outputs(body, 240u64)
++        let b: [u8] = body
++        let now: Vec<str> = []
++        for t in plan.texts.view_of() {
++            assert b[t.start] == 34u8 && b[t.end - 1u64] == 34u8
++            now.push(std.text.from_utf8_lossy(b[t.start..t.end]))
++        }
++        assert now.len() >= before.len()
++        for i in 0..before.len() { assert now[i] == before[i] }
++        if now.len() > before.len() {
++            cuts += 1u64
++            assert plan.new_from == before.len()
++            assert plan.resent_tokens > 0u64
++        } else {
++            assert plan.new_from == now.len()
++            assert plan.resent_tokens == 0u64
++        }
++        // The newest outputs always stay.
++        assert now.len() + OLD_KEEP_TURNS <= n / 3u64 || now.len() == 0u64
++        before = move now
++        n += 3u64
++    }
++    // Each cut makes the provider read part of the prompt again, so there are only a few of them.
++    assert cuts >= 2u64 && cuts <= 12u64
++    assert before.len() > 60u64
++}
++
++test "old outputs: short runs and small outputs stay whole" {
++    assert plan_old_outputs(long_run(12u64, 200u64).request(36u64), 240u64).texts.len() == 0u64
++    assert plan_old_outputs(long_run(200u64, 10u64).request(600u64), 240u64).texts.len() == 0u64
++}
++
++test "old outputs: needs a tool that can open the saved file" {
++    assert plan_old_outputs(long_run(80u64, 150u64).request(240u64), 240u64).texts.len() > 0u64
++    assert plan_old_outputs(long_run(80u64, 150u64, "get_weather").request(240u64), 240u64).texts.len() == 0u64
++}
++
++test "old outputs: instructions the agent opened stay" {
++    let r = FakeRun {}
++    r.step("cat docs/AGENTS.md", listing(200u64, "RULES"))
++    for i in 0..80u64 { r.step("cat $i", listing(150u64, "file $i")) }
++    let body = r.request(r.items.len())
++    let b: [u8] = body
++    let plan = plan_old_outputs(body, 240u64)
++    assert plan.texts.len() > 0u64
++    for t in plan.texts.view_of() { assert !std.text.from_utf8_lossy(b[t.start..t.end]).contains("RULES") }
++}
++
++test "old outputs: a new message after the results doesn't hide a new cut" {
++    let r = long_run(120u64, 120u64)
++    let n = 3u64
++    while plan_old_outputs(r.request(n), 240u64).texts.len() == 0u64 { n += 3u64 }
++    let first = plan_old_outputs(r.request(n), 240u64)
++    r.items.insert(n, "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"also this\"}]}")?
++    let same = plan_old_outputs(r.request(n + 1u64), 240u64)
++    assert same.texts == first.texts && same.new_from == first.new_from && same.resent_tokens == first.resent_tokens
++    r.items.insert(n + 1u64, "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}")?
++    let later = plan_old_outputs(r.request(n + 2u64), 240u64)
++    assert later.texts == first.texts
++    assert later.new_from == first.texts.len() && later.resent_tokens == 0u64
++}
++
++test "old outputs: anything odd leaves the request alone" {
++    let r = long_run(80u64, 150u64)
++    let good = r.request(240u64)
++    assert plan_old_outputs(good, 240u64).texts.len() > 0u64
++    let b: [u8] = good
++    assert plan_old_outputs(b[0..b.len - 1u64], 240u64) == OldOutputPlan {}
++    assert plan_old_outputs(b[0..b.len / 2u64], 240u64) == OldOutputPlan {}
++    assert plan_old_outputs("$good}", 240u64) == OldOutputPlan {}
++    assert plan_old_outputs("", 240u64) == OldOutputPlan {}
++    assert plan_old_outputs("[]", 240u64) == OldOutputPlan {}
++    assert plan_old_outputs(b"\xff\x00{", 240u64) == OldOutputPlan {}
++    assert plan_old_outputs(r.request(240u64, ",\"previous_response_id\":\"resp_1\""), 240u64) == OldOutputPlan {}
++    assert plan_old_outputs(r.request(240u64, ",\"previous_response_id\":null"), 240u64).texts.len() > 0u64
++    assert plan_old_outputs(r.request(240u64, ",\"input\":[]"), 240u64) == OldOutputPlan {}
++}
++
++test "old outputs: the note keeps whole lines and counts the rest" {
++    let text = listing(212u64, "a")
++    let .Some(note) = old_output_note(text, "/home/me/outputs/x.txt") else { assert false; return }
++    let lines = std.text.lines(note)
++    let all = std.text.lines(text)
++    assert lines.len() == 7u64
++    assert lines[0] == all[0] && lines[1] == all[1]
++    assert lines[2] == "... [lines 3-208 of 212 omitted by transfusion, saved and still readable. To see them run: sed -n '3,208p' /home/me/outputs/x.txt] ..."
++    for i in 0..4u64 { assert lines[3u64 + i] == all[208u64 + i] }
++    // One long line has no line to keep.
++    let .Some(one) = old_output_note("x".repeat(5000), "/o/x.txt") else { assert false; return }
++    assert one == "... [line 1 of 1 omitted by transfusion, saved and still readable. To see them run: sed -n '1,1p' /o/x.txt] ..."
++    let .Some(odd) = old_output_note(text, "/home/it's me/x.txt") else { assert false; return }
++    assert odd.contains(" '/home/it'\\''s me/x.txt'] ...")
++    // Nothing to gain.
++    assert old_output_note("a\nb\nc\n", "/o/x.txt") is .None
++    assert old_output_note("", "/o/x.txt") is .None
++}
++
++test "old outputs: a text that a repeated read points to stays" {
++    let r = FakeRun {}
++    for i in 0..30u64 { r.step("cat $i", listing(150u64, "file $i")) }
++    r.step("cat 25", "[transfusion: unchanged since turn 25 of 25 (lines 1-150, sha256:00000000) — refer to earlier read]")
++    for i in 31..120u64 { r.step("cat $i", listing(150u64, "file $i")) }
++    let body = r.request(r.items.len())
++    let b: [u8] = body
++    let cut = std.bytes.Bytes.new()
++    for t in plan_old_outputs(body, 240u64).texts.view_of() { cut.push_bytes(b[t.start..t.end]) }
++    let gone = std.text.from_utf8_lossy(cut.view_of())
++    assert gone.contains("file 10 line 1 ") && gone.contains("file 40 line 1 ")
++    assert !gone.contains("file 25 line 1 ")
++}
+diff --git a/src/main.blood b/src/main.blood
+index 4d28d51..da17d6b 100644
+--- a/src/main.blood
++++ b/src/main.blood
+@@ -456,8 +456,9 @@ priv fn usage_text() -> str {
+ 
+ Proxy options
+   --port PORT               Listen on 127.0.0.1 (default 7777, run uses 0 for a free port)
+-  --mode MODE               safe (default, logs/dedup/junk), balanced (+slicing),
+-                            aggressive (+tool schemas), passthrough (telemetry only)
++  --mode MODE               safe (default, logs/dedup/junk), balanced (+slicing, old
++                            Codex output moved to files), aggressive (+tool
++                            schemas), passthrough (telemetry only)
+   --passthrough             Alias for --mode passthrough
+   --no-db                   Disable SQLite persistence
+   --record                  Record sanitized request and response traces
+diff --git a/src/metrics/hud.blood b/src/metrics/hud.blood
+index a19ef5d..1444db4 100644
+--- a/src/metrics/hud.blood
++++ b/src/metrics/hud.blood
+@@ -584,19 +584,19 @@ priv fn cache_hit_pct_tenths(snap: HudSnapshot) -> u64 {
+     (snap.api_cache_read.to_f64() * 1000.0 / denom.to_f64() + 0.5).to_u64()
+ }
+ 
+-/// Allocates `target_sum` integer units across 6 pass byte counts using the largest-remainder method.
+-/// Order: `[logs, dedup, slicer, junk, tools, system]`. Guarantees sum == `target_sum` when `total > 0`.
+-priv fn allocate_shares(vals: [u64; 6], total: u64, target_sum: u64) -> [u64; 6] {
+-    let out: [u64; 6] = [0, 0, 0, 0, 0, 0]
++/// Allocates `target_sum` integer units across 7 pass byte counts using the largest-remainder method.
++/// Order: `[logs, dedup, slicer, junk, tools, system, old]`. Guarantees sum == `target_sum` when `total > 0`.
++priv fn allocate_shares(vals: [u64; 7], total: u64, target_sum: u64) -> [u64; 7] {
++    let out: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+     if total == 0u64 || target_sum == 0u64 {
+         return out
+     }
+-    let rems: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
++    let rems: [f64; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+     let used: u64 = 0
+     let target_f = target_sum.to_f64()
+     let total_f = total.to_f64()
+     let i: u64 = 0
+-    while i < 6u64 {
++    while i < 7u64 {
+         if vals[i] > 0u64 {
+             let exact = vals[i].to_f64() * target_f / total_f
+             let fl = exact.to_u64()
+@@ -612,7 +612,7 @@ priv fn allocate_shares(vals: [u64; 6], total: u64, target_sum: u64) -> [u64; 6]
+         let best_idx: u64 = 0
+         let found: bool = false
+         let j: u64 = 0
+-        while j < 6u64 {
++        while j < 7u64 {
+             if vals[j] > 0u64 {
+                 if !found || rems[j] > rems[best_idx]
+                     || (rems[j] == rems[best_idx] && vals[j] > vals[best_idx])
+@@ -631,8 +631,8 @@ priv fn allocate_shares(vals: [u64; 6], total: u64, target_sum: u64) -> [u64; 6]
+     out
+ }
+ 
+-priv fn pass_vals_array(p: PassSavingsBytes) -> [u64; 6] {
+-    [p.logs, p.dedup, p.slicer, p.junk, p.tools, p.system]
++priv fn pass_vals_array(p: PassSavingsBytes) -> [u64; 7] {
++    [p.logs, p.dedup, p.slicer, p.junk, p.tools, p.system, p.old]
+ }
+ 
+ priv fn format_pass_legend(p: PassSavingsBytes, color: bool) -> str {
+@@ -642,13 +642,13 @@ priv fn format_pass_legend(p: PassSavingsBytes, color: bool) -> str {
+         return ""
+     }
+     let pcts = allocate_shares(vals, total, 100u64)
+-    let names: [str; 6] = ["Logs", "Dedup", "Slicer", "Junk", "Tools", "System"]
+-    let colors: [str; 6] = ["\x1b[31m", "\x1b[36m", "\x1b[33m", "\x1b[35m", "\x1b[32m", "\x1b[34m"]
++    let names: [str; 7] = ["Logs", "Dedup", "Slicer", "Junk", "Tools", "System", "Old output"]
++    let colors: [str; 7] = ["\x1b[31m", "\x1b[36m", "\x1b[33m", "\x1b[35m", "\x1b[32m", "\x1b[34m", "\x1b[37m"]
+     let reset = ansi_code(color, "\x1b[0m")
+     let out = std.bytes.Bytes.with_capacity(96)
+     let first: bool = true
+     let i: u64 = 0
+-    while i < 6u64 {
++    while i < 7u64 {
+         // Always show Logs, Dedup, Slicer, Junk; show Tools and System when non-zero.
+         if i < 4u64 || vals[i] > 0u64 {
+             if !first {
+@@ -674,13 +674,13 @@ priv fn format_pass_bar(p: PassSavingsBytes, bar_width: u64, color: bool) -> str
+         return ""
+     }
+     let segs = allocate_shares(vals, total, bar_width)
+-    let glyphs: [str; 6] = ["█", "▓", "▒", "░", "▪", "▫"]
+-    let colors: [str; 6] = ["\x1b[31m", "\x1b[36m", "\x1b[33m", "\x1b[35m", "\x1b[32m", "\x1b[34m"]
++    let glyphs: [str; 7] = ["█", "▓", "▒", "░", "▪", "▫", "■"]
++    let colors: [str; 7] = ["\x1b[31m", "\x1b[36m", "\x1b[33m", "\x1b[35m", "\x1b[32m", "\x1b[34m", "\x1b[37m"]
+     let reset = ansi_code(color, "\x1b[0m")
+     let out = std.bytes.Bytes.with_capacity(bar_width * 12u64)
+     let used: u64 = 0
+     let i: u64 = 0
+-    while i < 6u64 {
++    while i < 7u64 {
+         if segs[i] > 0u64 {
+             if color { out.push_str(colors[i]) }
+             push_repeat_str(mut out, glyphs[i], segs[i])
+diff --git a/src/metrics/pricing.blood b/src/metrics/pricing.blood
+index 259c0be..c2d18e1 100644
+--- a/src/metrics/pricing.blood
++++ b/src/metrics/pricing.blood
+@@ -255,10 +255,12 @@ pub struct PassSavingsBytes {
+     pub slicer: u64 = 0,
+     pub tools: u64 = 0,
+     pub system: u64 = 0,
++    /// Old command output, saved to a file and left out of later requests.
++    pub old: u64 = 0,
+ }
+ 
+ pub fn PassSavingsBytes.total(p: PassSavingsBytes) -> u64 {
+-    p.logs + p.dedup + p.junk + p.slicer + p.tools + p.system
++    p.logs + p.dedup + p.junk + p.slicer + p.tools + p.system + p.old
+ }
+ 
+ pub fn PassSavingsBytes.add(a: PassSavingsBytes, b: PassSavingsBytes) -> PassSavingsBytes {
+@@ -269,6 +271,7 @@ pub fn PassSavingsBytes.add(a: PassSavingsBytes, b: PassSavingsBytes) -> PassSav
+         slicer: a.slicer + b.slicer,
+         tools: a.tools + b.tools,
+         system: a.system + b.system,
++        old: a.old + b.old,
+     }
+ }
+ 
+@@ -353,6 +356,21 @@ pub fn compute_saved_usd(route: RouteKind, status: u16, model: str, u: UsageToke
+         + (replayed_stripped_bytes / 4u64).to_f64() * replay_rate) / 1_000_000.0
+ }
+ 
++/// What leaving old command output out of one request changed about its bill. Those tokens would have been read from
++/// the cache. Against that stand the reminder, which is always read afresh, and the up to `resent_tokens` that a new cut
++/// makes the provider read again, so this can be negative.
++pub fn compute_old_output_saved_usd(route: RouteKind, status: u16, model: str, u: UsageTokens, bytes: u64, reminder_bytes: u64, resent_tokens: u64) -> f64 {
++    if bytes == 0u64 || status < 200 || status >= 300 { return 0.0 }
++    let .Some(p) = lookup_request_pricing(model, u) else { return 0.0 }
++    let reminder = (reminder_bytes / 4u64).to_f64() * p.input_per_mtok / 1_000_000.0
++    if resent_tokens == 0u64 { return compute_saved_usd(route, status, model, u, 0u64, bytes) - reminder }
++    let from_write = std.num.min(resent_tokens, u.cache_write)
++    let from_input = std.num.min(resent_tokens - from_write, u.input)
++    ((bytes / 4u64).to_f64() * p.cache_read_per_mtok
++        - from_write.to_f64() * (p.cache_write_5m_per_mtok - p.cache_read_per_mtok)
++        - from_input.to_f64() * (p.input_per_mtok - p.cache_read_per_mtok)) / 1_000_000.0 - reminder
++}
++
+ /// What a five-minute lifetime changed about one request's bill, from its reported usage. `short` marks a request
+ /// whose tail asked for five minutes in place of an hour. `lapsed_tokens` are tokens an hour would have kept: those
+ /// the provider did not read back were written again, which counts against the savings, so this can be negative.
+diff --git a/src/metrics/report.blood b/src/metrics/report.blood
+index 5838787..c131e52 100644
+--- a/src/metrics/report.blood
++++ b/src/metrics/report.blood
+@@ -91,6 +91,7 @@ pub struct ReceiptPassPct {
+     pub junk: u64 = 0,
+     pub tools: u64 = 0,
+     pub system: u64 = 0,
++    pub old: u64 = 0,
+ }
+ 
+ /// Strictly anonymized aggregate receipt summary.
+@@ -230,6 +231,7 @@ priv fn row_pass_savings(r: RequestRow) -> PassSavingsBytes {
+         slicer: clamp_pos_u64(r.saved_slicer_bytes),
+         tools: clamp_pos_u64(r.saved_tools_bytes),
+         system: clamp_pos_u64(r.saved_system_bytes),
++        old: clamp_pos_u64(r.saved_old_bytes),
+     }
+ }
+ 
+@@ -406,13 +408,13 @@ pub fn compute_pass_pcts(p: PassSavingsBytes) -> ReceiptPassPct {
+     if total == 0u64 {
+         return ReceiptPassPct {}
+     }
+-    let vals: [u64; 6] = [p.logs, p.dedup, p.slicer, p.junk, p.tools, p.system]
+-    let floors: [u64; 6] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+-    let rems: [u64; 6] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+-    let used: [bool; 6] = [false, false, false, false, false, false]
++    let vals: [u64; 7] = [p.logs, p.dedup, p.slicer, p.junk, p.tools, p.system, p.old]
++    let floors: [u64; 7] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
++    let rems: [u64; 7] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
++    let used: [bool; 7] = [false, false, false, false, false, false, false]
+     let sum_floor: u64 = 0u64
+     let i: u64 = 0u64
+-    while i < 6u64 {
++    while i < 7u64 {
+         let num: u64 = vals[i] * 100u64
+         floors[i] = num / total
+         rems[i] = num % total
+@@ -426,7 +428,7 @@ pub fn compute_pass_pcts(p: PassSavingsBytes) -> ReceiptPassPct {
+         let best_rem: u64 = 0u64
+         let found: bool = false
+         let j: u64 = 0u64
+-        while j < 6u64 {
++        while j < 7u64 {
+             if !used[j] && (!found || rems[j] > best_rem) {
+                 best_idx = j
+                 best_rem = rems[j]
+@@ -447,6 +449,7 @@ pub fn compute_pass_pcts(p: PassSavingsBytes) -> ReceiptPassPct {
+         junk: floors[3],
+         tools: floors[4],
+         system: floors[5],
++        old: floors[6],
+     }
+ }
+ 
+@@ -831,16 +834,17 @@ priv fn format_pass_split_line(p: PassSavingsBytes) -> str {
+     let pct = compute_pass_pcts(p)
+     let out = std.bytes.Bytes.new()
+     let sep: bool = false
+-    let items: [(str, u64); 6] = [
++    let items: [(str, u64); 7] = [
+         ("Logs", pct.logs),
+         ("Dedup", pct.dedup),
+         ("Slicer", pct.slicer),
+         ("Junk", pct.junk),
+         ("Tools", pct.tools),
+         ("System", pct.system),
++        ("Old output", pct.old),
+     ]
+     let i: u64 = 0u64
+-    while i < 6u64 {
++    while i < 7u64 {
+         let (name, v) = items[i]
+         if v > 0u64 {
+             if sep {
+@@ -861,26 +865,27 @@ priv fn rep_format_pass_bar(p: PassSavingsBytes, width: u64, color: bool) -> str
+         return std.text.from_utf8_lossy(out.view_of())
+     }
+     let pct = compute_pass_pcts(p)
+-    let pcts: [u64; 6] = [pct.logs, pct.dedup, pct.slicer, pct.junk, pct.tools, pct.system]
+-    let glyphs: [str; 6] = ["█", "▓", "▒", "░", "▪", "▫"]
+-    let colors: [str; 6] = [
++    let pcts: [u64; 7] = [pct.logs, pct.dedup, pct.slicer, pct.junk, pct.tools, pct.system, pct.old]
++    let glyphs: [str; 7] = ["█", "▓", "▒", "░", "▪", "▫", "■"]
++    let colors: [str; 7] = [
+         c_green(color),
+         c_cyan(color),
+         c_yellow(color),
+         c_dim(color),
+         c_bold(color),
+         c_blue(color),
++        c_green(color),
+     ]
+     let out = std.bytes.Bytes.new()
+     let used: u64 = 0u64
+     let last_nonzero: u64 = 0u64
+     let k: u64 = 0u64
+-    while k < 6u64 {
++    while k < 7u64 {
+         if pcts[k] > 0u64 { last_nonzero = k }
+         k += 1u64
+     }
+     let i: u64 = 0u64
+-    while i < 6u64 {
++    while i < 7u64 {
+         if pcts[i] > 0u64 {
+             let cells: u64 = if i == last_nonzero {
+                 if width > used { width - used } else { 0u64 }
+@@ -1157,6 +1162,7 @@ priv fn write_pass_savings_json(mut w: std.json.Writer, p: PassSavingsBytes) {
+     w.field_u64("slicer", p.slicer)
+     w.field_u64("tools", p.tools)
+     w.field_u64("system", p.system)
++    w.field_u64("old_output", p.old)
+     w.field_u64("total", p.total())
+     w.end_object()
+ }
+diff --git a/src/proxy/protocol.blood b/src/proxy/protocol.blood
+index 656b880..ac9d841 100644
+--- a/src/proxy/protocol.blood
++++ b/src/proxy/protocol.blood
+@@ -43,6 +43,8 @@ pub struct ProxyConfig {
+     /// Set for the background service: the file its mode follows, and the name its status page gives.
+     pub control_path: str = "",
+     pub service_id: str = "transfusion-foreground",
++    /// Where old command output is saved before a request leaves it out. Empty turns that off.
++    pub outputs_dir: str = "",
+ }
+ 
+ @derive(std.Eq, std.Show, Copy)
+diff --git a/src/proxy/server.blood b/src/proxy/server.blood
+index 48e6f7f..8b8e307 100644
+--- a/src/proxy/server.blood
++++ b/src/proxy/server.blood
+@@ -409,7 +409,7 @@ priv fn publish_completed_request(
+             pass_savings: PassSavingsBytes {
+                 logs: ev.saved_logs_bytes, dedup: ev.saved_dedup_bytes, junk: ev.saved_junk_bytes,
+                 slicer: ev.saved_slicer_bytes, tools: ev.saved_tools_bytes,
+-                system: ev.saved_system_bytes,
++                system: ev.saved_system_bytes, old: ev.saved_old_bytes,
+             },
+         }
+         live.with { mut state =>
+@@ -441,7 +441,7 @@ pub fn handle_client_connection(
+     store_ch: std.sync.Channel<StoreCommand>,
+     live_metrics_opt: Option<view std.sync.Mutex<LiveMetricsState>>,
+     hud_dirty_opt: Option<view std.sync.Atomic<u64>>,
+-) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
++) needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+     defer std.sys.Net.close_quiet(move client_fd)
+     let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+         Result<std.sys.Poller, std.sys.IoError>.Ok { value: std.sys.Poll.open()? }
+@@ -552,6 +552,10 @@ pub fn handle_client_connection(
+                 let derived_session_id: str = req_session_id.clone()
+                 let short_cache: bool = false
+                 let lapsed_tokens: u64 = 0u64
++                let old_bytes: u64 = 0u64
++                let old_new_bytes: u64 = 0u64
++                let resent_tokens: u64 = 0u64
++                let reminder_bytes: u64 = 0u64
+                 let filterable: bool = route_info.route != RouteKind.Passthrough && req_len > 0u64
+                 let decoded: Vec<u8> = []
+                 let was_zstd: bool = false
+@@ -592,7 +596,20 @@ pub fn handle_client_connection(
+                     if pres.session_id.len() > 0 {
+                         derived_session_id = pres.session_id
+                     }
+-                    match move pres.rewritten {
++                    let filtered: Option<Vec<u8>> = move pres.rewritten
++                    if cuts_old_outputs(route_info.route, mode) && !meta_fail_open {
++                        let so_far: [u8] = if filtered is .Some(f) { f.view_of() } else { plain }
++                        if cut_old_outputs(so_far, meta_model, cfg.outputs_dir, derived_session_id, cache_mu) is .Some(cut) {
++                            old_bytes = cut.new_bytes + cut.replayed_bytes
++                            resent_tokens = cut.resent_tokens
++                            reminder_bytes = cut.reminder_bytes
++                            old_new_bytes = cut.new_bytes
++                            pass_savings = pass_savings.add(cut.result.pass_savings)
++                            for b in cut.result.inspections.view_of() { inspections.push(b.clone()) }
++                            filtered = .Some(cut.body)
++                        }
++                    }
++                    match move filtered {
+                         .Some(nb) => {
+                             sent_est_tokens = nb.len() / 4u64
+                             // The request keeps its `content-encoding` header, so it goes out as it came in.
+@@ -677,14 +694,15 @@ pub fn handle_client_connection(
+                                 trace: trace_opt,
+                                 project: cfg.project.clone(),
+                                 mode: transfusion.compress.compression_mode_name(mode),
+-                                new_stripped_bytes,
+-                                replayed_stripped_bytes,
++                                new_stripped_bytes: new_stripped_bytes + old_new_bytes,
++                                replayed_stripped_bytes: replayed_stripped_bytes + old_bytes - old_new_bytes,
+                                 saved_logs_bytes: pass_savings.logs,
+                                 saved_dedup_bytes: pass_savings.dedup,
+                                 saved_junk_bytes: pass_savings.junk,
+                                 saved_slicer_bytes: pass_savings.slicer,
+                                 saved_tools_bytes: pass_savings.tools,
+                                 saved_system_bytes: pass_savings.system,
++                                saved_old_bytes: pass_savings.old,
+                                 inspections: move inspections,
+                                 prep_us: parse_prep_ns / 1000u64,
+                                 store_wait_us: store_wait_ns / 1000u64,
+@@ -861,6 +879,7 @@ pub fn handle_client_connection(
+                     short_cache, lapsed_tokens)
+                 let saved_usd = saved_cache_usd + compute_saved_usd(route_info.route, up_status, final_model, summary.usage,
+                     new_stripped_bytes, replayed_stripped_bytes)
++                    + compute_old_output_saved_usd(route_info.route, up_status, final_model, summary.usage, old_bytes, reminder_bytes, resent_tokens)
+                 if route_info.route == RouteKind.AnthropicMessages && up_status >= 200u16 && up_status < 300u16 {
+                     let cached: u64 = summary.usage.cache_read + summary.usage.cache_write
+                     cache_mu.with { mut st => st.lifetimes.note(derived_session_id, ts_ms, cached, short_cache) }
+@@ -873,7 +892,7 @@ pub fn handle_client_connection(
+                 if !cfg.quiet {
+                     let unpriced: u64 = if is_unpriced_response(route_info.route, up_status, cost_usd, summary.usage) { 1u64 } else { 0u64 }
+                     let cost_str = mark_unpriced(format_usd(cost_usd), cost_usd, unpriced)
+-                    let reduction = pass_savings.total() + replayed_stripped_bytes
++                    let reduction = pass_savings.total() + replayed_stripped_bytes + old_bytes - old_new_bytes
+                     let savings = if reduction > 0u64 {
+                         let size = format_bytes_short(reduction)
+                         let tokens = format_tokens_short(reduction / 4u64)
+@@ -934,14 +953,15 @@ pub fn handle_client_connection(
+                         trace: trace_opt,
+                         project: cfg.project.clone(),
+                         mode: transfusion.compress.compression_mode_name(mode),
+-                        new_stripped_bytes,
+-                        replayed_stripped_bytes,
++                        new_stripped_bytes: new_stripped_bytes + old_new_bytes,
++                        replayed_stripped_bytes: replayed_stripped_bytes + old_bytes - old_new_bytes,
+                         saved_logs_bytes: pass_savings.logs,
+                         saved_dedup_bytes: pass_savings.dedup,
+                         saved_junk_bytes: pass_savings.junk,
+                         saved_slicer_bytes: pass_savings.slicer,
+                         saved_tools_bytes: pass_savings.tools,
+                         saved_system_bytes: pass_savings.system,
++                        saved_old_bytes: pass_savings.old,
+                         inspections: move inspections,
+                         prep_us: parse_prep_ns / 1000u64,
+                         store_wait_us: store_wait_ns / 1000u64,
+@@ -1224,6 +1244,7 @@ priv fn serve_connections(
+             hud.baseline = load_baseline_totals(cfg.db_path, today)
+         }
+     }
++    if !cfg.no_db && cfg.db_path.len() > 0 { resolved.outputs_dir = prepare_old_files(cfg.db_path, std.time.wall_ns()) }
+     if !resolved.quiet {
+         std.sys.Stdio.eprintln(
+             "  cache warmed: blocks=${cache_state.blocks.len()} (${cache_state.blocks.cur_bytes()}B) snaps=${cache_state.snapshots.len()}"
+diff --git a/src/ui/views.blood b/src/ui/views.blood
+index 7294586..2a5b8d4 100644
+--- a/src/ui/views.blood
++++ b/src/ui/views.blood
+@@ -377,13 +377,13 @@ priv fn draw_passes(mut v: tui.View<UiMsg>, k: UiSkin, p: PassSavingsBytes, cach
+     }
+     let vals = pass_vals_array(p)
+     let total = PassSavingsBytes.total(p)
+-    let names: [str; 6] = ["Logs", "Repeats", "Long code", "Junk files", "Tools", "System"]
++    let names: [str; 7] = ["Logs", "Repeats", "Long code", "Junk files", "Tools", "System", "Old output"]
+     if total == 0 { ui_txt(mut v, if cache_usd != 0.0 { "No text needed removing" } else { "Nothing needed filtering" }, k.faint); return }
+     let share = allocate_shares(vals, total, 100)
+     let peak = 0u64
+-    for i in 0..6 { if vals[i] > peak { peak = vals[i] } }
++    for i in 0..7 { if vals[i] > peak { peak = vals[i] } }
+     let shown = 0u64
+-    for i in 0..6 {
++    for i in 0..7 {
+         if vals[i] == 0 { continue }
+         if shown > 0 && h >= 38 { ui_gap_h(mut v, 1) }
+         shown += 1
+@@ -434,7 +434,7 @@ priv fn draw_mix(mut v: tui.View<UiMsg>, k: UiSkin, r: RequestRow, peak: u64, wi
+     let read = clamp_pos_u64(r.api_cache_read)
+     let total = row_prompt(r) + cut
+     let len = if peak > 0 { std.num.clamp<u64>((total * width + peak / 2) / peak, 1, width) } else { width }
+-    let p = if total > 0 { allocate_shares([read, total - cut - read, cut, 0, 0, 0], total, len) } else { [0u64, 0, 0, 0, 0, 0] }
++    let p = if total > 0 { allocate_shares([read, total - cut - read, cut, 0, 0, 0, 0], total, len) } else { [0u64, 0, 0, 0, 0, 0, 0] }
+     let g = v.open_rich(.{ width: .Fixed(width.to_u16()) })
+     v.span(std.text.repeat("━", p[0]), .{ foreground: k.plasma })
+     v.span(std.text.repeat("━", p[1]), .{ foreground: k.accent })
+@@ -518,7 +518,7 @@ priv fn draw_requests(mut v: tui.View<UiMsg>, mut s: UiState, k: UiSkin, w: u16,
+ priv fn draw_sample(mut v: tui.View<UiMsg>, k: UiSkin, reused: u64, fresh: u64, cut: u64, width: u64) {
+     let total = reused + fresh + cut
+     if total == 0 { return }
+-    let parts = allocate_shares([reused, fresh, cut, 0, 0, 0], total, width)
++    let parts = allocate_shares([reused, fresh, cut, 0, 0, 0, 0], total, width)
+     let g = v.open_rich(.{ width: .Fixed(width.to_u16()) })
+     v.span(std.text.repeat("█", parts[0]), .{ foreground: k.plasma })
+     v.span(std.text.repeat("█", parts[1]), .{ foreground: k.accent })

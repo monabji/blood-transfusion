@@ -1,0 +1,322 @@
+namespace transfusion
+
+// Proactive advisories before expensive coding-agent steps:
+// - Haiku 5.5 nearing or crossing its 100,000-token 5x price cliff
+// - Returning to a large session after an hour (cold cache rebuild)
+// - Very large sessions (>= 180K tokens; escalated near ~360K auto-compaction)
+// - Codex Fast mode (2x usage on GPT-6.3 Astra)
+//
+// Strictly advisory: never cuts context, never mutates prompts, never changes models or tools.
+
+pub const WARN_HAIKU_NEAR_TOKENS: u64 = 80_000u64
+pub const WARN_HAIKU_CLIFF_TOKENS: u64 = 100_000u64
+pub const WARN_LARGE_SESSION_TOKENS: u64 = 180_000u64
+pub const WARN_HUGE_SESSION_TOKENS: u64 = 280_000u64
+pub const WARN_STALE_MIN_TOKENS: u64 = 50_000u64
+pub const WARN_STALE_IDLE_MS: i64 = 3_300_000i64 // 55 minutes (warn just before/after 1h cache expiry)
+pub const WARN_STALE_MAX_AGE_MS: i64 = 86_400_000i64 // 24 hours
+priv const WARN_ACTIVE_WINDOW_MS: i64 = 1_800_000i64 // 30 minutes for active Haiku / large-session alerts
+priv const WARN_MAX_TRACKED_SESSIONS: u64 = 512u64
+priv const WARN_MAX_OUTPUT: u64 = 4u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CostWarningKind {
+    HaikuNear100k,
+    HaikuOver100k,
+    ReturningAfterHour,
+    VeryLargeSession,
+    CodexFastMode,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CostWarning {
+    pub kind: CostWarningKind,
+    pub model: str = "",
+    pub prompt_tokens: u64 = 0,
+    pub est_cost_usd: f64 = 0.0,
+    pub headline: str = "",
+    pub advice: str = "",
+}
+
+priv fn warn_is_haiku_5_5(model: str) -> bool {
+    let lower = ascii_to_lower(model)
+    lower.contains("claude-haiku-5-5")
+}
+
+priv fn warn_idle_label(idle_ms: i64) -> str {
+    if idle_ms < 60_000i64 { return "<1m" }
+    let mins: i64 = idle_ms / 60_000i64
+    if mins < 60i64 { return "${mins}m" }
+    let hrs: i64 = mins / 60i64
+    let rem: i64 = mins % 60i64
+    if rem == 0i64 { "${hrs}h" } else { "${hrs}h ${rem}m" }
+}
+
+priv fn warn_format_usd_short(usd: f64) -> str {
+    if std.f64.is_nan(usd) || std.f64.is_infinite(usd) || usd <= 0.0 {
+        return "$0.00"
+    }
+    if usd >= 0.10 {
+        let cents: u64 = (usd * 100.0 + 0.5).to_u64()
+        let whole: u64 = cents / 100u64
+        let frac: u64 = cents % 100u64
+        let out = std.bytes.Bytes.with_capacity(16)
+        out.push_byte(36u8) // '$'
+        out.push_u64(whole)
+        out.push_byte(46u8) // '.'
+        if frac < 10u64 { out.push_byte(48u8) }
+        out.push_u64(frac)
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    format_usd(usd)
+}
+
+/// Estimated USD cost to rebuild `cached_tokens` on `model` after cache expiry.
+/// Uses the model's exact pricing table (including long-prompt tiers when applicable).
+pub fn estimate_rebuild_usd(model: str, cached_tokens: u64, write_1h: bool) -> f64 {
+    if cached_tokens == 0u64 { return 0.0 }
+    let u = UsageTokens { cache_write: cached_tokens }
+    let .Some(p) = lookup_request_pricing(model, u) else { return 0.0 }
+    let rate: f64 = if write_1h { p.cache_write_1h_per_mtok } else { p.cache_write_5m_per_mtok }
+    cached_tokens.to_f64() * rate / 1_000_000.0
+}
+
+priv fn estimate_reread_usd(model: str, prompt_tokens: u64) -> f64 {
+    if prompt_tokens == 0u64 { return 0.0 }
+    let u = UsageTokens { cache_read: prompt_tokens }
+    let .Some(p) = lookup_request_pricing(model, u) else { return 0.0 }
+    prompt_tokens.to_f64() * p.cache_read_per_mtok / 1_000_000.0
+}
+
+priv fn warn_haiku_over(model: str, prompt: u64) -> CostWarning {
+    let reread = estimate_reread_usd(model, prompt)
+    let tok_s = format_tokens_short(prompt)
+    CostWarning {
+        kind: CostWarningKind.HaikuOver100k,
+        model: model.clone(),
+        prompt_tokens: prompt,
+        est_cost_usd: reread,
+        headline: "Haiku 5.5 crossed 100K ($tok_s tok — paying 5x rates)",
+        advice: "Run /compact or start a fresh session to return to base Haiku pricing.",
+    }
+}
+
+priv fn warn_haiku_near(model: str, prompt: u64) -> CostWarning {
+    let rem = WARN_HAIKU_CLIFF_TOKENS.saturating_sub(prompt)
+    let tok_s = format_tokens_short(prompt)
+    let rem_s = format_tokens_short(rem)
+    CostWarning {
+        kind: CostWarningKind.HaikuNear100k,
+        model: model.clone(),
+        prompt_tokens: prompt,
+        est_cost_usd: 0.0,
+        headline: "Haiku 5.5 nearing 100K cliff ($tok_s tok, $rem_s left before 5x rate)",
+        advice: "Consider /compact or a fresh session before crossing 100K.",
+    }
+}
+
+priv fn warn_stale_hour(model: str, cached: u64, idle_ms: i64, write_1h: bool) -> CostWarning {
+    let rebuild = estimate_rebuild_usd(model, cached, write_1h)
+    let tok_s = format_tokens_short(cached)
+    let idle_s = warn_idle_label(idle_ms)
+    let m_disp = sanitize_single_line(model)
+    let cost_part: str = if rebuild > 0.0 { " (~${warn_format_usd_short(rebuild)} rebuild)" } else { "" }
+    CostWarning {
+        kind: CostWarningKind.ReturningAfterHour,
+        model: model.clone(),
+        prompt_tokens: cached,
+        est_cost_usd: rebuild,
+        headline: "Session idle $idle_s with $tok_s cached tok on $m_disp$cost_part",
+        advice: "Continuing rebuilds the expired cache; start a fresh session if switching tasks.",
+    }
+}
+
+priv fn warn_large_session(model: str, prompt: u64) -> CostWarning {
+    let reread = estimate_reread_usd(model, prompt)
+    let rebuild = estimate_rebuild_usd(model, prompt, true)
+    let tok_s = format_tokens_short(prompt)
+    let m_disp = sanitize_single_line(model)
+    let note: str = if prompt >= WARN_HUGE_SESSION_TOKENS {
+        "approaching auto-compact"
+    } else if reread > 0.0 {
+        "~${warn_format_usd_short(reread)}/turn read"
+    } else {
+        "large context"
+    }
+    CostWarning {
+        kind: CostWarningKind.VeryLargeSession,
+        model: model.clone(),
+        prompt_tokens: prompt,
+        est_cost_usd: if rebuild > 0.0 { rebuild } else { reread },
+        headline: "Large session on $m_disp ($tok_s tok, $note)",
+        advice: "Start a fresh session when moving to a new task to avoid carrying old context.",
+    }
+}
+
+priv fn warn_codex_fast() -> CostWarning {
+    CostWarning {
+        kind: CostWarningKind.CodexFastMode,
+        model: "gpt-6.3-astra",
+        prompt_tokens: 0,
+        est_cost_usd: 0.0,
+        headline: "Codex Fast mode enabled (2x GPT-6.3 Astra usage/cost)",
+        advice: "Turn it off with /fast in Codex when you do not need faster responses.",
+    }
+}
+
+/// Evaluates immediate advisories after one completed LLM request.
+/// Runs off the request-preparation hot path (after response streaming finishes).
+pub fn evaluate_request_warnings(
+    model: str,
+    prompt_tokens: u64,
+    prev_cached: u64,
+    idle_ms: i64,
+) -> Vec<CostWarning> {
+    let out: Vec<CostWarning> = []
+    if prompt_tokens == 0u64 { return out }
+    if warn_is_haiku_5_5(model) {
+        if prompt_tokens > WARN_HAIKU_CLIFF_TOKENS {
+            out.push(warn_haiku_over(model, prompt_tokens))
+        } else if prompt_tokens >= WARN_HAIKU_NEAR_TOKENS {
+            out.push(warn_haiku_near(model, prompt_tokens))
+        }
+    }
+    if idle_ms >= WARN_STALE_IDLE_MS && prev_cached >= WARN_STALE_MIN_TOKENS {
+        out.push(warn_stale_hour(model, prev_cached, idle_ms, true))
+    }
+    if prompt_tokens >= WARN_LARGE_SESSION_TOKENS && !warn_is_haiku_5_5(model) {
+        out.push(warn_large_session(model, prompt_tokens))
+    }
+    out
+}
+
+priv struct SessionLatest {
+    pub session_id: str,
+    pub model: str,
+    pub last_ts: i64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+}
+
+priv fn warn_priority(k: CostWarningKind) -> u64 {
+    match k {
+        .HaikuOver100k => 0u64,
+        .HaikuNear100k => 1u64,
+        .ReturningAfterHour => 2u64,
+        .VeryLargeSession => 3u64,
+        .CodexFastMode => 4u64,
+    }
+}
+
+/// Proactively evaluates active and stale sessions from recorded requests BEFORE the user sends
+/// another expensive message. Pure function: reads no clock, network, or filesystem.
+pub fn evaluate_active_session_warnings(
+    rows: [RequestRow],
+    now_ms: i64,
+    codex_fast: bool,
+) -> Vec<CostWarning> {
+    let out: Vec<CostWarning> = []
+    let ref_ms: i64 = effective_ref_ms(rows, now_ms)
+    let latest: Vec<SessionLatest> = []
+    let idx_map = std.Map.new<str, u64>()
+
+    for r in rows {
+        if !is_counted_llm_row(r) { continue }
+        if r.session_id.len() == 0u64 { continue }
+        if ref_ms > 0i64 && ref_ms - r.ts > WARN_STALE_MAX_AGE_MS { continue }
+        let prompt = clamp_pos_u64(r.api_input) + clamp_pos_u64(r.api_cache_write) + clamp_pos_u64(r.api_cache_read)
+        let cached = clamp_pos_u64(r.api_cache_read) + clamp_pos_u64(r.api_cache_write)
+        if prompt == 0u64 { continue }
+        match idx_map.lookup_str(r.session_id) {
+            .Some(ix) => {
+                if r.ts >= latest[ix].last_ts {
+                    latest[ix].last_ts = r.ts
+                    latest[ix].model = r.model.clone()
+                    latest[ix].prompt_tokens = prompt
+                    latest[ix].cached_tokens = cached
+                }
+            },
+            .None => {
+                if latest.len() < WARN_MAX_TRACKED_SESSIONS {
+                    let ix = latest.len()
+                    idx_map.insert(r.session_id.clone(), ix)
+                    latest.push(SessionLatest {
+                        session_id: r.session_id.clone(),
+                        model: r.model.clone(),
+                        last_ts: r.ts,
+                        prompt_tokens: prompt,
+                        cached_tokens: cached,
+                    })
+                }
+            },
+        }
+    }
+
+    let best_haiku_over: Option<CostWarning> = .None
+    let best_haiku_near: Option<CostWarning> = .None
+    let best_stale: Option<CostWarning> = .None
+    let best_large: Option<CostWarning> = .None
+
+    for s in latest.view_of() {
+        let idle: i64 = if ref_ms > s.last_ts { ref_ms - s.last_ts } else { 0i64 }
+        if idle <= WARN_ACTIVE_WINDOW_MS && warn_is_haiku_5_5(s.model) {
+            if s.prompt_tokens > WARN_HAIKU_CLIFF_TOKENS {
+                let w = warn_haiku_over(s.model, s.prompt_tokens)
+                match best_haiku_over {
+                    .Some(prev) => { if w.prompt_tokens > prev.prompt_tokens { best_haiku_over = .Some(w) } },
+                    .None => { best_haiku_over = .Some(w) },
+                }
+            } else if s.prompt_tokens >= WARN_HAIKU_NEAR_TOKENS {
+                let w = warn_haiku_near(s.model, s.prompt_tokens)
+                match best_haiku_near {
+                    .Some(prev) => { if w.prompt_tokens > prev.prompt_tokens { best_haiku_near = .Some(w) } },
+                    .None => { best_haiku_near = .Some(w) },
+                }
+            }
+        }
+        if idle >= WARN_STALE_IDLE_MS && idle <= WARN_STALE_MAX_AGE_MS && s.cached_tokens >= WARN_STALE_MIN_TOKENS {
+            let w = warn_stale_hour(s.model, s.cached_tokens, idle, true)
+            match best_stale {
+                .Some(prev) => { if w.est_cost_usd > prev.est_cost_usd || (w.est_cost_usd == prev.est_cost_usd && w.prompt_tokens > prev.prompt_tokens) { best_stale = .Some(w) } },
+                .None => { best_stale = .Some(w) },
+            }
+        }
+        if idle < WARN_STALE_IDLE_MS && s.prompt_tokens >= WARN_LARGE_SESSION_TOKENS && !warn_is_haiku_5_5(s.model) {
+            let w = warn_large_session(s.model, s.prompt_tokens)
+            match best_large {
+                .Some(prev) => { if w.prompt_tokens > prev.prompt_tokens { best_large = .Some(w) } },
+                .None => { best_large = .Some(w) },
+            }
+        }
+    }
+
+    if best_haiku_over is .Some(w) { out.push(w) }
+    else if best_haiku_near is .Some(w) { out.push(w) }
+    if best_stale is .Some(w) { out.push(w) }
+    if best_large is .Some(w) { out.push(w) }
+    if codex_fast && out.len() < WARN_MAX_OUTPUT { out.push(warn_codex_fast()) }
+
+    out.sort_by { a, b => warn_priority(a.kind).cmp(warn_priority(b.kind)) }
+    out
+}
+
+/// Concise single-line string for HUD, TUI banner, or proxy stderr log.
+pub fn format_warning_oneline(w: CostWarning) -> str {
+    let head = sanitize_single_line(w.headline)
+    let adv = sanitize_single_line(w.advice)
+    if adv.len() > 0u64 { "$head — $adv" } else { head }
+}
+
+/// Multi-line plain text block for `transfusion status` and `transfusion stats`.
+pub fn format_warnings_text(warnings: [CostWarning]) -> str {
+    if warnings.len == 0u64 { return "" }
+    let b = std.text.Builder.new()
+    b.push_str("\nAdvisories (no context is ever cut silently):\n")
+    for w in warnings {
+        b.push_str("  ! ${sanitize_single_line(w.headline)}\n")
+        if w.advice.len() > 0u64 {
+            b.push_str("    ${sanitize_single_line(w.advice)}\n")
+        }
+    }
+    b.finish()
+}

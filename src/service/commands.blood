@@ -12,7 +12,7 @@ pub fn link_state_text(s: LinkState) -> str {
     }
 }
 
-pub fn switch_status_command(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+pub fn switch_status_command(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let c = switch_load(home)
     let up = proxy_status(c.port) is .Some(_)
     let b = std.text.Builder.new()
@@ -21,6 +21,15 @@ pub fn switch_status_command(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, s
     for i in 0..LINK_AGENTS {
         let st = link_state(i, c.port)
         if st != .Missing { b.push_str("  ${pad_cell(link_name(i), 11)}  ${link_state_text(st)}\n") }
+    }
+    if link_state(1, c.port) != .Missing && codex_fast() {
+        b.push_str("Codex asks for a faster tier on every request. Fast mode uses 2x as much on GPT-6.3 Astra for the same answers.\n")
+        b.push_str("To spend less, turn it off with /fast in Codex.\n")
+    }
+    let now_ms: i64 = std.time.wall_ns() / 1_000_000i64
+    if read_requests_since_ro(default_db_path(), now_ms - WARN_STALE_MAX_AGE_MS) is .Ok(rows) {
+        let ws = evaluate_active_session_warnings(rows.view_of(), now_ms, false)
+        if ws.len() > 0u64 { b.push_str(format_warnings_text(ws.view_of())) }
     }
     if c.on && !up { b.push_str("The proxy isn't answering, so connected agents will fail. Run transfusion on to repair it, or transfusion off.\n") }
     let _ = cli_output(b.finish())

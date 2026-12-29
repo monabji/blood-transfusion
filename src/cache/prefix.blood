@@ -99,6 +99,8 @@ pub struct ScannedRequest {
     pub last_decoded_span_end: u64 = 0,
     pub last_decoded_bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
     pub fail_open: bool = false,
+    /// One-hour `cache_control` values of the newest messages, to be sent with a five-minute lifetime.
+    priv hour_markers: Vec<(u64, u64)> = [],
 }
 
 /// Everything the conversation scan learns beside `tool_result` targets. Span lists only ever grow, so
@@ -216,10 +218,16 @@ pub struct PrefixProcessResult {
     pub store_missed: bool = false,
     /// Time spent waiting for the store to read or save blocks.
     pub store_wait_ns: u64 = 0,
+    /// The conversation tail was sent with five-minute cache markers in place of one-hour ones.
+    pub short_cache: bool = false,
+    /// See `LifetimeChoice.lapsed_tokens`.
+    pub lapsed_tokens: u64 = 0,
 }
 
 priv struct ToolCallMeta {
     codex_cat: bool = false,
+    /// A Codex `exec` script that runs plain shell commands. See `codex_runs_commands`.
+    codex_exec: bool = false,
     name: str = "",
     file_path: str = "",
     meta_known: bool = false,
@@ -1655,6 +1663,64 @@ priv fn codex_cat_path(input: str) -> str fails { std.NotFound } {
     path
 }
 
+/// Whether any word of a shell command prints file text, which an agent may go on to edit.
+priv fn shows_file_text(cmd: [u8]) -> bool {
+    let word = std.bytes.Bytes.new()
+    for i in 0..cmd.len + 1u64 {
+        let c: u8 = if i < cmd.len { cmd[i] } else { 32u8 }
+        if is_ident_word_byte(c) { word.push_byte(c); continue }
+        for tool in ["cat", "bat", "nl", "less", "more", "head", "tail", "sed", "awk", "grep", "rg", "show", "diff"] {
+            if word.view_of() == std.bytes.of_str(tool).view_of() { return true }
+        }
+        word.clear()
+    }
+    false
+}
+
+priv fn is_ident_word_byte(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+}
+
+/// Whether a Codex `exec` script only runs shell commands whose output may be compacted like any other command's.
+/// Every command must be a string literal that prints no file text, and the script must not cut the output itself.
+priv fn codex_runs_commands(input: str) -> bool {
+    for cut in [".slice(", ".split(", ".substring(", ".substr(", ".match("] { if input.contains(cut) { return false } }
+    let raw: [u8] = input
+    let call: [u8] = b"exec_command("
+    let found: bool = false
+    let at: u64 = 0u64
+    while true {
+        let hit: u64 = std.bytes.find(raw, at, raw.len, call)
+        if hit == raw.len { return found }
+        let i: u64 = skip_json_ws(raw, hit + call.len)
+        if i >= raw.len || raw[i] != 123u8 { return false } // '{'
+        i = skip_json_ws(raw, i + 1u64)
+        if !starts_with_bytes(raw[i..raw.len], b"cmd") { return false }
+        i = skip_json_ws(raw, i + 3u64)
+        if i >= raw.len || raw[i] != 58u8 { return false } // ':'
+        i = skip_json_ws(raw, i + 1u64)
+        if i >= raw.len || (raw[i] != 34u8 && raw[i] != 39u8 && raw[i] != 96u8) { return false }
+        let quote: u8 = raw[i]
+        let cmd = std.bytes.Bytes.new()
+        i += 1u64
+        while i < raw.len && raw[i] != quote {
+            if raw[i] == 92u8 && i + 1u64 < raw.len {
+                i += 1u64
+                cmd.push_byte(if raw[i] == 110u8 { 10u8 } else { raw[i] })
+            } else {
+                // A template can splice in a range computed at run time.
+                if quote == 96u8 && raw[i] == 36u8 { return false }
+                cmd.push_byte(raw[i])
+            }
+            i += 1u64
+        }
+        if i >= raw.len || is_shell_range_command(cmd.view_of()) || shows_file_text(cmd.view_of()) { return false }
+        found = true
+        at = i + 1u64
+    }
+    false
+}
+
 priv fn codex_literal_path(path: str) -> bool {
     if path.len() == 0u64 || path.starts_with("-") { return false }
     let bytes: [u8] = path
@@ -1794,10 +1860,11 @@ priv fn scan_openai_responses_item(
     if item_type == "custom_tool_call" {
         ctx_meta.last_assistant_end = p.offset()
         if call_id.len() > 0u64 {
-            let path = if name == "exec" && input_count == 1u64 && name_count == 1u64 && !has_args {
-                codex_cat_path(custom_input) ?? ""
-            } else { "" }
-            tool_calls.insert(call_id, ToolCallMeta { name, file_path: path.clone(), meta_known: true, codex_cat: path.len() > 0u64 })
+            let is_exec: bool = name == "exec" && input_count == 1u64 && name_count == 1u64 && !has_args
+            let path = if is_exec { codex_cat_path(custom_input) ?? "" } else { "" }
+            let codex_cat: bool = path.len() > 0u64
+            let codex_exec: bool = is_exec && !codex_cat && codex_runs_commands(custom_input)
+            tool_calls.insert(call_id, ToolCallMeta { name, file_path: path, meta_known: true, codex_cat, codex_exec })
         }
         return true
     }
@@ -1815,7 +1882,7 @@ priv fn scan_openai_responses_item(
     }
     if (custom || item_type == "function_call_output") && call_id_count == 1u64 && call_id.len() > 0u64 && output_count == 1u64 {
         let meta: ToolCallMeta = tool_calls.lookup(call_id)
-        if custom != meta.codex_cat || (custom && !o_is_arr) { return true }
+        if custom != (meta.codex_cat || meta.codex_exec) || (custom && !o_is_arr) { return true }
         if o_is_str {
             let abs_start = o_local_start
             let abs_end = o_local_end
@@ -1886,6 +1953,8 @@ priv struct TopFields {
     sys_count: u64 = 0,
     tools_count: u64 = 0,
     items_count: u64 = 0,
+    /// A top-level `cache_control`, which places a breakpoint of its own after every other one.
+    auto_cache: bool = false,
     tools_span_start: u64 = 0,
     tools_span_end: u64 = 0,
     system_spans: Vec<(u64, u64)> = [],
@@ -2105,6 +2174,7 @@ priv fn scan_top_fields(
                 p.skip_value()?
             }
         } else {
+            if anthropic && std.json.key_eq(k, "cache_control") { st.top.auto_cache = true }
             p.skip_value()?
         }
     }
@@ -3374,8 +3444,21 @@ priv fn process_request_prefix_fixed_repair(
         return res
     }
     let scan = finish_scan(route, client_session_id, mut state)
+    let choice = LifetimeChoice { short: false }
+    if route == RouteKind.AnthropicMessages && mode != transfusion.compress.CompressionMode.Passthrough
+        && scan.fingerprint.valid && !state.top.auto_cache
+    {
+        let ends: Vec<u64> = Vec.with_capacity<u64>(state.marks.len())
+        for m in state.marks.view_of() { ends.push(m.end) }
+        let markers = tail_hour_markers(body, state.items_start, ends.view_of())
+        if markers.len() > 0u64 {
+            choice = cache_mu.with { mut st => st.lifetimes.choose(scan.fingerprint.session_id) }
+            if choice.short { scan.hour_markers = move markers }
+        }
+    }
 
     res = resolve_scanned_request(route, body, mode, preserve_repair_targets, store_policy, cache_mu, store_ch_opt, mut scan, mut settled)
+    res.lapsed_tokens = choice.lapsed_tokens
 
     // Put the advanced (or a new) checkpoint back. Any failure discards it: the next turn starts over.
     let keep: bool = !is_readonly_route && !res.fail_open && scan.fingerprint.valid
@@ -4295,6 +4378,17 @@ priv fn resolve_scanned_request(
         }
     }
 
+    // Shorten every marker or none: one left at an hour behind a shortened one would be rejected upstream.
+    let can_shorten: bool = scan.hour_markers.len() > 0u64
+    for (ms, me) in scan.hour_markers.view_of() {
+        for ed in edits.view_of() { if ed.start < me && ms < ed.end { can_shorten = false } }
+    }
+    if can_shorten {
+        for (ms, me) in scan.hour_markers.view_of() {
+            edits.push(RawSpanEdit { start: ms, end: me, is_raw_json: true, text: "", raw_bytes: std.bytes.of_str(SHORT_MARKER) })
+        }
+    }
+
     // Filter out any edit cleared by a concurrent winner (`win.unchanged == true`).
     let final_edits: Vec<RawSpanEdit> = Vec.with_capacity<RawSpanEdit>(edits.len())
     let final_block_mods: u64 = settled.edits.len()
@@ -4314,6 +4408,7 @@ priv fn resolve_scanned_request(
                 res.sent_bytes = new_body.len()
                 res.blocks_modified = final_block_mods - prompt_edits_count
                 res.rewritten = Option.Some(move new_body)
+                res.short_cache = can_shorten
             },
             .None => {
                 res.new_stripped_bytes = 0u64

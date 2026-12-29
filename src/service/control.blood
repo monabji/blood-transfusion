@@ -164,6 +164,19 @@ pub fn link_state(ix: u64, port: u16) -> LinkState needs { std.sys.Env, std.sys.
     match link_read(link_file(ix)) { .Some(text) => link_state_of(ix, text, port), .None => .Unreadable }
 }
 
+/// Whether a Codex config asks for a faster tier on every request. Fast mode uses twice the allowance or API price of
+/// GPT-6.3 Astra and changes only its speed, so it can cost more than filtering saves.
+pub fn codex_fast_of(text: str) -> bool {
+    match toml_get(text, "service_tier") {
+        .Some(t) => t == "fast" || t == "priority" || t == "ultrafast",
+        .None => false,
+    }
+}
+
+pub fn codex_fast() -> bool needs { std.sys.Env, std.sys.Fs } {
+    match link_read(link_file(1)) { .Some(text) => codex_fast_of(text), .None => false }
+}
+
 /// Points one agent at the proxy or away from it. Returns whether the file now says what was asked.
 pub fn link_apply(ix: u64, port: u16, on: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let now = link_state(ix, port)

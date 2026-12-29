@@ -75,6 +75,7 @@ priv fn ui_read_switch(mut s: UiState, home: str) needs { std.sys.Env, std.sys.F
     for i in 0..LINK_AGENTS { links.push(link_state(i, c.port)) }
     let up = c.on && proxy_status(c.port) is .Some(_)
     s.set_switch(c, up, move links)
+    s.codex_fast = codex_fast()
 }
 
 priv fn ui_turn(mut s: UiState, home: str, on: bool) needs {

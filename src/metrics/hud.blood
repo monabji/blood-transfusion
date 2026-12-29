@@ -39,6 +39,7 @@ pub struct HudSnapshot {
     pub proxy_p95_us: u64 = 0,
     pub ttft_med_ms: u64 = 0,
     pub last_event_line: str = "",
+    pub last_warning: str = "",
 }
 
 /// Pure rendering options for the Live ANSI HUD.
@@ -89,6 +90,7 @@ pub struct HudState {
     pub session_saved_usd: f64 = 0.0,
     pub pass_savings: PassSavingsBytes = PassSavingsBytes {},
     pub last_event_line: str = "",
+    pub last_warning: str = "",
     priv seen_sessions: std.Map<str, bool> = std.Map.new(),
     priv proxy_us_ring: Vec<u64> = [],
     priv proxy_us_cursor: u64 = 0,
@@ -139,6 +141,11 @@ priv fn format_latency_us(us: u64) -> str {
         return "${us}µs"
     }
     format_duration_ms((us + 500u64) / 1000u64)
+}
+
+/// For savings, which can be negative.
+priv fn sanitize_f64(v: f64) -> f64 {
+    if std.f64.is_nan(v) || std.f64.is_infinite(v) { 0.0 } else { v }
 }
 
 priv fn sanitize_f64_nonneg(v: f64) -> f64 {
@@ -218,7 +225,7 @@ pub fn HudState.record(mut s: HudState, upd: LiveRequestUpdate) {
         if is_unpriced_usage(upd.cost_usd, upd.api_input + upd.api_cache_write + upd.api_cache_read + upd.api_output) {
             s.unpriced_requests += 1u64
         }
-        s.session_saved_usd += sanitize_f64_nonneg(upd.saved_usd)
+        s.session_saved_usd += sanitize_f64(upd.saved_usd)
         s.pass_savings = PassSavingsBytes.add(s.pass_savings, upd.pass_savings)
 
         let (pc, pn) = ring_push(mut s.proxy_us_ring, s.proxy_us_cursor, s.proxy_us_count, upd.proxy_us)
@@ -234,6 +241,9 @@ pub fn HudState.record(mut s: HudState, upd: LiveRequestUpdate) {
     }
 
     s.last_event_line = build_last_event_line(upd)
+    if upd.warning.len() > 0u64 {
+        s.last_warning = sanitize_single_line(upd.warning)
+    }
 }
 
 /// Drains pending updates from the shared live metrics queue under a brief lock,
@@ -293,9 +303,9 @@ pub fn HudState.snapshot(s: HudState, now_ns: u64) -> HudSnapshot {
     let uptime_ms = now_ns.saturating_sub(s.started_ns) / 1_000_000u64
     let proxy_p95_us = compute_p95(s.proxy_us_ring.view_of())
     let ttft_med_ms = compute_median(s.ttft_ms_ring.view_of())
-    let base_today = sanitize_f64_nonneg(s.baseline.today_saved_usd)
-    let base_all = sanitize_f64_nonneg(s.baseline.all_time_saved_usd)
-    let sess_saved = sanitize_f64_nonneg(s.session_saved_usd)
+    let base_today = sanitize_f64(s.baseline.today_saved_usd)
+    let base_all = sanitize_f64(s.baseline.all_time_saved_usd)
+    let sess_saved = sanitize_f64(s.session_saved_usd)
     let sess_cost = sanitize_f64_nonneg(s.cost_usd)
     HudSnapshot {
         port: s.port,
@@ -327,6 +337,7 @@ pub fn HudState.snapshot(s: HudState, now_ns: u64) -> HudSnapshot {
         proxy_p95_us,
         ttft_med_ms,
         last_event_line: s.last_event_line.clone(),
+        last_warning: s.last_warning.clone(),
     }
 }
 
@@ -720,7 +731,7 @@ priv fn mode_pill(mode_raw: str, color: bool) -> str {
 
 /// Savings label of one period, marked by the priced cost and unpriced requests of that same period.
 priv fn hud_saved(saved_usd: f64, cost_usd: f64, unpriced: u64) -> str {
-    mark_unpriced(format_usd_compact(saved_usd), cost_usd + saved_usd, unpriced)
+    mark_unpriced(format_saved_usd(saved_usd), cost_usd + std.num.max<f64>(saved_usd, 0.0), unpriced)
 }
 
 priv fn cache_hit_colored(snap: HudSnapshot, color: bool) -> str {
@@ -935,6 +946,13 @@ pub fn render_hud_full(snap: HudSnapshot, opts: HudRenderOpts) -> str {
         "waiting for first request..."
     }
     push_box_line(mut out, "${dim}Last${reset}     $last_body", content_w, c)
+
+    let warn_clean = sanitize_single_line(snap.last_warning)
+    if warn_clean.len() > 0u64 {
+        let warn_body = truncate_visible(warn_clean, content_w.saturating_sub(9u64))
+        let amber = ansi_code(c, "\x1b[33m")
+        push_box_line(mut out, "${amber}Alert${reset}    ${amber}${warn_body}${reset}", content_w, c)
+    }
 
     push_box_rule(mut out, "├", "─", "┤", inner_w, c)
 

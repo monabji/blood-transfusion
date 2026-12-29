@@ -57,6 +57,10 @@ pub struct TelemetryEvent {
     /// Time before the request went upstream, and the part of it spent waiting for SQLite.
     pub prep_us: u64 = 0,
     pub store_wait_us: u64 = 0,
+    /// Part of `saved_usd` that comes from cheaper cache writes. Negative when a pause cost more than they saved.
+    pub saved_cache_usd: f64 = 0.0,
+    /// Optional single-line cost advisory (never persisted to SQLite; shown in live HUD only).
+    pub warning: str = "",
 }
 
 /// Typed row mapping for `requests` queries.
@@ -98,6 +102,7 @@ pub struct RequestRow {
     pub saved_slicer_bytes: i64 = 0,
     pub saved_tools_bytes: i64 = 0,
     pub saved_system_bytes: i64 = 0,
+    pub saved_cache_usd: f64 = 0.0,
 }
 
 @derive(sql.Row, std.Eq, std.Show)
@@ -290,7 +295,8 @@ pub fn init_telemetry_schema() needs { sql.Db } fails { sql.Error } {
             saved_tools_bytes INTEGER NOT NULL DEFAULT 0,
             saved_system_bytes INTEGER NOT NULL DEFAULT 0,
             prep_us INTEGER NOT NULL DEFAULT 0,
-            store_wait_us INTEGER NOT NULL DEFAULT 0
+            store_wait_us INTEGER NOT NULL DEFAULT 0,
+            saved_cache_usd REAL NOT NULL DEFAULT 0.0
         );
         CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);
         CREATE INDEX IF NOT EXISTS idx_requests_provider_model ON requests(provider, model);
@@ -364,7 +370,7 @@ pub fn init_telemetry_schema() needs { sql.Db } fails { sql.Error } {
     // before the first time-bounded cache read on an already upgraded database.
     let current = try {
         let _ = sql.query_as<StoreCountRow>(
-            "SELECT 1 AS n FROM requests WHERE project IS NULL OR mode IS NULL OR new_stripped_bytes IS NULL OR replayed_stripped_bytes IS NULL OR saved_logs_bytes IS NULL OR saved_dedup_bytes IS NULL OR saved_junk_bytes IS NULL OR saved_slicer_bytes IS NULL OR saved_tools_bytes IS NULL OR saved_system_bytes IS NULL OR prep_us IS NULL OR store_wait_us IS NULL LIMIT 0", [],
+            "SELECT 1 AS n FROM requests WHERE project IS NULL OR mode IS NULL OR new_stripped_bytes IS NULL OR replayed_stripped_bytes IS NULL OR saved_logs_bytes IS NULL OR saved_dedup_bytes IS NULL OR saved_junk_bytes IS NULL OR saved_slicer_bytes IS NULL OR saved_tools_bytes IS NULL OR saved_system_bytes IS NULL OR prep_us IS NULL OR store_wait_us IS NULL OR saved_cache_usd IS NULL LIMIT 0", [],
         )?
         true
     } catch {
@@ -399,7 +405,7 @@ pub fn init_telemetry_schema() needs { sql.Db } fails { sql.Error } {
 
 priv fn migrate_request_columns() needs { sql.Db } fails { sql.Error } {
     // Only migrate absent columns. Propagate failures on a required ALTER.
-    let columns: [(str, str); 12] = [
+    let columns: [(str, str); 13] = [
         ("project", "project TEXT NOT NULL DEFAULT ''"),
         ("mode", "mode TEXT NOT NULL DEFAULT ''"),
         ("new_stripped_bytes", "new_stripped_bytes INTEGER NOT NULL DEFAULT 0"),
@@ -412,6 +418,7 @@ priv fn migrate_request_columns() needs { sql.Db } fails { sql.Error } {
         ("saved_system_bytes", "saved_system_bytes INTEGER NOT NULL DEFAULT 0"),
         ("prep_us", "prep_us INTEGER NOT NULL DEFAULT 0"),
         ("store_wait_us", "store_wait_us INTEGER NOT NULL DEFAULT 0"),
+        ("saved_cache_usd", "saved_cache_usd REAL NOT NULL DEFAULT 0.0"),
     ]
     let i = 0u64
     while i < columns.len {
@@ -479,7 +486,7 @@ pub fn insert_telemetry_event(ev: TelemetryEvent) needs { sql.Db } fails { sql.E
 
 priv fn insert_request_and_trace(ev: TelemetryEvent) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec(
-        "INSERT OR REPLACE INTO requests(id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open, project, mode, new_stripped_bytes, replayed_stripped_bytes, saved_logs_bytes, saved_dedup_bytes, saved_junk_bytes, saved_slicer_bytes, saved_tools_bytes, saved_system_bytes, prep_us, store_wait_us) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO requests(id, ts, session_id, provider, route, method, path, status, model, stream, req_bytes, resp_bytes, sse_events, orig_est_tokens, sent_est_tokens, api_input, api_cache_read, api_cache_write, api_output, proxy_us, ttft_ms, total_ms, cost_usd, saved_usd, tap_ok, fail_open, project, mode, new_stripped_bytes, replayed_stripped_bytes, saved_logs_bytes, saved_dedup_bytes, saved_junk_bytes, saved_slicer_bytes, saved_tools_bytes, saved_system_bytes, prep_us, store_wait_us, saved_cache_usd) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             sql.text(ev.id),
             sql.int(ev.ts_ms),
@@ -519,6 +526,7 @@ priv fn insert_request_and_trace(ev: TelemetryEvent) needs { sql.Db } fails { sq
             sql.int(u64_to_i64_clamped(ev.saved_system_bytes)),
             sql.int(u64_to_i64_clamped(ev.prep_us)),
             sql.int(u64_to_i64_clamped(ev.store_wait_us)),
+            sql.real(ev.saved_cache_usd),
         ],
     )?
 
@@ -1334,6 +1342,8 @@ priv fn ro_requests_select_sql(cols: std.Map<str, bool>) -> str {
     b.push_str(ro_col_expr(cols, "saved_tools_bytes", "0"))
     b.push_str(", ")
     b.push_str(ro_col_expr(cols, "saved_system_bytes", "0"))
+    b.push_str(", ")
+    b.push_str(ro_col_expr(cols, "saved_cache_usd", "0.0"))
     b.push_str(" FROM requests")
     std.text.from_utf8_lossy(b.view_of())
 }
@@ -1376,6 +1386,7 @@ priv fn ro_decode_request_row(rows: bsqlite.RowSet, row: u64) -> RequestRow {
         saved_slicer_bytes: ro_val_i64(rows, row, 33u64),
         saved_tools_bytes: ro_val_i64(rows, row, 34u64),
         saved_system_bytes: ro_val_i64(rows, row, 35u64),
+        saved_cache_usd: ro_val_f64(rows, row, 36u64),
     }
 }
 

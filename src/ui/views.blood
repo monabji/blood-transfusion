@@ -214,8 +214,9 @@ priv fn draw_home(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16, h: u16)
         let on = !s.skipped[i] && (st == .On || st == .Off)
         let note = if st == .Custom { "own address" } else if st == .Unreadable { "can't edit config" }
             else if s.skipped[i] { "skipped" } else if st == .On { "connected" } else if s.on { "not connected" } else { "ready" }
+        let shown = if i == 1 && s.codex_fast { "$note, Fast uses 2x" } else { note.clone() }
         draw_home_row(
-            mut v, k, if on { "✓" } else { "·" }, link_name(i), if wide { note } else { "" },
+            mut v, k, if on { "✓" } else { "·" }, link_name(i), if wide { shown } else { "" },
             if on { k.good } else { k.faint }, on, s.home_ix == 1 + UI_MODES + n, .ToggleAgent(i),
         )
     }
@@ -326,6 +327,13 @@ priv fn draw_vitals(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16, h: u1
     let inner = if bag { w - ART_BAG_WIDTH.to_u16() - 2 } else { w }
     draw_strip(mut v, s, k, inner, h, "Saved today", t)
 
+    if s.warnings.len() > 0u64 && h >= 20 {
+        let bar = v.open_row(.{ background: k.raised, border: .LeftThick, border_color: k.warn, width: .Fill, padding: .{ left: 2, right: 2 }, gap: 1, clip: true })
+        ui_bold(mut v, "!", k.warn)
+        v.text_untrusted(format_warning_oneline(s.warnings[0]), .{ foreground: k.text, width: .Fill })
+        v.end(move bar)
+    }
+
     // Short windows keep the numbers and the feed, and give up the trace.
     if h >= 22 {
         let pulse = v.open_col(ui_panel_box(k))
@@ -343,7 +351,7 @@ priv fn draw_vitals(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16, h: u1
             let sources = v.open_col(.{ width: .Fixed(42), height: .Fill, clip: true, ..ui_panel_box(k) })
             ui_title(mut v, k, "Filtered out", format_bytes_short(PassSavingsBytes.total(t.pass_savings)))
             ui_gap_h(mut v, 1)
-            draw_passes(mut v, k, t.pass_savings, h)
+            draw_passes(mut v, k, t.pass_savings, t.saved_cache_usd, h)
             v.end(move sources)
         }
         draw_feed(mut v, s, k, inner, h)
@@ -367,11 +375,17 @@ priv fn draw_empty_vitals(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin) {
     v.end(move g)
 }
 
-priv fn draw_passes(mut v: tui.View<UiMsg>, k: UiSkin, p: PassSavingsBytes, h: u16) {
+priv fn draw_passes(mut v: tui.View<UiMsg>, k: UiSkin, p: PassSavingsBytes, cache_usd: f64, h: u16) {
+    if cache_usd != 0.0 {
+        let row = v.open_row(.{ width: .Fill, height: .Fixed(1), gap: 1 })
+        ui_cell(mut v, "Cheaper cache writes", k.text, 24)
+        ui_cell(mut v, format_saved_usd(cache_usd), if cache_usd > 0.0 { k.good } else { k.muted }, 8, true)
+        v.end(move row)
+    }
     let vals = pass_vals_array(p)
     let total = PassSavingsBytes.total(p)
     let names: [str; 6] = ["Logs", "Repeats", "Long code", "Junk files", "Tools", "System"]
-    if total == 0 { ui_txt(mut v, "Nothing needed filtering", k.faint); return }
+    if total == 0 { ui_txt(mut v, if cache_usd != 0.0 { "No text needed removing" } else { "Nothing needed filtering" }, k.faint); return }
     let share = allocate_shares(vals, total, 100)
     let peak = 0u64
     for i in 0..6 { if vals[i] > peak { peak = vals[i] } }
@@ -401,7 +415,7 @@ priv fn draw_feed(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16, h: u16)
         if w >= 130 { draw_mix(mut v, k, r, 0, 16) }
         ui_gap_w(mut v)
         let cut = row_cut_tokens(r)
-        ui_cell(mut v, if cut > 0 { "−${format_tokens_short(cut)}" } else { "" }, k.good, 7, true)
+        ui_cell(mut v, if cut > 0 { "−${format_tokens_short(cut)}" } else if r.saved_usd > 0.005 { "−${format_usd_compact(r.saved_usd)}" } else { "" }, k.good, 7, true)
         ui_cell(mut v, format_usd_compact(r.cost_usd), k.muted, 8, true)
         v.end(move row)
         v.on_click(.Go(.Requests))
@@ -556,12 +570,16 @@ priv fn draw_request_detail(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin) {
     draw_sample(mut v, k, clamp_pos_u64(r.api_cache_read), fresh, row_cut_tokens(r), UI_DETAIL_WIDTH.to_u64() - 4)
     ui_gap_h(mut v, 1)
     let unpriced = if is_unpriced_row(r) { 1u64 } else { 0u64 }
-    draw_fact_pair(mut v, k, "Est. saved", mark_unpriced(format_usd(r.saved_usd), r.cost_usd, unpriced), "Billed", mark_unpriced(format_usd(r.cost_usd), r.cost_usd, unpriced))
+    draw_fact_pair(mut v, k, "Est. saved", mark_unpriced(format_saved_usd(r.saved_usd), r.cost_usd, unpriced), "Billed", mark_unpriced(format_usd(r.cost_usd), r.cost_usd, unpriced))
     draw_fact_pair(mut v, k, "Added delay", format_latency_us(clamp_pos_u64(r.proxy_us)), "First token", format_duration_ms(clamp_pos_u64(r.ttft_ms)))
     ui_title(mut v, k, "Newly filtered", if s.blocks.len() > 0 { "enter to compare" } else { "" })
     if s.blocks.len() == 0 {
         let note = if row_cut_tokens(r) > 0 {
             "Everything removed here was filtered on an earlier turn and replayed unchanged, which keeps the cache valid."
+        } else if r.saved_cache_usd > 0.0 {
+            "Nothing was removed. The newest part of the prompt was cached for five minutes instead of an hour, which costs less to write."
+        } else if r.saved_cache_usd < 0.0 {
+            "The session paused for over five minutes, so part of its cache had to be written again. It keeps the longer cache from here on."
         } else {
             "Nothing in this request needed filtering."
         }
@@ -640,7 +658,7 @@ priv fn draw_buckets(mut v: tui.View<UiMsg>, k: UiSkin, title: str, buckets: [St
         ui_cell(mut v, ui_model(buckets[i].label), k.text, 18)
         if bar > 0 { ui_bar(mut v, if peak > 0.0 { buckets[i].saved_usd / peak } else { 0.0 }, bar, k.accent, k.line) }
         ui_gap_w(mut v)
-        ui_cell(mut v, format_usd_compact(buckets[i].saved_usd), k.good, 8, true)
+        ui_cell(mut v, format_saved_usd(buckets[i].saved_usd), k.good, 8, true)
         v.end(move row)
     }
     if buckets.len == 0 { ui_txt(mut v, "No data in this range", k.faint) }
@@ -687,7 +705,7 @@ priv fn draw_charts(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16, h: u1
             let g = v.open_col(.{ height: .Fill, clip: true, ..ui_panel_box(k) })
             ui_title(mut v, k, "Filtered out", format_bytes_short(PassSavingsBytes.total(t.pass_savings)))
             ui_gap_h(mut v, 1)
-            draw_passes(mut v, k, t.pass_savings, 0)
+            draw_passes(mut v, k, t.pass_savings, t.saved_cache_usd, 0)
             v.end(move g)
         }
         v.end(move low)

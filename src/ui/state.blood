@@ -54,6 +54,7 @@ pub struct UiState {
     pub port: u16 = DEFAULT_PORT,
     pub links: Vec<LinkState> = [LinkState.Missing, LinkState.Missing, LinkState.Missing],
     pub skipped: Vec<bool> = [false, false, false],
+    pub codex_fast: bool = false,
     /// Highlighted Home item: the switch, then modes, then installed agents.
     pub home_ix: u64 = 0,
     pub skin_ix: u64 = 0,
@@ -72,6 +73,7 @@ pub struct UiState {
     pub scroll: u64 = 0,
     pub list_rows: u64 = 10,
     pub report: StatsReport = StatsReport {},
+    pub warnings: Vec<CostWarning> = [],
     pub range_days: u64 = 30,
     pub day_sel: u64 = 29,
     pub receipt: ReceiptSummary = ReceiptSummary {},
@@ -248,6 +250,7 @@ pub fn UiState.set_rows(mut s: UiState, all: [RequestRow]) {
     let keep = if s.row_sel > 0 && s.row_sel < s.rows.len() { s.rows[s.row_sel].id.clone() } else { "" }
     s.report = aggregate_stats(all, s.now_ms, s.range_days, "")
     s.receipt = build_receipt_summary(all, s.now_ms, ReceiptOptions {})
+    s.warnings = evaluate_active_session_warnings(all, s.now_ms, s.codex_fast)
     let rows: Vec<RequestRow> = []
     for r in all { if is_counted_llm_row(r) { rows.push(r.clone()) } }
     rows.sort_by { a, b => b.ts.cmp(a.ts) }
