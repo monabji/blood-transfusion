@@ -469,3 +469,15 @@ test "HUD totals mark unpriced requests of earlier runs" {
     assert snap.today_unpriced_requests == 1 && snap.all_time_unpriced_requests == 3
     assert render_hud_full(snap, opts).contains("$0.25+ / $1.50+")
 }
+
+test "HUD counts free tier requests and tokens without marking their known zero cost unpriced" {
+    let st = HudState.new(BaselineTotals {}, 7777, "safe", "", 1u64)
+    for model in ["deepseek-v4.1-flash-free", "openrouter/free", "google/gemini-3.1-pro:FREE"] {
+        st.record(LiveRequestUpdate { status: 200, route: "openai.responses", model: model.clone(), api_input: 50, api_output: 10 })
+    }
+    let snap = st.snapshot(2u64)
+    assert snap.requests == 3 && snap.api_input == 150 && snap.api_output == 30
+    assert snap.unpriced_requests == 0 && snap.today_unpriced_requests == 0 && snap.all_time_unpriced_requests == 0
+    let summary = render_post_run_summary(snap, HudRenderOpts { width: 88, color: false, tick: 0 })
+    assert summary.contains("$0.00") && !summary.contains("unpriced")
+}

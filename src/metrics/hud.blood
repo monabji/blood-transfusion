@@ -222,7 +222,8 @@ pub fn HudState.record(mut s: HudState, upd: LiveRequestUpdate) {
         s.api_cache_write += upd.api_cache_write
         s.api_output += upd.api_output
         s.cost_usd += sanitize_f64_nonneg(upd.cost_usd)
-        if is_unpriced_usage(upd.cost_usd, upd.api_input + upd.api_cache_write + upd.api_cache_read + upd.api_output) {
+        if is_unpriced_usage(upd.cost_usd, upd.api_input + upd.api_cache_write + upd.api_cache_read + upd.api_output)
+            && !is_free_tier_model(upd.model) {
             s.unpriced_requests += 1u64
         }
         s.session_saved_usd += sanitize_f64(upd.saved_usd)
