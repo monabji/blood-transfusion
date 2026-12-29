@@ -64,6 +64,10 @@ test "CLI parses report options and standalone commands" {
     let .Ok(.Inspect(a)) = parse_cli_args(["inspect", "req_abc", "--block", "1", "--width", "72", "--full", "--unified", "--no-color", "--db=x"]) else { assert false; return }
     assert a.target == "req_abc" && a.opts.block_filter == Option.Some(1u64) && a.opts.width == 72
     assert a.opts.full && a.opts.unified && a.color_choice == .Never && a.db_path == "x"
+    let .Ok(.Inspect(d)) = parse_cli_args(["inspect", "--cache-diff", "--all", "--json", "--width=90"]) else { assert false; return }
+    assert d.opts.cache_diff && d.opts.all && d.opts.json && d.target == "last" && !a.opts.cache_diff
+    let .Ok(.Inspect(e)) = parse_cli_args(["inspect", "req_7", "--cache-diff"]) else { assert false; return }
+    assert e.target == "req_7" && e.opts.cache_diff && !e.opts.all
     let .Ok(.Stats(b)) = parse_cli_args(["stats", "--days", "14", "--project", "foo", "--json", "--color=never"]) else { assert false; return }
     assert b.opts.days == 14 && b.project == "foo" && b.opts.json && b.color_choice == .Never
     let .Ok(.Receipt(c)) = parse_cli_args(["receipt", "--md", "--since", "7d", "--session", "last", "--copy"]) else { assert false; return }
@@ -89,6 +93,10 @@ test "CLI rejects invalid values, trailing arguments and options for other comma
     assert parse_cli_args(["inspect", "last", "other"]) is .Err(_)
     assert parse_cli_args(["inspect", "--width", "65536"]) is .Err(_)
     assert parse_cli_args(["inspect", "--block=-2"]) is .Err(_)
+    assert parse_cli_args(["inspect", "--json"]) is .Err(_) && parse_cli_args(["inspect", "--all"]) is .Err(_)
+    assert parse_cli_args(["inspect", "--cache-diff", "--full"]) is .Err(_)
+    assert parse_cli_args(["inspect", "req_7", "--cache-diff", "--all"]) is .Err(_)
+    assert parse_cli_args(["stats", "--cache-diff"]) is .Err(_)
     assert parse_cli_args(["stats", "--days=0"]) is .Err(_)
     assert parse_cli_args(["stats", "--width=0"]) is .Err(_)
     assert parse_cli_args(["stats", "--full"]) is .Err(_)

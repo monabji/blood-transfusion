@@ -7,6 +7,10 @@ pub struct InspectOptions {
     pub unified: bool = false,
     pub full: bool = false,
     pub block_filter: Option<u64> = Option.None,
+    /// Report cache busts instead of compressed blocks. `all` and `json` belong to that report.
+    pub cache_diff: bool = false,
+    pub all: bool = false,
+    pub json: bool = false,
 }
 
 // Replace terminal controls, including C1 and bidi overrides, even in metadata.
@@ -209,6 +213,206 @@ pub fn run_inspect_command(db_path: str, target: str, opts: InspectOptions) -> u
     } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("transfusion inspect: check database permissions and output stream.")
+            1u8
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cache bust report: `transfusion inspect --cache-diff`
+// ---------------------------------------------------------------------------
+
+/// Everything the cache bust report shows.
+pub struct CacheDiffReport {
+    pub totals: CacheHitTotals = CacheHitTotals {},
+    /// Busts on record, which can be more than `busts` holds.
+    pub total_busts: u64 = 0,
+    pub busts: Vec<CacheBust> = [],
+}
+
+/// What to do about a bust, by cause.
+priv fn cache_bust_fix(kind: str) -> str {
+    match kind {
+        "mcp_tool" => "Pin or restart that MCP server so its tool list and descriptions stay fixed, or disable it if unused.",
+        "client_tool" => "Keep the agent's tool set fixed during a session. Change tools or plugins before you start one.",
+        "timestamp" => "Remove the clock time from the prompt, or move it into the newest message.",
+        "uuid" => "Remove the generated id from the prompt, or keep one id for the whole session.",
+        "reminder" => "Append reminders to the newest message instead of editing older ones.",
+        "system" => "Keep the system prompt fixed during a session. Edit instruction files between sessions.",
+        "history" => "Something rewrote an old message. Check hooks, plugins and context pruning.",
+        "model" => "Each model has its own cache. Switch models at the start of a task, not during one.",
+        "setting" => "Set effort, thinking and tool choice once per session.",
+        "eviction" => "Nothing to fix on your side. The provider dropped the entry or routed you to another machine.",
+        _ => "The capture could not locate the change. Watch for tools, plugins or hooks that edit the prompt.",
+    }
+}
+
+priv fn cache_diff_paint(opts: InspectOptions, code: str, text: str) -> str {
+    if opts.color { "\x1b[${code}m$text\x1b[0m" } else { text.clone() }
+}
+
+priv fn cache_diff_pct(read: u64, prompt: u64) -> str { format_pct_tenths(read, prompt) }
+
+/// Cuts both sides at the same place on the left, so the first difference stays visible in a narrow terminal.
+priv fn cache_diff_align(b: CacheBust, width: u64) -> (str, str, Option<u64>) {
+    let before = inspect_clean(b.before_snippet)
+    let after = inspect_clean(b.after_snippet)
+    let same = std.bytes.common_prefix_len(before, after)
+    let bytes: [u8] = before
+    same = bust_boundary(bytes, same)
+    if before == after { return (inspect_fit(before, width, false), inspect_fit(after, width, false), Option.None) }
+    let start = 0u64
+    let lead = ""
+    // Keep at most a third of the line as shared context.
+    while std.text.str_width_range(before, start, same) > width / 3 {
+        start = std.text.next_grapheme(before, start)
+        lead = "…"
+    }
+    let column = std.text.str_width(lead) + std.text.str_width_range(before, start, same)
+    (inspect_fit("$lead${before[start..]}", width, false), inspect_fit("$lead${after[start..]}", width, false), Option.Some(column))
+}
+
+priv fn cache_diff_stamp(ts: i64) -> str {
+    std.time.format_datetime_utc(std.time.utc(std.time.Timestamp { ns: ts * 1_000_000i64 }))
+}
+
+priv fn push_cache_diff_card(mut out: std.text.Builder, b: CacheBust, opts: InspectOptions) {
+    let width = std.num.max(opts.width.to_u64(), 40)
+    let rule = std.text.repeat("─", std.num.min(width, 100))
+    out.push_line(cache_diff_paint(opts, "1;31", "CACHE BUST"))
+    out.push_line(rule)
+    out.push_line("Culprit   ${cache_diff_paint(opts, "1", inspect_clean(b.culprit))}")
+    let place = if b.kind == "eviction" { "identical through byte" } else { "byte" }
+    out.push_line("Where     ${inspect_clean(b.section)}, $place ${b.byte_offset} of the outgoing body")
+    out.push_line("Cache     ${show_tenths(b.prev_hit_tenths)}% → ${cache_diff_paint(opts, "31", "${show_tenths(b.curr_hit_tenths)}%")} hit in ${format_duration_ms(b.gap_ms)}")
+    let cost = if b.penalty_x > 0.0 {
+        "${format_usd(b.wasted_usd)} wasted, ${format_bust_penalty(b.penalty_x)} the price of a cache hit"
+    } else { "unpriced model" }
+    out.push_line("Cost      ${cache_diff_paint(opts, "33", cost)} (${format_tokens_short(b.missed_tokens)} tokens missed)")
+    out.push_line("Request   ${inspect_clean("${b.request_id}  after ${b.prev_request_id}")}")
+    out.push_line("          ${inspect_clean("${b.model}  ${b.provider}  ${cache_diff_stamp(b.ts)}")}")
+    if b.before_snippet.len() > 0u64 || b.after_snippet.len() > 0u64 {
+        let (before, after, column) = cache_diff_align(b, width - 9)
+        out.push_str("\n")
+        out.push_line(cache_diff_paint(opts, "31", "- before $before"))
+        out.push_line(cache_diff_paint(opts, "32", "+ after  $after"))
+        if column is .Some(n) {
+            out.push_line("${std.text.repeat(" ", n + 9)}${cache_diff_paint(opts, "1;33", "^ first difference")}")
+        } else { out.push_line("         The difference itself was withheld.") }
+        out.push_str("\n")
+    }
+    out.push_line("Fix       ${cache_diff_paint(opts, "36", cache_bust_fix(b.kind))}")
+    out.push_line(rule)
+}
+
+priv fn push_cache_diff_table(mut out: std.text.Builder, r: CacheDiffReport, opts: InspectOptions) {
+    let width = std.num.max(opts.width.to_u64(), 40)
+    out.push_line(cache_diff_paint(opts, "1", inspect_fit("Time (UTC)           Hit          Wasted     Miss  Culprit", width, false)))
+    let wasted = 0.0
+    for b in r.busts.view_of() {
+        wasted += b.wasted_usd
+        let stamp = std.text.replace(cache_diff_stamp(b.ts - b.ts % 1000), "T", " ")
+        if stamp.len() > 19u64 { stamp = stamp[0..19].clone() }
+        let hit = "${b.prev_hit_tenths / 10}% → ${b.curr_hit_tenths / 10}%"
+        let cost = if b.penalty_x > 0.0 { format_usd(b.wasted_usd) } else { "unpriced" }
+        let miss = if b.penalty_x > 0.0 { format_bust_penalty(b.penalty_x) } else { "-" }
+        let head = "${inspect_fit(stamp, 19, true)}  ${inspect_fit(hit, 11, true)}  ${inspect_fit(cost, 9, true)}  ${inspect_fit(miss, 4, true)}  "
+        out.push_line(inspect_fit("$head${inspect_clean(b.culprit)}", width, false))
+        out.push_line(cache_diff_paint(opts, "2", inspect_fit("  ${inspect_clean(b.request_id)}", width, false)))
+    }
+    let more = if r.total_busts > r.busts.len() { " (newest ${r.busts.len()} shown)" } else { "" }
+    out.push_line("Total     ${r.total_busts} cache busts$more, ${format_usd(wasted)} wasted")
+}
+
+pub fn render_cache_diff_report(r: CacheDiffReport, opts: InspectOptions) -> str {
+    let out = std.text.Builder.new()
+    if r.busts.len() == 0u64 {
+        out.push_line(cache_diff_paint(opts, "1;32", "0 silent cache busts detected"))
+        if r.totals.requests == 0u64 { out.push_line("No model requests recorded yet. Start transfusion or run transfusion run -- claude first."); return out.finish() }
+        out.push_line("Requests  ${r.totals.requests}")
+        out.push_line("Cache     ${cache_diff_pct(r.totals.cache_read, r.totals.prompt_tokens)} average hit rate")
+        return out.finish()
+    }
+    if opts.all { push_cache_diff_table(mut out, r, opts) } else {
+        push_cache_diff_card(mut out, r.busts[0], opts)
+        if r.total_busts > 1u64 { out.push_line("${r.total_busts} busts on record. List them with transfusion inspect --cache-diff --all") }
+    }
+    out.push_line("Overall   ${cache_diff_pct(r.totals.cache_read, r.totals.prompt_tokens)} average cache hit rate over ${r.totals.requests} requests")
+    out.finish()
+}
+
+priv fn cache_diff_json_str(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(",\"$name\":")
+    out.push_str(std.json.encode(value))
+}
+
+priv fn cache_diff_json_num(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(",\"$name\":")
+    out.push_str(value)
+}
+
+pub fn render_cache_diff_json(r: CacheDiffReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"requests\":${r.totals.requests}")
+    let prompt = std.num.max(r.totals.prompt_tokens, 1u64)
+    cache_diff_json_num(mut out, "cache_hit_pct", show_tenths((r.totals.cache_read.to_f64() * 1000.0 / prompt.to_f64() + 0.5).to_u64()))
+    cache_diff_json_num(mut out, "cache_busts", "${r.total_busts}")
+    out.push_str(",\"busts\":[")
+    for i in 0..r.busts.len() {
+        let b = r.busts[i]
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"request_id\":${std.json.encode(b.request_id)}")
+        cache_diff_json_str(mut out, "prev_request_id", b.prev_request_id)
+        cache_diff_json_num(mut out, "ts_ms", "${b.ts}")
+        cache_diff_json_str(mut out, "provider", b.provider)
+        cache_diff_json_str(mut out, "model", b.model)
+        cache_diff_json_str(mut out, "kind", b.kind)
+        cache_diff_json_str(mut out, "culprit", b.culprit)
+        cache_diff_json_str(mut out, "section", b.section)
+        cache_diff_json_num(mut out, "byte_offset", "${b.byte_offset}")
+        cache_diff_json_num(mut out, "prev_hit_pct", show_tenths(b.prev_hit_tenths))
+        cache_diff_json_num(mut out, "curr_hit_pct", show_tenths(b.curr_hit_tenths))
+        cache_diff_json_num(mut out, "gap_ms", "${b.gap_ms}")
+        cache_diff_json_num(mut out, "missed_tokens", "${b.missed_tokens}")
+        let priced = b.penalty_x > 0.0
+        cache_diff_json_num(mut out, "wasted_usd", if priced { std.json.encode(b.wasted_usd) } else { "null" })
+        cache_diff_json_num(mut out, "penalty_x", if priced { std.json.encode(b.penalty_x) } else { "null" })
+        cache_diff_json_str(mut out, "before_snippet", inspect_clean(b.before_snippet))
+        cache_diff_json_str(mut out, "after_snippet", inspect_clean(b.after_snippet))
+        cache_diff_json_str(mut out, "fix", cache_bust_fix(b.kind))
+        out.push_byte(125u8)
+    }
+    out.push_str("]}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Prints the newest cache bust, one request's bust, or all of them. Reads only.
+pub fn run_inspect_cache_diff_command(db_path: str, target: str, opts: InspectOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let latest = target == "" || target == "last"
+    // Two rows are enough to tell a unique prefix from an ambiguous one.
+    let limit = if opts.all { 500u64 } else if latest { 1u64 } else { 2u64 }
+    let (.Ok(totals), .Ok(total_busts), .Ok(busts)) = (read_cache_hit_totals_ro(db_path), read_cache_bust_count_ro(db_path), read_cache_busts_ro(db_path, target, limit)) else {
+        std.sys.Stdio.eprintln("transfusion inspect: cannot read telemetry. Check the database path and permissions.")
+        return 1u8
+    }
+    if !latest {
+        if busts.len() == 0u64 {
+            std.sys.Stdio.eprintln("transfusion inspect: no cache bust recorded for that request. List them with transfusion inspect --cache-diff --all")
+            return 1u8
+        }
+        if busts.len() > 1u64 && busts[0].request_id != target {
+            std.sys.Stdio.eprintln("transfusion inspect: ambiguous request prefix. Try a longer ID.")
+            return 1u8
+        }
+    }
+    let report = CacheDiffReport { totals, total_busts, busts }
+    let text = if opts.json { render_cache_diff_json(report) } else { render_cache_diff_report(report, opts) }
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("transfusion inspect: check the output stream.")
             1u8
         }
     }

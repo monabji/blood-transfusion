@@ -61,6 +61,8 @@ pub struct TelemetryEvent {
     pub saved_cache_usd: f64 = 0.0,
     /// Optional single-line cost advisory (never persisted to SQLite; shown in live HUD only).
     pub warning: str = "",
+    /// Set when this request lost most of a warm prompt cache.
+    pub bust: Option<CacheBust> = Option.None,
 }
 
 /// Typed row mapping for `requests` queries.
@@ -364,6 +366,29 @@ pub fn init_telemetry_schema() needs { sql.Db } fails { sql.Error } {
             PRIMARY KEY (session_id, file_path, content_hash)
         );
         CREATE INDEX IF NOT EXISTS idx_file_snapshots_session_path ON file_snapshots(session_id, file_path, turn_seen);
+
+        CREATE TABLE IF NOT EXISTS cache_busts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id TEXT NOT NULL,
+            prev_request_id TEXT NOT NULL DEFAULT '',
+            ts INTEGER NOT NULL,
+            session_id TEXT NOT NULL DEFAULT '',
+            provider TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT '',
+            section TEXT NOT NULL DEFAULT '',
+            byte_offset INTEGER NOT NULL DEFAULT 0,
+            culprit TEXT NOT NULL DEFAULT '',
+            prev_hit_tenths INTEGER NOT NULL DEFAULT 0,
+            curr_hit_tenths INTEGER NOT NULL DEFAULT 0,
+            gap_ms INTEGER NOT NULL DEFAULT 0,
+            missed_tokens INTEGER NOT NULL DEFAULT 0,
+            wasted_usd REAL NOT NULL DEFAULT 0.0,
+            penalty_x REAL NOT NULL DEFAULT 0.0,
+            before_snippet TEXT NOT NULL DEFAULT '',
+            after_snippet TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_cache_busts_ts ON cache_busts(ts DESC);
     """)?
 
     // Probe the current schema once on restart. Avoid a dozen prepared statements
@@ -447,13 +472,14 @@ priv fn u64_to_i64_clamped(v: u64) -> i64 {
 
 /// Commit the request and screened inspection excerpts atomically when present.
 pub fn insert_telemetry_event(ev: TelemetryEvent) needs { sql.Db } fails { sql.Error } {
-    if ev.inspections.len() == 0u64 {
+    if ev.inspections.len() == 0u64 && ev.bust is .None {
         insert_request_and_trace(ev)?
         return
     }
     sql.tx_write { mut tx =>
         provide { sql.InTx(tx.id()) } {
             insert_request_and_trace(ev)?
+            if ev.bust is .Some(bust) { insert_cache_bust(bust)? }
             let i = 0u64
             while i < ev.inspections.len() {
                 let b = ev.inspections[i]
@@ -482,6 +508,26 @@ pub fn insert_telemetry_event(ev: TelemetryEvent) needs { sql.Db } fails { sql.E
             )?
         }
     }?
+}
+
+/// Stores one bust and keeps the newest 500. Text that still looks sensitive is dropped, never the measurement.
+priv fn insert_cache_bust(b: CacheBust) needs { sql.Db } fails { sql.Error } {
+    let hide = unsafe_inspection_text(b.before_snippet) || unsafe_inspection_text(b.after_snippet)
+    let culprit = if unsafe_inspection_text(b.culprit) { "Change in ${b.section}" } else { b.culprit.clone() }
+    let _ = sql.exec(
+        "INSERT INTO cache_busts(request_id, prev_request_id, ts, session_id, provider, model, kind, section, byte_offset, culprit, prev_hit_tenths, curr_hit_tenths, gap_ms, missed_tokens, wasted_usd, penalty_x, before_snippet, after_snippet) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.text(b.request_id), sql.text(b.prev_request_id), sql.int(b.ts), sql.text(b.session_id),
+            sql.text(b.provider), sql.text(b.model), sql.text(b.kind), sql.text(b.section),
+            sql.int(u64_to_i64_clamped(b.byte_offset)), sql.text(culprit),
+            sql.int(u64_to_i64_clamped(b.prev_hit_tenths)), sql.int(u64_to_i64_clamped(b.curr_hit_tenths)),
+            sql.int(u64_to_i64_clamped(b.gap_ms)), sql.int(u64_to_i64_clamped(b.missed_tokens)),
+            sql.real(b.wasted_usd), sql.real(b.penalty_x),
+            sql.text(if hide { BUST_WITHHELD.clone() } else { sanitize_terminal_text(b.before_snippet) }),
+            sql.text(if hide { BUST_WITHHELD.clone() } else { sanitize_terminal_text(b.after_snippet) }),
+        ],
+    )?
+    let _ = sql.exec("DELETE FROM cache_busts WHERE id NOT IN (SELECT id FROM cache_busts ORDER BY ts DESC, id DESC LIMIT 500)", [])?
 }
 
 priv fn insert_request_and_trace(ev: TelemetryEvent) needs { sql.Db } fails { sql.Error } {
@@ -1559,6 +1605,90 @@ pub fn read_inspect_target_ro(db_path: str, target: str) -> InspectDbResult need
         read_inspect_target_ro_inner(db_path, target)?
     } catch {
         e => .Error(bsqlite.error_text(e))
+    }
+}
+
+/// Opens an existing database read-only and runs `query`. A missing file or table reads as no rows.
+priv fn read_ro_rows(db_path: str, table: str, query: str, params: [bsqlite.OwnedVal]) -> Result<Option<bsqlite.RowSet>, str> needs { std.sys.Fs } {
+    if db_path.len() == 0u64 { return .Ok(Option.None) }
+    let exists = try { std.sys.Fs.exists(db_path)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to stat telemetry DB ($db_path)")
+    }
+    if !exists { return .Ok(Option.None) }
+    try {
+        let db = bsqlite.Database.open(db_path)?
+        defer bsqlite.Database.close(move db)
+        if !ro_table_exists(mut db, table)? { return .Ok(Option.None) }
+        .Ok(Option.Some(db.query_params(query, params)?))
+    } catch {
+        e => .Err("failed to read telemetry DB ($db_path): ${bsqlite.error_text(e)}")
+    }
+}
+
+/// Reads stored cache busts, newest first, for `last`, a request id, or a unique id prefix. Pass `last` with a
+/// larger `limit` for a list. Never creates files or changes the schema, so older databases read as empty.
+pub fn read_cache_busts_ro(db_path: str, target: str, limit: u64) -> Result<Vec<CacheBust>, str> needs { std.sys.Fs } {
+    let latest = target == "" || target == "last"
+    // An exact id sorts before longer ids that start with it.
+    let filter = if latest { " ORDER BY" } else { " WHERE substr(request_id, 1, length(?)) = ? ORDER BY request_id = ? DESC," }
+    let query = "SELECT request_id, prev_request_id, ts, session_id, provider, model, kind, section, byte_offset, culprit, prev_hit_tenths, curr_hit_tenths, gap_ms, missed_tokens, wasted_usd, penalty_x, before_snippet, after_snippet FROM cache_busts$filter ts DESC, id DESC LIMIT ?"
+    let params: Vec<bsqlite.OwnedVal> = []
+    if !latest {
+        for _ in 0..3u64 { params.push(bsqlite.OwnedVal.Text(std.bytes.of_str(target))) }
+    }
+    params.push(bsqlite.OwnedVal.Int(u64_to_i64_clamped(limit)))
+    let out: Vec<CacheBust> = []
+    match read_ro_rows(db_path, "cache_busts", query, params.view_of()) {
+        .Err(why) => return .Err(why),
+        .Ok(.None) => (),
+        .Ok(.Some(rows)) => {
+            for i in 0..rows.len() {
+                out.push(CacheBust {
+                    request_id: ro_val_str(rows, i, 0), prev_request_id: ro_val_str(rows, i, 1), ts: ro_val_i64(rows, i, 2),
+                    session_id: ro_val_str(rows, i, 3), provider: ro_val_str(rows, i, 4), model: ro_val_str(rows, i, 5),
+                    kind: ro_val_str(rows, i, 6), section: ro_val_str(rows, i, 7), byte_offset: ro_count(rows, i, 8),
+                    culprit: ro_val_str(rows, i, 9), prev_hit_tenths: ro_count(rows, i, 10),
+                    curr_hit_tenths: ro_count(rows, i, 11), gap_ms: ro_count(rows, i, 12),
+                    missed_tokens: ro_count(rows, i, 13), wasted_usd: ro_val_f64(rows, i, 14),
+                    penalty_x: ro_val_f64(rows, i, 15), before_snippet: ro_val_str(rows, i, 16),
+                    after_snippet: ro_val_str(rows, i, 17),
+                })
+            }
+        },
+    }
+    .Ok(out)
+}
+
+priv fn ro_count(rows: bsqlite.RowSet, row: u64, col: u64) -> u64 {
+    let n = ro_val_i64(rows, row, col)
+    if n > 0 { n.to_u64() } else { 0u64 }
+}
+
+/// Model requests on record and how much of their prompts came from the provider cache.
+@derive(std.Eq, std.Show, Copy)
+pub struct CacheHitTotals {
+    pub requests: u64 = 0,
+    pub cache_read: u64 = 0,
+    pub prompt_tokens: u64 = 0,
+}
+
+pub fn read_cache_hit_totals_ro(db_path: str) -> Result<CacheHitTotals, str> needs { std.sys.Fs } {
+    let query = "SELECT COUNT(*), SUM(api_cache_read), SUM(api_input + api_cache_read + api_cache_write) FROM requests WHERE status >= 200 AND status < 300 AND api_input + api_cache_read + api_cache_write > 0 AND route <> 'anthropic.keepalive'"
+    match read_ro_rows(db_path, "requests", query, []) {
+        .Err(why) => .Err(why),
+        .Ok(.None) => .Ok(CacheHitTotals {}),
+        .Ok(.Some(rows)) => .Ok(CacheHitTotals {
+            requests: ro_count(rows, 0, 0), cache_read: ro_count(rows, 0, 1), prompt_tokens: ro_count(rows, 0, 2),
+        }),
+    }
+}
+
+/// Number of cache busts on record. A database without the table has none.
+pub fn read_cache_bust_count_ro(db_path: str) -> Result<u64, str> needs { std.sys.Fs } {
+    match read_ro_rows(db_path, "cache_busts", "SELECT COUNT(*) FROM cache_busts", []) {
+        .Err(why) => .Err(why),
+        .Ok(.None) => .Ok(0u64),
+        .Ok(.Some(rows)) => .Ok(ro_count(rows, 0, 0)),
     }
 }
 

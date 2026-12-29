@@ -73,8 +73,10 @@ pub struct LeanUsage {
 }
 
 /// Avoidable spend found while reading the logs, request by request.
-@derive(std.Eq, std.Show, Copy)
+@derive(std.Eq, std.Show)
 pub struct LeanLeaks {
+    pub cache_busts: u64 = 0,
+    pub cache_bust_wasted_usd: f64 = 0.0,
     /// What five-minute cache writes on the conversation tail would have saved, less the rewrites after pauses.
     pub hour_write_usd: f64 = 0.0,
     /// What compacting at the balanced size would have saved, less the cost of those compactions.
@@ -88,6 +90,16 @@ pub struct LeanLeaks {
     pub fast_requests: u64 = 0,
     /// Requests the agent recorded without a cost.
     pub unpriced_requests: u64 = 0,
+}
+
+// The previous turn belongs to one log session. Missing timestamps break
+// adjacency rather than inventing a zero-second gap.
+priv fn LeanLeaks.observe_cache(mut leaks: LeanLeaks, mut prev: BustTurn, curr: BustTurn, model: str) {
+    if prev.at_ms > 0 && curr.at_ms > 0 && detect_silent_cache_bust(prev, curr) {
+        leaks.cache_busts += 1
+        leaks.cache_bust_wasted_usd += compute_bust_waste_usd(prev.usage.cache_read, model, curr.usage).wasted_usd
+    }
+    prev = curr.clone()
 }
 
 /// Models the audit reports on by name.
@@ -847,6 +859,7 @@ pub fn fold_claude_session_jsonl(content: str, session_tag: u64, mut acc: Claude
     let prev_cached: u64 = 0u64
     let hour = HourReplay {}
     let compact = CompactReplay { target: COMPACT_CLAUDE_TOKENS, left: COMPACT_CLAUDE_LEFT, kept: COMPACT_CLAUDE_KEPT }
+    let previous = BustTurn {}
     let sonnet_seen = false
     let sonnet_hour = HourReplay {}
     let sonnet_compact = CompactReplay { target: COMPACT_SONNET_TOKENS, left: COMPACT_CLAUDE_LEFT, kept: COMPACT_CLAUDE_KEPT }
@@ -859,6 +872,8 @@ pub fn fold_claude_session_jsonl(content: str, session_tag: u64, mut acc: Claude
             cache_read: m.cache_read,
             output: m.output,
         }
+        acc.leaks.observe_cache(mut previous, BustTurn { key: "$session_tag", provider: "anthropic",
+            route: .AnthropicMessages, at_ms: m.at_ms, usage: u }, m.model)
         let cost = compute_cost_usd(RouteKind.AnthropicMessages, 200u16, m.model, u)
         if cost <= 0.0 { continue }
         acc.requests += 1u64
@@ -1019,7 +1034,7 @@ priv fn finalize_claude_summary(acc: ClaudeAcc) -> LeanAgentSummary {
         rare_total_tokens: rare_tok,
         rare_total_usd: rare_usd,
         usage: acc.usage,
-        leaks: acc.leaks,
+        leaks: acc.leaks.clone(),
         models: acc.models.clone(),
     }
 }
@@ -1131,6 +1146,7 @@ priv fn codex_tier_is_fast(tier: str) -> bool { tier == "fast" || tier == "prior
 /// Folds one Codex session JSONL into `acc`. Pure (no filesystem effects).
 pub fn fold_codex_session_jsonl(content: str, session_tag: u64, mut acc: CodexAcc) {
     let cur_model = ""
+    let previous = BustTurn {}
     let prev_tot_in: u64 = 0u64
     let prev_tot_cr: u64 = 0u64
     let prev_tot_out: u64 = 0u64
@@ -1155,12 +1171,15 @@ pub fn fold_codex_session_jsonl(content: str, session_tag: u64, mut acc: CodexAc
             let p = std.json.Pull.new(raw)
             if !(p.peek_kind()? is .Object) { continue }
             let row_type = ""
+            let at_ms = 0i64
             let payload_buf = std.bytes.Bytes.new()
             p.enter_object()?
             while true {
                 let .Some(k) = p.next_field_key()? else { break }
                 if std.json.key_eq(k, "type") && p.peek_kind()? is .Str {
                     row_type = p.read_str()?
+                } else if is_tok && std.json.key_eq(k, "timestamp") && p.peek_kind()? is .Str {
+                    at_ms = rfc3339_ms(p.read_str()?)
                 } else if std.json.key_eq(k, "payload") && p.peek_kind()? is .Object {
                     payload_buf.push_bytes(p.read_raw()?)
                 } else {
@@ -1278,6 +1297,8 @@ pub fn fold_codex_session_jsonl(content: str, session_tag: u64, mut acc: CodexAc
                     }
                     let uncached = last_in.saturating_sub(last_cr)
                     let u = UsageTokens { input: uncached, cache_read: last_cr, output: last_out }
+                    acc.leaks.observe_cache(mut previous, BustTurn { key: "$session_tag", provider: "openai",
+                        route: .OpenAiResponses, at_ms, usage: u }, cur_model)
                     let cost = compute_cost_usd(RouteKind.OpenAiResponses, 200u16, cur_model, u)
                     if cost > 0.0 {
                         acc.requests += 1u64
@@ -1398,7 +1419,7 @@ priv fn finalize_flat_summary(agent: str, acc: CodexAcc) -> LeanAgentSummary {
         unused_total_tokens: unused_tok,
         unused_total_usd: unused_usd,
         usage: acc.usage,
-        leaks: acc.leaks,
+        leaks: acc.leaks.clone(),
         models: acc.models.clone(),
         note: acc.note.clone(),
     }
@@ -1530,6 +1551,7 @@ priv fn note_opencode_model(mut acc: CodexAcc, model: str, variant: str, provide
 
 /// Adds one usage query's rows: session, provider/model, cost, input, cache read, cache write, output, reasoning, variant, provider.
 priv fn read_opencode_usage(mut db: bsqlite.Database, sql: str, mut acc: CodexAcc, mut sessions: std.Map<str, bool>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let previous = BustTurn {}
     let rows = db.query(sql)?
     for i in 0..rows.len() {
         let u = UsageTokens {
@@ -1544,6 +1566,9 @@ priv fn read_opencode_usage(mut db: bsqlite.Database, sql: str, mut acc: CodexAc
         let model = ro_val_str(rows, i, 1u64)
         note_opencode_model(mut acc, model, ro_val_str(rows, i, 8u64), ro_val_str(rows, i, 9u64), u, reasoning, cost)
         let session = ro_val_str(rows, i, 0u64)
+        let at_ms = if ro_val_i64(rows, i, 11) == 0 { ro_val_i64(rows, i, 10) } else { 0i64 }
+        acc.leaks.observe_cache(mut previous, BustTurn { key: session.clone(), provider: ro_val_str(rows, i, 9),
+            route: .OpenAiChatCompletions, at_ms, usage: u }, model)
         let first = !sessions.contains_str(session)
         sessions.insert(session, true)
         acc.requests += 1u64
@@ -1588,6 +1613,15 @@ priv fn try_opencode_calls(mut db: bsqlite.Database, sql: str, mut out: Vec<Open
     }
 }
 
+priv fn opencode_bust_columns(mut db: bsqlite.Database, table: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cols = db.query("PRAGMA table_info($table)")?
+    let fallback = "0"
+    for i in 0..cols.len() {
+        if ro_val_str(cols, i, 1) == "time_created" { fallback = "m.time_created" }
+    }
+    "coalesce(json_extract(DATA,'$.time.created'),json_extract(DATA,'$.time.start'),json_extract(DATA,'$.createdAt'),$fallback), json_extract(DATA,'$.error') IS NOT NULL"
+}
+
 priv fn read_opencode_db(path: str, mut acc: CodexAcc) needs { std.sys.Fs } fails { bsqlite.Error } {
     // Opens read-only: no schema change, no checkpoint, and no file is created.
     let db = bsqlite.Database.open(path)?
@@ -1597,7 +1631,8 @@ priv fn read_opencode_db(path: str, mut acc: CodexAcc) needs { std.sys.Fs } fail
     let v2 = ro_table_exists(mut db, "session_message")?
     let read = false
     if v2 {
-        let usage = r#"SELECT m.session_id, json_extract(DATA,'$.model.id'), json_extract(DATA,'$.cost'), json_extract(DATA,'$.tokens.input'), json_extract(DATA,'$.tokens.cache.read'), json_extract(DATA,'$.tokens.cache.write'), json_extract(DATA,'$.tokens.output'), json_extract(DATA,'$.tokens.reasoning'), json_extract(DATA,'$.model.variant'), json_extract(DATA,'$.model.providerID') FROM session_message m WHERE m.type='assistant' ORDER BY m.rowid"#
+        let usage = r#"SELECT m.session_id, json_extract(DATA,'$.model.id'), json_extract(DATA,'$.cost'), json_extract(DATA,'$.tokens.input'), json_extract(DATA,'$.tokens.cache.read'), json_extract(DATA,'$.tokens.cache.write'), json_extract(DATA,'$.tokens.output'), json_extract(DATA,'$.tokens.reasoning'), json_extract(DATA,'$.model.variant'), json_extract(DATA,'$.model.providerID'), BUST_FIELDS FROM session_message m WHERE m.type='assistant' ORDER BY m.session_id, 11, m.rowid"#
+        usage = std.text.replace(usage, "BUST_FIELDS", opencode_bust_columns(mut db, "session_message")?)
         read = try_opencode_usage(mut db, opencode_sql(usage, "m.data"), mut acc, mut sessions)
         let tools = r#"SELECT m.session_id, json_extract(c.value,'$.id'), json_extract(c.value,'$.name'), CASE WHEN json_extract(c.value,'$.name')='skill' THEN coalesce(json_extract(c.value,'$.state.input.id'), json_extract(c.value,'$.state.input.name'), json_extract(c.value,'$.state.metadata.name')) ELSE '' END FROM session_message m, json_each(DATA,'$.content') c WHERE m.type='assistant' AND c.type='object' AND json_extract(c.value,'$.type')='tool'"#
         if try_opencode_calls(mut db, opencode_sql(tools, "m.data"), mut calls) is .Err(why) { acc.note = why }
@@ -1614,8 +1649,9 @@ priv fn read_opencode_db(path: str, mut acc: CodexAcc) needs { std.sys.Fs } fail
     // OpenCode 1 tables. Sessions that were migrated are already counted above.
     if ro_table_exists(mut db, "message")? {
         let rest = if read { " AND m.session_id NOT IN (SELECT session_id FROM session_message)" } else { "" }
-        let usage = r#"SELECT m.session_id, json_extract(DATA,'$.modelID'), json_extract(DATA,'$.cost'), json_extract(DATA,'$.tokens.input'), json_extract(DATA,'$.tokens.cache.read'), json_extract(DATA,'$.tokens.cache.write'), json_extract(DATA,'$.tokens.output'), json_extract(DATA,'$.tokens.reasoning'), json_extract(DATA,'$.variant'), json_extract(DATA,'$.providerID') FROM message m WHERE json_extract(DATA,'$.role')='assistant'"#
-        let _ = try_opencode_usage(mut db, "${opencode_sql(usage, "m.data")}$rest ORDER BY m.rowid", mut acc, mut sessions)
+        let usage = r#"SELECT m.session_id, json_extract(DATA,'$.modelID'), json_extract(DATA,'$.cost'), json_extract(DATA,'$.tokens.input'), json_extract(DATA,'$.tokens.cache.read'), json_extract(DATA,'$.tokens.cache.write'), json_extract(DATA,'$.tokens.output'), json_extract(DATA,'$.tokens.reasoning'), json_extract(DATA,'$.variant'), json_extract(DATA,'$.providerID'), BUST_FIELDS FROM message m WHERE json_extract(DATA,'$.role')='assistant'"#
+        usage = std.text.replace(usage, "BUST_FIELDS", opencode_bust_columns(mut db, "message")?)
+        let _ = try_opencode_usage(mut db, "${opencode_sql(usage, "m.data")}$rest ORDER BY m.session_id, 11, m.rowid", mut acc, mut sessions)
         if ro_table_exists(mut db, "part")? {
             let tools = r#"SELECT m.session_id, json_extract(DATA,'$.callID'), json_extract(DATA,'$.tool'), CASE WHEN json_extract(DATA,'$.tool')='skill' THEN json_extract(DATA,'$.state.input.name') ELSE '' END FROM part m WHERE json_extract(DATA,'$.type')='tool'"#
             if try_opencode_calls(mut db, "${opencode_sql(tools, "m.data")}$rest", mut calls) is .Err(why) { acc.note = why }
@@ -2052,6 +2088,8 @@ pub struct AuditAgent {
     pub usd: f64,
     pub hit_tenths: u64,
     pub unpriced_requests: u64,
+    pub cache_busts: u64,
+    pub cache_bust_wasted_usd: f64,
 }
 
 @derive(std.Eq, std.Show)
@@ -2121,6 +2159,8 @@ priv fn audit_agent(s: LeanAgentSummary) -> AuditAgent {
         usd: s.total_usd + s.leaks.fast_usd,
         hit_tenths: lean_hit_tenths(s.usage),
         unpriced_requests: s.leaks.unpriced_requests,
+        cache_busts: s.leaks.cache_busts,
+        cache_bust_wasted_usd: s.leaks.cache_bust_wasted_usd,
     }
 }
 
@@ -2153,6 +2193,14 @@ pub fn build_audit_report(lean: LeanReport, claude_settings_text: str, codex_con
     let codex = audit_agent(lean.codex)
     let open = audit_agent(lean.opencode)
     let linked = (json_get(claude_settings_text, ["env", "ANTHROPIC_BASE_URL"]) ?? "").starts_with("\"http://127.0.0.1:")
+
+    for agent in [claude.clone(), codex.clone(), open.clone()] {
+        if agent.cache_busts > 0 {
+            // Inspect diagnoses the loss. Do not count it as an automatic saving.
+            r.leak(agent, "Silent cache busts", "${agent.cache_busts} sudden cache hit drops within five minutes",
+                agent.cache_bust_wasted_usd, .Manual, "transfusion on && transfusion inspect --cache-diff")
+        }
+    }
 
     // Claude Code
     let cl = lean.claude.leaks
@@ -2431,6 +2479,10 @@ pub fn render_audit_json(r: AuditReport) -> str {
         out.push_u64(a.requests)
         out.push_str(",\"unpriced_requests\":")
         out.push_u64(a.unpriced_requests)
+        out.push_str(",\"cache_busts\":")
+        out.push_u64(a.cache_busts)
+        out.push_str(",\"cache_bust_wasted_usd\":")
+        out.push_str(format_f64_fixed(a.cache_bust_wasted_usd, 4u64))
         out.push_str(",\"cache_hit_pct\":")
         out.push_str(show_tenths(a.hit_tenths))
         out.push_str(",\"usd\":")

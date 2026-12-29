@@ -446,6 +446,8 @@ priv fn usage_text() -> str {
   transfusion proxy [PROXY_OPTIONS]  Run the proxy in this terminal instead of the background
   transfusion run [PROXY_OPTIONS] [--] CMD [ARGS...]
   transfusion inspect [req_id|last] [--block N] [--width W] [--full] [--unified]
+  transfusion inspect --cache-diff [req_id|last] [--all] [--json]
+                                     Show what broke the prompt cache, where, and what it cost
   transfusion stats [--days N] [--project NAME] [--json] [--width W]
   transfusion receipt [--markdown|--md|--svg|--png] [--out PATH] [--since today|7d|30d|all] [--session last] [--copy]
   transfusion audit [--json]         Full cost audit across Claude Code, Codex and OpenCode
@@ -516,6 +518,7 @@ Examples
   transfusion proxy --port=7800 --copy
   transfusion run -- claude --help
   transfusion inspect last --block 1 --unified
+  transfusion inspect --cache-diff --all
   transfusion stats --days 14 --json
   transfusion receipt --md --since 7d --copy
 "#
@@ -621,7 +624,8 @@ pub fn main() -> u8 {
                 let opts = inspect.opts
                 opts.color = resolve_color_enabled(inspect.color_choice, 1)
                 if opts.width == 0 { opts.width = detect_terminal_width(1) }
-                run_inspect_command(inspect.db_path, inspect.target, opts)
+                if opts.cache_diff { run_inspect_cache_diff_command(inspect.db_path, inspect.target, opts) }
+                else { run_inspect_command(inspect.db_path, inspect.target, opts) }
             },
             .Stats(stats) => {
                 let opts = stats.opts

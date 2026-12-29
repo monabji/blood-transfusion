@@ -502,3 +502,35 @@ test "audit: prune is for the user to remove, because tune no longer sets it" {
     let r = build_audit_report(LeanReport { claude: LeanAgentSummary { agent: "Claude Code" }, codex: LeanAgentSummary { agent: "Codex" } }, "", "", "{\"compaction\":{\"prune\":true}}")
     assert r.leaks.len() == 1u64 && r.leaks[0].fix == .Manual && r.next_command == ""
 }
+
+test "audit: silent cache busts use timestamps and per-session usage in all three readers" {
+    let a = ClaudeAcc {}
+    fold_claude_session_jsonl("${lean_t_turn(1, "claude-sonnet-5-6", 9000, 1000, 1)}${lean_t_turn(2, "claude-sonnet-5-6", 1000, 9000, 2)}", 1, mut a)
+    assert a.leaks.cache_busts == 1 && a.leaks.cache_bust_wasted_usd == 0.0312
+    let b = CodexAcc {}
+    let log = """
+        {"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}
+        {"timestamp":"2026-12-01T00:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10000,"cached_input_tokens":9000}}}}
+        {"timestamp":"2026-12-01T00:01:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10000,"cached_input_tokens":1000}}}}
+        """
+    fold_codex_session_jsonl(log, 1, mut b)
+    assert b.leaks.cache_busts == 1 && b.leaks.cache_bust_wasted_usd == 0.0608
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("opencode.db")?
+        lean_t_db(path, [
+            "CREATE TABLE session_message(session_id text, type text, time_created integer, data text)",
+            r#"INSERT INTO session_message VALUES ('a','assistant',1000,'{"model":{"id":"deepseek-v4.1-flash"},"tokens":{"input":1000,"cache":{"read":9000}}}')"#,
+            r#"INSERT INTO session_message VALUES ('b','assistant',2000,'{"model":{"id":"deepseek-v4.1-flash"},"tokens":{"input":10000}}')"#,
+            r#"INSERT INTO session_message VALUES ('a','assistant',3000,'{"model":{"id":"deepseek-v4.1-flash"},"tokens":{"input":10000}}')"#,
+        ])?
+        let c = CodexAcc {}
+        read_opencode_db(path, mut c)?
+        assert c.leaks.cache_busts == 1 && c.leaks.cache_bust_wasted_usd > 0.0013
+        let rep = build_audit_report(LeanReport { claude: finalize_claude_summary(a), codex: finalize_codex_summary(b),
+            opencode: finalize_flat_summary("OpenCode", c) }, "", "", "")
+        assert render_audit_text(rep, false).contains("fix: transfusion on && transfusion inspect --cache-diff")
+        assert render_audit_json(rep).contains("\"cache_busts\":1")
+    }
+}

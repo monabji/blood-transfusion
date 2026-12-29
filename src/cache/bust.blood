@@ -1,0 +1,822 @@
+namespace transfusion
+
+// Diagnostic identity is never passed to the prefix compressor or persisted.
+priv fn bust_key(input: BustInput, first_user_hash: str) -> str {
+    let id = sanitize_client_session_id(input.client_id)
+    if id.len() > 0 { return "cid:${input.turn.provider}:$id" }
+    if first_user_hash.len() > 0 { return "fu:${input.turn.provider}:$first_user_hash" }
+    input.session_id.clone()
+}
+
+priv struct BustTurn {
+    key: str = "",
+    provider: str = "",
+    route: RouteKind = .Passthrough,
+    status: u16 = 200,
+    at_ms: i64 = 0,
+    usage: UsageTokens = UsageTokens {},
+}
+
+priv fn BustTurn.prompt(t: BustTurn) -> u64 {
+    t.usage.input.saturating_add(t.usage.cache_read).saturating_add(t.usage.cache_write)
+}
+
+priv fn BustTurn.inference(t: BustTurn) -> bool {
+    t.status >= 200 && t.status < 300 && t.route != .AnthropicCountTokens && t.route != .Passthrough
+}
+
+priv fn detect_silent_cache_bust(prev: BustTurn, curr: BustTurn) -> bool {
+    if !prev.inference() || !curr.inference() || prev.key.len() == 0 || prev.key != curr.key
+        || prev.provider != curr.provider || curr.at_ms < prev.at_ms || prev.at_ms < 0
+        || curr.at_ms - prev.at_ms > 300_000i64 { return false }
+    let a = prev.prompt()
+    let b = curr.prompt()
+    // Exact integer thresholds, without multiplying untrusted counts past u64.
+    a >= 4000 && b >= 4000 && prev.usage.cache_read >= a - a / 5
+        && curr.usage.cache_read < b - b / 2 && b >= a - (a / 5 * 2 + a % 5 * 2 / 5)
+        && curr.usage.cache_read < prev.usage.cache_read - prev.usage.cache_read / 5
+}
+
+@derive(Copy)
+priv struct BustCost {
+    tokens: u64,
+    wasted_usd: f64 = 0.0,
+    penalty_x: f64 = 0.0,
+}
+
+// Attribute the missed prefix to writes first (long-lived prefix before the
+// five-minute tail), then uncached input. Never charge output or the new tail.
+priv fn compute_bust_waste_usd(prev_read: u64, model: str, u: UsageTokens) -> BustCost {
+    let n = std.num.min(prev_read.saturating_sub(u.cache_read), u.input.saturating_add(u.cache_write))
+    let cost = BustCost { tokens: n }
+    let .Some(p) = lookup_request_pricing(model, u) else { return cost }
+    let writes = std.num.min(n, u.cache_write)
+    let hour = std.num.min(writes, u.cache_write_1h)
+    let actual = hour.to_f64() * p.cache_write_1h_per_mtok + (writes - hour).to_f64() * p.cache_write_5m_per_mtok
+        + (n - writes).to_f64() * p.input_per_mtok
+    let hit = n.to_f64() * p.cache_read_per_mtok
+    cost.wasted_usd = std.f64.max(0.0, (actual - hit) / 1_000_000.0)
+    if hit > 0.0 { cost.penalty_x = actual / hit }
+    cost
+}
+
+
+// ---------------------------------------------------------------------------
+// Bounded capture. Everything below runs after the response has completed.
+// ---------------------------------------------------------------------------
+
+priv const BUST_MAX_BODY_BYTES: u64 = 524_288
+priv const BUST_MAX_SESSIONS: u64 = 16
+priv const BUST_SNIPPET_LEFT: u64 = 48
+priv const BUST_SNIPPET_RIGHT: u64 = 108
+priv const BUST_CONTEXT_BYTES: u64 = 2048
+priv const BUST_WITHHELD: str = "[withheld: sensitive content]"
+
+@derive(Copy, std.Eq)
+priv enum BustPartKind { Tools, System, Items, Setting }
+
+/// One top-level value of a request, `at..end` in the captured bytes. `cut` means its end was not kept.
+priv struct BustPart {
+    kind: BustPartKind,
+    name: str,
+    at: u64,
+    end: u64,
+    cut: bool = false,
+}
+
+/// At most `BUST_MAX_BODY_BYTES` of one outgoing body. A larger body keeps its tools, system prompt and settings
+/// first, then as much of the conversation as fits, because that is the order providers cache a prompt in.
+priv struct BustWire {
+    data: Vec<u8> = [],
+    /// Set only when the body was too large to keep whole.
+    parts: Vec<BustPart> = [],
+    cut: bool = false,
+}
+
+priv struct BustSnap {
+    turn: BustTurn = BustTurn {},
+    /// Hash of the first real user message. Subagents share the client session id but not this.
+    thread: str = "",
+    request_id: str = "",
+    model: str = "",
+    wire: BustWire = BustWire {},
+}
+
+/// The last turn of each recent conversation. Lives in memory only.
+priv struct BustTracker {
+    snaps: Vec<BustSnap> = [],
+}
+
+/// Takes the turn to compare `turn` with. Another thread of the same client session only qualifies when the usage
+/// already shows a bust, and `BustDiff.stamp_only` must then confirm it is not simply a subagent.
+priv fn bust_take(mut t: BustTracker, turn: BustTurn, thread: str) -> Option<BustSnap> {
+    let other: Option<u64> = Option.None
+    let newest = -1i64
+    for i in 0..t.snaps.len() {
+        if t.snaps[i].turn.key != turn.key { continue }
+        if t.snaps[i].thread == thread { return try { .Some(t.snaps.swap_remove(i)?) } catch { std.NotFound { .. } => .None } }
+        if t.snaps[i].turn.at_ms > newest {
+            newest = t.snaps[i].turn.at_ms
+            other = Option.Some(i)
+        }
+    }
+    if other is .Some(i) {
+        if detect_silent_cache_bust(t.snaps[i].turn, turn) { return .Some(t.snaps[i].clone()) }
+    }
+    .None
+}
+
+priv fn bust_put(mut t: BustTracker, move snap: BustSnap) {
+    let oldest = 0u64
+    for i in 0..t.snaps.len() {
+        if t.snaps[i].turn.key == snap.turn.key && t.snaps[i].thread == snap.thread {
+            // Overlapping requests can finish out of order.
+            if t.snaps[i].turn.at_ms <= snap.turn.at_ms { t.snaps[i] = move snap }
+            return
+        }
+        if t.snaps[i].turn.at_ms < t.snaps[oldest].turn.at_ms { oldest = i }
+    }
+    if t.snaps.len() >= BUST_MAX_SESSIONS { let _ = try { t.snaps.swap_remove(oldest)?; true } catch { std.NotFound { .. } => false } }
+    t.snaps.push(move snap)
+}
+
+priv fn bust_part_kind(route: RouteKind, k: [u8]) -> Option<BustPartKind> {
+    if std.json.key_eq(k, items_key(route)) { return .Some(.Items) }
+    for name in ["tools", "functions"] { if std.json.key_eq(k, name) { return .Some(.Tools) } }
+    for name in ["system", "instructions", "systemInstruction", "system_instruction"] {
+        if std.json.key_eq(k, name) { return .Some(.System) }
+    }
+    // Settings that take part in a provider's cache key or in the rendered prompt.
+    for name in ["tool_choice", "toolConfig", "thinking", "output_config", "reasoning", "reasoning_effort", "text",
+        "response_format", "prompt_cache_key", "speed", "cachedContent"] {
+        if std.json.key_eq(k, name) { return .Some(.Setting) }
+    }
+    .None
+}
+
+/// Finds the cached sections of a request body. Malformed input has none.
+priv fn bust_parts(route: RouteKind, body: [u8]) -> Vec<BustPart> {
+    let out: Vec<BustPart> = []
+    try {
+        let p = std.json.Pull.new(body)
+        p.enter_object()?
+        while true {
+            let .Some(k) = p.next_field_key()? else { break }
+            let kind = bust_part_kind(route, k)
+            let name = std.text.from_utf8_lossy(k)
+            let at = skip_json_ws(body, p.offset())
+            p.skip_value()?
+            if kind is .Some(found) { out.push(BustPart { kind: found, name, at, end: p.offset() }) }
+        }
+    } catch { std.json.Bad { .. } => { return [] } }
+    out
+}
+
+priv fn bust_capture(route: RouteKind, body: [u8]) -> BustWire {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(body.len, BUST_MAX_BODY_BYTES))
+    if body.len <= BUST_MAX_BODY_BYTES {
+        out.push_bytes(body)
+        return BustWire { data: out.into_vec() }
+    }
+    let found = bust_parts(route, body)
+    let parts: Vec<BustPart> = []
+    let cut = false
+    let order: [BustPartKind; 4] = [.Tools, .System, .Setting, .Items]
+    for kind in order {
+        for part in found.view_of() {
+            if part.kind != kind { continue }
+            let at = out.len()
+            let n = std.num.min(part.end - part.at, BUST_MAX_BODY_BYTES - at)
+            if n < part.end - part.at { cut = true }
+            out.push_bytes(body[part.at..part.at + n])
+            parts.push(BustPart { kind, name: part.name.clone(), at, end: at + n, cut: n < part.end - part.at })
+        }
+    }
+    BustWire { data: out.into_vec(), parts, cut }
+}
+
+/// Hash of the first real user message, or empty. Stops at that message instead of reading the whole body.
+priv fn bust_thread(route: RouteKind, body: [u8]) -> str {
+    let acc = FingerprintAccumulator.new()
+    let scratch = std.bytes.Bytes.new()
+    try {
+        let p = std.json.Pull.new(body)
+        p.enter_object()?
+        while !acc.has_user() {
+            let .Some(k) = p.next_field_key()? else { break }
+            if !std.json.key_eq(k, items_key(route)) { p.skip_value()?; continue }
+            if p.peek_kind()? is .Str { acc.feed_user_str(p.read_str_bytes(mut scratch)?); break }
+            p.enter_array()?
+            while !acc.has_user() {
+                let .Some(_) = p.next_elem_kind()? else { break }
+                let raw = p.read_raw()?
+                if raw[0] == 34u8 { acc.feed_user_content_raw(raw, mut scratch)?; continue }
+                if bust_str_field(raw, "role") != "user" { continue }
+                let field = if route == .GoogleGemini { "parts" } else { "content" }
+                if bust_field(raw, field) is .Some((at, end)) { acc.feed_user_content_raw(raw[at..end], mut scratch)? }
+            }
+        }
+    } catch { std.json.Bad { .. } => { return "" } }
+    if !acc.has_user() { return "" }
+    acc.finish(route, "").first_user_hash
+}
+
+// ---------------------------------------------------------------------------
+// Structural diff. Runs only once usage has shown a bust.
+// ---------------------------------------------------------------------------
+
+/// What changed, and where in the outgoing body.
+@derive(std.Eq, std.Show)
+priv struct BustDiff {
+    kind: str = "unknown",
+    section: str = "",
+    offset: u64 = 0,
+    culprit: str = "",
+    before: str = "",
+    after: str = "",
+    /// Everything before the difference matches, and the difference is a time or an id inside a message.
+    stamp_only: bool = false,
+}
+
+@derive(Copy)
+priv struct BustElem { at: u64, end: u64 }
+
+/// Span of the value of `name` in a raw JSON object.
+priv fn bust_field(raw: [u8], name: str) -> Option<(u64, u64)> {
+    if raw.len == 0 || raw[0] != 123u8 { return .None }
+    try {
+        let p = std.json.Pull.new(raw)
+        p.enter_object()?
+        while true {
+            let .Some(k) = p.next_field_key()? else { return .None }
+            let hit = std.json.key_eq(k, name)
+            let at = skip_json_ws(raw, p.offset())
+            p.skip_value()?
+            if hit { return .Some((at, p.offset())) }
+        }
+    } catch { std.json.Bad { .. } => { return .None } }
+    .None
+}
+
+priv fn bust_str_field(raw: [u8], name: str) -> str {
+    let .Some((at, end)) = bust_field(raw, name) else { return "" }
+    if raw[at] != 34u8 { return "" }
+    std.text.from_utf8_lossy(raw[at + 1..end - 1])
+}
+
+/// Elements of an array value with offsets into `data`, or the whole value as one element. An array cut short by
+/// the capture limit yields its complete elements.
+priv fn bust_elems(data: [u8], part: BustPart) -> Vec<BustElem> {
+    let out: Vec<BustElem> = []
+    if part.end <= part.at { return out }
+    if data[part.at] != 91u8 {
+        out.push(BustElem { at: part.at, end: part.end })
+        return out
+    }
+    let raw = data[part.at..part.end]
+    try {
+        let p = std.json.Pull.new(raw)
+        p.enter_array()?
+        while true {
+            let .Some(_) = p.next_elem_kind()? else { break }
+            let at = skip_json_ws(raw, p.offset())
+            p.skip_value()?
+            let el = BustElem { at: part.at + at, end: part.at + p.offset() }
+            // Gemini groups its tools: `[{"functionDeclarations": [...]}]`.
+            if part.kind == .Tools && (bust_field(data[el.at..el.end], "functionDeclarations") is .Some((s, e))) {
+                out.append_move(bust_elems(data, BustPart { kind: .Setting, name: "", at: el.at + s, end: el.at + e }))
+            } else { out.push(el) }
+        }
+    } catch { std.json.Bad { .. } => { return out } }
+    out
+}
+
+/// Spans of `cache_control` fields with one adjoining comma. Clients move these markers every turn and they are
+/// not part of the cached prompt.
+priv fn bust_marker_spans(raw: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from = 0u64
+    while true {
+        let at = std.bytes.find(raw, from, raw.len, b"\"cache_control\"")
+        if at >= raw.len { break }
+        from = at + 15
+        let colon = skip_json_ws(raw, from)
+        // Quoted text escapes its quotes, so an unescaped key followed by a colon is always a field.
+        if (at > 0 && raw[at - 1] == 92u8) || colon >= raw.len || raw[colon] != 58u8 { continue }
+        let value = skip_json_ws(raw, colon + 1)
+        let p = std.json.Pull.new(raw[value..])
+        let ok = try { p.skip_value()?; true } catch { std.json.Bad { .. } => { false } }
+        if !ok { continue }
+        let end = value + p.offset()
+        let start = at
+        while start > 0 && (raw[start - 1] == 32u8 || (raw[start - 1] >= 9u8 && raw[start - 1] <= 13u8)) { start -= 1 }
+        if start > 0 && raw[start - 1] == 44u8 { start -= 1 } else {
+            let next = skip_json_ws(raw, end)
+            if next < raw.len && raw[next] == 44u8 { end = next + 1 }
+        }
+        out.push((start, end))
+        from = end
+    }
+    out
+}
+
+/// First difference between two values, ignoring cache markers.
+priv fn bust_mismatch(a: [u8], b: [u8]) -> Option<(u64, u64)> {
+    let same = std.bytes.common_prefix_len(a, b)
+    if same == a.len && same == b.len { return .None }
+    let ma = bust_marker_spans(a)
+    let mb = bust_marker_spans(b)
+    if ma.len() == 0 && mb.len() == 0 { return .Some((same, same)) }
+    let i = 0u64
+    let j = 0u64
+    let x = 0u64
+    let y = 0u64
+    while true {
+        if x < ma.len() && i == ma[x].0 { i = ma[x].1; x += 1; continue }
+        if y < mb.len() && j == mb[y].0 { j = mb[y].1; y += 1; continue }
+        if i >= a.len && j >= b.len { return .None }
+        if i >= a.len || j >= b.len || a[i] != b[j] { return .Some((i, j)) }
+        i += 1
+        j += 1
+    }
+    .None
+}
+
+/// Text of a string value, or of a message or block that holds exactly one text. The flag says it was a string.
+priv fn bust_only_text(raw: [u8]) -> Option<(u64, u64, bool)> {
+    if raw.len == 0 { return .None }
+    if raw[0] == 34u8 { return .Some((0, raw.len, true)) }
+    if bust_field(raw, "content") is .Some((at, end)) {
+        if raw[at] == 34u8 { return .Some((at, end, true)) }
+        let blocks = bust_elems(raw, BustPart { kind: .Items, name: "", at, end })
+        if blocks.len() != 1 { return .None }
+        let block = blocks[0]
+        let .Some((s, e, _)) = bust_only_text(raw[block.at..block.end]) else { return .None }
+        return .Some((block.at + s, block.at + e, false))
+    }
+    let .Some((at, end)) = bust_field(raw, "text") else { return .None }
+    if raw[at] != 34u8 { return .None }
+    .Some((at, end, false))
+}
+
+/// `bust_mismatch` that also treats `"content":"x"` and `"content":[{"type":"text","text":"x"}]` as the same prompt.
+/// Claude Code switches between the two when it moves its cache marker.
+priv fn bust_elem_mismatch(a: [u8], b: [u8]) -> Option<(u64, u64)> {
+    let .Some(diff) = bust_mismatch(a, b) else { return .None }
+    if bust_only_text(a) is .Some((as, ae, plain_a)) {
+        if bust_only_text(b) is .Some((bs, be, plain_b)) {
+            if plain_a != plain_b {
+                let .Some((i, j)) = bust_mismatch(a[as..ae], b[bs..be]) else { return .None }
+                return .Some((as + i, bs + j))
+            }
+        }
+    }
+    .Some(diff)
+}
+
+priv fn bust_tool_name(raw: [u8]) -> str {
+    let name = bust_str_field(raw, "name")
+    if name.len() == 0 && (bust_field(raw, "function") is .Some((at, end))) { name = bust_str_field(raw[at..end], "name") }
+    if name.len() == 0 { name = bust_str_field(raw, "server_label") }
+    if name.len() == 0 { name = bust_str_field(raw, "type") }
+    name
+}
+
+/// Makes a name from the request safe to print and store.
+priv fn bust_label(name: str) -> str {
+    let raw: [u8] = name
+    let out = std.bytes.Bytes.new()
+    for c in raw {
+        if out.len() >= 64 { break }
+        let ok = bust_word_byte(c) || c == 46u8 || c == 47u8 || c == 58u8
+        out.push_byte(if ok { c } else { 95u8 })
+    }
+    let label = std.text.from_utf8_lossy(out.view_of())
+    if label.len() == 0 { return "unnamed" }
+    if unsafe_inspection_text(name) || bust_mask_tokens(label) != label { return "<redacted>" }
+    label
+}
+
+/// `MCP 'github' <verb> tool 'search'` for an MCP tool, `Client <verb> tool 'Bash'` for the agent's own.
+priv fn bust_tool_culprit(verb: str, name: str) -> (str, str) {
+    if name.starts_with("mcp__") {
+        let pair = std.text.split_once(name[5..], "__") ?? std.text.Pair { before: "", after: "" }
+        if pair.after.len() > 0 {
+            return ("mcp_tool", "MCP '${bust_label(pair.before)}' $verb tool '${bust_label(pair.after)}'")
+        }
+    }
+    ("client_tool", "Client $verb tool '${bust_label(name)}'")
+}
+
+priv fn bust_word_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 95u8
+}
+
+priv fn bust_digit(d: [u8], i: u64) -> bool { i < d.len && d[i] >= 48u8 && d[i] <= 57u8 }
+
+priv fn bust_uuid(t: [u8]) -> bool {
+    if t.len != 36 { return false }
+    for i in 0..36u64 {
+        let c = t[i]
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (c == 45u8) { return false }
+        if !dash && !(bust_digit(t, i) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)) { return false }
+    }
+    true
+}
+
+/// Hides long letter-and-digit runs: keys, hashes, signatures and base64. UUIDs stay, they are a common culprit.
+priv fn bust_mask_tokens(s: str) -> str {
+    let d: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(d.len)
+    let i = 0u64
+    while i < d.len {
+        let end = i
+        let digit = false
+        let letter = false
+        while end < d.len && (bust_word_byte(d[end]) || d[end] == 43u8 || d[end] == 61u8) {
+            if bust_digit(d, end) { digit = true } else if d[end] >= 65u8 && d[end] != 95u8 { letter = true }
+            end += 1
+        }
+        if end == i { out.push_byte(d[i]); i += 1; continue }
+        if end - i >= 32 && digit && letter && !bust_uuid(d[i..end]) { out.push_str("<redacted>") } else { out.push_bytes(d[i..end]) }
+        i = end
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Redacted, printable text around `pos`. `None` when the text holds something no redaction rule can isolate.
+priv fn bust_window(d: [u8], floor: u64, pos: u64) -> Option<str> {
+    let lo = std.num.max(floor, pos.saturating_sub(BUST_CONTEXT_BYTES))
+    let hi = std.num.min(d.len, pos + BUST_CONTEXT_BYTES)
+    // A private key can be longer than the window that would show its header.
+    let back = d[pos.saturating_sub(16_384)..pos]
+    if std.bytes.rfind(back, b"-----BEGIN ") is .Some(open) {
+        let closed = std.bytes.rfind(back, b"-----END ")
+        if if closed is .Some(at) { at < open } else { true } { return .None }
+    }
+    let text = std.text.from_utf8_lossy(d[lo..hi])
+    if has_private_header(text) { return .None }
+    .Some(sanitize_terminal_text(bust_mask_tokens(transfusion.compress.redact_credentials_in_text(text))))
+}
+
+priv fn bust_boundary(d: [u8], at: u64) -> u64 {
+    let i = std.num.min(at, d.len)
+    while i > 0 && i < d.len && (d[i] & 0xC0u8) == 0x80u8 { i -= 1 }
+    i
+}
+
+@derive(Copy)
+priv struct BustCrop { at: u64, cut_left: bool, cut_right: bool }
+
+priv fn bust_crop(s: str, c: BustCrop) -> str {
+    let d: [u8] = s
+    let at = c.at.saturating_sub(BUST_SNIPPET_LEFT)
+    let end = std.num.min(d.len, c.at + BUST_SNIPPET_RIGHT)
+    // Redaction can shrink the window until its edges come into view, where a key may be cut in half and no longer
+    // look like one. Drop the last word, and the first two in case the word before named a secret.
+    if c.cut_left {
+        let floor = 0u64
+        for _ in 0..2u64 {
+            floor = std.bytes.find_byte2(d, floor, d.len, 32u8, 34u8)
+            while floor < d.len && (d[floor] == 32u8 || d[floor] == 34u8) { floor += 1 }
+        }
+        at = std.num.max(at, std.num.min(floor, c.at))
+    }
+    if c.cut_right {
+        let last = d.len
+        while last > c.at && d[last - 1] != 32u8 && d[last - 1] != 34u8 { last -= 1 }
+        end = std.num.min(end, last)
+    }
+    at = bust_boundary(d, at)
+    end = std.num.max(at, bust_boundary(d, end))
+    let left = if at > 0 || c.cut_left { "…" } else { "" }
+    let right = if end < d.len || c.cut_right { "…" } else { "" }
+    "$left${std.text.from_utf8_lossy(d[at..end])}$right"
+}
+
+/// One side of a difference. `floor` is the start of the element, so earlier marker moves stay out of view.
+@derive(Copy)
+priv struct BustSpot { floor: u64, pos: u64 }
+
+/// Both sides, cropped around the first character that differs and at most 160 characters long.
+priv fn bust_snippets(a: [u8], x: BustSpot, b: [u8], y: BustSpot) -> (str, str) {
+    let .Some(before) = bust_window(a, x.floor, x.pos) else { return (BUST_WITHHELD.clone(), BUST_WITHHELD.clone()) }
+    let .Some(after) = bust_window(b, y.floor, y.pos) else { return (BUST_WITHHELD.clone(), BUST_WITHHELD.clone()) }
+    // Redaction moves offsets, so find the difference again in what will be shown.
+    let at = std.bytes.common_prefix_len(before, after)
+    let ab: [u8] = before
+    let bb: [u8] = after
+    if at == ab.len && at == bb.len { return (BUST_WITHHELD.clone(), BUST_WITHHELD.clone()) }
+    at = std.num.min(bust_boundary(ab, at), bust_boundary(bb, at))
+    (bust_crop(before, BustCrop { at, cut_left: x.pos > x.floor + BUST_CONTEXT_BYTES, cut_right: x.pos + BUST_CONTEXT_BYTES < a.len }),
+        bust_crop(after, BustCrop { at, cut_left: y.pos > y.floor + BUST_CONTEXT_BYTES, cut_right: y.pos + BUST_CONTEXT_BYTES < b.len }))
+}
+
+priv fn bust_time_byte(c: u8) -> bool {
+    // Digits, `-`, `.`, `/`, `:`, `+`, `T` and `Z`.
+    (c >= 45u8 && c <= 58u8) || c == 43u8 || c == 84u8 || c == 90u8
+}
+
+/// Whether `pos` sits in a clock time, an ISO date or an epoch number.
+priv fn bust_time_at(d: [u8], pos: u64) -> bool {
+    let at = pos
+    let end = pos
+    while at > 0 && pos - at < 40 && bust_time_byte(d[at - 1]) { at -= 1 }
+    while end < d.len && end - pos < 40 && bust_time_byte(d[end]) { end += 1 }
+    let t = d[at..end]
+    // `file.rs:12:34` is a source position.
+    if t.len == 0 || t[0] == 58u8 { return false }
+    let run = 0u64
+    for i in 0..t.len {
+        if t[i] == 58u8 && i >= 2 && bust_digit(t, i - 2) && bust_digit(t, i - 1) && bust_digit(t, i + 1) && bust_digit(t, i + 2) { return true }
+        if t[i] == 45u8 && run == 4 && bust_digit(t, i + 1) && bust_digit(t, i + 2) && i + 3 < t.len && t[i + 3] == 45u8 { return true }
+        run = if bust_digit(t, i) { run + 1 } else { 0u64 }
+    }
+    if run == t.len && (run == 10 || run == 13 || run == 16 || run == 19) && t[0] == 49u8 { return true }
+    // `Current date: Tue Dec 29`
+    let near = d[bust_boundary(d, pos.saturating_sub(40))..pos]
+    bust_digit(d, pos) && (ascii_contains_lower_bytes(near, "date") || ascii_contains_lower_bytes(near, "time:"))
+}
+
+priv fn bust_uuid_at(d: [u8], pos: u64) -> bool {
+    let at = pos
+    let end = pos
+    while at > 0 && pos - at < 37 && bust_word_byte(d[at - 1]) && d[at - 1] != 95u8 { at -= 1 }
+    while end < d.len && end - pos < 37 && bust_word_byte(d[end]) && d[end] != 95u8 { end += 1 }
+    end > at && bust_uuid(d[at..end])
+}
+
+priv fn bust_reminder_at(d: [u8], pos: u64) -> bool {
+    let tag: [u8] = b"<system-reminder>"
+    let near = d[pos.saturating_sub(tag.len)..std.num.min(d.len, pos + tag.len)]
+    if std.bytes.find(near, 0, near.len, tag) < near.len { return true }
+    let back = d[pos.saturating_sub(16_384)..pos]
+    let .Some(open) = std.bytes.rfind(back, tag) else { return false }
+    let closed = std.bytes.rfind(back, b"</system-reminder>")
+    if closed is .Some(at) { at < open } else { true }
+}
+
+/// Names a value that clients regenerate every turn, as `(kind, label)`.
+priv fn bust_drift(a: [u8], x: u64, b: [u8], y: u64) -> (str, str) {
+    if bust_uuid_at(a, x) && bust_uuid_at(b, y) { return ("uuid", "UUID drift") }
+    if bust_time_at(a, x) && bust_time_at(b, y) { return ("timestamp", "Timestamp drift") }
+    if bust_reminder_at(a, x) || bust_reminder_at(b, y) { return ("reminder", "System-reminder drift") }
+    ("", "")
+}
+
+priv fn bust_tool_names(d: [u8], elems: Vec<BustElem>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in elems.view_of() { out.push(bust_tool_name(d[e.at..e.end])) }
+    out
+}
+
+/// Where element `i` starts, or where it would go in a shorter list.
+priv fn bust_slot(part: BustPart, elems: Vec<BustElem>, i: u64) -> u64 {
+    if i < elems.len() { return elems[i].at }
+    if elems.len() > 0 { return elems[elems.len() - 1].end }
+    std.num.min(part.at + 1, part.end)
+}
+
+/// One captured section on both sides, with its elements.
+priv struct BustPair {
+    a: BustPart,
+    b: BustPart,
+    ea: Vec<BustElem>,
+    eb: Vec<BustElem>,
+}
+
+/// First element that differs, as its index and the two positions.
+priv fn bust_pair_diff(a: [u8], b: [u8], p: BustPair) -> Option<(u64, BustSpot, BustSpot)> {
+    let shared = std.num.min(p.ea.len(), p.eb.len())
+    for i in 0..shared {
+        let x = p.ea[i]
+        let y = p.eb[i]
+        let ra = a[x.at..x.end]
+        let rb = b[y.at..y.end]
+        let .Some((dx, dy)) = bust_elem_mismatch(ra, rb) else { continue }
+        if p.a.cut && dx == ra.len { continue }
+        // Claude Code's billing header changes every turn and Anthropic leaves it out of the cache key.
+        if p.b.kind == .System && (bust_only_text(ra) is .Some((s, _, _))) && (bust_only_text(rb) is .Some((t, _, _))) {
+            if is_volatile_billing_header(ra[s + 1..]) && is_volatile_billing_header(rb[t + 1..]) { continue }
+        }
+        let fx = 0u64
+        let fy = 0u64
+        for m in bust_marker_spans(ra).view_of() { if m.1 <= dx { fx = m.1 } }
+        for m in bust_marker_spans(rb).view_of() { if m.1 <= dy { fy = m.1 } }
+        return .Some((i, BustSpot { floor: x.at + fx, pos: x.at + dx }, BustSpot { floor: y.at + fy, pos: y.at + dy }))
+    }
+    // A longer conversation is a normal next turn, a shorter one is still a prefix of the cached prompt.
+    if p.b.kind == .Items || p.a.cut || p.ea.len() == p.eb.len() { return .None }
+    let x = bust_slot(p.a, p.ea, shared)
+    let y = bust_slot(p.b, p.eb, shared)
+    .Some((shared, BustSpot { floor: x, pos: x }, BustSpot { floor: y, pos: y }))
+}
+
+priv fn bust_describe_tools(a: [u8], b: [u8], p: BustPair, i: u64, drift: str) -> (str, str) {
+    let na = bust_tool_names(a, p.ea)
+    let nb = bust_tool_names(b, p.eb)
+    if i >= na.len() { return bust_tool_culprit("added", nb[i]) }
+    if i >= nb.len() { return bust_tool_culprit("removed", na[i]) }
+    if na[i] == nb[i] {
+        let (kind, culprit) = bust_tool_culprit("mutated", nb[i])
+        return (kind, if drift.len() > 0 { "$culprit ($drift)" } else { culprit })
+    }
+    let added = !na.contains(nb[i])
+    let removed = !nb.contains(na[i])
+    if added && removed {
+        let (kind, culprit) = bust_tool_culprit("added", nb[i])
+        return (kind, "$culprit in place of '${bust_label(na[i])}'")
+    }
+    if added { return bust_tool_culprit("added", nb[i]) }
+    if removed { return bust_tool_culprit("removed", na[i]) }
+    bust_tool_culprit("reordered", nb[i])
+}
+
+/// Compares the previous turn's capture with the body of this turn, in the order providers build the prompt:
+/// tools, system, conversation, then settings that are part of the cache key.
+priv fn bust_diff(route: RouteKind, prev: BustWire, b: [u8]) -> BustDiff {
+    let a = prev.data.view_of()
+    let pa = if prev.parts.len() == 0 { bust_parts(route, a) } else { prev.parts.clone() }
+    let pb = bust_parts(route, b)
+    if pa.len() == 0 || pb.len() == 0 {
+        return BustDiff { culprit: "Unknown change (request bytes were not readable)" }
+    }
+    let last = 0u64
+    let order: [BustPartKind; 4] = [.Tools, .System, .Items, .Setting]
+    for kind in order {
+        for y in pb.view_of() {
+            if y.kind != kind { continue }
+            let same: Option<u64> = Option.None
+            for i in 0..pa.len() { if pa[i].kind == kind && pa[i].name == y.name { same = Option.Some(i) } }
+            // Nothing before: a section that appears is compared with an empty one at the same place.
+            let x = if same is .Some(i) { pa[i].clone() } else { BustPart { kind, name: y.name.clone(), at: a.len, end: a.len } }
+            let pair = BustPair { a: x, b: y.clone(), ea: bust_elems(a, x), eb: bust_elems(b, y) }
+            let .Some((i, sx, sy)) = bust_pair_diff(a, b, pair) else {
+                let shared = std.num.min(pair.ea.len(), pair.eb.len())
+                if kind == .Items && shared > 0 { last = pair.eb[shared - 1].end }
+                continue
+            }
+            return bust_report(route, a, b, pair, i, sx, sy)
+        }
+        for x in pa.view_of() {
+            if x.kind != kind { continue }
+            let gone = true
+            for y in pb.view_of() { if y.kind == kind && y.name == x.name { gone = false } }
+            if !gone { continue }
+            let (kind_name, section, what) = match kind {
+                .Tools => ("client_tool", "tools", "Client removed every tool"),
+                .System => ("system", "system", "System prompt drift (removed)"),
+                _ => ("setting", x.name.clone(), "Request setting '${bust_label(x.name)}' removed"),
+            }
+            return BustDiff { kind: kind_name, section, culprit: what,
+                before: bust_snippets(a, BustSpot { floor: x.at, pos: x.at }, b, BustSpot { floor: b.len, pos: b.len }).0 }
+        }
+    }
+    if prev.cut {
+        return BustDiff { offset: last, section: items_key(route),
+            culprit: "No change in the first $last bytes (longer prompt than the 512 KiB capture)" }
+    }
+    BustDiff { kind: "eviction", offset: last, section: items_key(route),
+        culprit: "Provider-side cache eviction (outgoing prefix was 100% byte-identical)" }
+}
+
+priv fn bust_report(route: RouteKind, a: [u8], b: [u8], p: BustPair, i: u64, x: BustSpot, y: BustSpot) -> BustDiff {
+    let (drift_kind, drift) = bust_drift(a, x.pos, b, y.pos)
+    let (before, after) = bust_snippets(a, x, b, y)
+    let d = BustDiff { offset: y.pos, before, after }
+    match p.b.kind {
+        .Tools => {
+            let (kind, culprit) = bust_describe_tools(a, b, p, i, drift)
+            d.kind = kind
+            d.section = "tools"
+            d.culprit = culprit
+        },
+        .System => {
+            d.kind = if drift.len() > 0 { drift_kind } else { "system" }
+            d.section = "system"
+            d.culprit = if drift.len() > 0 { "$drift in system prompt" } else { "System prompt drift" }
+        },
+        .Setting => {
+            d.kind = "setting"
+            d.section = p.b.name.clone()
+            d.culprit = "Request setting '${bust_label(p.b.name)}' changed"
+        },
+        .Items => {
+            let raw = b[p.eb[i].at..p.eb[i].end]
+            let role = bust_str_field(raw, "role")
+            if role.len() == 0 { role = bust_str_field(raw, "type") }
+            let prompt = role == "system" || role == "developer"
+            d.section = "${items_key(route)}[$i]"
+            d.stamp_only = drift_kind == "timestamp" || drift_kind == "uuid"
+            d.kind = if drift.len() > 0 { drift_kind } else if prompt { "system" } else { "history" }
+            d.culprit = if drift.len() > 0 { "$drift in ${d.section}" }
+                else if prompt { "System prompt drift in ${d.section}" }
+                else if role.len() > 0 { "Historical message mutated at ${d.section} (${bust_label(role)})" }
+                else { "Historical message mutated at ${d.section}" }
+        },
+    }
+    d
+}
+
+// ---------------------------------------------------------------------------
+// One finished turn
+// ---------------------------------------------------------------------------
+
+/// One detected cache bust, as stored in `cache_busts`.
+@derive(std.Eq, std.Show)
+pub struct CacheBust {
+    pub request_id: str = "",
+    pub prev_request_id: str = "",
+    pub ts: i64 = 0,
+    pub session_id: str = "",
+    pub provider: str = "",
+    pub model: str = "",
+    /// Stable cause name that selects the fix hint.
+    pub kind: str = "",
+    pub section: str = "",
+    /// Offset in the JSON body as sent, before any content encoding.
+    pub byte_offset: u64 = 0,
+    pub culprit: str = "",
+    pub prev_hit_tenths: u64 = 0,
+    pub curr_hit_tenths: u64 = 0,
+    pub gap_ms: u64 = 0,
+    pub missed_tokens: u64 = 0,
+    pub wasted_usd: f64 = 0.0,
+    /// What the missed tokens cost relative to cache reads. Zero when the model has no list price.
+    pub penalty_x: f64 = 0.0,
+    pub before_snippet: str = "",
+    pub after_snippet: str = "",
+}
+
+/// What the proxy knows about a finished turn. `client_id` is only used to build the in-memory key.
+priv struct BustInput {
+    turn: BustTurn,
+    client_id: str = "",
+    session_id: str = "",
+    request_id: str = "",
+    /// Model the client asked for, which names the cache.
+    asked_model: str = "",
+    /// Model the provider billed.
+    model: str = "",
+}
+
+priv fn bust_hit_tenths(t: BustTurn) -> u64 {
+    let n = t.prompt()
+    if n == 0 { return 0 }
+    // Rounded down, so a hit rate below a threshold never reads as if it reached it.
+    (t.usage.cache_read.to_f64() * 1000.0 / n.to_f64()).to_u64()
+}
+
+/// Records a finished turn and returns the bust it completes, if any. `body` is the outgoing JSON before content
+/// encoding, empty when it could not be read.
+priv fn observe_cache_turn(tracker: view std.sync.Mutex<BustTracker>, move input: BustInput, body: [u8]) -> Option<CacheBust> {
+    let turn = input.turn.clone()
+    if !turn.inference() || turn.prompt() == 0 { return .None }
+    let thread = bust_thread(turn.route, body)
+    turn.key = bust_key(input, thread)
+    if turn.key.len() == 0 { return .None }
+    let prev = tracker.with { mut t => bust_take(mut t, turn, thread) }
+    let found: Option<CacheBust> = if prev is .Some(p) { bust_between(p, turn, input, body, p.thread == thread) } else { Option.None }
+    let snap = BustSnap { turn, thread, request_id: input.request_id.clone(), model: input.asked_model.clone(), wire: bust_capture(turn.route, body) }
+    tracker.with { mut t => bust_put(mut t, move snap) }
+    found
+}
+
+priv fn bust_between(prev: BustSnap, turn: BustTurn, input: BustInput, body: [u8], same_thread: bool) -> Option<CacheBust> {
+    if !detect_silent_cache_bust(prev.turn, turn) { return .None }
+    let d = if same_thread && prev.model != input.asked_model && prev.model.len() > 0 && input.asked_model.len() > 0 {
+        let at = if bust_field(body, "model") is .Some((s, _)) { s } else { 0u64 }
+        BustDiff { kind: "model", section: "model", offset: at, before: bust_label(prev.model), after: bust_label(input.asked_model),
+            culprit: "Model changed from '${bust_label(prev.model)}' to '${bust_label(input.asked_model)}'" }
+    } else { bust_diff(turn.route, prev.wire, body) }
+    // Subagents share the session id but have another first message. A stamp inside that message is the one change
+    // that keeps two different first messages in the same conversation.
+    if !same_thread && !(d.stamp_only && prev.model == input.asked_model) { return .None }
+    let cost = compute_bust_waste_usd(prev.turn.usage.cache_read, input.model, turn.usage)
+    .Some(CacheBust {
+        request_id: input.request_id.clone(), prev_request_id: prev.request_id.clone(), ts: turn.at_ms,
+        session_id: input.session_id.clone(), provider: turn.provider.clone(), model: bust_label(input.model),
+        kind: d.kind.clone(), section: d.section.clone(), byte_offset: d.offset, culprit: d.culprit.clone(),
+        prev_hit_tenths: bust_hit_tenths(prev.turn), curr_hit_tenths: bust_hit_tenths(turn),
+        gap_ms: (turn.at_ms - prev.turn.at_ms).to_u64(), missed_tokens: cost.tokens,
+        wasted_usd: cost.wasted_usd, penalty_x: cost.penalty_x,
+        before_snippet: d.before.clone(), after_snippet: d.after.clone(),
+    })
+}
+
+priv fn format_bust_penalty(x: f64) -> str {
+    let tenths = (x * 10.0 + 0.5).to_u64()
+    if tenths % 10 == 0 { "${tenths / 10}x" } else { "${show_tenths(tenths)}x" }
+}
+
+/// `$0.0312 · 20x miss penalty`, or a note when the model has no list price.
+priv fn format_bust_cost(b: CacheBust) -> str {
+    if b.penalty_x <= 0.0 { return "unpriced model" }
+    "${format_usd(b.wasted_usd)} · ${format_bust_penalty(b.penalty_x)} miss penalty"
+}
+
+/// The live alert, one line.
+priv fn format_bust_alert(b: CacheBust) -> str {
+    "CACHE BUST: ${b.culprit} at byte ${b.byte_offset} (${b.prev_hit_tenths / 10}% -> ${b.curr_hit_tenths / 10}% hit in ${format_duration_ms(b.gap_ms)} · wasted ${format_bust_cost(b)})"
+}

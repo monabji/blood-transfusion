@@ -551,6 +551,7 @@ pub fn handle_client_connection(
     store_healthy: std.sync.Atomic<bool>,
     cache_mu: view std.sync.Mutex<PrefixCacheState>,
     parked: view std.sync.Mutex<KeepaliveTable>,
+    busts: view std.sync.Mutex<BustTracker>,
     store_ch: std.sync.Channel<StoreCommand>,
     live_metrics_opt: Option<view std.sync.Mutex<LiveMetricsState>>,
     hud_dirty_opt: Option<view std.sync.Atomic<u64>>,
@@ -691,6 +692,8 @@ pub fn handle_client_connection(
                 let derived_session_id: str = req_session_id.clone()
                 let short_cache: bool = false
                 let lapsed_tokens: u64 = 0u64
+                // A rewritten body before it is compressed again. Kept only for the cache bust check after the response.
+                let repacked: Vec<u8> = []
                 let final_body: Vec<u8> = if filterable && readable {
                     orig_est_tokens = plain.len / 4u64
                     sent_est_tokens = orig_est_tokens
@@ -742,8 +745,16 @@ pub fn handle_client_connection(
                             sent_est_tokens = nb.len() / 4u64
                             // The request keeps its `content-encoding` header, so it goes out as it came in.
                             match req_enc {
-                                .Gzip => std.compress.gzip.compress(nb.view_of()),
-                                .Zstd => std.compress.zstd.compress(nb.view_of()),
+                                .Gzip => {
+                                    let packed = std.compress.gzip.compress(nb.view_of())
+                                    repacked = move nb
+                                    packed
+                                },
+                                .Zstd => {
+                                    let packed = std.compress.zstd.compress(nb.view_of())
+                                    repacked = move nb
+                                    packed
+                                },
                                 .Identity | .Unsupported => nb,
                             }
                         },
@@ -1048,6 +1059,22 @@ pub fn handle_client_connection(
                 // (clients like OpenCode may RST right after `data: [DONE]` before `0\r\n\r\n`).
                 let tap_ok_final: bool = summary.tap_ok && upstream_eof
 
+                // The client already has the whole response, so nothing below adds to its latency.
+                let bust: Option<CacheBust> = if tap_ok_final && filterable
+                    && (db_enabled || !cfg.quiet || live_metrics_opt is .Some(_) || hud_dirty_opt is .Some(_))
+                {
+                    let sent: [u8] = if req_enc != BodyEncoding.Identity {
+                        if repacked.len() > 0u64 { repacked.view_of() } else { decoded.view_of() }
+                    } else if up_req.body is .Bytes { data } { data.view_of() } else { b"" }
+                    observe_cache_turn(busts, BustInput {
+                        turn: BustTurn { provider: provider_name(route_info.provider), route: route_info.route,
+                            status: up_status, at_ms: ts_ms, usage: summary.usage },
+                        client_id: req_session_id, session_id: derived_session_id.clone(), request_id: req_id.clone(),
+                        asked_model: meta_model, model: final_model.clone(),
+                    }, sent)
+                } else { Option.None }
+                if bust is .Some(b) { first_warning = format_bust_alert(b) }
+
                 if track && !meta_fail_open && tap_ok_final && stream_ok && up_status >= 200 && up_status < 300
                     && (short_cache || summary.usage.cache_write_1h == 0)
                 {
@@ -1090,6 +1117,7 @@ pub fn handle_client_connection(
                     std.sys.Stdio.eprintln(
                         "[transfusion] $method_str $safe_path_clean -> $up_status | $m_disp | ct=$log_ct_clean enc=$enc_name | tok=${summary.usage.input}/${summary.usage.cache_read}/${summary.usage.cache_write}/${summary.usage.output} | $cost_str | local=${local_us}us ttft=${ttft_ms}ms total=${format_duration_ms(total_ms)}$savings"
                     )
+                    if bust is .Some(b) { std.sys.Stdio.eprintln("[transfusion] ${format_bust_alert(b)}") }
                     for w in req_warnings.view_of() {
                         std.sys.Stdio.eprintln("[transfusion] advisory: ${format_warning_oneline(w)}")
                     }
@@ -1152,6 +1180,7 @@ pub fn handle_client_connection(
                         store_wait_us: store_wait_ns / 1000u64,
                         saved_cache_usd,
                         warning: first_warning,
+                        bust,
                     }
                     publish_completed_request(move event, store_ch, db_enabled, cfg.quiet, live_metrics_opt, hud_dirty_opt)
                 }
@@ -1440,6 +1469,7 @@ priv fn serve_connections(
     let parked = std.sync.Mutex.new(KeepaliveTable.new(KeepalivePolicy {
         enabled: cfg.keepalive && cfg.keepalive_interval_ms > 0, interval_ms: cfg.keepalive_interval_ms, min_cached_tokens: cfg.keepalive_min_tokens,
     }))
+    let busts = std.sync.Mutex.new(BustTracker {})
     let wake = std.sync.Channel.new<bool>(1)
     let updates = std.sync.Channel.new<StartupUpdate>(2)
     let pending = 0u64
@@ -1509,6 +1539,7 @@ priv fn serve_connections(
                         store_healthy,
                         cache_mu,
                         parked,
+                        busts,
                         store_ch,
                         live,
                         dirty,
@@ -1629,6 +1660,7 @@ priv fn serve_connections(
     }
     let _ = collect_startup_updates(updates, mut pending, mut hud, resolved)
     let _ = std.sync.Mutex.into_inner(move parked)
+    let _ = std.sync.Mutex.into_inner(move busts)
     std.sync.Channel.close_drain(move wake) { move tick => let _ = tick }
     std.sync.Channel.release(move updates)
     std.sync.Channel.release(move fd_ch)

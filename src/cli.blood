@@ -215,6 +215,9 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         }
         if inspect && arg == "--full" { io.full = true; continue }
         if inspect && arg == "--unified" { io.unified = true; continue }
+        if inspect && arg == "--cache-diff" { io.cache_diff = true; continue }
+        if inspect && arg == "--all" { io.all = true; continue }
+        if inspect && arg == "--json" { io.json = true; continue }
         if stats && arg == "--json" { so.json = true; continue }
         if (lean || audit) && arg == "--json" { lo.json = true; continue }
         if tune && arg == "--json" { to.json = true; continue }
@@ -335,6 +338,11 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
     }
     let color_choice = cfg.color_choice
     if inspect {
+        if (io.all || io.json) && !io.cache_diff { return .Err("--all and --json require --cache-diff") }
+        if io.cache_diff && (io.full || io.unified || io.block_filter is .Some(_)) {
+            return .Err("--cache-diff cannot be combined with --block, --full or --unified")
+        }
+        if io.all && target.len() > 0 && target != "last" { return .Err("choose one request or --all") }
         if target.len() == 0 { target = "last" }
         return .Ok(.Inspect(InspectArgs { db_path: cfg.db_path, target, opts: io, color_choice }))
     }

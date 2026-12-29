@@ -1,0 +1,366 @@
+namespace transfusion
+
+test "bust: thresholds and guards separate eviction from compaction or a large appended result" {
+    let a = BustTurn { key: "same", provider: "openai", route: .OpenAiResponses,
+        usage: UsageTokens { input: 1000, cache_read: 4000 } }
+    let b = BustTurn { at_ms: 300000, usage: UsageTokens { input: 2001, cache_read: 1999 }, ..a.clone() }
+    assert detect_silent_cache_bust(a, b)
+    assert !detect_silent_cache_bust(a, .{ at_ms: 300001, ..b.clone() })
+    assert !detect_silent_cache_bust(a, .{ key: "other", ..b.clone() })
+    assert !detect_silent_cache_bust(a, .{ provider: "other", ..b.clone() })
+    assert !detect_silent_cache_bust(a, .{ status: 429, ..b.clone() })
+    assert !detect_silent_cache_bust(a, .{ route: .AnthropicCountTokens, ..b.clone() })
+    assert !detect_silent_cache_bust(.{ route: .Passthrough, ..a.clone() }, b)
+    assert !detect_silent_cache_bust(a, .{ usage: UsageTokens { input: 2000, cache_read: 2000 }, ..b.clone() })
+    assert !detect_silent_cache_bust(a, .{ usage: UsageTokens { input: 10000, cache_read: 3200 }, ..b.clone() })
+    assert !detect_silent_cache_bust(.{ usage: UsageTokens { cache_read: 7000 }, ..a.clone() }, b)
+    let key = BustInput { turn: BustTurn { provider: "google" }, client_id: "bad id", session_id: "sess" }
+    assert bust_key(key, "abc") == "fu:google:abc" && bust_key(key, "") == "sess"
+    key.client_id = "ok"
+    assert bust_key(key, "abc") == "cid:google:ok"
+}
+
+test "bust: price actual missed tokens at the request tier, including capped writes" {
+    let u = UsageTokens { input: 10000 }
+    assert compute_bust_waste_usd(8000, "gemini-helium", u).penalty_x == 20.0
+    assert compute_bust_waste_usd(8000, "deepseek-v4.1-flash", u).penalty_x == 50.0
+    let c = compute_bust_waste_usd(20000, "claude-sonnet-5-6",
+        UsageTokens { input: 1000, cache_write: 3000, cache_write_1h: 1000 })
+    assert c.tokens == 4000 && c.wasted_usd == 0.0106
+}
+
+priv fn bust_t_input(route: RouteKind, model: str, at_ms: i64, read: u64) -> BustInput {
+    let provider = match route { .AnthropicMessages => "anthropic", .GoogleGemini => "google", _ => "openai" }
+    BustInput {
+        turn: BustTurn { provider, route, at_ms, usage: UsageTokens { input: 10_000 - read, cache_read: read } },
+        session_id: "sess_t", request_id: "req_$at_ms", asked_model: model.clone(), model: model.clone(),
+    }
+}
+
+/// A warm turn that sends `a`, then a cold turn 42 seconds later that sends `b`.
+priv fn bust_t_pair(route: RouteKind, model: str, a: str, b: str) -> CacheBust {
+    let tracker = std.sync.Mutex.new(BustTracker {})
+    let first = observe_cache_turn(tracker, bust_t_input(route, model, 1000, 9_500), a)
+    let second = observe_cache_turn(tracker, bust_t_input(route, model, 43_000, 100), b)
+    let _ = std.sync.Mutex.into_inner(move tracker)
+    assert first is .None
+    let .Some(bust) = second else { assert false; return CacheBust {} }
+    for s in [bust.before_snippet.clone(), bust.after_snippet.clone()] {
+        assert std.text.str_width(s) <= 160 && !s.contains("\x1b")
+    }
+    bust
+}
+
+/// Checks that the reported offset is where `b` really starts to differ.
+priv fn bust_t_at(body: str, bust: CacheBust, want: str) {
+    assert body[bust.byte_offset..].starts_with(want)
+}
+
+priv const BUST_T_USER: str = "{\"role\":\"user\",\"content\":\"fix the parser\"}"
+
+test "bust diff: Anthropic MCP tool mutation is named with its exact offset and price" {
+    let a = "{\"model\":\"claude-sonnet-5-6\",\"messages\":[$BUST_T_USER],\"tools\":[{\"name\":\"Bash\",\"description\":\"Run\"},{\"name\":\"mcp__github__search_issues\",\"description\":\"Search 12 repos\"}]}"
+    let b = std.text.replace(a, "Search 12 repos", "Search 13 repos")
+    let bust = bust_t_pair(.AnthropicMessages, "claude-sonnet-5-6", a, b)
+    assert bust.culprit == "MCP 'github' mutated tool 'search_issues'" && bust.kind == "mcp_tool" && bust.section == "tools"
+    bust_t_at(b, bust, "3 repos")
+    assert bust.before_snippet.contains("Search 12 repos") && bust.after_snippet.contains("Search 13 repos")
+    // 9,400 missed tokens at $2.00 instead of $0.10 per million.
+    assert bust.missed_tokens == 9_400 && bust.penalty_x == 20.0
+    assert std.f64.abs(bust.wasted_usd - 0.01786) < 0.0000001
+    assert bust.prev_request_id == "req_1000" && bust.request_id == "req_43000" && bust.gap_ms == 42_000
+    assert format_bust_alert(bust) == "CACHE BUST: MCP 'github' mutated tool 'search_issues' at byte ${bust.byte_offset} (95% -> 1% hit in 42.0s · wasted $0.0179 · 20x miss penalty)"
+}
+
+priv fn bust_t_chat(list: str) -> str {
+    "{\"messages\":[$BUST_T_USER],\"tools\":[$list]}"
+}
+
+priv fn bust_t_gem(list: str) -> str {
+    "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"go\"}]}],\"tools\":[{\"functionDeclarations\":[$list]}]}"
+}
+
+test "bust diff: tools added, removed, replaced and reordered in every tool shape" {
+    let x = "{\"type\":\"function\",\"function\":{\"name\":\"read\"}}"
+    let y = "{\"type\":\"function\",\"function\":{\"name\":\"mcp__db__query\"}}"
+    let z = "{\"type\":\"function\",\"function\":{\"name\":\"write\"}}"
+    let m = "deepseek-v4.1-flash"
+    let swapped = bust_t_pair(.OpenAiChatCompletions, m, bust_t_chat("$x,$y"), bust_t_chat("$y,$x"))
+    assert swapped.culprit == "MCP 'db' reordered tool 'query'" && swapped.penalty_x == 50.0
+    assert bust_t_pair(.OpenAiChatCompletions, m, bust_t_chat("$x,$z"), bust_t_chat("$x,$y,$z")).culprit == "MCP 'db' added tool 'query'"
+    assert bust_t_pair(.OpenAiChatCompletions, m, bust_t_chat(x), bust_t_chat("$x,$y")).culprit == "MCP 'db' added tool 'query'"
+    assert bust_t_pair(.OpenAiChatCompletions, m, bust_t_chat("$x,$y,$z"), bust_t_chat("$x,$z")).culprit == "MCP 'db' removed tool 'query'"
+    assert bust_t_pair(.OpenAiChatCompletions, m, bust_t_chat("$x,$y"), bust_t_chat(x)).culprit == "MCP 'db' removed tool 'query'"
+    assert bust_t_pair(.OpenAiChatCompletions, m, bust_t_chat(x), bust_t_chat(z)).culprit == "Client added tool 'write' in place of 'read'"
+    let bare = "{\"messages\":[$BUST_T_USER]}"
+    assert bust_t_pair(.OpenAiChatCompletions, m, bust_t_chat(x), bare).culprit == "Client removed every tool"
+    assert bust_t_pair(.OpenAiChatCompletions, m, bare, bust_t_chat(x)).culprit == "Client added tool 'read'"
+    let g = bust_t_pair(.GoogleGemini, "gemini-helium", bust_t_gem("{\"name\":\"a\"},{\"name\":\"mcp__s__b\",\"description\":\"1\"}"), bust_t_gem("{\"name\":\"a\"},{\"name\":\"mcp__s__b\",\"description\":\"2\"}"))
+    assert g.culprit == "MCP 's' mutated tool 'b'" && g.section == "tools" && g.penalty_x == 20.0
+}
+
+priv fn bust_t_sys(t: str) -> str {
+    "{\"system\":[{\"type\":\"text\",\"text\":\"Rules. $t\"}],\"messages\":[$BUST_T_USER]}"
+}
+
+priv fn bust_t_id(t: str) -> str {
+    "{\"instructions\":\"Run $t.\",\"input\":[$BUST_T_USER]}"
+}
+
+priv fn bust_t_item(t: str) -> str {
+    "{\"input\":[$BUST_T_USER,{\"type\":\"function_call_output\",\"call_id\":\"c\",\"output\":\"$t\"}]}"
+}
+
+priv fn bust_t_part(t: str) -> str {
+    "{\"systemInstruction\":{\"parts\":[{\"text\":\"s\"}]},\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"go\"}]},{\"role\":\"model\",\"parts\":[{\"text\":\"at $t\"}]}]}"
+}
+
+priv fn bust_t_msg(t: str) -> str {
+    "{\"messages\":[$BUST_T_USER,{\"role\":\"user\",\"content\":\"next$t\"},{\"role\":\"assistant\",\"content\":\"ok\"}]}"
+}
+
+priv fn bust_t_dev(t: str) -> str {
+    "{\"messages\":[{\"role\":\"developer\",\"content\":\"$t\"},$BUST_T_USER]}"
+}
+
+test "bust diff: timestamps, ids and reminders are named in all four protocols" {
+    let clock = bust_t_pair(.AnthropicMessages, "claude-sonnet-5-6", bust_t_sys("Now 2026-12-29T10:01:07Z"), bust_t_sys("Now 2026-12-29T10:02:41Z"))
+    assert clock.culprit == "Timestamp drift in system prompt" && clock.section == "system" && clock.kind == "timestamp"
+    bust_t_at(bust_t_sys("Now 2026-12-29T10:02:41Z"), clock, "2:41Z")
+    let plain = bust_t_pair(.AnthropicMessages, "claude-sonnet-5-6", bust_t_sys("Be brief."), bust_t_sys("Be exact."))
+    assert plain.culprit == "System prompt drift"
+    let uuid = bust_t_pair(.OpenAiResponses, "gpt-6.3-astra", bust_t_id("3f2b8c1e-0a4d-4f6b-9c7e-1d2a3b4c5d6e"), bust_t_id("3f2b8c1e-0a4d-4f6b-9c7e-aa2a3b4c5d6e"))
+    assert uuid.culprit == "UUID drift in system prompt" && uuid.after_snippet.contains("aa2a3b4c5d6e")
+    let old = bust_t_pair(.OpenAiResponses, "gpt-6.3-astra", bust_t_item("alpha"), bust_t_item("beta"))
+    assert old.culprit == "Historical message mutated at input[1] (function_call_output)" && old.section == "input[1]"
+    let gem = bust_t_pair(.GoogleGemini, "gemini-helium", bust_t_part("1798372800"), bust_t_part("1798372861"))
+    assert gem.culprit == "Timestamp drift in contents[1]" && gem.section == "contents[1]"
+    let note = bust_t_pair(.OpenAiChatCompletions, "deepseek-v4.1-flash", bust_t_msg("<system-reminder>be kind</system-reminder>"), bust_t_msg(""))
+    assert note.culprit == "System-reminder drift in messages[1]" && note.kind == "reminder"
+    assert bust_t_pair(.OpenAiChatCompletions, "gpt-5.5", bust_t_dev("one"), bust_t_dev("two")).culprit == "System prompt drift in messages[0]"
+    // A source position is not a clock.
+    assert !bust_time_at("at main.rs:12:34", 14) && bust_time_at("at 12:34", 4)
+}
+
+priv fn bust_t_req(extra: str) -> str {
+    "{\"model\":\"m\",\"messages\":[$BUST_T_USER]$extra}"
+}
+
+test "bust diff: settings, model changes and provider evictions" {
+    let think = bust_t_pair(.AnthropicMessages, "claude-opus-5-6", bust_t_req(",\"thinking\":{\"type\":\"disabled\"}"), bust_t_req(",\"thinking\":{\"type\":\"enabled\"}"))
+    assert think.culprit == "Request setting 'thinking' changed" && think.section == "thinking"
+    // The marker moves, the content changes shape, a turn is added and the billing header changes. None of it matters.
+    let a = r####"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"fix the parser","cache_control":{"type":"ephemeral"}}]}],"system":[{"type":"text","text":"x-anthropic-billing-header: cch=1;"},{"type":"text","text":"Rules","cache_control":{"type":"ephemeral"}}]}"####
+    let b = r####"{"model":"m","messages":[{"role":"user","content":"fix the parser"},{"role":"assistant","content":"ok"},{"role":"user","content":[{"cache_control":{"type":"ephemeral"},"type":"text","text":"more"}]}],"system":[{"type":"text","text":"x-anthropic-billing-header: cch=2;"},{"type":"text","text":"Rules"}]}"####
+    let gone = bust_t_pair(.AnthropicMessages, "claude-opus-5-6", a, b)
+    assert gone.culprit == "Provider-side cache eviction (outgoing prefix was 100% byte-identical)" && gone.kind == "eviction"
+    assert gone.before_snippet == "" && gone.after_snippet == ""
+    bust_t_at(b, gone, ",{\"role\":\"assistant\"")
+    // Unreadable bytes never claim that the prefix was identical.
+    assert bust_t_pair(.AnthropicMessages, "claude-opus-5-6", "", "").culprit.starts_with("Unknown change")
+    let t = std.sync.Mutex.new(BustTracker {})
+    let _ = observe_cache_turn(t, bust_t_input(.AnthropicMessages, "claude-opus-5-6", 1, 9_500), a)
+    let moved = observe_cache_turn(t, bust_t_input(.AnthropicMessages, "claude-haiku-5-5", 2, 0), a)
+    let _ = std.sync.Mutex.into_inner(move t)
+    let .Some(m) = moved else { assert false; return }
+    assert m.culprit == "Model changed from 'claude-opus-5-6' to 'claude-haiku-5-5'" && m.section == "model"
+}
+
+priv fn bust_t_next(at: i64, u: UsageTokens) -> BustInput {
+    let i = bust_t_input(.AnthropicMessages, "claude-opus-5-6", at, 0)
+    i.turn.usage = u
+    i.client_id = "client-1"
+    i
+}
+
+priv fn bust_t_stamped(s: str) -> str {
+    "{\"messages\":[{\"role\":\"user\",\"content\":\"It is $s. Go.\"}]}"
+}
+
+priv const BUST_T_ONE: str = "{\"system\":\"one\",\"messages\":[{\"role\":\"user\",\"content\":\"fix the parser\"}]}"
+
+/// Whether `second` raises no alert after a warm 100,000-token turn.
+priv fn bust_t_quiet(second: BustInput, sent: str) -> bool {
+    let t = std.sync.Mutex.new(BustTracker {})
+    let _ = observe_cache_turn(t, bust_t_next(1_000, UsageTokens { input: 5_000, cache_read: 95_000 }), BUST_T_ONE)
+    let got = observe_cache_turn(t, second.clone(), sent)
+    let _ = std.sync.Mutex.into_inner(move t)
+    got is .None
+}
+
+test "bust tracker: no alert for compaction, a huge append, a subagent, a failed turn or a long pause" {
+    let cold = UsageTokens { cache_write: 100_000 }
+    assert !bust_t_quiet(bust_t_next(2_000, cold), "{\"system\":\"two\",\"messages\":[$BUST_T_USER]}")
+    assert bust_t_quiet(bust_t_next(2_000, UsageTokens { cache_write: 30_000 }), BUST_T_ONE)
+    assert bust_t_quiet(bust_t_next(2_000, UsageTokens { cache_read: 95_000, cache_write: 200_000 }), BUST_T_ONE)
+    assert bust_t_quiet(bust_t_next(302_000, cold), BUST_T_ONE)
+    // The same client session id, but another first message and another system prompt.
+    assert bust_t_quiet(bust_t_next(2_000, cold), "{\"system\":\"agent\",\"messages\":[{\"role\":\"user\",\"content\":\"explore\"}]}")
+    let failed = bust_t_next(2_000, cold)
+    failed.turn.status = 529
+    assert bust_t_quiet(failed, BUST_T_ONE)
+    // A clock inside the first message changes its hash. The client session id still ties the turns together.
+    let t = std.sync.Mutex.new(BustTracker {})
+    let _ = observe_cache_turn(t, bust_t_next(1_000, UsageTokens { input: 500, cache_read: 9_500 }), bust_t_stamped("10:01"))
+    let got = observe_cache_turn(t, bust_t_next(2_000, UsageTokens { input: 10_000 }), bust_t_stamped("10:02"))
+    let _ = std.sync.Mutex.into_inner(move t)
+    let .Some(b) = got else { assert false; return }
+    assert b.culprit == "Timestamp drift in messages[0]"
+}
+
+priv fn bust_t_big(filler: str, tail: str) -> str {
+    "{\"messages\":[$BUST_T_USER,{\"role\":\"user\",\"content\":\"$filler\"}],\"system\":\"s\",\"tools\":[{\"name\":\"mcp__a__b\",\"description\":\"$tail\"}]}"
+}
+
+test "bust tracker: keeps 16 conversations and 512 KiB each, with tools and system first" {
+    let t = BustTracker {}
+    for i in 0..20u64 {
+        bust_put(mut t, BustSnap { turn: BustTurn { key: "k$i", at_ms: 100 + i.to_i64() } })
+    }
+    assert t.snaps.len() == 16 && (bust_take(mut t, BustTurn { key: "k3" }, "") is .None) && (bust_take(mut t, BustTurn { key: "k4" }, "") is .Some(_))
+    // Claude Code sends messages before system and tools.
+    let filler = std.text.repeat("word ", 150_000)
+    let wire = bust_capture(.AnthropicMessages, bust_t_big(filler, "one"))
+    assert wire.cut && wire.data.len() == BUST_MAX_BODY_BYTES
+    let bust = bust_t_pair(.AnthropicMessages, "claude-opus-5-6", bust_t_big(filler, "one"), bust_t_big(filler, "two"))
+    assert bust.culprit == "MCP 'a' mutated tool 'b'"
+    bust_t_at(bust_t_big(filler, "two"), bust, "two")
+    let same = bust_t_pair(.AnthropicMessages, "claude-opus-5-6", bust_t_big(filler, "one"), bust_t_big(filler, "one"))
+    assert same.culprit.starts_with("No change in the first") && same.kind == "unknown"
+}
+
+priv fn bust_t_raw_sys(t: str) -> str {
+    "{\"system\":\"$t\",\"messages\":[$BUST_T_USER]}"
+}
+
+test "bust snippets: no credential, private header or terminal control survives" {
+    let key = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+    let cases: [(str, str)] = [
+        ("Use $key now", "Use ${key}99 now"),
+        ("$key then alpha", "$key then beta"),
+        ("Cookie: session=abc123 alpha", "Cookie: session=abc123 beta"),
+        ("hash 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b x", "hash 9f86d081884c7d659a2feaa0c55ad015a3bf4f1c x"),
+        ("-----BEGIN RSA PRIVATE KEY-----\\nMIIEabc/def/ghi", "-----BEGIN RSA PRIVATE KEY-----\\nMIIEabc/def/xyz"),
+        ("Authorization: Bearer abcdef0123456789abcdef a", "Authorization: Bearer abcdef0123456789abcdef b"),
+        ("\x1b[31mred", "\x1b[32mred"),
+    ]
+    for (a, b) in cases {
+        let bust = bust_t_pair(.AnthropicMessages, "claude-opus-5-6", bust_t_raw_sys(a), bust_t_raw_sys(b))
+        let shown = "${bust.before_snippet} ${bust.after_snippet} ${bust.culprit}"
+        for secret in ["AbCdEfGh", "abc123", "9f86d081", "MIIE", "abcdef0123456789"] { assert !shown.contains(secret) }
+    }
+    // A key cut in half by the window edge stays hidden when redaction shortens the rest.
+    for pad in [1_990u64, 2_010u64, 2_040u64, 2_060u64] {
+        let long = std.text.repeat("a1b2c3d4", pad / 8)
+        let left = "$key $long "
+        let bust = bust_t_pair(.AnthropicMessages, "claude-opus-5-6", bust_t_raw_sys("${left}one $long $key"), bust_t_raw_sys("${left}two $long $key"))
+        let shown = "${bust.before_snippet} ${bust.after_snippet}"
+        assert shown.contains("one") && shown.contains("two")
+        assert !shown.contains("AbCd") && !shown.contains("789") && !shown.contains("sk-ant") && !shown.contains("a1b2")
+    }
+    assert bust_label("a\x1b[2Jb") == "a__2Jb" && bust_label(key) == "<redacted>"
+}
+
+priv const BUST_T_WARM: str = "{\"model\":\"claude-sonnet-5-6\",\"usage\":{\"input_tokens\":500,\"cache_read_input_tokens\":9500,\"output_tokens\":5}}"
+priv const BUST_T_COLD: str = "{\"model\":\"claude-sonnet-5-6\",\"usage\":{\"input_tokens\":9900,\"cache_read_input_tokens\":100,\"output_tokens\":5}}"
+
+priv struct BustMock {
+    stop: std.sync.Atomic<bool>,
+    port: std.sync.Atomic<u64>,
+    requests: std.sync.Atomic<u64>,
+}
+
+/// Answers each request with the next reply, one connection at a time.
+priv fn bust_t_mock(m: BustMock, replies: [str]) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = http.listen(0u16)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    std.sys.Net.set_nonblocking(listener, true)?
+    m.port.store(std.sys.Net.local_port(listener)?.to_u64(), .Release)
+    while !m.stop.load(.Acquire) {
+        let res: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(listener)? }
+        match move res {
+            .Ok(fd) => { let _ = try { bust_t_serve(move fd, m, replies)?; true } catch { std.sys.IoError { .. } => false } },
+            .Err(_) => std.time.sleep(std.time.millis(2)),
+        }
+    }
+}
+
+priv fn bust_t_serve(move fd: std.os.Fd, m: BustMock, replies: [str]) needs { std.sys.Net } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    while true {
+        let .Ready { .. } = read_one_request(fd, mut rx) else { return }
+        let n = m.requests.fetch_add(1u64, .AcqRel)
+        let body = replies[std.num.min(n, replies.len - 1)]
+        std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+    }
+}
+
+priv fn bust_t_send(port: u16, body: str, zipped: bool) -> bool needs { std.sys.Net } {
+    let data: Vec<u8> = if zipped { std.compress.gzip.compress(body) } else { std.bytes.of_str(body) }
+    let req = std.bytes.Bytes.new()
+    req.push_str("POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nx-api-key: sk-bust-secret\r\nx-claude-code-session-id: bust-client-42\r\n")
+    if zipped { req.push_str("Content-Encoding: gzip\r\n") }
+    req.push_str("Content-Length: ${data.len()}\r\nConnection: close\r\n\r\n")
+    req.push_bytes(data.view_of())
+    (send_raw_http(port, req.view_of()) ?? "").starts_with("HTTP/1.1 200")
+}
+
+priv fn bust_t_body(log: str, n: u64) -> str {
+    "{\"model\":\"claude-sonnet-5-6\",\"max_tokens\":9,\"tools\":[{\"name\":\"mcp__jira__list\",\"description\":\"$n open\",\"input_schema\":{\"type\":\"object\"}}],\"system\":\"Rules\",\"messages\":[$BUST_T_USER,{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"pytest\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":$log}]}]}"
+}
+
+test "bust E2E: the proxy records a real bust, alerts live and inspect --cache-diff explains it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-bust-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let log = w4b_json_str(make_p3_pytest_log())
+        for zipped in [false, true] {
+            let db = dir.join("bust-$zipped.sqlite")?
+            let m = BustMock { stop: std.sync.Atomic.new<bool>(false), port: std.sync.Atomic.new<u64>(0), requests: std.sync.Atomic.new<u64>(0) }
+            let stop = std.sync.Atomic.new<bool>(false)
+            let port = std.sync.Atomic.new<u64>(0)
+            let live = std.sync.Mutex.new(LiveMetricsState.new(BaselineTotals {}))
+            let dirty = std.sync.Atomic.new<u64>(0)
+            let ok = true
+            let cfg = ProxyConfig {
+                port: 0, db_path: db.clone(), quiet: true, watch_signals: false, allow_http: true, allow_private_ips: true,
+            }
+            scope {
+                let mock = fork { bust_t_mock(m, [BUST_T_WARM, BUST_T_COLD]) ?? () }
+                cfg.force_upstream = Option.Some("http://127.0.0.1:${wait_for_port(m.port)}")
+                let proxy = fork { run_proxy_server_with_hooks(cfg, stop, port, Option.Some(live), Option.Some(dirty)) ?? () }
+                let pp = wait_for_port(port)
+                ok = bust_t_send(pp, bust_t_body(log, 7), zipped) && bust_t_send(pp, bust_t_body(log, 8), zipped)
+                stop.store(true, .Release)
+                let _ = std.tasks.Task.join_ok(move proxy)
+                m.stop.store(true, .Release)
+                let _ = std.tasks.Task.join_ok(move mock)
+            }
+            let state = std.sync.Mutex.into_inner(move live)
+            assert ok && state.pending.len() == 2 && state.pending[0].warning == ""
+            let alert = "CACHE BUST: MCP 'jira' mutated tool 'list' at byte "
+            assert state.pending[1].warning.starts_with(alert) && state.pending[1].warning.contains("(95% -> 1% hit in ")
+            assert state.pending[1].warning.ends_with("wasted $0.0179 · 20x miss penalty)")
+
+            assert read_cache_bust_count_ro(db) == Result<u64, str>.Ok(1u64)
+            let .Ok(rows) = read_cache_busts_ro(db, "last", 5) else { assert false; return }
+            assert rows.len() == 1 && rows[0].section == "tools" && rows[0].kind == "mcp_tool" && rows[0].provider == "anthropic"
+            assert rows[0].after_snippet.contains("8 open") && rows[0].session_id.starts_with("sess_")
+            provide { std.sys.Stdio.Capture } {
+                assert run_inspect_cache_diff_command(db, "last", InspectOptions { color: false, cache_diff: true }) == 0
+                let card = std.sys.Stdio.Capture.stdout_text()?
+                assert card.contains("MCP 'jira' mutated tool 'list'") && card.contains("byte ${rows[0].byte_offset} ")
+                assert card.contains("7 open") && card.contains("^ first difference") && card.contains("Fix ")
+                assert !card.contains("sk-bust-secret") && !card.contains("bust-client-42")
+            }
+            for path in [db.clone(), "$db-wal"] {
+                if !std.sys.Fs.exists(path)? { continue }
+                let bytes = std.sys.Fs.read(path)?
+                for secret in ["sk-bust-secret", "bust-client-42"] {
+                    assert std.bytes.find(bytes.view_of(), 0, bytes.len(), secret) == bytes.len()
+                }
+            }
+        }
+    }
+}
