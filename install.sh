@@ -261,6 +261,7 @@ build_from_source() {
 
     (
         cd "$src_dir"
+        "$blood_bin" pkg fetch
         "$blood_bin" build --release -o "$out_bin"
     )
     chmod 755 "$out_bin"

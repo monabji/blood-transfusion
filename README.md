@@ -215,6 +215,7 @@ curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version v0.0.24
 export PATH="$HOME/.blood/bin:$PATH"
 git clone https://github.com/monabji/blood-transfusion.git
 cd blood-transfusion
+blood pkg fetch
 blood build --release -o ./transfusion
 ```
 
