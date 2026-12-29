@@ -73,7 +73,7 @@ test "local 200KB payload parse, route classify, meta extract, and prep stays un
     assert elapsed_ns < 5_000_000u64
 }
 
-priv fn mock_handle_conn(move fd: std.os.Fd, client_closed: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+priv fn mock_handle_conn(move fd: std.os.Fd, client_closed: std.sync.Atomic<bool>, capture: Option<view std.sync.Mutex<Vec<str>>>) needs { std.sys.Net, std.sys.Clock } {
     defer std.sys.Net.close_quiet(move fd)
     let rx = std.bytes.Bytes.with_capacity(8192)
     let req_res = read_one_request(fd, mut rx)
@@ -92,6 +92,15 @@ priv fn mock_handle_conn(move fd: std.os.Fd, client_closed: std.sync.Atomic<bool
         std.text.from_utf8_lossy(pb[0..q_idx])
     } else {
         path_only
+    }
+
+    if capture is .Some(sent) {
+        sent.with { mut wires => wires.push(std.text.from_utf8_lossy(body.view_of())) }
+        let payload = model_mock_stream(target)
+        if payload.len() == 0u64 { let _ = send_error_response(fd, 404, "unexpected wire route"); return }
+        let response = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${payload.len()}\r\nConnection: close\r\n\r\n$payload"
+        let _ = try { std.sys.Net.send(fd, response)?; true } catch { std.sys.IoError { .. } => false }
+        return
     }
 
     if target.contains("packed=") {
@@ -231,6 +240,7 @@ priv fn run_mock_with_close_signal(
     stop: std.sync.Atomic<bool>,
     port_out: std.sync.Atomic<u64>,
     client_closed: std.sync.Atomic<bool>,
+    capture: Option<view std.sync.Mutex<Vec<str>>> = Option.None,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let listener = http.listen(0u16)?
     defer { std.sys.Net.close(move listener) ?? () }
@@ -250,7 +260,7 @@ priv fn run_mock_with_close_signal(
         while true {
             let acc_res: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(listener)? }
             match move acc_res {
-                .Ok(fd) => mock_handle_conn(move fd, client_closed),
+                .Ok(fd) => mock_handle_conn(move fd, client_closed, capture),
                 .Err(_) => break,
             }
         }
@@ -1379,4 +1389,162 @@ test "keepalive detects a JSON tool stop only at the Anthropic response root" {
     let nested = ResponseTap.new(cfg)
     nested.on_chunk(r#"{"content":[{"stop_reason":"tool_use"}],"stop_reason":"end_turn"}"#)
     assert !nested.finish().ended_with_tool_use
+}
+
+/// These paths are exactly what the origin must see after gateway rewriting.
+priv fn model_mock_stream(target: str) -> str {
+    match target {
+        "/v1beta/models/gemini-helium:streamGenerateContent?alt=sse&key=AIzaSecretTestKey" =>
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]}}]}\n\ndata: {\"usageMetadata\":{\"promptTokenCount\":1000,\"cachedContentTokenCount\":800,\"candidatesTokenCount\":10,\"thoughtsTokenCount\":30}}\n\n",
+        "/openai/v1/chat/completions" =>
+            "data: {\"model\":\"deepseek-v4.1-flash\",\"usage\":{\"prompt_tokens\":100,\"prompt_cache_hit_tokens\":70,\"completion_tokens\":6}}\n\ndata: [DONE]\n\n",
+        "/openai/v1/responses" =>
+            "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"muse-ember-1.1\",\"usage\":{\"input_tokens\":42,\"output_tokens\":7}}}\n\n",
+        "/v1/messages" =>
+            "event: message_start\ndata: {\"message\":{\"model\":\"claude-sonnet-5-6\",\"usage\":{\"input_tokens\":40,\"cache_read_input_tokens\":200}}}\n\nevent: message_delta\ndata: {\"usage\":{\"output_tokens\":10}}\n\n",
+        _ => "",
+    }
+}
+
+priv fn model_loopback(
+    db_path: str, target: str, bodies: Vec<str>,
+) -> (Vec<str>, Vec<RequestRow>) needs {
+    http.HostLookup, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots,
+} fails { sql.Error } {
+    let capture = std.sync.Mutex.new<Vec<str>>([])
+    let mock_stop = std.sync.Atomic.new<bool>(false)
+    let mock_port = std.sync.Atomic.new<u64>(0u64)
+    let proxy_stop = std.sync.Atomic.new<bool>(false)
+    let proxy_port = std.sync.Atomic.new<u64>(0u64)
+    let ok = true
+    scope {
+        let mock = fork {
+            let _ = try {
+                run_mock_with_close_signal(mock_stop, mock_port, std.sync.Atomic.new<bool>(false), .Some(capture))?
+                true
+            } catch { std.sys.IoError { .. } => false }
+        }
+        let mp = wait_for_port(mock_port)
+        let cfg = ProxyConfig {
+            port: 0u16, force_upstream: .Some("http://127.0.0.1:$mp"), db_path: db_path.clone(),
+            record: true, allow_http: true, allow_private_ips: true, quiet: true, mode: .Balanced, watch_signals: false,
+        }
+        let proxy = fork {
+            let _ = try { run_proxy_server_controlled(cfg, proxy_stop, proxy_port)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let pp = wait_for_port(proxy_port)
+        for body in bodies.view_of() {
+            let raw = "POST $target HTTP/1.1\r\nHost: 127.0.0.1\r\nx-goog-api-key: AIzaSecretTestKey\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+            let response = send_raw_http(pp, raw) ?? ""
+            ok = ok && response.starts_with("HTTP/1.1 200") && response.contains("data: {")
+        }
+        proxy_stop.store(true, .Release)
+        mock_stop.store(true, .Release)
+        let _ = std.tasks.Task.join_ok(move proxy)
+        let _ = std.tasks.Task.join_ok(move mock)
+    }
+    let wires = std.sync.Mutex.into_inner(move capture)
+    assert ok && wires.len() == bodies.len()
+    let rows: Vec<RequestRow> = []
+    provide { sql.sqlite.Open(db_path, .{}) } {
+        rows = sql.query_as<RequestRow>("SELECT * FROM requests ORDER BY id", [])?
+        assert rows.len() == bodies.len()
+        for r in rows.view_of() {
+            assert r.status == 200 && r.fail_open == 0 && r.tap_ok == 1 && r.stream == 1
+            assert r.session_id.starts_with("sess_") && r.session_id == rows[0].session_id
+        }
+        let leaks = sql.query_one<CountRow>(
+            "SELECT COUNT(*) AS n FROM traces WHERE path LIKE '%key=%' OR req_headers_json LIKE '%x-goog-api-key%' OR req_headers_json LIKE '%AIzaSecretTestKey%' OR req_body LIKE '%AIzaSecretTestKey%'", [],
+        )?
+        assert leaks.n == 0
+    }
+    (wires, rows)
+}
+
+test "model loopback Gemini Helium streams usage and replays tools and function results" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gemini-loop-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = dir.join("test.sqlite")?
+        let target = "/up/google/v1beta/models/gemini-helium:streamGenerateContent?alt=sse&key=AIzaSecretTestKey"
+        let tools = "[{ \"functionDeclarations\": [ { \"name\": \"bash\", \"description\": \"Run commands.\" } ] ${" ".repeat(400u64)}}]"
+        let log = w4b_json_str(make_p3_pytest_log())
+        let head = "{\"systemInstruction\":{\"parts\":[{\"text\":\"test\"}]},\"tools\":$tools,\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"run\"}]},{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"bash\",\"args\":{\"command\":\"pytest\"}}}]},{\"role\":\"function\",\"parts\":[{\"functionResponse\":{\"name\":\"bash\",\"response\":{\"output\":$log}}}]}"
+        let append = r#",{"role":"model","parts":[{"text":"done"}]},{"role":"user","parts":[{"text":"again"}]}"#
+        let (wires, rows) = model_loopback(db, target, ["$head]}", "$head$append]}"])?
+        assert wires[0].contains(r#""functionDeclarations":[{"name":"bash","description":"Run commands."}]"#)
+        assert wires[0].contains("passing/progress lines omitted") && wires[0].contains("FAILED")
+        assert wires[1] == "${wires[0][0..wires[0].len() - 2u64]}$append]}"
+        assert rows[0].saved_logs_bytes > 0 && rows[0].saved_tools_bytes > 0
+        assert rows[1].new_stripped_bytes == 0 && rows[1].replayed_stripped_bytes == rows[0].new_stripped_bytes
+        for r in rows.view_of() {
+            assert r.provider == "google" && r.model == "gemini-helium" && r.sse_events == 2
+            assert !r.path.contains("?") && r.api_input == 200 && r.api_cache_read == 800 && r.api_output == 40
+            assert r.cost_usd == (200.0 * 1.50 + 800.0 * 0.075 + 40.0 * 7.50) / 1_000_000.0
+        }
+        let bytes = std.sys.Fs.read(db)?
+        assert std.bytes.find(bytes.view_of(), 0u64, bytes.len(), b"AIzaSecretTestKey") == bytes.len()
+    }
+}
+
+test "model loopback DeepSeek Flash Free preserves alias and deduplicates OpenCode reads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("deepseek-loop-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let data = w4b_json_str("let value = 123\n".repeat(100u64))
+        let read = r#",{"role":"assistant","tool_calls":[{"id":"id1","type":"function","function":{"name":"read","arguments":"{\"filePath\":\"src/a.rs\"}"}}]},{"role":"tool","tool_call_id":"id1","content":"#
+        let again = read.replace("id1", "id2")
+        let body = "{\"model\":\"deepseek-v4.1-flash-free\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"look\"}$read$data}$again$data}]}"
+        let (wires, rows) = model_loopback(dir.join("test.sqlite")?, "/up/opencode/v1/chat/completions", [body])?
+        assert wires[0].contains("unchanged since turn") && wires[0].contains(data)
+        let r = rows[0]
+        assert r.model == "deepseek-v4.1-flash-free" && r.cost_usd == 0.0 && r.saved_dedup_bytes > 0
+        assert r.api_input == 30 && r.api_cache_read == 70 && r.api_output == 6
+        assert !is_unpriced_model_response(.OpenAiChatCompletions, 200, r.model, r.cost_usd, UsageTokens { input: 30, cache_read: 70, output: 6 })
+    }
+}
+
+test "model loopback Muse Ember Free compacts ELF dumps and keeps free billing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("muse-loop-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dump = w4b_json_str("\u{7f}ELF\u{2}\u{1}\u{1}${"\u{fffd}".repeat(120u64)}\n${"libc.so.6 GLIBC_2.34\n".repeat(200u64)}")
+        let body = "{\"model\":\"muse-ember-1.1-free\",\"stream\":true,\"input\":[{\"role\":\"user\",\"content\":\"look\"},{\"type\":\"function_call\",\"name\":\"bash\",\"call_id\":\"cmd\",\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"call_id\":\"cmd\",\"output\":$dump}]}"
+        let (wires, rows) = model_loopback(dir.join("test.sqlite")?, "/up/opencode/v1/responses", [body])?
+        assert wires[0].contains("binary/non-text blob compacted") && !wires[0].contains("GLIBC")
+        let r = rows[0]
+        assert r.model == "muse-ember-1.1-free" && r.cost_usd == 0.0 && r.saved_junk_bytes > 0
+        assert r.api_input == 42 && r.api_output == 7
+        assert !is_unpriced_model_response(.OpenAiResponses, 200, r.model, r.cost_usd, UsageTokens { input: 42, output: 7 })
+    }
+}
+
+test "model loopback Sonnet 5.6 keeps the first screenshot and replays the duplicate stub" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("sonnet-loop-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = dir.join("test.sqlite")?
+        let data = "AbCd1234".repeat(2304u64)
+        let image = "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"$data\"}}"
+        let head = r#"{"model":"claude-sonnet-5-6","stream":true,"messages":[{"role":"user","content":[{"type":"text","text":"look","cache_control":{"type":"ephemeral"}}]}"#
+        let turn = ",{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"id1\",\"name\":\"screen\",\"input\":{}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"id1\",\"content\":[$image]}]}"
+        let two = turn.replace("id1", "id2")
+        let tail = r#",{"role":"assistant","content":"ok"},{"role":"user","content":"continue"}"#
+        let (wires, rows) = model_loopback(db, "/v1/messages", ["$head$turn]}", "$head$turn$two]}", "$head$turn$two$tail]}"])?
+        let stub = "{\"type\":\"text\",\"text\":\"[duplicate image omitted by transfusion: identical to earlier image in this session (sha256:${sha256_hex(data)[0..8u64]})]\"}"
+        let short = two.replace(image, stub)
+        assert wires[0] == "$head$turn]}" && wires[1] == "$head$turn$short]}" && wires[2] == "$head$turn$short$tail]}"
+        let saved = (image.len() - stub.len()).to_i64()
+        assert rows[0].saved_dedup_bytes == 0 && rows[1].saved_dedup_bytes == saved
+        assert rows[2].saved_dedup_bytes == 0 && rows[2].replayed_stripped_bytes == saved
+        provide { sql.sqlite.Open(db, .{}) } {
+            let blocks = sql.query_as<CompressedBlockRow>("SELECT * FROM compressed_blocks WHERE tool_use_id LIKE 'img:%' ORDER BY rowid", [])?
+            assert blocks.len() == 2u64 && blocks[0].unchanged == 1 && blocks[0].comp_text == ""
+            assert blocks[1].unchanged == 0 && blocks[1].comp_text == stub
+            for b in blocks.view_of() { assert b.pass_name == "dedup" && b.content_hash == sha256_hex(data) }
+        }
+        let bytes = std.sys.Fs.read(db)?
+        assert std.bytes.find(bytes.view_of(), 0u64, bytes.len(), b"AbCd1234AbCd1234") == bytes.len()
+    }
 }

@@ -343,6 +343,30 @@ priv fn make_req_id(boot_nonce: u64, seq: u64) -> str {
     b.to_str() ?? "req_0"
 }
 
+/// A truncated trace can end inside a base64 string. Check the full JSON
+/// structure before taking the recording slice, only when recording is enabled.
+priv fn has_trace_media(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    match p.peek_kind()? {
+        .Object => {
+            p.enter_object()?
+            while true {
+                let .Some(k) = p.next_field_key()? else { break }
+                if std.json.key_eq(k, "inlineData") || std.json.key_eq(k, "image_url")
+                    || (std.json.key_eq(k, "source") && (p.peek_kind()? is .Object))
+                    || has_trace_media(mut p)? { return true }
+            }
+        },
+        .Array => {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                if has_trace_media(mut p)? { return true }
+            }
+        },
+        _ => p.skip_value()?,
+    }
+    false
+}
+
 priv fn decode_zstd_request(body: [u8], limit: u64 = MAX_REQUEST_BODY_BYTES) -> Result<Vec<u8>, std.compress.zstd.Error> {
     try { std.compress.zstd.decompress(body, limit)? }
 }
@@ -578,7 +602,6 @@ pub fn handle_client_connection(
                     return
                 }
                 let mode = mode_of_code(live_mode.load(.Acquire))
-                let safe_path = sanitize_target_for_log(target_path)
                 let method_str: str = http.method_name(head.method)
                 let is_http_10: bool = head.minor == 0u8
                 let keep_alive: bool = if is_http_10 { false } else { head.keep_alive }
@@ -591,6 +614,8 @@ pub fn handle_client_connection(
                     return
                 }
                 let route_info = classify_route(head.method, target_path, fwd_headers)
+                let gemini = route_info.route == .GoogleGemini
+                let safe_path = if gemini { target_path_only(target_path).to_owned() } else { sanitize_target_for_log(target_path) }
                 let req_enc_str = fwd_headers.get("content-encoding") ?? ""
                 let req_enc = parse_content_encoding(fwd_headers.get("content-encoding"))
                 let db_configured: bool = !cfg.no_db && cfg.db_path.len() > 0
@@ -619,7 +644,11 @@ pub fn handle_client_connection(
                     }
                 }
                 let plain: [u8] = if req_enc == BodyEncoding.Identity { body.view_of() } else { decoded.view_of() }
-                let (rec_req_body, rec_req_trunc): (str, bool) = if cfg.record && readable {
+                let omit_media = cfg.record && readable && filterable && {
+                    let check = std.json.Pull.with_surrogates(plain, .Reject)
+                    has_trace_media(mut check) ?? true
+                }
+                let (rec_req_body, rec_req_trunc): (str, bool) = if cfg.record && readable && !omit_media {
                     let end = std.num.min(plain.len, cfg.record_max_bytes)
                     let raw_rec = std.text.from_utf8_lossy(plain[0..end])
                     (transfusion.compress.redact_credentials_in_text(raw_rec), end < plain.len)
@@ -664,8 +693,14 @@ pub fn handle_client_connection(
                     replayed_stripped_bytes = pres.replayed_stripped_bytes
                     pass_savings = pres.pass_savings
                     inspections = move pres.inspections
-                    meta_model = pres.model
-                    meta_stream = pres.stream
+                    if gemini {
+                        let meta = extract_request_meta_for_target(route_info.route, target_path, plain, "")
+                        meta_model = meta.model
+                        meta_stream = meta.stream
+                    } else {
+                        meta_model = pres.model
+                        meta_stream = pres.stream
+                    }
                     meta_fail_open = pres.fail_open
                     store_wait_ns = pres.store_wait_ns
                     short_cache = pres.short_cache
@@ -693,7 +728,7 @@ pub fn handle_client_connection(
                         .None => body,
                     }
                 } else {
-                    let meta = extract_request_meta(route_info.route, body.view_of(), req_enc_str)
+                    let meta = extract_request_meta_for_target(route_info.route, target_path, body.view_of(), req_enc_str)
                     meta_model = meta.model
                     meta_stream = meta.stream
                     meta_fail_open = meta.fail_open || (filterable && !readable && req_enc != BodyEncoding.Unsupported)
@@ -728,7 +763,7 @@ pub fn handle_client_connection(
                         let total_ms: u64 = (std.perf.now_ns() - t_start) / 1_000_000u64
                         let proxy_us: u64 = parse_prep_ns / 1000u64
                         if !cfg.quiet {
-                            let desc: str = err.describe()
+                            let desc: str = if gemini { "Google transport error" } else { err.describe() }
                             std.sys.Stdio.eprintln("[transfusion] upstream error $method_str $safe_path: $desc")
                         }
                         let _ = send_error_response(client_fd, 502, "upstream request failed")
@@ -854,7 +889,7 @@ pub fn handle_client_connection(
                     is_sse,
                     is_json,
                     encoding: resp_enc,
-                    record_body: cfg.record,
+                    record_body: cfg.record && !omit_media,
                     record_max_bytes: record_resp_max,
                 })
 
@@ -872,7 +907,7 @@ pub fn handle_client_connection(
                         match move chunk_res {
                             .Err(err) => {
                                 if !cfg.quiet {
-                                    let desc: str = err.describe()
+                                    let desc: str = if gemini { "Google transport error" } else { err.describe() }
                                     std.sys.Stdio.eprintln("[transfusion] stream error $method_str $safe_path: $desc")
                                 }
                                 stream_ok = false
@@ -941,7 +976,7 @@ pub fn handle_client_connection(
                 let summary = tap.finish()
                 stream_local_ns += (std.perf.now_ns() - t_fin0)
 
-                let final_model: str = if summary.model.len() > 0 {
+                let final_model: str = if summary.model.len() > 0 && !is_free_tier_model(meta_model) {
                     summary.model
                 } else {
                     meta_model
@@ -1011,7 +1046,12 @@ pub fn handle_client_connection(
                 }
 
                 if !cfg.quiet {
-                    let unpriced: u64 = if is_unpriced_response(route_info.route, up_status, cost_usd, summary.usage) { 1u64 } else { 0u64 }
+                    let unknown_price = if final_model.len() == 0u64 {
+                        is_unpriced_response(route_info.route, up_status, cost_usd, summary.usage)
+                    } else {
+                        is_unpriced_model_response(route_info.route, up_status, final_model, cost_usd, summary.usage)
+                    }
+                    let unpriced: u64 = if unknown_price { 1u64 } else { 0u64 }
                     let cost_str = mark_unpriced(format_usd(cost_usd), cost_usd, unpriced)
                     let reduction = pass_savings.total() + replayed_stripped_bytes
                     let savings = if reduction > 0u64 {
@@ -1041,7 +1081,7 @@ pub fn handle_client_connection(
                             req_truncated: rec_req_trunc,
                             resp_headers_json,
                             resp_body: transfusion.compress.redact_credentials_in_text(summary.recorded_body),
-                            resp_truncated: summary.recorded_truncated,
+                            resp_truncated: omit_media || summary.recorded_truncated,
                             resp_encoding: enc_name,
                         })
                     } else {
