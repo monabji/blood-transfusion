@@ -41,6 +41,24 @@ pub struct TunePlan {
 }
 
 priv const TUNE_CLAUDE_MAX: u64 = 160_000u64
+
+/// Claude Code's own window for one model, stored under `modelSettings`. It wins over the top-level one.
+priv struct TuneModelWindow {
+    model: str,
+    balanced: u64,
+    max: u64,
+    impact: str,
+}
+
+// 100,000 is the smallest window Claude Code accepts. It ignores a lower one, and the model then falls back to the
+// top-level window. Compaction starts about 33K below the window, so Haiku stays clear of its price step.
+priv const TUNE_CLAUDE_MODELS: [TuneModelWindow; 2] = [
+    TuneModelWindow { model: "claude-sonnet-5-6", balanced: 160_000, max: 140_000, impact: "Sonnet 5.6 has its own window; transfusion audit estimates your saving" },
+    TuneModelWindow { model: "claude-haiku-5-5", balanced: 100_000, max: 100_000, impact: "stays below Haiku 5.5's 100K 5x price cliff" },
+]
+
+priv fn tune_model_key(model: str) -> TuneKey { TuneKey { agent: 0, path: ["modelSettings", model.clone(), "autoCompactWindow"] } }
+
 priv const TUNE_CODEX_MAX: u64 = 110_000u64
 /// Sessions Codex must have logged before a server without calls counts as unused.
 priv const TUNE_MIN_SESSIONS: u64 = 5u64
@@ -221,8 +239,21 @@ pub fn TuneKey.drop(k: TuneKey, text: str) -> str {
 
 /// Every setting of one agent that tune could have changed in `text`.
 priv fn tune_keys(agent: u64, text: str) -> Vec<TuneKey> {
-    if agent == 0 { return [TuneKey { agent, path: ["autoCompactEnabled"] }, TuneKey { agent, path: ["autoCompactWindow"] }] }
-    if agent == 2 { return [TuneKey { agent, path: ["compaction", "auto"] }, TuneKey { agent, path: ["compaction", "prune"] }] }
+    if agent == 0 {
+        let keys: Vec<TuneKey> = [TuneKey { agent, path: ["autoCompactEnabled"] }, TuneKey { agent, path: ["autoCompactWindow"] }]
+        for m in TUNE_CLAUDE_MODELS { keys.push(tune_model_key(m.model)) }
+        return keys
+    }
+    if agent == 2 {
+        return [
+            TuneKey { agent, path: ["compaction", "auto"] },
+            TuneKey { agent, path: ["compaction", "background"] },
+            TuneKey { agent, path: ["tool_output", "max_lines"] },
+            TuneKey { agent, path: ["tool_output", "max_bytes"] },
+            // No longer set, but an earlier version did, and its backups must still undo.
+            TuneKey { agent, path: ["compaction", "prune"] },
+        ]
+    }
     let out: Vec<TuneKey> = [TuneKey { agent, path: ["model_auto_compact_token_limit"] }, TuneKey { agent, path: ["service_tier"] }]
     let seen: Vec<str> = []
     for line in text.lines() {
@@ -297,6 +328,25 @@ priv fn TuneFile.set(mut f: TuneFile, key: TuneKey, raw: str, impact: str, mut a
     true
 }
 
+/// Models in `modelSettings` with a window that tune doesn't manage.
+priv fn tune_other_model_windows(settings: str) -> bool {
+    let raw = json_get(settings, ["modelSettings"]) ?? "{}"
+    try {
+        let p = std.json.Pull.new(raw)
+        if !(p.peek_kind()? is .Object) { return false }
+        p.enter_object()?
+        while true {
+            let .Some(k) = p.next_field_key()? else { break }
+            let model = std.text.from_utf8_lossy(k)
+            p.skip_value()?
+            let ours = false
+            for m in TUNE_CLAUDE_MODELS { if m.model == model { ours = true } }
+            if !ours && tune_model_key(model).get(settings) is .Some(_) { return true }
+        }
+        false
+    } catch { std.json.Bad { .. } => false }
+}
+
 priv fn tune_claude(mut f: TuneFile, profile: TuneProfile, mut plan: TunePlan) {
     let target = if profile == .Max { TUNE_CLAUDE_MAX } else { COMPACT_CLAUDE_TOKENS }
     let window = TuneKey { agent: 0, path: ["autoCompactWindow"] }
@@ -305,9 +355,20 @@ priv fn tune_claude(mut f: TuneFile, profile: TuneProfile, mut plan: TunePlan) {
         ok = f.set(window, "$target", "less old context re-read per request; default is about 365K", mut plan.actions)
         if profile == .Max { plan.warnings.push("Claude Code: 160K compacts more often than 200K; compare results with transfusion audit.") }
     }
+    for m in TUNE_CLAUDE_MODELS {
+        if !ok { break }
+        let key = tune_model_key(m.model)
+        let size = if profile == .Max { m.max } else { m.balanced }
+        // A smaller top-level window is the user's choice, and a model entry must not raise it.
+        let now = match key.get(f.after) { .Some(own) => Option.Some(own), .None => window.get(f.after) }
+        if config_over(now, size) { ok = f.set(key, "$size", m.impact, mut plan.actions) }
+    }
     if !ok { plan.warnings.push("Claude Code: a setting couldn't be changed safely.") }
-    if (json_get(f.before, ["modelSettings"]) ?? "").contains("\"autoCompactWindow\"") || json_get(f.before, ["env", "CLAUDE_CODE_AUTO_COMPACT_WINDOW"]) is .Some(_) {
-        plan.warnings.push("Claude Code: a per-model or environment auto-compact window in settings.json overrides the one set here.")
+    if json_get(f.before, ["env", "CLAUDE_CODE_AUTO_COMPACT_WINDOW"]) is .Some(_) {
+        plan.warnings.push("Claude Code: CLAUDE_CODE_AUTO_COMPACT_WINDOW in settings.json overrides every window set here.")
+    }
+    if tune_other_model_windows(f.before) {
+        plan.warnings.push("Claude Code: another model in modelSettings has its own auto-compact window, which overrides the general one.")
     }
 }
 
@@ -331,10 +392,19 @@ priv fn tune_codex(mut f: TuneFile, profile: TuneProfile, unused_mcps: [str], mu
     }
 }
 
-priv fn tune_opencode(mut f: TuneFile, mut plan: TunePlan) {
+/// Tool output kept in the prompt. OpenCode cuts at 2,000 lines or 51,200 bytes by default and saves the rest to disk.
+priv fn tune_opencode(mut f: TuneFile, profile: TuneProfile, mut plan: TunePlan) {
     let ok = f.set(TuneKey { agent: 2, path: ["compaction", "auto"] }, "true", "long sessions compact on their own", mut plan.actions)
-        && f.set(TuneKey { agent: 2, path: ["compaction", "prune"] }, "false", "old output stays put, so the cached prefix holds (OpenCode 1; 2 ignores it)", mut plan.actions)
+        && f.set(TuneKey { agent: 2, path: ["compaction", "background"] }, "true", "compacts long DeepSeek/Muse sessions in the background without blocking", mut plan.actions)
     if !ok { plan.warnings.push("OpenCode: \"compaction\" couldn't be changed safely.") }
+    let (lines, bytes): (u64, u64) = if profile == .Max { (600u64, 20_480u64) } else { (1_000u64, 32_768u64) }
+    let max_lines = TuneKey { agent: 2, path: ["tool_output", "max_lines"] }
+    let max_bytes = TuneKey { agent: 2, path: ["tool_output", "max_bytes"] }
+    let cut = !config_over(max_lines.get(f.after), lines)
+        || f.set(max_lines, "$lines", "shorter tool dumps in context; default is 2000, full output stays on disk", mut plan.actions)
+    cut = cut && (!config_over(max_bytes.get(f.after), bytes)
+        || f.set(max_bytes, "$bytes", "keeps big dumps from filling free models' 200K; default is 51200", mut plan.actions))
+    if !cut { plan.warnings.push("OpenCode: \"tool_output\" couldn't be changed safely.") }
 }
 
 priv fn tune_plan_files(opts: TuneOptions, unused_mcps: [str], mut plan: TunePlan) -> Vec<TuneFile> needs { std.sys.Fs } {
@@ -348,7 +418,7 @@ priv fn tune_plan_files(opts: TuneOptions, unused_mcps: [str], mut plan: TunePla
                 let none: Vec<str> = []
                 tune_codex(mut f, opts.profile, if opts.disable_unused_mcps { unused_mcps } else { none.view_of() }, mut plan)
             },
-            _ => tune_opencode(mut f, mut plan),
+            _ => tune_opencode(mut f, opts.profile, mut plan),
         }
         if f.after != f.before { out.push(f) }
     }

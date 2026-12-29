@@ -39,18 +39,22 @@ test "tune: a preview plans every change and writes nothing" {
         assert plan.actions.map { a => "${a.agent}|${a.setting}|${a.before}|${a.after}|${a.applied}" } == [
             "Claude Code|autoCompactEnabled|not set|true|false",
             "Claude Code|autoCompactWindow|400000|200000|false",
+            "Claude Code|modelSettings.claude-sonnet-5-6.autoCompactWindow|not set|160000|false",
+            "Claude Code|modelSettings.claude-haiku-5-5.autoCompactWindow|not set|100000|false",
             "Codex|model_auto_compact_token_limit|not set|130000|false",
             "Codex|service_tier|fast|default|false",
             "Codex|mcp_servers.aws-mcp.enabled|not set|false|false",
             "OpenCode|compaction.auto|not set|true|false",
-            "OpenCode|compaction.prune|true|false|false",
+            "OpenCode|compaction.background|not set|true|false",
+            "OpenCode|tool_output.max_lines|not set|1000|false",
+            "OpenCode|tool_output.max_bytes|not set|32768|false",
         ]
         assert plan.warnings.len() == 0
         assert tune_t_original(root)
         assert !std.sys.Fs.exists("$root/state")?
         // Without the flag, no server is touched even when names are passed.
         opts.disable_unused_mcps = false
-        assert run_tune(opts, ["aws-mcp"]).actions.len() == 6
+        assert run_tune(opts, ["aws-mcp"]).actions.len() == 10
         // Same files, same output, and no secret in it.
         let text = render_tune_text(plan, opts)
         assert text == render_tune_text(plan, opts) && text.contains("preview, nothing changed") && !text.contains("sk-secret")
@@ -71,13 +75,16 @@ test "tune: apply changes only its settings, a second apply does nothing, and un
         opts.apply = true
         opts.disable_unused_mcps = true
         let plan = run_tune(opts, ["aws-mcp"])
-        assert plan.actions.len() == 7 && plan.warnings.len() == 0
+        assert plan.actions.len() == 11 && plan.warnings.len() == 0
         for a in plan.actions.view_of() { assert a.applied }
 
-        assert std.sys.Fs.read_text(opts.claude_settings_path)? == "{\n  \"autoCompactEnabled\": true,\n  \"hooks\": {\"Stop\": []},\n  \"autoCompactWindow\": 200000,\n  \"env\": {\n    \"FOO\": \"1\"\n  }\n}\n"
+        assert std.sys.Fs.read_text(opts.claude_settings_path)? == "{\n  \"modelSettings\": {\n    \"claude-haiku-5-5\": {\n      \"autoCompactWindow\": 100000\n    },\n    \"claude-sonnet-5-6\": {\n      \"autoCompactWindow\": 160000\n    }\n  },\n  \"autoCompactEnabled\": true,\n  \"hooks\": {\"Stop\": []},\n  \"autoCompactWindow\": 200000,\n  \"env\": {\n    \"FOO\": \"1\"\n  }\n}\n"
         assert std.sys.Fs.read_text(opts.codex_config_path)? == "model_auto_compact_token_limit = 130000\n# my config\nmodel = \"gpt-6.3-astra\"  # main model\nservice_tier = \"default\" # speed\n\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n\n[mcp_servers.aws-mcp]\nenabled = false\ncommand = \"uvx\"\n\n[mcp_servers.aws-mcp.env]\nKEY = \"sk-secret-value\"\n\n[mcp_servers.kept]\ncommand = \"npx\""
         let open = std.sys.Fs.read_text(opts.opencode_config_path)?
-        assert json_get(open, ["compaction", "auto"]) == Option.Some("true") && json_get(open, ["compaction", "prune"]) == Option.Some("false")
+        assert json_get(open, ["compaction", "auto"]) == Option.Some("true") && json_get(open, ["compaction", "background"]) == Option.Some("true")
+        assert json_get(open, ["tool_output", "max_lines"]) == Option.Some("1000") && json_get(open, ["tool_output", "max_bytes"]) == Option.Some("32768")
+        // The user's own value for a key that OpenCode 2 ignores.
+        assert json_get(open, ["compaction", "prune"]) == Option.Some("true")
         assert json_get(open, ["mcp"]) == Option.Some("{\"servers\": {}}")
 
         // The backup holds the originals, readable only by the user.
@@ -97,7 +104,7 @@ test "tune: apply changes only its settings, a second apply does nothing, and un
         let back = tune_t_opts(root)
         back.undo = true
         let undone = run_tune(back, [])
-        assert undone.actions.len() == 7 && undone.warnings.len() == 0
+        assert undone.actions.len() == 11 && undone.warnings.len() == 0
         assert tune_t_original(root)
         // A second undo has nothing to work with, so later edits are safe from it.
         let twice = run_tune(back, [])
@@ -117,7 +124,13 @@ test "tune: another profile keeps the first backup" {
         let _ = run_tune(opts, [])
         opts.profile = .Max
         let max = run_tune(opts, [])
-        assert max.actions.map { a => "${a.setting}|${a.before}|${a.after}" } == ["autoCompactWindow|200000|160000", "model_auto_compact_token_limit|130000|110000"]
+        assert max.actions.map { a => "${a.setting}|${a.before}|${a.after}" } == [
+            "autoCompactWindow|200000|160000",
+            "modelSettings.claude-sonnet-5-6.autoCompactWindow|160000|140000",
+            "model_auto_compact_token_limit|130000|110000",
+            "tool_output.max_lines|1000|600",
+            "tool_output.max_bytes|32768|20480",
+        ]
         assert max.warnings.len() == 1 && max.warnings[0].contains("160K compacts more often")
         // Smaller values are the user's choice and are never raised.
         opts.profile = .Balanced
@@ -191,7 +204,7 @@ test "tune: missing, commented and linked configs" {
         let opts = tune_t_opts(root)
         opts.apply = true
         let plan = run_tune(opts, [])
-        assert plan.actions.len() == 2 && plan.warnings.len() == 1 && plan.warnings[0].starts_with("OpenCode:")
+        assert plan.actions.len() == 4 && plan.warnings.len() == 1 && plan.warnings[0].starts_with("OpenCode:")
         assert json_get(std.sys.Fs.read_text(opts.claude_settings_path)?, ["autoCompactWindow"]) == Option.Some("200000")
         assert !std.sys.Fs.exists("$root/codex")?
         assert std.sys.Fs.read_text("$root/opencode/opencode.json")? == commented
@@ -253,4 +266,83 @@ test "tune: a Codex server counts as unused only with enough sessions" {
     let mcps: Vec<LeanItem> = [LeanItem { name: "idle", kind: "mcp" }, LeanItem { name: "busy", kind: "mcp", calls: 3, status: "active" }]
     assert unused_codex_mcps(LeanAgentSummary { agent: "Codex", sessions: 4, mcps: mcps.clone() }).len() == 0
     assert unused_codex_mcps(LeanAgentSummary { agent: "Codex", sessions: 5, mcps }) == ["idle"]
+}
+
+/// Plans changes to one Claude Code settings text, without files.
+priv fn tune_t_claude(text: str, profile: TuneProfile) -> (str, TunePlan) {
+    let f = TuneFile { agent: 0, path: "settings.json", existed: true, before: text.clone(), after: text.clone() }
+    let plan = TunePlan { actions: [], warnings: [], backup_path: "" }
+    tune_claude(mut f, profile, mut plan)
+    (f.after.clone(), plan)
+}
+
+test "tune: per-model Claude windows are only ever lowered" {
+    let sonnet = tune_model_key("claude-sonnet-5-6")
+    let haiku = tune_model_key("claude-haiku-5-5")
+    // Smaller model windows stay, larger ones and "auto" come down, and the effort level is kept.
+    let (own, _) = tune_t_claude("{\"modelSettings\":{\"claude-sonnet-5-6\":{\"effortLevel\":\"high\",\"autoCompactWindow\":150000},\"claude-haiku-5-5\":{\"autoCompactWindow\":\"auto\"}}}", .Balanced)
+    assert sonnet.get(own) == Option.Some("150000") && haiku.get(own) == Option.Some("100000")
+    assert json_get(own, ["modelSettings", "claude-sonnet-5-6", "effortLevel"]) == Option.Some("\"high\"")
+    // A model entry wins over the general window, so it must not raise a smaller one.
+    let (small, _) = tune_t_claude("{\"autoCompactWindow\":120000}", .Balanced)
+    assert json_get(small, ["autoCompactWindow"]) == Option.Some("120000") && sonnet.get(small) is .None && haiku.get(small) == Option.Some("100000")
+    // Claude Code ignores a window below 100,000.
+    for m in TUNE_CLAUDE_MODELS { assert m.balanced >= 100_000 && m.max >= 100_000 && m.max <= m.balanced }
+    // An entry that isn't an object is left alone.
+    let (odd, plan) = tune_t_claude("{\"modelSettings\":\"x\"}", .Balanced)
+    assert json_get(odd, ["modelSettings"]) == Option.Some("\"x\"") && plan.warnings == ["Claude Code: a setting couldn't be changed safely."]
+}
+
+test "tune: only windows that tune doesn't manage are warned about" {
+    let (tuned, first) = tune_t_claude("{}", .Balanced)
+    assert first.warnings.len() == 0
+    let (_, again) = tune_t_claude(tuned, .Balanced)
+    assert again.actions.len() == 0 && again.warnings.len() == 0
+    let (_, effort) = tune_t_claude("{\"modelSettings\":{\"claude-opus-5-6\":{\"effortLevel\":\"high\"}}}", .Balanced)
+    assert effort.warnings.len() == 0
+    let (_, other) = tune_t_claude("{\"modelSettings\":{\"claude-opus-5-6\":{\"autoCompactWindow\":300000}}}", .Balanced)
+    assert other.warnings.len() == 1 && other.warnings[0].contains("another model")
+    let (_, env) = tune_t_claude("{\"env\":{\"CLAUDE_CODE_AUTO_COMPACT_WINDOW\":\"300000\"}}", .Balanced)
+    assert env.warnings.len() == 1 && env.warnings[0].contains("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+}
+
+test "tune: undo after other edits clears every model and tool output setting" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        tune_t_setup(root)?
+        let opts = tune_t_opts(root)
+        opts.apply = true
+        let _ = run_tune(opts, [])
+        // The user saves an effort level next to our window, and links OpenCode.
+        let .Some(claude) = json_set(std.sys.Fs.read_text(opts.claude_settings_path)?, ["modelSettings", "claude-sonnet-5-6", "effortLevel"], "high") else { assert false; return }
+        std.sys.Fs.write_atomic(opts.claude_settings_path, claude)?
+        let .Some(open) = link_edit(2, std.sys.Fs.read_text(opts.opencode_config_path)?, 7777, true) else { assert false; return }
+        std.sys.Fs.write_atomic(opts.opencode_config_path, open)?
+        let back = tune_t_opts(root)
+        back.undo = true
+        assert run_tune(back, []).warnings.len() == 2
+        let now = std.sys.Fs.read_text(opts.claude_settings_path)?
+        assert json_get(now, ["modelSettings"]) == Option.Some("{\n    \"claude-sonnet-5-6\": {\n      \"effortLevel\": \"high\"\n    }\n  }")
+        assert json_get(now, ["autoCompactWindow"]) == Option.Some("400000") && json_get(now, ["autoCompactEnabled"]) is .None
+        // Unlinking gives the original bytes, so nothing of ours is left.
+        assert link_edit(2, std.sys.Fs.read_text(opts.opencode_config_path)?, 7777, false) == Option.Some(TUNE_T_OPEN)
+    }
+}
+
+test "tune: a backup from the version that set prune still undoes after edits" {
+    let original = "{\"compaction\":{\"prune\":true}}"
+    let tuned = "{\"compaction\":{\"auto\":true,\"prune\":false}}"
+    let now = "{\"theme\":\"x\",\"compaction\":{\"auto\":true,\"prune\":false}}"
+    assert tune_revert(2, now, tuned, original) == "{\"theme\":\"x\",\"compaction\":{\"prune\":true}}"
+}
+
+test "tune: OpenCode keeps smaller tool output limits" {
+    let text = "{\"tool_output\":{\"max_lines\":300,\"max_bytes\":99999}}"
+    let f = TuneFile { agent: 2, path: "opencode.json", existed: true, before: text.clone(), after: text }
+    let plan = TunePlan { actions: [], warnings: [], backup_path: "" }
+    tune_opencode(mut f, .Balanced, mut plan)
+    assert json_get(f.after, ["tool_output"]) == Option.Some("{\"max_lines\":300,\"max_bytes\":32768}")
+    assert json_get(f.after, ["compaction", "prune"]) is .None && plan.warnings.len() == 0
 }
