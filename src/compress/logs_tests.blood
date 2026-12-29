@@ -430,3 +430,185 @@ test "logs collapses CMake and Ninja compile progress while keeping diagnostics 
     let odd = "[  ] Building CXX object fake.o\n[4/] Building CXX object fake.o\n[3/9] Building ERROR object fake.o\n[1/9] Building CXX object a.o failed: disk full\n[2/9] Building CXX object b.o failed: disk full\n[3/9] /usr/bin/c++ -c c.cpp -o c.o\n[4/9] /usr/bin/c++ -c d.cpp -o d.o\n[x/9] Building CXX object e.o\n[y/9] Building CXX object f.o\n"
     assert !compact_logs(CompressInput { tool_name: "Bash", meta_known: true, content: odd }).changed
 }
+
+priv fn bash_logs(content: str) -> CompressOutcome {
+    let inp = CompressInput { tool_name: "Bash", meta_known: true, content: content.clone() }
+    let out = compact_logs(inp)
+    assert out == compact_logs(inp)
+    out
+}
+
+/// `tpl` with every `#` replaced by `n`.
+priv fn line_at(tpl: str, n: u64) -> str {
+    tpl.replace("#", "$n")
+}
+
+priv fn repeat_lines(count: u64, tpl: str) -> str {
+    repeat_lines_from(0u64, count, tpl)
+}
+
+priv fn repeat_lines_from(from: u64, count: u64, tpl: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = from
+    while i < from + count {
+        b.push_str(line_at(tpl, i))
+        b.push_byte(10u8)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+test "passing runs no runner rule covers keep first 2 and last 1 with a count" {
+    let rows: [(str, str); 6] = [
+        ("ok transfusion.compress.case_", ""),
+        ("PASSED tests/test_ledger.py::test_case_", ""),
+        ("ok 1 - splits a payload number ", ""),
+        ("[PASS] renders the ledger row ", ""),
+        ("Rejects a stale balance number ", " ... ok"),
+        ("PASS: ledger/rounding_", ""),
+    ]
+    for (head, tail) in rows {
+        let line = "$head#$tail"
+        let body = repeat_lines(12u64, line)
+        let out = bash_logs("starting\n${body}12 checks in 0.4s\n")
+        assert out.comp_text == "starting\n${line_at(line, 0u64)}\n${line_at(line, 1u64)}\n... [9 passing test lines omitted by transfusion] ...\n${line_at(line, 11u64)}\n12 checks in 0.4s\n"
+        // Seven in a row is below the limit.
+        assert !bash_logs("starting\n${repeat_lines(7u64, line)}7 checks in 0.4s\n").changed
+    }
+}
+
+test "passing runs of pytest, cargo, vitest, go and unittest collapse around untouched failures" {
+    let failure = "Traceback (most recent call last):\n  File \"/repo/tests/test_a.py\", line 4, in test_a\n    assert total == 3\nAssertionError: 2 != 3\n"
+    let pytest = "=== test session starts ===\n${repeat_lines(12u64, "tests/test_a.py::test_# PASSED [ 50%]")}tests/test_a.py::test_bad FAILED [100%]\n=== FAILURES ===\n${failure}=== short test summary info ===\n${repeat_lines(9u64, "PASSED tests/test_a.py::test_#")}FAILED tests/test_a.py::test_bad - AssertionError\n=== 1 failed, 12 passed in 0.10s ===\n"
+    let p_out = bash_logs(pytest)
+    assert p_out.comp_text == "=== test session starts ===\n[transfusion: 12 passing/progress lines omitted]\ntests/test_a.py::test_bad FAILED [100%]\n=== FAILURES ===\n${failure}=== short test summary info ===\nPASSED tests/test_a.py::test_0\nPASSED tests/test_a.py::test_1\n... [6 passing test lines omitted by transfusion] ...\nPASSED tests/test_a.py::test_8\nFAILED tests/test_a.py::test_bad - AssertionError\n=== 1 failed, 12 passed in 0.10s ===\n"
+
+    let runners: [(str, str, str, str); 4] = [
+        ("test ledger::case_", " ... ok", "test ledger::bad ... FAILED\nthread 'ledger::bad' panicked at src/lib.rs:4:5:\nassertion failed\n", "test result: FAILED. 12 passed; 1 failed;\n"),
+        (" ✓ src/ledger.test.ts > case ", " 2ms", " × src/ledger.test.ts > bad 4ms\n   → expected 2 to be 3\n", " Test Files  1 failed (1)\n"),
+        ("--- PASS: TestCase", " (0.00s)", "--- FAIL: TestBad (0.00s)\n    a_test.go:9: got 2\n", "FAIL\tledger\t0.01s\n"),
+        ("test_case (tests.test_a.TestA.test_case) ... ok", "", "test_bad (tests.test_a.TestA.test_bad) ... FAIL\nFAIL: test_bad (tests.test_a.TestA.test_bad)\n$failure", "Ran 13 tests in 0.001s\n"),
+    ]
+    for (head, tail, bad, total) in runners {
+        let line: str = if tail.len() == 0u64 { head.clone() } else { "$head#$tail" }
+        let body = repeat_lines(12u64, line)
+        assert bash_logs("$body$bad$total").comp_text == "[transfusion: 12 passing/progress lines omitted]\n$bad$total"
+    }
+}
+
+test "a passing line naming a failure, warning or panic is never collapsed" {
+    for word in ["FAIL", "ERROR", "WARN", "PANIC", "Traceback", "AssertionError", "panic", "✗", "×"] {
+        // A line of the recognized runner.
+        let kept = "tests/test_a.py::test_x[$word] PASSED"
+        let body = repeat_lines(10u64, "tests/test_a.py::test_# PASSED")
+        assert bash_logs("$body$kept\n$body").comp_text == "[transfusion: 10 passing/progress lines omitted]\n$kept\n[transfusion: 10 passing/progress lines omitted]\n"
+        // It also ends a generic run, at every offset around the 32-byte scan width.
+        let pad = ""
+        while pad.len() < 40u64 {
+            let hit = "ok $pad$word"
+            let run = repeat_lines(8u64, "ok generic case number #")
+            let marker = "ok generic case number 0\nok generic case number 1\n... [5 passing test lines omitted by transfusion] ...\nok generic case number 7\n"
+            assert bash_logs("$run$hit\n$run").comp_text == "$marker$hit\n$marker"
+            pad = "${pad}y"
+        }
+    }
+}
+
+test "listings collapse vendor runs and the middle of long path lists, keeping errors between them" {
+    let own = repeat_lines(30u64, "./src/ledger/file_#.ts")
+    let vendor = repeat_lines(40u64, "./node_modules/pkg/lib/file_#.js")
+    let nested = repeat_lines(12u64, "./apps/web/.next/static/chunk_#.js")
+    let short = repeat_lines(9u64, "./dist/file_#.js")
+    let denied = "find: './secret': Permission denied\n"
+    let mixed = bash_logs("$own$vendor$denied$nested$short")
+    assert mixed.comp_text == "${own}... [40 paths in ./node_modules/ omitted by transfusion] ...\n${denied}... [12 paths in ./apps/web/.next/ omitted by transfusion] ...\n$short"
+
+    let line = "crates/ledger/src/module_#.rs"
+    let long = bash_logs(repeat_lines(200u64, line))
+    let tail = repeat_lines_from(185u64, 15u64, line)
+    assert long.comp_text == "${repeat_lines(25u64, line)}... [160 listing lines omitted by transfusion] ...\n$tail"
+    assert !bash_logs(repeat_lines(79u64, line)).changed
+
+    let entry = "-rw-r--r-- 1 dev dev 1024 Dec 29 05:47 my file #"
+    let ls = bash_logs("total 800\n${repeat_lines(100u64, entry)}ls: cannot access 'x': No such file\n")
+    assert ls.comp_text.contains("... [61 listing lines omitted by transfusion] ...")
+    assert ls.comp_text.starts_with("total 800\n${line_at(entry, 0u64)}\n")
+    assert ls.comp_text.ends_with("${line_at(entry, 99u64)}\nls: cannot access 'x': No such file\n")
+
+    // A result printed between two lists stays and ends the first one.
+    let head = repeat_lines(25u64, line)
+    let cut = "$head... [60 listing lines omitted by transfusion] ...\n${repeat_lines_from(85u64, 15u64, line)}"
+    let hundred = repeat_lines(100u64, line)
+    assert bash_logs("${hundred}FAILED\n$hundred").comp_text == "${cut}FAILED\n$cut"
+
+    // The agent asked for this directory, so a short list of it stays whole.
+    assert !bash_logs(vendor).changed
+}
+
+test "listing rules never touch patches, numbered code, search hits or source" {
+    let paths = repeat_lines(120u64, "node_modules/pkg/file_#.js")
+    let patch = "diff --git a/files.txt b/files.txt\n--- a/files.txt\n+++ b/files.txt\n@@ -1,1 +1,2 @@\n-a\n+b\n"
+    assert !bash_logs("src/a.ts\n$paths$patch").changed
+    assert !bash_logs("src/a.ts\n$paths@@ -1,1 +1,1 @@\n-a\n+b\n").changed
+    for line in [
+        "#\tsrc/file_#.ts",
+        "node_modules/pkg/file_#.js:12:const total = add(#)",
+        "    src/file_#.ts",
+        "import \"./src/file_#\";",
+        "ledger/file_#.ts,",
+        "https://example.com/a/#.html",
+        "1.2.#",
+        "word#",
+    ] {
+        assert !bash_logs(repeat_lines_from(1u64, 120u64, line)).changed
+    }
+}
+
+test "accessibility snapshots lose boxes and empty wrappers but no ref, role, label or text" {
+    let top = "- generic [ref=e1] [box=0,0,1521,2285]:\n  - generic [ref=e2] [box=0,-8,1521,68]:\n    - link \"Skip [box=1,2,3,4] to content\" [ref=e3] [cursor=pointer] [box=0,0,1,1]:\n      - /url: \"#start\"\n"
+    let want_top = "    - link \"Skip [box=1,2,3,4] to content\" [ref=e3] [cursor=pointer]:\n      - /url: \"#start\"\n"
+    let b = std.bytes.Bytes.new()
+    let w = std.bytes.Bytes.new()
+    b.push_str(top)
+    w.push_str(want_top)
+    let i: u64 = 10u64
+    while i < 60u64 {
+        // The wrapper follows a subtree at its own depth, so it separates two groups and stays.
+        b.push_str("    - generic [ref=w$i] [box=0,$i,20,20]:\n      - generic [ref=x$i] [box=0,$i,20,20]:\n        - button \"Delete $i\" [ref=b$i] [box=1,$i,9,9]\n        - generic [ref=t$i] [box=2,$i,9,9]: Total [box=1,2,3,4] $i\n        - generic [ref=c$i] [cursor=pointer] [box=2,$i,9,9]:\n          - img \"Icon\" [ref=g$i] [box=2,$i,9,9]\n        - textbox [box=5,$i,9,9]\n")
+        w.push_str("    - generic [ref=w$i]:\n        - button \"Delete $i\" [ref=b$i]\n        - generic [ref=t$i]: Total [box=1,2,3,4] $i\n        - generic [ref=c$i] [cursor=pointer]:\n          - img \"Icon\" [ref=g$i]\n        - textbox [box=5,$i,9,9]\n")
+        i += 1u64
+    }
+    let roles = "- heading \"H\" [level=2] [ref=r1] [box=0,0,1,1]\n- checkbox \"C\" [checked] [ref=r2] [box=0,0,1,1]\n- radio \"R\" [ref=r3] [box=0,0,1,1]\n- combobox \"B\" [ref=r4] [box=0,0,1,1]\n- tab \"T\" [selected] [ref=r5] [box=0,0,1,1]\n- menuitem \"M\" [ref=r6] [box=0,0,1,1]\n- dialog \"D\" [ref=r7] [box=0,0,1,1]:\n  - text: done\n"
+    b.push_str(roles)
+    w.push_str(roles.replace(" [box=0,0,1,1]", ""))
+    w.push_str("[transfusion: snapshot compacted, 258 box attributes and 52 unlabeled generic wrappers omitted]\n")
+    let out = bash_logs(std.text.from_utf8_lossy(b.view_of()))
+    assert out.comp_text == std.text.from_utf8_lossy(w.view_of())
+
+    // Source code that quotes a snapshot, and a patch of one, are left alone.
+    let node = "- button \"Save\" [ref=e#] [box=0,0,1,1]"
+    let code = repeat_lines(120u64, "    assert page.line(#) == '$node'")
+    assert !bash_logs(code).changed
+    assert !bash_logs("diff --git a/s.yml b/s.yml\n@@ -1,1 +1,1 @@\n${repeat_lines(150u64, node)}").changed
+    assert !compact_logs(CompressInput { tool_name: "Read", meta_known: true, content: repeat_lines(150u64, node) }).changed
+}
+
+test "Codex exec header stays verbatim while its body compacts like plain output" {
+    let header = "Script completed\nWall time 1.4 seconds\nOutput:\n"
+    let bodies: [str; 3] = [
+        repeat_lines(12u64, "tests/test_a.py::test_# PASSED"),
+        repeat_lines(200u64, "src/ledger/file_#.ts"),
+        repeat_lines(12u64, "ok generic case number #"),
+    ]
+    for body in bodies {
+        let plain = bash_logs(body)
+        assert plain.changed
+        assert bash_logs("$header$body").comp_text == "$header${plain.comp_text}"
+    }
+    // The header no longer hides the gutter that marks numbered source.
+    let numbered = repeat_lines_from(1u64, 20u64, "#\t// tests/a.py::test_# PASSED")
+    assert !bash_logs("$header$numbered").changed
+    assert codex_exec_header_len("Script completed\nWall time 1.4 seconds\nother\nOutput:\n") == 0u64
+    assert codex_exec_header_len("Script completed\nWall time ") == 0u64
+    assert codex_exec_header_len(header) == header.len()
+}

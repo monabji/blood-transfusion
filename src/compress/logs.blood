@@ -745,6 +745,594 @@ priv fn push_capped_quote_text(mut out: std.bytes.Bytes, b: [u8], max_bytes: u64
     }
 }
 
+/// Length of the `Script completed` / `Wall time` / `Output:` header Codex `exec` puts before a command's
+/// output, or 0 when `bytes` does not start with one.
+priv fn codex_exec_header_len(bytes: [u8]) -> u64 {
+    if !bytes_starts_with(bytes, b"Script completed\nWall time ") {
+        return 0u64
+    }
+    let line_end: u64 = std.bytes.find_byte(bytes, 27u64, bytes.len, 10u8)
+    if match_exact_at(bytes, line_end, b"\nOutput:\n") { line_end + 9u64 } else { 0u64 }
+}
+
+/// Whether a token that marks a failure or a warning starts at `p`.
+priv fn alert_token_at(bytes: [u8], p: u64) -> bool {
+    match bytes[p] {
+        70u8 => match_exact_at(bytes, p, b"FAIL"),
+        69u8 => match_exact_at(bytes, p, b"ERROR"),
+        87u8 => match_exact_at(bytes, p, b"WARN"),
+        80u8 => match_exact_at(bytes, p, b"PANIC"),
+        84u8 => match_exact_at(bytes, p, b"Traceback"),
+        65u8 => match_exact_at(bytes, p, b"AssertionError"),
+        112u8 => match_exact_at(bytes, p, b"panic"),
+        226u8 => match_exact_at(bytes, p, b"\xE2\x9C\x97") // "✗"
+            || match_exact_at(bytes, p, b"\xE2\x9C\x96"), // "✖"
+        195u8 => match_exact_at(bytes, p, b"\xC3\x97"), // "×"
+        _ => false,
+    }
+}
+
+/// Ascending offsets of every alert token. A line holding one is never collapsed as a passing test.
+/// Compares the first two bytes of each token 32 offsets at a time and confirms candidates exactly.
+@overflow(wrap)
+priv fn alert_offsets(bytes: [u8]) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    let n: u64 = bytes.len
+    let i: u64 = 0u64
+    while n - i >= 33u64 {
+        let a: simd<u8, 32> = std.simd.u8x32.load(bytes, i)
+        let b: simd<u8, 32> = std.simd.u8x32.load(bytes, i + 1u64)
+        let cand: u32 = (((b == 65u8) & ((a == 70u8) | (a == 87u8) | (a == 80u8))) // FA WA PA
+            | ((a == 69u8) & (b == 82u8)) // ER
+            | ((a == 84u8) & (b == 114u8)) // Tr
+            | ((a == 65u8) & (b == 115u8)) // As
+            | ((a == 112u8) & (b == 97u8)) // pa
+            | ((a == 226u8) & (b == 156u8))
+            | ((a == 195u8) & (b == 151u8))).bitmask()
+        while cand != 0u32 {
+            let p: u64 = i + cand.trailing_zeros().to_u64()
+            if alert_token_at(bytes, p) {
+                hits.push(p)
+            }
+            cand = cand & (cand - 1u32)
+        }
+        i += 32u64
+    }
+    while i < n {
+        if alert_token_at(bytes, i) {
+            hits.push(i)
+        }
+        i += 1u64
+    }
+    hits
+}
+
+/// Whether an alert token starts in `[s, e)`, for callers visiting ranges in ascending order.
+priv fn range_has_alert(alerts: [u64], mut next: u64, s: u64, e: u64) -> bool {
+    while next < alerts.len && alerts[next] < s {
+        next += 1u64
+    }
+    next < alerts.len && alerts[next] < e
+}
+
+const MIN_PASS_RUN: u64 = 8u64
+
+/// One passing test in the per-test line format of `blood test`, TAP, pytest, cargo, go, jest, vitest or
+/// unittest. `ok: check` and `ok listed=` are totals, not tests.
+priv fn is_passing_test_line(tr: [u8]) -> bool {
+    if tr.len < 4u64 {
+        return false
+    }
+    let head: bool = match tr[0] {
+        80u8 => bytes_starts_with(tr, b"PASS ") || bytes_starts_with(tr, b"PASS:")
+            || bytes_starts_with(tr, b"PASSED ") || tr == b"PASS",
+        91u8 => bytes_starts_with(tr, b"[PASS] "),
+        45u8 => bytes_starts_with(tr, b"--- PASS:"),
+        111u8 => bytes_starts_with(tr, b"ok ") && !bytes_starts_with(tr, b"ok listed="),
+        226u8 => bytes_starts_with(tr, b"\xE2\x9C\x93 ") // "✓ "
+            || bytes_starts_with(tr, b"\xE2\x9C\x94 ") // "✔ "
+            || bytes_starts_with(tr, b"\xE2\x88\x9A "), // "√ "
+        _ => false,
+    }
+    head || match tr[tr.len - 1u64] {
+        107u8 => bytes_ends_with(tr, b" ... ok"),
+        68u8 => bytes_ends_with(tr, b" PASSED"),
+        93u8 => bytes_ends_with(tr, b"%]") && bytes_contains(tr, b" PASSED "),
+        _ => false,
+    }
+}
+
+priv fn has_passing_run(bytes: [u8], spans: [LineSpan]) -> bool {
+    let run: u64 = 0u64
+    for sp in spans {
+        let (s, e) = trim_ascii_bounds(bytes, sp.start, sp.content_end)
+        run = if is_passing_test_line(bytes[s..e]) { run + 1u64 } else { 0u64 }
+        if run >= MIN_PASS_RUN {
+            return true
+        }
+    }
+    false
+}
+
+/// First index at or after `from` that is not a passing line the runner rules leave alone.
+priv fn passing_run_end(
+    work: [u8],
+    spans: [LineSpan],
+    kind: LogKind,
+    alerts: [u64],
+    alert_from: u64,
+    from: u64,
+) -> u64 {
+    let next: u64 = alert_from
+    let j: u64 = from
+    while j < spans.len {
+        let (s, e) = trim_ascii_bounds(work, spans[j].start, spans[j].content_end)
+        let tr: [u8] = work[s..e]
+        if !is_passing_test_line(tr)
+            || range_has_alert(alerts, mut next, s, e)
+            || should_collapse_passing_or_progress(kind, tr, false, false)
+        {
+            break
+        }
+        j += 1u64
+    }
+    j
+}
+
+/// Shape of one line in a directory or search listing.
+@derive(std.Eq, Copy)
+priv enum ListKind {
+    /// Anything that is not a listing. Always kept.
+    Other,
+    /// Blank line, `total N`, `dir:` heading or bare name. Listed next to paths but no evidence by itself.
+    Filler,
+    LongEntry,
+    /// A path on its own, with the length of its prefix up to and including a build or vendor directory.
+    Path(u64),
+}
+
+/// `ls -l` entry: a type letter, nine permission letters, then a space or one ACL mark.
+priv fn is_ls_long_entry(raw: [u8]) -> bool {
+    if raw.len < 20u64 || !(raw[0] == 45u8 || raw[0] == 100u8 || raw[0] == 108u8 || raw[0] == 98u8
+        || raw[0] == 99u8 || raw[0] == 112u8 || raw[0] == 115u8)
+    {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < 10u64 {
+        let c: u8 = raw[i]
+        if !(c == 45u8 || c == 114u8 || c == 119u8 || c == 120u8 || c == 115u8 || c == 83u8 || c == 116u8 || c == 84u8) {
+            return false
+        }
+        i += 1u64
+    }
+    raw[10] == 32u8 || (raw[11] == 32u8 && (raw[10] == 43u8 || raw[10] == 46u8 || raw[10] == 64u8))
+}
+
+/// Length of `path` up to and including its first build or vendor directory, or 0 when it is not inside one.
+priv fn vendor_prefix_len(path: [u8]) -> u64 {
+    let at: u64 = 0u64
+    while at < path.len {
+        let slash: u64 = std.bytes.find_byte(path, at, path.len, 47u8)
+        if slash + 1u64 >= path.len {
+            return 0u64
+        }
+        let dir: [u8] = path[at..slash]
+        let vendor: bool = match dir.len {
+            4u64 => dir == b".git" || dir == b"dist",
+            5u64 => dir == b".venv" || dir == b".next",
+            6u64 => dir == b"target",
+            11u64 => dir == b"__pycache__",
+            12u64 => dir == b"node_modules",
+            _ => false,
+        }
+        if vendor {
+            return slash + 1u64
+        }
+        at = slash + 1u64
+    }
+    0u64
+}
+
+priv fn is_total_line(raw: [u8]) -> bool {
+    if raw.len < 7u64 || !bytes_starts_with(raw, b"total ") {
+        return false
+    }
+    raw[6] >= 48u8 && raw[6] <= 57u8 && std.bytes.find_byte(raw, 6u64, raw.len, 32u8) >= raw.len
+}
+
+/// Anything with spaces, quotes, operators or indentation is `Other`, so code, diagnostics and
+/// `path:line:text` search hits never count as listing lines.
+priv fn classify_listing_line(raw: [u8]) -> ListKind {
+    if raw.len == 0u64 || is_total_line(raw) {
+        return ListKind.Filler
+    }
+    if is_ls_long_entry(raw) {
+        return ListKind.LongEntry
+    }
+    let has_slash: bool = false
+    let has_letter: bool = false
+    let name_only: bool = true
+    let dot: u64 = raw.len
+    let i: u64 = 0u64
+    while i < raw.len {
+        let c: u8 = raw[i]
+        if c == 47u8 { // '/'
+            has_slash = true
+            dot = raw.len
+        } else if c == 46u8 { // '.'
+            dot = i
+        } else if ((c | 32u8) >= 97u8 && (c | 32u8) <= 122u8) || c >= 128u8 {
+            has_letter = true
+        } else if (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 || c == 43u8 { // digits - _ +
+        } else if c == 58u8 && i + 1u64 == raw.len && (has_slash || raw[0] == 46u8) { // `dir:` heading
+            return ListKind.Filler
+        } else if c == 64u8 || c == 126u8 || c == 44u8 || c == 35u8 || c == 36u8 || c == 37u8
+            || c == 40u8 || c == 41u8 || c == 91u8 || c == 93u8
+        { // @ ~ , # $ % ( ) [ ] occur in paths but not in a plain name
+            name_only = false
+        } else {
+            return ListKind.Other
+        }
+        i += 1u64
+    }
+    let last: u8 = raw[raw.len - 1u64]
+    if !has_letter || last == 44u8 || last == 40u8 || bytes_starts_with(raw, b"//") {
+        return ListKind.Other
+    }
+    if has_slash {
+        return ListKind.Path(vendor_prefix_len(raw))
+    }
+    if !name_only {
+        return ListKind.Other
+    }
+    // A bare name counts as a file only with an extension that starts with a letter, unlike `1.2.3`.
+    if dot + 1u64 < raw.len && raw.len - dot <= 11u64 && (raw[dot + 1u64] | 32u8) >= 97u8 && (raw[dot + 1u64] | 32u8) <= 122u8 {
+        return ListKind.Path(0u64)
+    }
+    ListKind.Filler
+}
+
+/// A lone `FAILED` between paths is a result, not a file. It ends the listing.
+priv fn is_alert_name(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < raw.len {
+        if alert_token_at(raw, i) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+const MIN_LISTING_LINES: u64 = 60u64
+const MIN_VENDOR_RUN: u64 = 10u64
+const MAX_WHOLE_LISTING: u64 = 80u64
+const LISTING_HEAD: u64 = 25u64
+const LISTING_TAIL: u64 = 15u64
+
+/// Last line (exclusive) of the run of paths starting at `from` that share its build or vendor directory.
+priv fn vendor_run_end(work: [u8], spans: [LineSpan], kinds: [ListKind], from: u64) -> u64 {
+    let .Path(plen) = kinds[from] else { return from }
+    if plen == 0u64 {
+        return from
+    }
+    let dir: [u8] = work[spans[from].start..spans[from].start + plen]
+    let j: u64 = from + 1u64
+    while j < spans.len {
+        let .Path(other) = kinds[j] else { break }
+        if other != plen || !match_exact_at(work, spans[j].start, dir) {
+            break
+        }
+        j += 1u64
+    }
+    j
+}
+
+/// Collapses build and vendor directory runs, and the middle of long path or `ls -l` listings. Every line
+/// that is not part of a listing stays. When every path is inside a vendor directory the agent asked for
+/// that directory, so its paths follow the plain listing rule.
+priv fn compact_listing(work: [u8], spans: [LineSpan]) -> Option<std.bytes.Bytes> {
+    if spans.len < MIN_VENDOR_RUN {
+        return .None
+    }
+    let kinds: Vec<ListKind> = Vec.with_capacity<ListKind>(spans.len)
+    let listed: u64 = 0u64
+    let blank: u64 = 0u64
+    let has_own_path: bool = false
+    let has_vendor_path: bool = false
+    for sp in spans {
+        let k = classify_listing_line(work[sp.start..sp.content_end])
+        match k {
+            .Path(plen) => {
+                listed += 1u64
+                if plen == 0u64 { has_own_path = true } else { has_vendor_path = true }
+            },
+            .LongEntry => { listed += 1u64 },
+            .Filler => { if sp.content_end == sp.start { blank += 1u64 } },
+            .Other => {},
+        }
+        kinds.push(k)
+    }
+    if listed < MIN_VENDOR_RUN {
+        return .None
+    }
+    let lines: u64 = spans.len - blank
+    let is_listing: bool = lines >= MIN_LISTING_LINES && listed * 10u64 >= lines * 7u64
+    if (!is_listing && !(has_own_path && has_vendor_path)) || bytes_contains(work, b"diff --git ") || bytes_starts_with(work, b"@@ ")
+        || bytes_contains(work, b"\n@@ ")
+    {
+        return .None
+    }
+
+    let out = std.bytes.Bytes.with_capacity(work.len)
+    let omitted: u64 = 0u64
+    let i: u64 = 0u64
+    while i < spans.len {
+        let vend: u64 = if has_own_path { vendor_run_end(work, spans, kinds.view_of(), i) } else { i }
+        if vend - i >= MIN_VENDOR_RUN {
+            let .Path(plen) = kinds[i] else { break }
+            out.push_str("... [")
+            out.push_u64(vend - i)
+            out.push_str(" paths in ")
+            out.push_bytes(work[spans[i].start..spans[i].start + plen])
+            out.push_str(" omitted by transfusion] ...\n")
+            omitted += vend - i
+            i = vend
+            continue
+        }
+        // The plain run up to the next vendor run or non-listing line. It ends on a path or an entry.
+        let end: u64 = i
+        let run_listed: u64 = 0u64
+        let j: u64 = i
+        while is_listing && j < spans.len && kinds[j] != ListKind.Other {
+            let vj: u64 = if has_own_path { vendor_run_end(work, spans, kinds.view_of(), j) } else { j }
+            if vj - j >= MIN_VENDOR_RUN {
+                break
+            }
+            // A short vendor run is part of the listing. Step over it whole so no line is scanned twice.
+            let step: u64 = if vj > j { vj - j } else { 1u64 }
+            if kinds[j] == ListKind.Filler {
+                if is_alert_name(work[spans[j].start..spans[j].content_end]) { break }
+            } else {
+                run_listed += step
+                end = j + step
+            }
+            j += step
+        }
+        let count: u64 = end - i
+        if count >= MAX_WHOLE_LISTING && run_listed * 10u64 >= count * 7u64 {
+            out.push_bytes(work[spans[i].start..spans[i + LISTING_HEAD - 1u64].end])
+            out.push_str("... [")
+            out.push_u64(count - LISTING_HEAD - LISTING_TAIL)
+            out.push_str(" listing lines omitted by transfusion] ...\n")
+            out.push_bytes(work[spans[end - LISTING_TAIL].start..spans[end - 1u64].end])
+            omitted += count - LISTING_HEAD - LISTING_TAIL
+            i = end
+            continue
+        }
+        let next: u64 = if j > i { j } else { i + 1u64 }
+        out.push_bytes(work[spans[i].start..spans[next - 1u64].end])
+        i = next
+    }
+    if omitted == 0u64 {
+        return .None
+    }
+    .Some(move out)
+}
+
+const MIN_SNAPSHOT_BYTES: u64 = 4096u64
+const MIN_SNAPSHOT_NODES: u64 = 20u64
+
+/// Whether `bytes` holds at least `want` accessibility node attributes (`[ref=` or `[box=`).
+priv fn has_snapshot_attrs(bytes: [u8], want: u64) -> bool {
+    let seen: u64 = 0u64
+    let needles: [[u8]; 2] = [b"[ref=", b"[box="]
+    let ni: u64 = 0u64
+    while ni < 2u64 {
+        let needle: [u8] = needles[ni]
+        ni += 1u64
+        let at: u64 = std.bytes.find(bytes, 0u64, bytes.len, needle)
+        while at < bytes.len {
+            seen += 1u64
+            if seen >= want {
+                return true
+            }
+            at = std.bytes.find(bytes, at + 5u64, bytes.len, needle)
+        }
+    }
+    false
+}
+
+/// `[box=x,y,w,h]` with plain numbers.
+priv fn is_box_attr(attr: [u8]) -> bool {
+    if attr.len < 13u64 || !bytes_starts_with(attr, b"[box=") {
+        return false
+    }
+    let commas: u64 = 0u64
+    for c in attr[5u64..attr.len - 1u64] {
+        if c == 44u8 {
+            commas += 1u64
+        } else if !((c >= 48u8 && c <= 57u8) || c == 45u8 || c == 46u8) {
+            return false
+        }
+    }
+    commas == 3u64
+}
+
+/// Roles a user can act on. Without a `[ref=]` their box is the only way to click them, so it stays.
+priv fn is_interactive_role(node: [u8]) -> bool {
+    let roles: [[u8]; 17] = [
+        b"button", b"link", b"textbox", b"input", b"checkbox", b"radio", b"combobox", b"tab", b"menuitem",
+        b"menuitemcheckbox", b"menuitemradio", b"option", b"switch", b"slider", b"searchbox", b"spinbutton", b"treeitem",
+    ]
+    let len: u64 = 0u64
+    while len < node.len && node[len] >= 97u8 && node[len] <= 122u8 {
+        len += 1u64
+    }
+    let i: u64 = 0u64
+    while i < 17u64 {
+        if roles[i] == node[0u64..len] {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// `- generic:` carrying only `[ref=]` and `[box=]`: no label, no state, no text of its own.
+priv fn is_layout_wrapper(line: [u8]) -> bool {
+    if !bytes_starts_with(line, b"- generic") {
+        return false
+    }
+    let p: u64 = 9u64
+    while match_exact_at(line, p, b" [ref=") || match_exact_at(line, p, b" [box=") {
+        let close: u64 = std.bytes.find_byte(line, p, line.len, 93u8)
+        if close >= line.len {
+            return false
+        }
+        p = close + 1u64
+    }
+    p + 1u64 == line.len && line[p] == 58u8
+}
+
+/// Appends one node without its `[box=]`. Only attributes before the node's `:` are looked at, and never
+/// inside a quoted name, so page text that looks like an attribute survives. Returns the boxes removed.
+priv fn push_without_boxes(mut out: std.bytes.Bytes, line: [u8]) -> u64 {
+    let keep_from: u64 = 0u64
+    let removed: u64 = 0u64
+    let quoted: bool = false
+    let p: u64 = 2u64
+    while p < line.len {
+        let c: u8 = line[p]
+        if quoted {
+            if c == 92u8 { p += 1u64 } else if c == 34u8 { quoted = false }
+        } else if c == 34u8 {
+            quoted = true
+        } else if c == 58u8 || c == 47u8 { // ':' ends the attributes, '/' starts a regex name or `/url`
+            break
+        } else if c == 91u8 {
+            let close: u64 = std.bytes.find_byte(line, p, line.len, 93u8)
+            if close >= line.len {
+                break
+            }
+            if line[p - 1u64] == 32u8 && is_box_attr(line[p..close + 1u64]) {
+                out.push_bytes(line[keep_from..p - 1u64])
+                keep_from = close + 1u64
+                removed += 1u64
+            }
+            p = close
+        }
+        p += 1u64
+    }
+    out.push_bytes(line[keep_from..line.len])
+    removed
+}
+
+/// Removes `[box=]` geometry and unlabeled `generic` wrappers from a browser accessibility snapshot. Every
+/// other node keeps its line, indentation and `[ref=]`. A wrapper is dropped only where its children still
+/// read as children of the right node, so a wrapper that separates two groups stays.
+priv fn compact_a11y_snapshot(work: [u8], spans: [LineSpan]) -> Option<std.bytes.Bytes> {
+    if work.len < MIN_SNAPSHOT_BYTES || !has_snapshot_attrs(work, MIN_SNAPSHOT_NODES) {
+        return .None
+    }
+    // Most lines must be tree nodes, so code or a patch that quotes a snapshot is left alone.
+    let nodes: u64 = 0u64
+    let filled: u64 = 0u64
+    for sp in spans {
+        let (s, e) = trim_ascii_bounds(work, sp.start, sp.content_end)
+        if s < e {
+            filled += 1u64
+            if match_exact_at(work, s, b"- ") { nodes += 1u64 }
+        }
+        if bytes_starts_with(work[sp.start..sp.content_end], b"diff --git ") || bytes_starts_with(work[sp.start..sp.content_end], b"@@ ") {
+            return .None
+        }
+    }
+    if nodes < MIN_SNAPSHOT_NODES || nodes * 10u64 < filled * 6u64 {
+        return .None
+    }
+
+    let out = std.bytes.Bytes.with_capacity(work.len + 160u64)
+    let boxes: u64 = 0u64
+    let wrappers: u64 = 0u64
+    // Indentation of the last kept node and whether it opened a subtree. `false` before the first node.
+    let has_prev: bool = false
+    let prev_indent: u64 = 0u64
+    let prev_opens: bool = false
+    for sp in spans {
+        let s: u64 = sp.start
+        while s < sp.content_end && work[s] == 32u8 {
+            s += 1u64
+        }
+        let line: [u8] = work[s..sp.content_end]
+        if !bytes_starts_with(line, b"- ") {
+            out.push_bytes(work[sp.start..sp.end])
+            has_prev = false
+            continue
+        }
+        let indent: u64 = s - sp.start
+        if is_layout_wrapper(line) && (!has_prev || prev_indent < indent || (prev_indent == indent && !prev_opens)) {
+            wrappers += 1u64
+            continue
+        }
+        out.push_bytes(work[sp.start..s])
+        if is_interactive_role(line[2u64..line.len]) && !bytes_contains(line, b" [ref=") {
+            out.push_bytes(line)
+        } else {
+            boxes += push_without_boxes(mut out, line)
+        }
+        out.push_bytes(work[sp.content_end..sp.end])
+        has_prev = true
+        prev_indent = indent
+        prev_opens = line[line.len - 1u64] == 58u8
+    }
+    if boxes == 0u64 && wrappers == 0u64 {
+        return .None
+    }
+    if work[work.len - 1u64] != 10u8 {
+        out.push_byte(10u8)
+    }
+    out.push_str("[transfusion: snapshot compacted, ")
+    out.push_u64(boxes)
+    out.push_str(" box attributes and ")
+    out.push_u64(wrappers)
+    out.push_str(" unlabeled generic wrappers omitted]\n")
+    .Some(move out)
+}
+
+/// Turns compacted text into an outcome behind the untouched `header`, or `.None` when it saves too little.
+priv fn finish_log_text(header: [u8], orig: [u8], compacted: [u8], had_ansi_or_cr: bool) -> Option<CompressOutcome> {
+    // Preserve absence of trailing newline if original had none.
+    let final_len: u64 = compacted.len
+    if orig.len > 0u64 && orig[orig.len - 1u64] != 10u8 && final_len > 0u64 && compacted[final_len - 1u64] == 10u8 {
+        final_len -= 1u64
+    }
+    let comp_text = std.text.from_utf8_lossy(compacted[0..final_len])
+    let orig_len: u64 = orig.len
+    let comp_len: u64 = comp_text.len()
+    let saves_enough: bool =
+        comp_len < orig_len
+        && (had_ansi_or_cr
+            || comp_len * 10u64 <= orig_len * 9u64
+            || orig_len - comp_len >= 128u64)
+    if !saves_enough || is_ws_only_str(comp_text) {
+        return .None
+    }
+    if header.len > 0u64 {
+        let whole = std.bytes.Bytes.with_capacity(header.len + comp_len)
+        whole.push_bytes(header)
+        whole.push_str(comp_text)
+        comp_text = std.text.from_utf8_lossy(whole.view_of())
+    }
+    Option.Some(CompressOutcome {
+        comp_text,
+        pass_name: "logs",
+        pass_ver: PIPELINE_PASS_VER,
+        changed: true,
+    })
+}
+
 priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
     if inp.has_explicit_range || inp.content.len() < 96u64 {
         return .None
@@ -765,7 +1353,12 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
         }
     }
 
-    let orig_bytes: [u8] = inp.content
+    let whole: [u8] = inp.content
+    let header: [u8] = whole[0..codex_exec_header_len(whole)]
+    let orig_bytes: [u8] = whole[header.len..whole.len]
+    if orig_bytes.len < 96u64 {
+        return .None
+    }
     // CRLF preservation only matters when the input has a `\r`; skip the marker scans otherwise.
     let preserve_crlf: bool =
         std.bytes.find_byte(orig_bytes, 0u64, orig_bytes.len, 13u8) < orig_bytes.len
@@ -784,15 +1377,31 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
         return .None
     }
 
+    if compact_a11y_snapshot(work, spans.view_of()) is .Some(snapshot) {
+        return finish_log_text(header, orig_bytes, snapshot.view_of(), cleaned.had_ansi_or_cr)
+    }
+
     let (kind, has_tp_frames, has_dup_warn, has_consec_dup) = detect_log_kind(work, spans.view_of())
+    if kind == LogKind.GenericCli {
+        if compact_listing(work, spans.view_of()) is .Some(listing) {
+            if finish_log_text(header, orig_bytes, listing.view_of(), cleaned.had_ansi_or_cr) is .Some(done) {
+                return .Some(done)
+            }
+        }
+    }
     if kind == LogKind.GenericCli
         && !cleaned.had_ansi_or_cr
         && !has_tp_frames
         && !has_dup_warn
         && !has_consec_dup
+        && !has_passing_run(work, spans.view_of())
     {
         return .None
     }
+    let is_test_kind: bool = kind != LogKind.JsBuildLint && kind != LogKind.Git && kind != LogKind.NativeBuild
+    let alerts: Vec<u64> = if is_test_kind { alert_offsets(work) } else { [] }
+    let next_alert: u64 = 0u64
+    let short_run_until: u64 = 0u64
 
     let out = std.bytes.Bytes.with_capacity(work.len)
     let omitted_pass: u64 = 0u64
@@ -902,12 +1511,32 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
         // A native build's last compile line before other output stays, naming the object it belongs to.
         if should_collapse_passing_or_progress(kind, tr, in_pytest_fail, false)
             && (kind != LogKind.NativeBuild || next_is_native_compile(work, spans.view_of(), i))
+            && !range_has_alert(alerts.view_of(), mut next_alert, ts, te)
         {
             flush_consec_dup(work, mut out, last_span, mut last_count, mut has_last)
             flush_tp_frames(work, mut out, mut tp_buf)
             omitted_pass += 1u64
             i += 1u64
             continue
+        }
+
+        // 1b. Runs of passing lines that no runner rule above recognizes keep their first 2 and last 1.
+        if i >= short_run_until && is_test_kind && !in_pytest_fail && !in_node_fail && is_passing_test_line(tr) {
+            let end: u64 = passing_run_end(work, spans.view_of(), kind, alerts.view_of(), next_alert, i)
+            if end >= i + MIN_PASS_RUN {
+                flush_omitted_pass(mut out, mut omitted_pass)
+                flush_tp_frames(work, mut out, mut tp_buf)
+                flush_consec_dup(work, mut out, last_span, mut last_count, mut has_last)
+                out.push_bytes(work[sp.start..spans[i + 1u64].end])
+                out.push_str("... [")
+                out.push_u64(end - i - 3u64)
+                out.push_str(" passing test lines omitted by transfusion] ...\n")
+                out.push_bytes(work[spans[end - 1u64].start..spans[end - 1u64].content_end])
+                out.push_byte(10u8)
+                i = end
+                continue
+            }
+            short_run_until = end
         }
 
         // 2. Third-party / stdlib stack frame collapsing
@@ -1001,29 +1630,7 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
         out.push_str("]\n")
     }
 
-    // Preserve absence of trailing newline if original had none.
-    let out_view: [u8] = out.view_of()
-    let final_len: u64 = out_view.len
-    if orig_bytes.len > 0u64 && orig_bytes[orig_bytes.len - 1u64] != 10u8 && final_len > 0u64 && out_view[final_len - 1u64] == 10u8 {
-        final_len -= 1u64
-    }
-    let comp_text = std.text.from_utf8_lossy(out_view[0..final_len])
-    let orig_len: u64 = inp.content.len()
-    let comp_len: u64 = comp_text.len()
-    let saves_enough: bool =
-        comp_len < orig_len
-        && (cleaned.had_ansi_or_cr
-            || comp_len * 10u64 <= orig_len * 9u64
-            || orig_len - comp_len >= 128u64)
-    if !saves_enough || is_ws_only_str(comp_text) {
-        return .None
-    }
-    Option.Some(CompressOutcome {
-        comp_text,
-        pass_name: "logs",
-        pass_ver: PIPELINE_PASS_VER,
-        changed: true,
-    })
+    finish_log_text(header, orig_bytes, out.view_of(), cleaned.had_ansi_or_cr)
 }
 
 /// Pass 1 — Build, Test & CLI Log Compactor (Safe Mode).
