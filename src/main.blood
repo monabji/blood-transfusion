@@ -463,7 +463,8 @@ Proxy options
                             aggressive (+tool schemas), passthrough (telemetry only)
   --passthrough             Alias for --mode passthrough
   --standard-tier           Downgrade OpenAI/Codex priority/fast service_tier to default (saves 50% on Astra)
-  --lean                    Run only. Apply balanced auto-compact window (160K Claude / 130K Codex + standard tier)
+  --keepalive               Opt-in 5m cache keepalive for active >=80K Anthropic sessions (max_tokens=1 read pings)
+  --lean                    Run only. Apply balanced auto-compact window (200K Claude / 130K Codex + standard tier)
   --no-db                   Disable SQLite persistence
   --record                  Record sanitized request and response traces
   --record-max-bytes N      Limit each recorded body (default 20971520)

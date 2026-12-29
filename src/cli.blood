@@ -197,6 +197,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
             match arg {
                 "--passthrough" => { cfg.mode = .Passthrough; continue },
                 "--standard-tier" => { cfg.standard_tier = true; continue },
+                "--keepalive" => { cfg.keepalive = true; continue },
                 "--preserve-repair-targets" => {
                     return .Err("--preserve-repair-targets is unavailable pending durable session policy and memo replay")
                 },
