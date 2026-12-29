@@ -4,11 +4,14 @@ namespace site.view
 priv fn install(s: site.core.State) -> str {
     let by = s.get("by", "script")
     let (text, note) = match by {
-        "source" => (site.data.SOURCE, "Builds it on your own machine. You need Blood v0.0.24."),
+        "node" => (site.data.NODE, "Runs with Node.js 18+ on Linux, macOS (builds from source), and Windows through WSL."),
+        "brew" => (site.data.BREW, "Installs via Homebrew on Linux from monabji/tap."),
+        "wsl" => (site.data.WSL, "Run this in PowerShell or Command Prompt on Windows. It installs Blood Transfusion inside your default WSL Linux environment."),
+        "source" => (site.data.SOURCE, "Builds it on your own machine (also used on macOS). You need Blood v0.0.24."),
         "agent" => (site.data.ASK_AGENT, "Paste this into Claude Code, Codex, OpenCode or Gemini and let it do the work."),
-        _ => (site.data.SCRIPT, "Open the Terminal app, paste this in and press enter. It checks the download before installing it."),
+        _ => (site.data.SCRIPT, "Prebuilt for Linux (x86_64 and ARM64) with SHA-256 verification. Falls back to source build on macOS."),
     }
-    let out = choices("by", by, [("script", "One command"), ("agent", "Ask your agent"), ("source", "From source")])
+    let out = choices("by", by, [("script", "curl"), ("node", "Node"), ("brew", "Homebrew"), ("wsl", "Windows (WSL)"), ("agent", "Ask your agent"), ("source", "From source")])
     let code = site.core.esc(text)
     out.push("<div class='cmd' data-copybox><code>$code</code><button type='button' data-copy>Copy</button></div><p class='gloss'>$note</p>")
     out

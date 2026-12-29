@@ -5,6 +5,10 @@ namespace site.data
 
 pub const VERSION: str = "0.1.0"
 pub const REPO: str = "https://github.com/monabji/blood-transfusion"
+pub const SITE: str = "https://monabji.github.io/blood-transfusion/"
 pub const SCRIPT: str = "curl -fsSL https://raw.githubusercontent.com/monabji/blood-transfusion/main/install.sh | sh"
+pub const NODE: str = "npx --yes github:monabji/blood-transfusion"
+pub const BREW: str = "brew install monabji/tap/transfusion"
+pub const WSL: str = "wsl -e sh -c \"curl -fsSL https://raw.githubusercontent.com/monabji/blood-transfusion/main/install.sh | sh\""
 pub const SOURCE: str = "git clone https://github.com/monabji/blood-transfusion && cd blood-transfusion && blood pkg fetch && blood build --release -o ~/.local/bin/transfusion"
-pub const ASK_AGENT: str = "Install Blood Transfusion for me from github.com/monabji/blood-transfusion. Run the install script, then tell me to run transfusion."
+pub const ASK_AGENT: str = "Install Blood Transfusion for me from github.com/monabji/blood-transfusion. On macOS or Linux run install.sh, or on Windows run it through WSL, then tell me to run transfusion."

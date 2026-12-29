@@ -8,17 +8,20 @@ pub struct Study {
     pub job: str
     pub cost_alone: f64
     pub cost_with: f64
+    pub solved: str
 }
 
-pub const STUDIES: [Study; 8] = [
-    Study { model: "Claude Haiku 5.5", job: "14-question code reviews", cost_alone: 3.31190, cost_with: 1.00509 },
-    Study { model: "Claude Sonnet 5.6", job: "Quick fixes, with fewer tools", cost_alone: 1.09598, cost_with: 0.57762 },
-    Study { model: "DeepSeek v4.1 Flash", job: "50 coding tasks", cost_alone: 0.26316, cost_with: 0.16266 },
-    Study { model: "Gemini Helium", job: "12 coding tasks", cost_alone: 1.30524, cost_with: 0.90372 },
-    Study { model: "GPT-6 Luna", job: "14-question code reviews", cost_alone: 0.09724, cost_with: 0.07119 },
-    Study { model: "Muse Ember 1.1", job: "50 coding tasks", cost_alone: 0.15812, cost_with: 0.13169 },
-    Study { model: "Claude Opus 5.6", job: "12 coding tasks", cost_alone: 4.25030, cost_with: 3.91233 },
-    Study { model: "Claude Sonnet 5.6", job: "50 coding tasks", cost_alone: 8.91237, cost_with: 8.46350 },
+pub const STUDIES: [Study; 10] = [
+    Study { model: "Claude Haiku 5.5", job: "14-turn code reviews", cost_alone: 3.31190, cost_with: 1.00509, solved: "111/112" },
+    Study { model: "SubQ Savant 1.5 (OpenRouter)", job: "9 live bug fixes", cost_alone: 0.05580348, cost_with: 0.02097272, solved: "9/9" },
+    Study { model: "Claude Sonnet 5.6", job: "Bug fixes, lean tools", cost_alone: 1.09598, cost_with: 0.57762, solved: "6/8" },
+    Study { model: "Claude Haiku 5.5", job: "Bug fixes, lean tools", cost_alone: 0.06641, cost_with: 0.04039, solved: "6/8" },
+    Study { model: "DeepSeek v4.1 Flash", job: "50 live bug fixes", cost_alone: 0.26316, cost_with: 0.16266, solved: "50/50" },
+    Study { model: "Gemini Helium", job: "12 live bug fixes", cost_alone: 1.30524, cost_with: 0.90372, solved: "11/12" },
+    Study { model: "GPT-6 Luna", job: "14-turn code reviews", cost_alone: 0.09724, cost_with: 0.07119, solved: "54/56, up from 49/56" },
+    Study { model: "Muse Ember 1.1", job: "50 live bug fixes", cost_alone: 0.15812, cost_with: 0.13169, solved: "49/50" },
+    Study { model: "Claude Opus 5.6", job: "12 live bug fixes", cost_alone: 4.25030, cost_with: 3.91233, solved: "11/12" },
+    Study { model: "Claude Sonnet 5.6", job: "50 live bug fixes", cost_alone: 8.91237, cost_with: 8.46350, solved: "47/50" },
 ]
 
 /// The same filters written in three languages and run over the same messages.
@@ -41,26 +44,63 @@ pub struct Quiz {
     pub with: u64
 }
 
-pub const QUIZZES: [Quiz; 7] = [
+pub const QUIZZES: [Quiz; 8] = [
     Quiz { model: "Claude Haiku 5.5", job: "review questions", total: 112, alone: 111, with: 111 },
     Quiz { model: "GPT-6 Luna", job: "review questions", total: 56, alone: 49, with: 54 },
     Quiz { model: "DeepSeek v4.1 Flash", job: "coding tasks", total: 50, alone: 50, with: 50 },
+    Quiz { model: "SubQ Savant 1.5 (OpenRouter)", job: "live bug fixes", total: 9, alone: 9, with: 9 },
     Quiz { model: "Muse Ember 1.1", job: "coding tasks", total: 50, alone: 50, with: 49 },
     Quiz { model: "Gemini Helium", job: "coding tasks", total: 12, alone: 11, with: 11 },
     Quiz { model: "Claude Sonnet 5.6", job: "coding tasks", total: 50, alone: 47, with: 47 },
     Quiz { model: "Claude Opus 5.6", job: "coding tasks", total: 12, alone: 11, with: 11 },
 ]
 
-/// Installed size in megabytes, largest first. Measured with `du` on Linux in December 2026.
-pub struct App {
-    pub name: str
-    pub mb: f64
-    pub label: str
+/// Live A/B latency: median TTFT (ms) and total wall time (s), alone vs with Transfusion.
+pub struct Latency {
+    pub model: str
+    pub tasks: u64
+    pub ttft_alone: f64
+    pub ttft_with: f64
+    pub wall_alone: f64
+    pub wall_with: f64
 }
 
-pub const APPS: [App; 4] = [
-    App { name: "VS Code", mb: 1137.0, label: "1,137 MB" },
-    App { name: "Chromium", mb: 452.0, label: "452 MB" },
-    App { name: "Spotify", mb: 409.0, label: "409 MB" },
-    App { name: "Blood Transfusion", mb: 11.59, label: "11 MB" },
+pub const LATENCIES: [Latency; 6] = [
+    Latency { model: "DeepSeek v4.1 Flash", tasks: 50, ttft_alone: 3155.0, ttft_with: 2145.5, wall_alone: 1876.85, wall_with: 1581.18 },
+    Latency { model: "Muse Ember 1.1", tasks: 50, ttft_alone: 2557.5, ttft_with: 1957.0, wall_alone: 1694.12, wall_with: 1457.41 },
+    Latency { model: "SubQ Savant 1.5 (OpenRouter)", tasks: 9, ttft_alone: 2255.0, ttft_with: 1774.0, wall_alone: 253.40, wall_with: 191.14 },
+    Latency { model: "Gemini Helium", tasks: 12, ttft_alone: 3078.0, ttft_with: 2632.0, wall_alone: 426.67, wall_with: 391.61 },
+    Latency { model: "Claude Sonnet 5.6", tasks: 50, ttft_alone: 1527.0, ttft_with: 1510.0, wall_alone: 1027.63, wall_with: 1017.08 },
+    Latency { model: "Claude Opus 5.6", tasks: 12, ttft_alone: 1444.5, ttft_with: 1517.5, wall_alone: 273.99, wall_with: 262.68 },
 ]
+
+/// 15-turn prompt-cache replay (SQLite restarted at turn 8): 37 cache checkpoints.
+pub struct PrefixMode {
+    pub mode: str
+    pub breaks: u64
+    pub naive_breaks: u64
+    pub total: u64
+}
+
+pub const PREFIX_MODES: [PrefixMode; 4] = [
+    PrefixMode { mode: "passthrough", breaks: 0, naive_breaks: 0, total: 37 },
+    PrefixMode { mode: "safe", breaks: 0, naive_breaks: 0, total: 37 },
+    PrefixMode { mode: "balanced", breaks: 0, naive_breaks: 9, total: 37 },
+    PrefixMode { mode: "aggressive", breaks: 0, naive_breaks: 9, total: 37 },
+]
+
+/// 500-payload Balanced session replay across three engines.
+pub struct ReplayEngine {
+    pub name: str
+    pub p95_us: f64
+    pub rss_mib: f64
+}
+
+pub const REPLAY_ENGINES: [ReplayEngine; 3] = [
+    ReplayEngine { name: "Blood", p95_us: 1607.0, rss_mib: 183.8 },
+    ReplayEngine { name: "Node.js", p95_us: 30029.0, rss_mib: 521.3 },
+    ReplayEngine { name: "Python", p95_us: 68484.0, rss_mib: 258.3 },
+]
+
+pub const REPLAY_BYTES_BEFORE: f64 = 134236832.0
+pub const REPLAY_BYTES_AFTER: f64 = 24534542.0

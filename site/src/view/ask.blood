@@ -8,9 +8,9 @@ priv fn lower(s: str) -> str {
     out.to_str() ?? ""
 }
 
-/// True when every word of `query` appears somewhere in the question, its id or either answer.
+/// True when every word of `query` appears somewhere in the question, its id or its answer.
 priv fn matches(q: site.data.Qa, query: str) -> bool {
-    let hay = lower("${q.id} ${q.ask} ${q.plain} ${q.dev}")
+    let hay = lower("${q.id} ${q.ask} ${q.answer}")
     for word in lower(query).split(" ") {
         if word.len() > 0 && !hay.contains(word) { return false }
     }
@@ -32,7 +32,7 @@ priv fn ask(s: site.core.State) -> str {
             if q.group != g || !matches(q, query) { continue }
             found += 1
             let open = if q.id == linked || query.len() > 2 && found == 1 { " open" } else { "" }
-            list.push("<details id='${q.id}'$open><summary>${q.ask}</summary>${site.page.both(q.plain, q.dev)}</details>")
+            list.push("<details id='${q.id}'$open><summary>${q.ask}</summary><div>${q.answer}</div></details>")
         }
         if list.len() > 0 { out.push("<section><h2>${site.data.GROUPS[g]}</h2><div>$list</div></section>") }
         if g % 2 == 1 { out.push("</div>") }

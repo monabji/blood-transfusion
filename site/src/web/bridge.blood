@@ -3,8 +3,8 @@
 /// carries HTML back out. It makes no decisions about content.
 namespace site.web
 
-/// Runs in the head, before the first paint, so the page never flashes the wrong wording.
-pub const BEFORE_PAINT: str = r##"document.documentElement.classList.add("js");try{document.documentElement.dataset.tone=localStorage.tone||"plain"}catch{}"##
+/// Runs in the head, before the first paint, so nothing that needs JavaScript flashes in or out.
+pub const BEFORE_PAINT: str = r##"document.documentElement.classList.add("js")"##
 
 pub const BRIDGE: str = r##"(() => {
 const html = document.documentElement, base = html.dataset.base;
@@ -85,21 +85,26 @@ const exhibit = (el) => {
 };
 
 /* Things that need no Blood */
-const tone = (t) => {
-  html.dataset.tone = t;
-  $$("[data-tone-set]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.toneSet === t));
-};
-tone(html.dataset.tone || "plain");
 document.addEventListener("click", async (e) => {
-  const t = e.target.closest("[data-tone-set]"), c = e.target.closest("[data-copy]"), f = e.target.closest("[data-film]");
-  if (t) { tone(t.dataset.toneSet); try { localStorage.tone = t.dataset.toneSet; } catch {} }
+  const c = e.target.closest("[data-copy]"), f = e.target.closest("[data-film]");
   if (c) {
     const label = c.textContent;
     try { await navigator.clipboard.writeText(c.closest("[data-copybox]").querySelector("code").textContent); c.textContent = "Copied"; }
     catch { c.textContent = "Selected"; getSelection().selectAllChildren(c.closest("[data-copybox]").querySelector("code")); }
     setTimeout(() => { c.textContent = label; }, 1600);
   }
-  if (f) { const box = f.parentElement, v = box.querySelector(".full"); box.classList.add("on"); box.querySelector(".tease").pause(); v.play(); v.focus(); }
+  if (f) { const box = f.parentElement, v = box.querySelector(".full"); box.classList.add("on"); box.querySelector(".tease").pause(); v.play(); v.focus({ preventScroll: true }); }
+});
+
+/* The picture on Home loops. It rests when it is out of sight, paused, or motion is unwelcome */
+$$("video[data-loop]").forEach((v) => {
+  const button = document.querySelector("[data-still]");
+  let still = matchMedia("(prefers-reduced-motion: reduce)").matches, seen = true;
+  const go = () => { if (still || !seen) v.pause(); else v.play().catch(() => {}); button.textContent = still ? "Play" : "Pause"; };
+  if (still) { v.removeAttribute("autoplay"); v.load(); }
+  button.addEventListener("click", () => { still = !still; go(); });
+  new IntersectionObserver((e) => { seen = e[0].isIntersecting; go(); }).observe(v);
+  go();
 });
 
 /* Silent clips play once when they come into view and rest on their last frame */

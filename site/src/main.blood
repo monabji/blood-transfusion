@@ -34,6 +34,10 @@ priv fn write_site() needs { std.sys.Fs } fails { std.sys.IoError } {
     write_page(site.page.questions())?
     write_page(site.page.benchmarks())?
     write_page(site.page.install())?
+    std.sys.write_text(std.path.join(DIST, "404.html"), site.page.document(site.page.not_found()))?
+    std.sys.write_text(std.path.join(DIST, "sitemap.xml"), site.page.sitemap())?
+    let robots = "User-agent: *\nAllow: /\nSitemap: ${site.data.SITE}sitemap.xml\n"
+    std.sys.write_text(std.path.join(DIST, "robots.txt"), robots)?
     std.sys.write_text(std.path.join(DIST, "site.css"), site.style.sheet())?
     std.sys.write_text(std.path.join(DIST, "bridge.js"), site.web.BRIDGE)?
 }

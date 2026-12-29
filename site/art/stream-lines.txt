@@ -1,0 +1,16 @@
+Downloading 212 of 981 [===>      ] Downloading 213 of 981 [===>
+PASS login test 1   PASS login test 2   PASS login test 3
+09:14:02 heartbeat ok   09:14:03 heartbeat ok   09:14:04 ok
+You asked: why did checkout charge $4200 for a $42 order?
+node_modules/left-pad/index.js  node_modules/is-odd/index.js
+npm warn deprecated inflight@1.0.6   npm warn deprecated glob@7
+Reading cart.ts again   Reading cart.ts again   Reading cart.ts
+sha512-Kx9fQ2vT7mLw0PzRb4uYcE8hNsJ1aGd6oViXt3==   sha512-Zp5kW
+FAIL checkout test   should cost $42.00   charged $4200.00
+PASS search test 1   PASS search test 2   PASS search test 3
+Downloading 214 of 981 [====>     ] Downloading 215 of 981 [====
+09:14:05 heartbeat ok   09:14:06 heartbeat ok   09:14:07 ok
+cart.ts, line 42:   total = price * 100
+Compiling serde v1.0.219   Compiling syn v2.0.101   Compiling
+Reading cart.ts again   Reading cart.ts again   Reading cart.ts
+PASS profile test 1   PASS profile test 2   PASS settings test 1

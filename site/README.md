@@ -19,7 +19,7 @@ The WebAssembly step needs `wasm-ld` from LLD 23, on your PATH or unpacked into 
 
 | To change | Edit |
 | --- | --- |
-| Install commands | `src/data/install.blood` (the Homebrew one is a placeholder) |
+| Install commands | `src/data/install.blood` (curl, Node, Homebrew, WSL) |
 | Benchmark figures | `src/data/bench.blood`, taken from `../BENCHMARKS.md` |
 | Questions and answers | `src/data/faq.blood` |
 | Charts | `src/view/charts.blood`, with every number in `src/data/bench.blood` |

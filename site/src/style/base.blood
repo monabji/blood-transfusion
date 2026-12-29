@@ -34,8 +34,8 @@ button{cursor:pointer}
 
 /* Tabs */
 .top{position:absolute;inset:0 0 auto;z-index:10;display:flex;align-items:baseline;justify-content:space-between;gap:2rem;padding:1.5rem var(--edge)}
-.mark{font:600 1.5rem/1 var(--serif);text-decoration:none;letter-spacing:-.01em;white-space:nowrap}
-.tabs{display:flex;gap:clamp(1rem,2.2vw,2.2rem);font-size:.98rem}
+.mark{font:600 clamp(1.5rem,1.15vw,2rem)/1 var(--serif);text-decoration:none;letter-spacing:-.01em;white-space:nowrap}
+.tabs{display:flex;gap:clamp(1rem,2.2vw,2.2rem);font-size:clamp(.98rem,.8vw,1.3rem)}
 .tabs a{text-decoration:none;position:relative;padding:.35rem 0;white-space:nowrap}
 .tabs a::after{content:"";position:absolute;left:0;right:0;bottom:0;height:2px;background:currentColor;transform:scaleX(0);transform-origin:left;transition:transform .35s cubic-bezier(.2,.7,.1,1)}
 .tabs a:hover::after,.tabs [aria-current]::after{transform:none}
@@ -46,7 +46,7 @@ button{cursor:pointer}
 #sheet a{font:500 clamp(2.8rem,13vw,4.6rem)/1.08 var(--serif);text-decoration:none}
 #sheet [aria-current]{color:var(--clot)}
 #sheet button{position:absolute;top:1.5rem;right:var(--edge);background:none;border:0;text-decoration:underline;text-underline-offset:.3em}
-@media(max-width:820px){.tabs{display:none}.menu{display:block}}
+@media(max-width:960px){.tabs{display:none}.menu{display:block}}
 
 /* Command box */
 .cmd{display:flex;align-items:stretch;border:1px solid var(--rule);background:rgba(0,0,0,.55);max-width:100%}
@@ -56,13 +56,7 @@ button{cursor:pointer}
 .go{display:inline-block;background:var(--art);color:var(--bone);text-decoration:none;font-weight:600;padding:.95rem 1.6rem;transition:background .2s}
 .go:hover{background:#d30f24}
 
-/* Wording switch */
-.tone{display:inline-flex;border:1px solid var(--rule)}
-.tone button{border:0;background:none;padding:.6rem 1.1rem;color:var(--soft);transition:background .25s,color .25s}
-.tone button[aria-pressed=true]{background:var(--ink);color:var(--page)}
-[data-tone=plain] .dev,[data-tone=dev] .plain{display:none}
-
-.foot{display:flex;flex-wrap:wrap;gap:1rem 3rem;justify-content:space-between;padding:1.6rem var(--edge);border-top:1px solid var(--rule);font-size:.95rem;color:var(--soft)}
+.foot{display:flex;flex-wrap:wrap;gap:1rem 3rem;justify-content:space-between;padding:1.6rem var(--edge);border-top:1px solid var(--rule);font-size:clamp(.95rem,.76vw,1.25rem);color:var(--soft)}
 .foot p{margin:0}
 .foot p+p{display:flex;gap:1.6rem}
 

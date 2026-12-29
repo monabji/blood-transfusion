@@ -1,28 +1,25 @@
 namespace site.page
 
-/// The junk going under the press, the launch film, three pictures of what it does, and how to get it.
+/// One picture that shows the whole idea, then the film next to the proof.
 pub fn home() -> Page {
-    let cmd = command(site.data.SCRIPT)
+    let cmd = exhibit("install", "", hidden("by", "script"))
     let how = href(.Home, .How)
     let ask = href(.Home, .Questions)
     let bench = href(.Home, .Benchmarks)
-    let main = r##"<section class="hero"><video src="media/press.mp4" poster="media/press-start.webp" data-end="media/press-end.webp" muted playsinline autoplay preload="auto" aria-hidden="true" tabindex="-1"></video>
-<div><h1>Crush your AI bill.</h1><p class="pitch">Every time you message a coding agent, it sends the AI a mountain of junk, and you pay for all of it. Blood Transfusion crushes the junk first.</p>"##
-    main.push("$cmd<p class=\"under\">Free. Works with Claude Code, Codex, OpenCode and Gemini.</p></div></section>\n")
-    main.push(r##"<section class="film" aria-label="Launch film"><video class="tease" src="media/title.mp4" poster="media/title-end.webp" data-end="media/title-end.webp" muted playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-<video class="full" src="media/film.mp4" preload="none" playsinline controls aria-label="The Blood Transfusion launch film"></video><button type="button" data-film>Play the film</button></section>
-<section class="paper"><img src="media/paper.webp" width="1920" height="1080" loading="lazy" alt="A tower of paper more than twice as tall as a door, next to a short red pile that reaches less than halfway up it">
-<p class="tag tall">Without it</p><p class="tag short">With it</p><p class="tag door">A door</p>
-<div><h2>What 500 messages look like on paper.</h2><p>Print what a coding agent sends in 500 messages and the pile is as tall as a double-decker bus. Crush the junk first and it comes up to your desk.</p>"##)
-    main.push("<p><a href=\"$how\">See where it all goes</a></p></div></section>\n")
-    main.push("<section class=\"tiny\"><div><h2>Crushes mountains. Weighs 11 MB.</h2><ul><li>Smaller than five seconds of 4K phone video.</li><li>Starts on less memory than one empty browser tab.</li><li>Cleans 350 messages in the blink of an eye.</li></ul></div>${site.view.sizes()}</section>\n")
-    main.push(r##"<section class="end"><div class="tubes"><video src="media/columns.mp4" poster="media/columns-end.webp" data-end="media/columns-end.webp" muted playsinline preload="none" aria-hidden="true" tabindex="-1"></video><p class="was"><b>$3.31</b>on its own</p><p class="now"><b>$1.01</b>with Transfusion</p></div>
-<div><h2>Same answers. 70% less.</h2><p>We gave Claude Haiku 5.5 the same code reviews twice. It got 111 of 112 questions right both times. The second time cost 70% less.</p>"##)
-    main.push("$cmd<p class=\"more\"><a href=\"$bench\">See every test</a><a href=\"${ask}#break\">Will it break my agent?</a><a href=\"${ask}#companies\">Why don't AI companies do this?</a></p></div></section>")
+    let main = r##"<section class="hero"><h1>Stop paying AI to read junk.</h1>
+<div class="scene"><video src="media/stream.mp4" poster="media/stream.webp" data-loop muted loop playsinline autoplay preload="auto" aria-hidden="true" tabindex="-1"></video>
+<p class="before">What your agent sends</p><p class="after">What the AI reads, with Transfusion</p></div>
+<div class="pitch"><p>Every time you message an AI agent, it sends your whole conversation again, junk included, and you pay for every word. Blood Transfusion is a small free app that takes the junk out first.</p>"##
+    main.push("$cmd<p class=\"under\">Works with Claude Code, Codex, OpenCode and Gemini.</p></div><button class=\"still\" type=\"button\" data-still>Pause</button></section>\n")
+    main.push(r##"<section class="proof"><div class="film" role="group" aria-label="Launch film"><video class="tease" src="media/title.mp4" poster="media/title-end.webp" data-end="media/title-end.webp" muted playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+<video class="full" src="media/film.mp4" preload="none" playsinline controls aria-label="The Blood Transfusion launch film"></video><button type="button" data-film>Play the film</button></div>
+<div class="words"><h2>Same answers. 70% less.</h2><p>Claude Haiku did the same code reviews twice and got 111 of 112 questions right both times. On its own it cost $3.31. With Transfusion it cost $1.01.</p>
+<ul><li>SubQ Savant 1.5 (OpenRouter) fixed all nine bugs in both runs and cost 62.4% less with Transfusion.</li><li>Takes up 11 MB, less than five seconds of 4K phone video.</li><li>Starts on less memory than one empty browser tab.</li><li>Cleans 350 messages in the blink of an eye.</li><li>Runs on your computer, with no account to make.</li></ul>"##)
+    main.push("<p class=\"more\"><a href=\"$how\">How it works</a><a href=\"${ask}#break\">Will it break my agent?</a><a href=\"${ask}#companies\">Why don't AI companies do this?</a><a href=\"$bench\">See every test</a></p></div></section>")
     Page {
         tab: .Home
-        title: "Blood Transfusion: crush your AI bill"
-        about: "Coding agents send a mountain of junk with every message, and you pay for all of it. Blood Transfusion is a tiny free app that crushes the junk first."
+        title: "Blood Transfusion: stop paying AI to read junk"
+        about: "AI agents send your whole conversation again with every message, junk included, and you pay for all of it. Blood Transfusion is a small free app that takes the junk out first."
         main
     }
 }

@@ -3,8 +3,11 @@ namespace site.page
 pub fn benchmarks() -> Page {
     let repo = site.data.REPO
     let get = href(.Benchmarks, .Install)
-    let main = lead("Benchmarks", "We gave agents the same work twice, once on their own and once with Blood Transfusion. The bars show what each job cost.")
+    let main = lead("Benchmarks", "We gave agents the same work twice, once on their own and once with Blood Transfusion. Every number comes from provider-billed usage and recorded replays.")
     main.push("<section class=\"part\" id=\"cost\"><h2>It costs less</h2>${site.view.costs()}</section>\n")
+    main.push("<section class=\"part\" id=\"ttft\"><h2>Faster first token & wall time</h2><p>Median time to first token (TTFT) across the live paired A/B coding runs, with total wall-time change underneath each model.</p>${site.view.ttft()}</section>\n")
+    main.push("<section class=\"part\" id=\"cache\"><h2>Prefix cache stays intact</h2><p>A 15-turn session replay with a SQLite restart at turn 8 across 37 cache checkpoints. Naive stateless filtering breaks 9 checkpoints in balanced and aggressive modes; Transfusion breaks zero.</p>${site.view.cache_proof()}</section>\n")
+    main.push("<section class=\"part\" id=\"replay\"><h2>500-payload engine replay</h2><p>The same Balanced filters replayed over 500 recorded payloads in Blood, Node.js, and Python.</p>${site.view.replay()}</section>\n")
     main.push("<section class=\"part split\"><div id=\"answers\"><h2>The answers stay right</h2><p>We marked every answer against a key. The number is how many were right.</p>${site.view.answers()}</div>")
     main.push("<div id=\"speed\"><h2>You won't feel it</h2><p>This is the time to clean one message about the size of a long build log. A blink takes about 100 milliseconds.</p>${site.view.speed()}</div></section>\n")
     main.push(next([("$repo/blob/main/BENCHMARKS.md", "Read every run on GitHub"), (get, "Install it")]))

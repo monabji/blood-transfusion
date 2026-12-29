@@ -4,19 +4,18 @@ namespace site.view
 priv const KEY: str = "<p class='key'><span class='ash'>Agent on its own</span><span class='red'>With Transfusion</span></p>"
 
 priv fn usd(x: f64) -> str {
-    let n = site.core.fixed(x, 2)
+    let n = site.core.fixed(x, if x < 0.1 { 5 } else { 2 })
     "$$$n"
 }
 
-/// What each job cost with Transfusion, as a share of what it cost without.
+/// What each job cost with Transfusion versus running the agent alone, in a table like the README.
 pub fn costs() -> str {
-    let out = "$KEY<ol class='bars'>"
+    let out = "<div class='table-wrap'><table class='bench'><thead><tr><th>Model</th><th>Benchmark</th><th class='num'>Cost before</th><th class='num'>Cost after</th><th class='num'>Saved</th><th class='num'>Solved</th></tr></thead><tbody>"
     for t in site.data.STUDIES {
-        let level = site.core.pct(t.cost_with, t.cost_alone)
-        let less = site.core.fixed((1.0 - t.cost_with / t.cost_alone) * 100.0, 0)
-        out.push("<li><span class='who'>${t.job}<em>${t.model}</em></span><span class='pipe'><i style='width:$level'></i></span><span class='val'><b>$less% less</b><em>${usd(t.cost_alone)} down to ${usd(t.cost_with)}</em></span></li>")
+        let less = site.core.fixed((1.0 - t.cost_with / t.cost_alone) * 100.0, 1)
+        out.push("<tr><td>${t.model}</td><td class='job'>${t.job}</td><td class='num'>${usd(t.cost_alone)}</td><td class='num'>${usd(t.cost_with)}</td><td class='num'><b>$less%</b></td><td class='num'>${t.solved}</td></tr>")
     }
-    out.push("</ol>")
+    out.push("</tbody></table></div>")
     out
 }
 
@@ -68,19 +67,6 @@ pub fn squeeze() -> str {
     "<div class='squeeze'><figure><figcaption>Your agent sends $before</figcaption><pre>$all</pre></figure><figure><figcaption>The AI reads $after</figcaption><pre>$left</pre></figure></div>"
 }
 
-/// Squares drawn to scale. The area of each one is the space the program takes on disk.
-pub fn sizes() -> str {
-    let out = "<figure class='sizes'><div>"
-    let most = site.data.APPS[0].mb
-    for a in site.data.APPS {
-        let side = site.core.fixed(std.f64.sqrt(a.mb / most), 4)
-        let us = if a.name == "Blood Transfusion" { " class='us'" } else { "" }
-        out.push("<p$us><i style='--s:$side'></i><span>${a.name}<em>${a.label}</em></span></p>")
-    }
-    out.push("</div><figcaption>The space each app takes up, drawn to scale.</figcaption></figure>")
-    out
-}
-
 /// Twelve blocks of one conversation and what the next message costs.
 /// Ten thousand tokens a block, at Claude Sonnet 5.6 prices of $0.10 cached and $2.00 fresh.
 priv fn row(name: str, changed: u64) -> str {
@@ -104,4 +90,67 @@ pub fn prefix() -> str {
 /// A message takes the outer tube when a filter fails.
 pub fn bypass() -> str {
     "<svg class='bypass' viewBox='0 0 600 210' role='img' aria-label='A tube from your agent to the AI, with a second tube that goes around the filters'><path class='wall' d='M10 140H590M10 140H120C150 140 140 40 190 40H410C460 40 450 140 480 140H590'/><path class='by' d='M120 140C150 140 140 40 190 40H410C460 40 450 140 480 140'/><path class='main' d='M10 140H590'/><rect x='215' y='106' width='170' height='68'/><text x='300' y='148'>Filters</text><text class='end' x='300' y='24'>If anything fails, the original goes this way</text><text class='end first' x='10' y='184'>Your agent</text><text class='end last' x='590' y='184'>The AI</text></svg>"
+}
+
+/// First-token and wall-time comparison across live paired A/B coding runs.
+pub fn ttft() -> str {
+    let max_ttft = 3155.0
+    let out = "$KEY<ol class='ttft'>"
+    for r in site.data.LATENCIES {
+        let a = site.core.pct(r.ttft_alone, max_ttft)
+        let w = site.core.pct(r.ttft_with, max_ttft)
+        let a_s = site.core.fixed(r.ttft_alone / 1000.0, 2)
+        let w_s = site.core.fixed(r.ttft_with / 1000.0, 2)
+        let wall_pct = (1.0 - r.wall_with / r.wall_alone) * 100.0
+        let wall_s = site.core.fixed(wall_pct, 1)
+        let speed_tag = if r.ttft_with < r.ttft_alone {
+            let x = site.core.fixed(r.ttft_alone / r.ttft_with, 2)
+            "$x× faster"
+        } else {
+            let x = site.core.fixed((r.ttft_with / r.ttft_alone - 1.0) * 100.0, 1)
+            "+$x%"
+        }
+        let timing = "TTFT ${r.ttft_alone} → ${r.ttft_with} ms, wall time ${site.core.fixed(r.wall_alone, 2)} → ${site.core.fixed(r.wall_with, 2)} s"
+        out.push("<li title='$timing'><span class='who'>${r.model}<em>${r.tasks} tasks, total time -$wall_s%</em></span><span class='two'><span class='pipe ash'><i style='width:$a'></i></span><b>${a_s}s</b><span class='pipe'><i style='width:$w'></i></span><b>${w_s}s</b></span><span class='gain'>$speed_tag</span></li>")
+    }
+    out.push("</ol>")
+    out
+}
+
+/// 37-checkpoint matrix showing Transfusion keeps every cache prefix intact across a restart.
+pub fn cache_proof() -> str {
+    let out = "<p class='key'><span class='red'>Prefix kept</span><span class='ash'>Cache break</span></p><ol class='matrix'>"
+    for m in site.data.PREFIX_MODES {
+        let cells_t = ""
+        let cells_n = ""
+        for i in 0..m.total {
+            let broken = m.naive_breaks > 0 && (i == 11 || i == 15 || i == 19 || i == 22 || i == 26 || i == 29 || i == 31 || i == 34 || i == 36)
+            cells_t.push("<i></i>")
+            cells_n.push(if broken { "<i class='brk'></i>" } else { "<i></i>" })
+        }
+        out.push("<li><span class='who'>${m.mode}<em>0 fail-open events</em></span><div class='tracks'><div><span class='lbl'>Transfusion</span><span class='dots'>$cells_t</span><b>${m.breaks}/${m.total}</b></div><div><span class='lbl'>Naive stateless</span><span class='dots'>$cells_n</span><b>${m.naive_breaks}/${m.total}</b></div></div></li>")
+    }
+    out.push("</ol>")
+    out
+}
+
+/// 500-payload Balanced replay: p95 latency, peak RSS, and total bytes sent.
+pub fn replay() -> str {
+    let p95_html = "<div class='r-card'><h3>p95 latency</h3><ol class='pairs'>"
+    let rss_html = "<div class='r-card'><h3>Peak memory</h3><ol class='pairs'>"
+    for e in site.data.REPLAY_ENGINES {
+        let kind = if e.name == "Blood" { "" } else { " ash" }
+        let pw = site.core.pct(e.p95_us, 68484.0)
+        let ms = site.core.fixed(e.p95_us / 1000.0, 1)
+        p95_html.push("<li><span class='who'>${e.name}</span><span class='two'><span class='pipe$kind'><i style='width:$pw'></i></span><b>$ms ms</b></span></li>")
+        let rw = site.core.pct(e.rss_mib, 521.3)
+        let mb = site.core.fixed(e.rss_mib, 1)
+        rss_html.push("<li><span class='who'>${e.name}</span><span class='two'><span class='pipe$kind'><i style='width:$rw'></i></span><b>$mb MiB</b></span></li>")
+    }
+    p95_html.push("</ol></div>")
+    rss_html.push("</ol></div>")
+    let kept_w = site.core.pct(site.data.REPLAY_BYTES_AFTER, site.data.REPLAY_BYTES_BEFORE)
+    let cut_pct = site.core.fixed((1.0 - site.data.REPLAY_BYTES_AFTER / site.data.REPLAY_BYTES_BEFORE) * 100.0, 1)
+    let b_html = "<div class='r-card'><h3>Bytes sent (500 payloads)</h3><ol class='pairs'><li><span class='who'>Original</span><span class='two'><span class='pipe ash'><i style='width:100%'></i></span><b>134.2 MB</b></span></li><li><span class='who'>Sent</span><span class='two'><span class='pipe'><i style='width:$kept_w'></i></span><b>24.5 MB</b></span></li></ol><p class='gloss'>$cut_pct% smaller payload volume.</p></div>"
+    "<div class='replay-grid'>$p95_html$rss_html$b_html</div>"
 }

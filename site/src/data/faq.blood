@@ -1,12 +1,11 @@
-/// Questions people ask, each answered twice: once in everyday words and once for developers.
+/// Questions people ask, answered in words that anyone who uses an agent can follow.
 namespace site.data
 
 pub struct Qa {
     pub id: str
     pub group: u64
     pub ask: str
-    pub plain: str
-    pub dev: str
+    pub answer: str
 }
 
 pub const GROUPS: [str; 4] = ["The basics", "Is it safe?", "Money", "How it works inside"]
@@ -14,127 +13,102 @@ pub const GROUPS: [str; 4] = ["The basics", "Is it safe?", "Money", "How it work
 pub const FAQ: [Qa; 25] = [
     Qa {
         id: "what", group: 0, ask: "What is Blood Transfusion?"
-        plain: "<p>It is a small program that sits on your computer between your AI agent and the company that runs the AI. When your agent sends something, Transfusion takes out the parts nobody needs and passes the rest along.</p><p>You keep using your agent exactly as before.</p>"
-        dev: "<p>A local HTTP proxy on 127.0.0.1:7777 that filters <code>tool_result</code> blocks before they reach the API and keeps the cached prefix identical from turn to turn. It is one native binary of about 11 MB, and it speaks Anthropic Messages, OpenAI Chat, OpenAI Responses and native Gemini.</p>"
+        answer: "<p>It is a small program that runs on your computer, between your AI agent and the company that runs the AI. When your agent sends something, Transfusion takes out the parts nobody needs and passes the rest along.</p><p>You keep using your agent exactly as before.</p>"
     },
     Qa {
         id: "how", group: 0, ask: "How does it work?"
-        plain: "<p>An agent has no memory. Each time you send a message, it sends the whole conversation again, including every file it opened and every log it printed. Transfusion looks at each new piece once, removes the junk, remembers the clean version, and uses that clean version every time after.</p><p><a href=\"../how/\">See what happens to one message</a></p>"
-        dev: "<p>Each <code>tool_result</code> goes through a chain of pure filters the first time it appears. The result is stored in SQLite under the session, the tool call id and a hash of the content, then replayed byte for byte on later turns. Cache markers get the storage time that fits the session.</p><p><a href=\"../under-the-hood/\">Try the filters yourself</a></p>"
+        answer: "<p>The AI has no memory between messages. So each time you write to your agent, it sends the whole conversation again, including every file it opened and every log it printed.</p><p>Transfusion looks at each new piece once, takes out the junk and saves the clean version. From then on it sends that clean version. <a href=\"../how/\">See what happens to one message</a></p>"
     },
     Qa {
         id: "students", group: 0, ask: "I don't write code. Is this for me?"
-        plain: "<p>Yes, if you use an agent such as Claude Code or Codex. Say yours reads your lecture notes and turns them into flash cards. Every time you ask for a change, it reads those notes again. Transfusion spots the repeats and sends only what changed.</p><p>You install it once and forget about it.</p>"
-        dev: "<p>The filters work on any tool output. Repeat reads become a diff against the last read, large CSV files keep their header and a sample of rows, and images pasted as base64 are swapped for a short note.</p>"
+        answer: "<p>Yes, if you use an agent such as Claude Code or Codex. Say yours reads your lecture notes and turns them into flash cards. Every time you ask for a change, it reads those notes again. Transfusion spots the repeats and sends only what changed.</p><p>You install it once and forget about it.</p>"
     },
     Qa {
         id: "agents", group: 0, ask: "Which agents does it work with?"
-        plain: "<p>Claude Code, Codex, OpenCode and Gemini. If you use more than one, a single install covers all of them.</p>"
-        dev: "<p>Claude Code, Codex, OpenCode and the Gemini CLI. Requests can go to Anthropic, OpenAI, Google, OpenCode Zen, OpenCode Go, DeepSeek or OpenRouter. Anything that lets you set a base URL for one of the four protocols can use the proxy.</p>"
+        answer: "<p>Claude Code, Codex, OpenCode and Gemini. If you use more than one, a single install covers all of them.</p><p>It works with models from Anthropic, OpenAI, Google, DeepSeek, OpenRouter and OpenCode.</p>"
     },
     Qa {
         id: "change", group: 0, ask: "Do I have to change how I work?"
-        plain: "<p>No. Open <code>transfusion</code>, turn it on, then use your agent as you always have.</p>"
-        dev: "<p>No. <code>transfusion on</code> adds the local address to the config your agent already reads, and <code>transfusion off</code> takes it out. <code>transfusion run -- claude</code> covers a single session without touching any config.</p>"
+        answer: "<p>No. Open <code>transfusion</code>, turn it on, then use your agent as you always have.</p><p>To try it on one session first, type <code>transfusion run -- claude</code>. That leaves your settings alone.</p>"
     },
     Qa {
         id: "platforms", group: 0, ask: "Will it run on my computer?"
-        plain: "<p>It runs on Macs and on Linux, on both older Intel machines and newer Apple ones.</p>"
-        dev: "<p>macOS and Linux, on x86_64 and arm64. The install script downloads a build for your machine and checks its SHA-256, or compiles from source when there is no build for it.</p>"
+        answer: "<p>Prebuilt binaries are available for Linux (x86_64 and ARM64), and on Windows through WSL. The installer verifies the SHA-256 checksum before installing.</p><p>On macOS, the installer falls back to building from source with Blood v0.0.24 and Git while native macOS release binaries are finalized.</p>"
     },
     Qa {
         id: "off", group: 0, ask: "How do I turn it off?"
-        plain: "<p>Run <code>transfusion</code> and press Space to turn it off. Your agent goes straight back to talking to the AI company on its own.</p>"
-        dev: "<p><code>transfusion off</code> removes its address from <code>~/.claude/settings.json</code>, <code>~/.codex/config.toml</code> and <code>opencode.json</code>. Everything else in those files stays as you left it.</p>"
+        answer: "<p>Run <code>transfusion</code> and press Space, or type <code>transfusion off</code>. Your agent goes straight back to talking to the AI company on its own.</p><p>Turning it on adds one address to your agent's settings. Turning it off takes that address out and leaves everything else as it was.</p>"
     },
     Qa {
         id: "break", group: 1, ask: "Will it break my agent?"
-        plain: "<p>No. Error messages, your own words and the parts of a file your agent asked for all go through untouched. If Transfusion ever hits something it can't handle, it steps aside and sends the original message, as if it wasn't there.</p><p>We gave Claude Haiku 112 questions about real code, with Transfusion and without. It got 111 right both times.</p>"
-        dev: "<p>Any error in parsing, storage or a filter forwards the original body. Failures and stack frames from your own code stay word for word. Kept code keeps its line numbers and whitespace, so edits still land on the right lines.</p><p>In 14-turn code reviews on Haiku 5.5, 111 of 112 answers were correct in both arms. Sonnet 5.6 solved 47 of 50 coding tasks in both, Muse Ember 1.1 solved 50 of 50 in both, and DeepSeek v4.1 Flash rose from 49 to 50 of 50.</p>"
+        answer: "<p>No. Error messages, your own words and the parts of a file your agent asked for all go through untouched. If Transfusion ever hits something it can't handle, it steps aside and sends the original message, as if it wasn't there.</p><p>We gave Claude Haiku 112 questions about real code, with Transfusion and without. It got 111 right both times. Claude Sonnet solved 47 of 50 coding tasks both times, and DeepSeek solved all 50 both times.</p>"
     },
     Qa {
         id: "answers", group: 1, ask: "Does the AI know less because of it?"
-        plain: "<p>It knows the same things with less noise around them. Four hundred lines saying a test passed become one line saying four hundred tests passed. The one that failed stays in full.</p>"
-        dev: "<p>Every cut leaves a marker that says what was removed and where, such as the line range and the names of the functions in it. The model can see there is more and ask for it.</p>"
+        answer: "<p>It knows the same things with less noise around them. Four hundred lines saying a test passed become one line saying four hundred tests passed. The one that failed stays in full.</p><p>Wherever something was cut, a short note says what it was, so the AI knows there is more and can ask for it.</p>"
     },
     Qa {
         id: "need", group: 1, ask: "What if my agent needs something that was taken out?"
-        plain: "<p>It asks for it. Wherever something was removed there is a short note saying what and where. When your agent goes back for that part, it gets all of it.</p>"
-        dev: "<p>A read with an explicit <code>offset</code> or <code>limit</code> skips every filter and passes through whole. The marker lists the exact line range to ask for.</p>"
+        answer: "<p>It asks for it. Wherever something was removed there is a short note saying what and where, down to the line numbers. When your agent goes back for that part, it gets all of it.</p>"
     },
     Qa {
         id: "crash", group: 1, ask: "What happens if something goes wrong?"
-        plain: "<p>Your original message is sent, unchanged. Transfusion is built so that the worst day it can have is the same as not having it.</p>"
-        dev: "<p>Every step on the request path fails open. Bad JSON, a locked database, a full disk or an error in a filter all end the same way, with the original bytes going upstream and the error in a local log.</p>"
+        answer: "<p>Your original message is sent, unchanged. A full disk, a garbled file or an error in one of its own rules all end the same way. The worst day it can have is the same as not having it.</p>"
     },
     Qa {
         id: "privacy", group: 1, ask: "Who can see my conversations?"
-        plain: "<p>You, and the AI company you already use. Transfusion runs on your computer and has no server of its own. It doesn't send anything about you to us or to anyone else.</p>"
-        dev: "<p>The proxy listens on 127.0.0.1 and talks only to the provider your agent was already calling. Its history lives in <code>~/.transfusion/transfusion.sqlite</code>. There is no telemetry.</p>"
+        answer: "<p>You, and the AI company you already use. Transfusion runs on your computer and has no server of its own. It doesn't send anything about you to us or to anyone else.</p><p>Its history is one file in your home folder, at <code>~/.transfusion/transfusion.sqlite</code>.</p>"
     },
     Qa {
         id: "keys", group: 1, ask: "What about my password or API key?"
-        plain: "<p>It passes straight through to the AI company and is never written down.</p>"
-        dev: "<p>API keys, cookies and bearer tokens are forwarded in the request and never logged, stored or shown in the app.</p>"
+        answer: "<p>It passes straight through to the AI company. Transfusion never saves it, logs it or shows it on screen.</p>"
     },
     Qa {
         id: "see", group: 1, ask: "Can I see what it removed?"
-        plain: "<p>Yes. Type <code>transfusion inspect last</code> and it shows you the last message before and after.</p>"
-        dev: "<p><code>transfusion inspect last --unified</code> prints a unified diff of the original and the sent text.</p>"
+        answer: "<p>Yes. Type <code>transfusion inspect last</code> and it shows you the last message before and after. Add <code>--unified</code> to see the changes line by line.</p>"
     },
     Qa {
         id: "save", group: 2, ask: "How much will I save?"
-        plain: "<p>Long sessions save the most, because that is where the junk piles up. In code reviews of 14 questions each, Claude Haiku cost about 41 cents a review on its own and 13 cents with Transfusion.</p><p>Type <code>transfusion audit</code> to have it look through your own past sessions, before you turn anything on.</p>"
-        dev: "<p>It depends on session length and how much tool output you generate. Fourteen-turn reviews on Haiku 5.5 cost 69.7% less, and 50 live coding tasks cost 10.6% less on DeepSeek v4.1 Flash, 8.0% less on Claude Opus 5.6 across 12 tasks, and 5.0% less on Claude Sonnet 5.6. <code>transfusion audit</code> reads your existing Claude Code, Codex and OpenCode logs offline and shows where your own money went.</p>"
+        answer: "<p>Long sessions save the most, because that is where the junk piles up. In code reviews of 14 questions each, Claude Haiku cost about 41 cents a review on its own and 13 cents with Transfusion.</p><p>On live bug fixes the bill fell by 62% on SubQ Savant 1.5, 38% on DeepSeek, 31% on Gemini, 17% on Muse Ember, 8% on Claude Opus and 5% on Claude Sonnet.</p><p>Type <code>transfusion audit</code> to have it look through your own past sessions, before you turn anything on.</p>"
     },
     Qa {
         id: "companies", group: 2, ask: "Why don't AI companies already do this?"
-        plain: "<p>They do the part they can. Most of them charge much less for text they have already seen. But they get your message after your agent has written it, and they can't quietly edit what a customer sent.</p><p>The best place to clean it is on your computer, before it leaves. That is also the one place that works the same for Claude, GPT and Gemini. And since AI companies charge by the amount of text, a shorter message is worth more to you than it is to them.</p>"
-        dev: "<p>Providers ship prompt caching, and some can clear old tool results on the server. Clearing changes the prefix, so everything after that point has to be cached again. Transfusion filters a result before it is cached for the first time, so there is nothing to rewrite later.</p><p>Each provider also sees only its own API. A local proxy covers all four protocols, can compare a file with the last time you read it, and follows rules you can open and read.</p>"
+        answer: "<p>They do the part they can. Most of them charge much less for text they have already seen. But they get your message after your agent has written it, and they can't quietly edit what a customer sent.</p><p>The best place to clean it is on your computer, before it leaves. That is also the one place that works the same for Claude, GPT and Gemini. And since AI companies charge by the amount of text, a shorter message is worth more to you than it is to them.</p>"
     },
     Qa {
         id: "already", group: 2, ask: "Doesn't my agent already clean up after itself?"
-        plain: "<p>It does once the conversation is nearly full. It stops, writes a summary, and carries on from that. Transfusion keeps the conversation small from the first message, so it takes longer to get there.</p>"
-        dev: "<p>Agents cut very long outputs at a fixed length and compact near the context limit, which takes a model call and rewrites the prefix. Transfusion works on each result as it arrives. In our Haiku reviews the largest prompt fell from 294,350 tokens to 123,596.</p>"
+        answer: "<p>It does once the conversation is nearly full. It stops, writes a summary, and carries on from that. Transfusion keeps the conversation small from the first message, so it takes longer to get there.</p><p>In our Claude Haiku reviews, the biggest message was less than half the size it would have been.</p>"
     },
     Qa {
         id: "plan", group: 2, ask: "I pay a monthly subscription. Does it still help?"
-        plain: "<p>Your monthly price stays the same. The change is in how much text each message carries, so your agent has less to read and long conversations take longer to fill up.</p>"
-        dev: "<p>Yes. It works with a Claude login and with Codex signed in through ChatGPT, using <code>transfusion run --codex-chatgpt -- codex</code>. You get smaller prompts and fewer compactions. The dollar figures in the app show what the same usage would cost at API prices.</p>"
+        answer: "<p>Your monthly price stays the same. The change is in how much text each message carries, so your agent has less to read and long conversations take longer to fill up.</p><p>It works with a Claude login and with Codex signed in through ChatGPT.</p>"
     },
     Qa {
         id: "free", group: 2, ask: "What does it cost?"
-        plain: "<p>Nothing. It is free, and anyone can read the code.</p>"
-        dev: "<p>Nothing. It is open source under Apache 2.0, with no account and no paid tier.</p>"
+        answer: "<p>Nothing. It is free and open source, with no account and no paid version. Anyone can read the code.</p>"
     },
     Qa {
         id: "otherai", group: 3, ask: "Does it use another AI to do the cleaning?"
-        plain: "<p>No. It follows fixed rules, like a mail room that throws out flyers and keeps letters. The same input always gives the same result, and there is nothing extra to pay for.</p>"
-        dev: "<p>No model calls. The filters are pure functions with no access to files, the network or the clock, which is why the same input gives the same bytes every time.</p>"
+        answer: "<p>No. It follows fixed rules, like a mail room that throws out flyers and keeps letters. The same input always gives the same result, and there is nothing extra to pay for.</p>"
     },
     Qa {
         id: "slow", group: 3, ask: "Does it slow my agent down?"
-        plain: "<p>You won't notice it. Cleaning a large message takes less than a third of a thousandth of a second. A blink takes three hundred times longer.</p>"
-        dev: "<p>A 200 KB request takes 321 microseconds at p95 in balanced mode the first time and 4 microseconds once its results are stored. Replies stream through without buffering.</p>"
+        answer: "<p>You won't notice it. Cleaning a large message takes less than a third of a thousandth of a second. A blink takes three hundred times longer.</p><p>Replies appear word by word, the same as they do now.</p>"
     },
     Qa {
         id: "token", group: 3, ask: "What is a token?"
-        plain: "<p>AI models read text in small pieces called tokens. One token is about three quarters of a word. AI companies count tokens to work out what you owe, a bit like a taxi meter.</p>"
-        dev: "<p>The unit models read and providers bill by. Transfusion takes its cost figures from the <code>usage</code> fields in the provider's own response.</p>"
+        answer: "<p>AI models read text in small pieces called tokens. One token is about three quarters of a word. AI companies count tokens to work out what you owe, a bit like a taxi meter.</p>"
     },
     Qa {
         id: "cache", group: 3, ask: "Why does it matter that the text stays the same?"
-        plain: "<p>AI companies keep a copy of what you sent a moment ago. If the next message starts with exactly the same text, that part costs about 20 times less on Claude Sonnet. Change one letter near the top and you pay the full price for everything below it.</p><p>So Transfusion cleans each piece once and never touches it again.</p>"
-        dev: "<p>Prompt caches match on an exact prefix. A filter that decides again on every turn will sooner or later decide differently and invalidate everything after that block. Transfusion stores its first decision and replays it. In a 15-turn recording with a restart in the middle, all 37 cache markers still matched.</p>"
+        answer: "<p>AI companies keep a copy of what you sent a moment ago. If the next message starts with exactly the same text, that part costs about 20 times less on Claude Sonnet. Change one letter near the top and you pay the full price for everything below it.</p><p>So Transfusion cleans each piece once and never touches it again.</p>"
     },
     Qa {
         id: "jump", group: 3, ask: "Why did one message suddenly cost so much more?"
-        plain: "<p>Something near the start of your conversation probably changed, and all of it was charged at the full price again. Type <code>transfusion inspect --cache-diff</code> and it will show you the exact words that did it.</p>"
-        dev: "<p>That is a cache bust. <code>transfusion inspect --cache-diff</code> shows the bytes that changed, which tool or block they came from, and what it cost. A common cause is a tool description with a live count in it, such as \"7 open issues\" turning into \"8 open issues\".</p>"
+        answer: "<p>Something near the start of your conversation probably changed, and all of it was charged at the full price again. A common cause is a tool that puts a live count in its description, such as \"7 open issues\" turning into \"8 open issues\".</p><p>Type <code>transfusion inspect --cache-diff</code> and it will show you the exact words that did it.</p>"
     },
     Qa {
         id: "blood", group: 3, ask: "Why is it written in Blood?"
-        plain: "<p>Blood is a programming language that makes small, fast programs. This website is written in it too, and the demo under the hood runs the same filters as the real thing.</p>"
-        dev: "<p>Blood tracks effects in its types, so the compiler can check that a filter never touches the disk, the network or the clock. It builds to one native binary, and to WebAssembly for the demo on this site.</p>"
+        answer: "<p>Blood is a programming language that makes small, fast programs. It also checks that the part doing the cleaning can never open your files or go online.</p><p>This website is written in it too, and the demo under the hood runs the same filters as the real thing.</p>"
     },
 ]

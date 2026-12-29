@@ -2,7 +2,7 @@
 namespace site.page
 
 @derive(Copy, Eq)
-pub enum Tab { Home, How, Hood, Questions, Benchmarks, Install }
+pub enum Tab { Home, How, Hood, Questions, Benchmarks, Install, NotFound }
 
 priv const TABS: [Tab; 6] = [.Home, .How, .Hood, .Questions, .Benchmarks, .Install]
 
@@ -15,6 +15,7 @@ pub fn Tab.slug(t: Tab) -> str {
         .Questions => "questions",
         .Benchmarks => "benchmarks",
         .Install => "install",
+        .NotFound => "404.html",
     }
 }
 
@@ -26,17 +27,20 @@ fn Tab.label(t: Tab) -> str {
         .Questions => "Questions",
         .Benchmarks => "Benchmarks",
         .Install => "Install",
+        .NotFound => "Page not found",
     }
 }
 
 /// Relative path from page `from` to page `to`, so the site works in any folder.
 pub fn href(from: Tab, to: Tab) -> str {
+    if from == .NotFound { return canonical(to) }
     let up = if from == .Home { "./" } else { "../" }
     if to == .Home { up } else { "$up${to.slug()}/" }
 }
 
 /// Relative path from page `from` to the site root.
 pub fn root(from: Tab) -> str {
+    if from == .NotFound { return site.data.SITE }
     if from == .Home { "" } else { "../" }
 }
 
@@ -47,23 +51,46 @@ priv fn links(at: Tab) -> str {
         let to = href(at, t)
         out.push("<a href=\"$to\"$here>${t.label()}</a>")
     }
+    out.push("<a href=\"${site.data.REPO}\" target=\"_blank\" rel=\"noopener noreferrer\">GitHub</a>")
     out
+}
+
+fn canonical(t: Tab) -> str {
+    let base = site.data.SITE
+    match t {
+        .Home => base,
+        .NotFound => "${base}404.html",
+        _ => "${base}${t.slug()}/",
+    }
+}
+
+pub fn sitemap() -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+    for t in TABS { out.push("  <url><loc>${canonical(t)}</loc></url>\n") }
+    out.push("</urlset>\n")
+    out
+}
+
+priv fn software(description: str) -> str {
+    let about = std.json.encode(description)
+    "<script type=\"application/ld+json\">\n{
+  \"@context\": \"https://schema.org\",
+  \"@type\": \"SoftwareApplication\",
+  \"name\": \"Blood Transfusion\",
+  \"description\": $about,
+  \"url\": \"${site.data.SITE}\",
+  \"operatingSystem\": \"Linux, macOS, Windows (WSL)\",
+  \"applicationCategory\": \"DeveloperApplication\",
+  \"offers\": {\"@type\": \"Offer\", \"price\": 0, \"priceCurrency\": \"USD\"},
+  \"license\": \"https://spdx.org/licenses/Apache-2.0.html\",
+  \"codeRepository\": \"${site.data.REPO}\"
+}\n</script>\n"
 }
 
 /// A command with a button that copies it.
 pub fn command(text: str) -> str {
     let code = site.core.esc(text)
     "<div class=\"cmd\" data-copybox><code>$code</code><button type=\"button\" data-copy>Copy</button></div>"
-}
-
-/// The switch between everyday wording and technical wording.
-pub fn tone_switch() -> str {
-    r##"<div class="tone" role="group" aria-label="Wording"><button type="button" data-tone-set="plain" aria-pressed="true">Plain English</button><button type="button" data-tone-set="dev" aria-pressed="false">For developers</button></div>"##
-}
-
-/// One explanation written twice. The switch decides which is shown.
-pub fn both(plain: str, dev: str) -> str {
-    "<div class=\"plain\">$plain</div><div class=\"dev\">$dev</div>"
 }
 
 /// An interactive exhibit. `controls` goes in the form that holds the state, and `state` is
@@ -101,13 +128,21 @@ pub fn document(p: Page) -> str {
     let menu = links(p.tab)
     let early = site.web.BEFORE_PAINT
     let repo = site.data.REPO
+    let site_url = site.data.SITE
     let home_url = href(p.tab, .Home)
     let get = href(p.tab, .Install)
     let ask = href(p.tab, .Questions)
-    let out = "<!doctype html>\n<html lang=\"en\" data-base=\"$up\" data-tone=\"plain\">\n<head>\n<meta charset=\"utf-8\">\n"
+    let out = "<!doctype html>\n<html lang=\"en\" data-base=\"$up\">\n<head>\n<meta charset=\"utf-8\">\n"
     out.push("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>$title</title>\n")
     out.push("<meta name=\"description\" content=\"$about\">\n<meta name=\"theme-color\" content=\"#000000\">\n")
-    out.push("<meta property=\"og:title\" content=\"$title\">\n<meta property=\"og:description\" content=\"$about\">\n<meta property=\"og:image\" content=\"${up}og.png\">\n")
+    out.push("<meta property=\"og:title\" content=\"$title\">\n<meta property=\"og:description\" content=\"$about\">\n<meta property=\"og:image\" content=\"${site_url}og.png\">\n<meta name=\"twitter:card\" content=\"summary_large_image\">\n")
+    let url = canonical(p.tab)
+    let robots = if p.tab == .NotFound { "noindex" } else { "index, follow" }
+    let alt = "Blood Transfusion — Stop paying AI to read junk."
+    out.push("<link rel=\"canonical\" href=\"$url\">\n<meta name=\"robots\" content=\"$robots\">\n")
+    out.push("<meta property=\"og:url\" content=\"$url\">\n<meta property=\"og:type\" content=\"website\">\n<meta property=\"og:site_name\" content=\"Blood Transfusion\">\n<meta property=\"og:image:alt\" content=\"$alt\">\n")
+    out.push("<meta name=\"twitter:title\" content=\"$title\">\n<meta name=\"twitter:description\" content=\"$about\">\n<meta name=\"twitter:image\" content=\"${site_url}og.png\">\n<meta name=\"twitter:image:alt\" content=\"$alt\">\n")
+    if p.tab == .Home { out.push(software(p.about)) }
     out.push("<link rel=\"icon\" href=\"${up}icon.svg\" type=\"image/svg+xml\">\n")
     out.push("<link rel=\"preload\" href=\"${up}fonts/caslon-condensed.woff2\" as=\"font\" type=\"font/woff2\" crossorigin>\n")
     out.push("<link rel=\"preload\" href=\"${up}fonts/archivo.woff2\" as=\"font\" type=\"font/woff2\" crossorigin>\n")
