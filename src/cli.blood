@@ -59,6 +59,7 @@ pub enum CliAction {
     Inspect(InspectArgs),
     Stats(StatsArgs),
     Receipt(ReceiptArgs),
+    Lean(LeanArgs),
     Probe,
     BenchSpike,
     BenchReplay(BenchReplayArgs),
@@ -130,8 +131,9 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
     let inspect = first == "inspect"
     let stats = first == "stats"
     let receipt = first == "receipt"
+    let lean = first == "lean"
     let named_proxy = first == "proxy"
-    let proxy = !inspect && !stats && !receipt
+    let proxy = !inspect && !stats && !receipt && !lean
     if first == "probe" || first == "bench-spike" || first == "--version" || first == "demo" || first == "status" {
         if args.len != 1 { return .Err("unexpected argument; see transfusion --help") }
         if first == "probe" { return .Ok(.Probe) }
@@ -144,6 +146,10 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
     let io = InspectOptions { width: 0 }
     let so = StatsOptions { width: 0 }
     let ro = ReceiptOptions {}
+    let lo = LeanOptions {}
+    let lean_claude_dir = ""
+    let lean_codex_dir = ""
+    let lean_agents_dir = ""
     let short_cache = false
     let no_title = false
     let local_tools = false
@@ -194,6 +200,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         if inspect && arg == "--full" { io.full = true; continue }
         if inspect && arg == "--unified" { io.unified = true; continue }
         if stats && arg == "--json" { so.json = true; continue }
+        if lean && arg == "--json" { lo.json = true; continue }
         if receipt && (arg == "--markdown" || arg == "--md") { ro.markdown = true; continue }
 
         // Only named value options can consume the next token. Never echo unknown input.
@@ -206,6 +213,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
             "--width" => inspect || stats,
             "--block" => inspect,
             "--days" => stats,
+            "--claude-dir" | "--codex-dir" | "--agents-skills-dir" => lean,
             "--session" | "--since" => receipt,
             "--port" | "--mode" | "--record-max-bytes" | "--upstream"
             | "--anthropic-upstream" | "--openai-upstream" => proxy,
@@ -266,6 +274,9 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
                 let .Some(n) = cli_integer(value, 1, 36500) else { return .Err("--days expects 1..36500") }
                 so.days = n
             },
+            "--claude-dir" => { lean_claude_dir = value.clone() },
+            "--codex-dir" => { lean_codex_dir = value.clone() },
+            "--agents-skills-dir" => { lean_agents_dir = value.clone() },
             "--block" => {
                 let .Some(n) = cli_integer(value, 0, std.u64.MAX) else { return .Err("--block expects a non-negative integer") }
                 io.block_filter = .Some(n)
@@ -296,6 +307,15 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
     }
     if receipt {
         return .Ok(.Receipt(ReceiptArgs { db_path: cfg.db_path, opts: ro, color_choice, copy }))
+    }
+    if lean {
+        return .Ok(.Lean(LeanArgs {
+            claude_dir: lean_claude_dir,
+            codex_dir: lean_codex_dir,
+            agents_skills_dir: lean_agents_dir,
+            opts: lo,
+            color_choice,
+        }))
     }
     if run {
         if i == args.len || args[i].len() == 0 { return .Err("run requires a command, e.g. transfusion run -- claude") }

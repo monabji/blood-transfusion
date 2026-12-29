@@ -447,6 +447,7 @@ priv fn usage_text() -> str {
   transfusion inspect [req_id|last] [--block N] [--width W] [--full] [--unified]
   transfusion stats [--days N] [--project NAME] [--json] [--width W]
   transfusion receipt [--markdown|--md] [--since today|7d|30d|all] [--session last] [--copy]
+  transfusion lean [--json] [--claude-dir PATH] [--codex-dir PATH]
   transfusion probe                  Check Anthropic and OpenAI connectivity
   transfusion bench replay (--corpus PATH | --from-db PATH) [--mode MODE] [--iters N] [--warmup N] [--out PATH]
   transfusion bench cache-check --trajectory PATH [--mode MODE] [--restart-turn N] [--out PATH]
@@ -607,6 +608,11 @@ pub fn main() -> u8 {
                 run_stats_command(stats.db_path, stats.project, opts)
             },
             .Receipt(receipt) => receipt_command(receipt),
+            .Lean(lean) => {
+                let args = lean
+                args.opts.color = resolve_color_enabled(args.color_choice, 1)
+                run_lean_command(args)
+            },
             .BenchReplay(r) => bench_replay(r),
             .BenchCacheCheck(c) => bench_cache_check(c),
             .BenchSpike => try {
