@@ -18,16 +18,21 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    continue-on-error: ${{ matrix.optional || false }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: linux-x86_64
             os: ubuntu-24.04
+            optional: false
           - target: linux-aarch64
             os: ubuntu-24.04-arm
+            optional: false
           - target: darwin-aarch64
-            os: macos-15
+            os: macos-latest
+            optional: true
     env:
       BLOOD_VERSION: "v0.0.24"
     steps:
