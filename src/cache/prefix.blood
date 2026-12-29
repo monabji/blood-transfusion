@@ -5,6 +5,8 @@ pub const MAX_SNAPSHOT_BYTES: u64 = 1_048_576 // 1 MiB
 /// Total time one request waits for stored blocks. Only a cache miss waits at all, and giving up costs the
 /// provider's prompt cache, which is far more expensive than this.
 priv const DB_READ_THROUGH_TIMEOUT_NS: u64 = 50_000_000u64
+// At four bytes per estimated token, allow at most 1,600 vision tokens per omitted image.
+priv const IMAGE_DEDUP_EST_BYTES_CAP: u64 = 6_400u64
 priv const TOOLS_POLICY_KEY: str = "__session_tools_policy__"
 priv const TOOLS_MIN_MEMO_KEY: str = "__session_tools_min_v1__"
 priv const SYS_POLICY_KEY: str = "__session_sys_policy__"
@@ -50,6 +52,7 @@ pub struct BlockCompression {
 /// Original wire span of a quoted tool result or a complete image object.
 pub struct ToolResultTarget {
     pub is_image: bool = false,
+    pub pin_unchanged: bool = false,
     pub tool_use_id: str,
     pub block_key: str,
     pub tool_name: str,
@@ -937,12 +940,12 @@ priv fn has_image_target(targets: Vec<ToolResultTarget>) -> bool {
 }
 
 priv fn add_image_target(
-    mut targets: Vec<ToolResultTarget>, turn: u64, elem: u64, start: u64, end: u64, move hash: str,
+    mut targets: Vec<ToolResultTarget>, turn: u64, elem: u64, start: u64, end: u64, move hash: str, marked: bool,
 ) {
     // The ordinal also distinguishes parallel tool results and reused call ids.
     let key = "img:$turn.${targets.len()}:$elem"
     targets.push(ToolResultTarget {
-        is_image: true, tool_use_id: "image", block_key: key, tool_name: "", file_path: "",
+        is_image: true, pin_unchanged: marked, tool_use_id: "image", block_key: key, tool_name: "", file_path: "",
         meta_known: false, has_explicit_range: false, is_error: false, is_multi_part: true,
         turn_index: turn, span_start: start, span_end: end, content_hash: hash, orig_bytes: end - start,
     })
@@ -1062,9 +1065,9 @@ priv fn scan_tool_result_array_content(
                 if !is_text_el || el_type != "input_text" { return true }
                 if elem_idx == 0u64 { elem_idx += 1u64; continue }
             }
-            if el_type == image_type && image.len() > 0u64 && text_count == 0u64 && !marked
+            if el_type == image_type && image.len() > 0u64 && text_count == 0u64
                 && !meta.has_explicit_range && !meta.has_sensitive_path && !meta.ambiguous_path {
-                add_image_target(mut targets, turn_index, elem_idx, obj_start, arr_base + p.offset(), move image)
+                add_image_target(mut targets, turn_index, elem_idx, obj_start, arr_base + p.offset(), move image, marked)
             }
             if !user_images && is_text_el && is_valid_quoted_span(body, t_start, t_end) {
                 targets.push(ToolResultTarget {
@@ -2083,20 +2086,24 @@ priv fn scan_gemini_function(
             p.skip_value()?
         }
     }
-    if name.len() == 0u64 || data == 0u64 { return false }
+    if name.len() == 0u64 || (!call && data == 0u64) { return false }
     let seq = if call { st.calls.log.len() } else { st.gemini_responses }
     let key = if id.len() > 0u64 { "gid:$id" } else { "gcall:$name:$seq" }
     if call {
         if st.calls.index.contains_str(key) { return false }
         let meta = ToolCallMeta { name, meta_known: true }
-        parse_tool_input_meta(body[data..end], mut meta)?
-        push_span(mut st.ctx.tool_arg_spans, base + data, base + end)
+        if data != 0u64 {
+            parse_tool_input_meta(body[data..end], mut meta)?
+            push_span(mut st.ctx.tool_arg_spans, base + data, base + end)
+        }
         st.calls.insert(key, move meta)
         return true
     }
     st.gemini_responses += 1u64
     let meta = st.calls.lookup(key)
-    if (meta.meta_known && meta.name != name) || (!meta.meta_known && st.calls.log.len() > 0u64) { return false }
+    if !meta.meta_known || meta.name != name {
+        meta = ToolCallMeta { name: name.clone(), meta_known: false }
+    }
     let raw = body[data..end]
     let output = std.json.Pull.with_surrogates(raw, .Reject)
     output.enter_object()?
@@ -2171,9 +2178,15 @@ priv fn scan_gemini_content(body: [u8], mut p: std.json.Pull, mut st: ScanState)
         let obj_start = base + skip_json_ws(raw, parts.offset())
         parts.enter_object()?
         let image = ""
+        let marked = false
         let seen = false
         while true {
             let .Some(k) = parts.next_field_key()? else { break }
+            if std.json.key_eq(k, "cache_control") {
+                marked = true
+                parts.skip_value()?
+                continue
+            }
             let call = std.json.key_eq(k, "functionCall")
             if call || std.json.key_eq(k, "functionResponse") {
                 if seen || call != model || !scan_gemini_function(raw, mut parts, mut st, call, turn, part, base)? { return false }
@@ -2195,7 +2208,7 @@ priv fn scan_gemini_content(body: [u8], mut p: std.json.Pull, mut st: ScanState)
             seen = true
         }
         if image.len() > 0u64 {
-            add_image_target(mut st.targets, turn, part, obj_start, base + parts.offset(), move image)
+            add_image_target(mut st.targets, turn, part, obj_start, base + parts.offset(), move image, marked)
         }
         part += 1u64
     }
@@ -2935,6 +2948,11 @@ priv fn openai_array_prompt(body: [u8], raw: [u8]) -> str fails { std.json.Bad }
         }
     }
     last
+}
+
+// Preserve full wire lengths for prompt sizing. Only the billing estimate is capped.
+priv fn credited_bytes(is_image: bool, saved: u64) -> u64 {
+    if is_image { std.num.min<u64>(saved, IMAGE_DEDUP_EST_BYTES_CAP) } else { saved }
 }
 
 priv fn stripped_bytes(e: BlockCacheEntry) -> u64 {
@@ -3911,13 +3929,14 @@ priv fn resolve_scanned_request(
         if !replays { truncate_settled(mut settled, 0u64) }
     }
     let n_settled: u64 = settled.items.len()
-    for it in settled.items.view_of() {
+    for idx in 0..n_settled {
+        let it = settled.items[idx]
         match it.kind {
             .Cached => { res.cache_hits += 1u64 },
             .Credential | .SealedRaw => { res.cache_misses += 1u64 },
             .Bypassed | .Unsettled => (),
         }
-        res.replayed_stripped_bytes += it.stripped
+        res.replayed_stripped_bytes += credited_bytes(scan.targets[idx].is_image, it.stripped)
     }
     let fresh: Vec<FreshOutcome> = Vec.with_capacity<FreshOutcome>(n_targets - n_settled)
     let bases: Vec<u64> = Vec.with_capacity<u64>(n_targets - n_settled)
@@ -4279,15 +4298,18 @@ priv fn resolve_scanned_request(
                         fresh[i - n_settled].became_live = true
                     }
                 }
+                // The client may have removed the original from this branch. Never replay a
+                // dangling reference or credit it, but keep unrelated settled edits intact.
+                if t.is_image && !hit.unchanged && (!duplicate || hit.comp_text != image_stub(route, t.content_hash)) {
+                    i += 1u64
+                    continue
+                }
                 fresh[i - n_settled].kind = SettledKind.Cached
                 fresh[i - n_settled].edited = !hit.unchanged
                 if !hit.unchanged {
                     fresh[i - n_settled].stripped = hit.orig_bytes.saturating_sub(hit.comp_bytes)
                     if !is_readonly_route {
-                        res.replayed_stripped_bytes += hit.orig_bytes.saturating_sub(hit.comp_bytes)
-                    }
-                    if t.is_image && (!duplicate || hit.comp_text != image_stub(route, t.content_hash)) {
-                        return PrefixProcessResult { fail_open: true, orig_bytes: body.len, sent_bytes: body.len, model: res.model, stream: res.stream }
+                        res.replayed_stripped_bytes += credited_bytes(t.is_image, fresh[i - n_settled].stripped)
                     }
                     edits.push(RawSpanEdit {
                         start: t.span_start,
@@ -4308,8 +4330,11 @@ priv fn resolve_scanned_request(
                     continue
                 }
                 if t.is_image {
-                    let stub = if duplicate { image_stub(route, t.content_hash) } else { "" }
-                    let edit_idx: Option<u64> = if duplicate {
+                    // Even an empty store can be seeing a historical image after a restart or mode switch.
+                    let sent_whole = scan.last_assistant_end > 0u64 && t.span_end <= scan.last_assistant_end
+                    let omit = duplicate && !sent_whole && !t.pin_unchanged
+                    let stub = if omit { image_stub(route, t.content_hash) } else { "" }
+                    let edit_idx: Option<u64> = if omit {
                         edits.push(RawSpanEdit {
                             start: t.span_start, end: t.span_end, is_image: true,
                             is_raw_json: false, text: stub.clone(), raw_bytes: [],
@@ -4323,8 +4348,8 @@ priv fn resolve_scanned_request(
                             span_end: t.span_end, policy_slot: Option.None,
                             entry: BlockCacheEntry {
                                 pass_ver: transfusion.compress.PIPELINE_PASS_VER, pass_name: "dedup",
-                                orig_bytes: t.orig_bytes, comp_bytes: if duplicate { stub.len() } else { t.orig_bytes },
-                                comp_text: stub, unchanged: !duplicate,
+                                orig_bytes: t.orig_bytes, comp_bytes: if omit { stub.len() } else { t.orig_bytes },
+                                comp_text: stub, unchanged: !omit,
                             },
                         })
                     }
@@ -4618,7 +4643,10 @@ priv fn resolve_scanned_request(
                 let t = scan.targets[sb.target_idx]
                 if lost {
                     if t.is_image && !win.unchanged && win.comp_text != sb.entry.comp_text {
-                        return PrefixProcessResult { fail_open: true, orig_bytes: body.len, sent_bytes: body.len, model: res.model, stream: res.stream }
+                        // A concurrent stub is only safe if we independently staged that exact reference.
+                        if sb.edit_idx is .Some(eidx) { edits[eidx].text = "" }
+                        bi += 1u64
+                        continue
                     }
                     if sb.edit_idx is .Some(eidx) {
                         edits[eidx].text = if win.unchanged { "" } else { win.comp_text.clone() }
@@ -4632,7 +4660,7 @@ priv fn resolve_scanned_request(
                 if !is_readonly_route && !win.unchanged && win.comp_text.len() > 0u64 {
                     if t.is_image {
                         // Never materialize the original image as inspection text.
-                        let saved = t.orig_bytes.saturating_sub(win.comp_bytes)
+                        let saved = credited_bytes(true, t.orig_bytes.saturating_sub(win.comp_bytes))
                         res.pass_savings.dedup += saved
                         res.new_stripped_bytes += saved
                     } else if !t.has_sensitive_path {
@@ -4644,13 +4672,6 @@ priv fn resolve_scanned_request(
                 }
             }
             bi += 1u64
-        }
-    }
-
-    if store_missed && (route == .GoogleGemini || images.len() > 0u64) {
-        return PrefixProcessResult {
-            fail_open: true, store_missed: true, store_wait_ns: res.store_wait_ns,
-            orig_bytes: body.len, sent_bytes: body.len, model: res.model, stream: res.stream,
         }
     }
 

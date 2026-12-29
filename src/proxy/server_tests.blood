@@ -1535,7 +1535,7 @@ test "model loopback Sonnet 5.6 keeps the first screenshot and replays the dupli
         let stub = "{\"type\":\"text\",\"text\":\"[duplicate image omitted by transfusion: identical to earlier image in this session (sha256:${sha256_hex(data)[0..8u64]})]\"}"
         let short = two.replace(image, stub)
         assert wires[0] == "$head$turn]}" && wires[1] == "$head$turn$short]}" && wires[2] == "$head$turn$short$tail]}"
-        let saved = (image.len() - stub.len()).to_i64()
+        let saved = 6_400i64
         assert rows[0].saved_dedup_bytes == 0 && rows[1].saved_dedup_bytes == saved
         assert rows[2].saved_dedup_bytes == 0 && rows[2].replayed_stripped_bytes == saved
         provide { sql.sqlite.Open(db, .{}) } {

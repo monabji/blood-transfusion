@@ -2778,7 +2778,7 @@ test "image dedup splices whole objects on all four wires and settles exact lite
                 assert r.blocks_seen == 3u64 && r.blocks_modified == 1u64
                 let .Some(wire) = r.rewritten else { assert false; return }
                 assert std.text.from_utf8_lossy(wire.view_of()) == expected
-                let saved = img.len() - stub.len()
+                let saved = 6_400u64
                 assert r.pass_savings.dedup == (if i == 0u64 { saved } else { 0u64 })
                 assert r.replayed_stripped_bytes == (if i == 1u64 { saved } else { 0u64 })
             }
@@ -2824,5 +2824,138 @@ test "image dedup restores raw stubs from SQLite and reuses a 9 MB Gemini screen
         let b = process_request_prefix_mode(.GoogleGemini, "$big,{\"parts\":[{\"text\":\"continue\"}]}]}", "", "", .Safe, mu, .None)
         assert !a.fail_open && !b.fail_open && a.session_id == b.session_id && a.cache_misses == 1u64
         assert b.cache_hits == 1u64 && b.rewritten is .None && mu.with { mut st => st.checkpoints.resumed } == 1u64
+    }
+}
+
+test "cold image misses before a completed turn are pinned whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = dir.join("cold.sqlite")?
+        let img = "{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"${"YWJj".repeat(256u64)}\"}}"
+        let head = "{\"contents\":[{\"parts\":[{\"text\":\"look\"},$img,$img]},{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]}"
+        let body = "$head,{\"parts\":[$img]}]}"
+        let sent = w4b_lifetime(db, .GoogleGemini, .Safe, [body])
+        assert !sent[0].fail_open && sent[0].text.starts_with(head) && sent[0].text.contains("duplicate image omitted")
+        provide { sql.sqlite.Open(db, .{}) } {
+            let rows = sql.query_as<CompressedBlockRow>("SELECT * FROM compressed_blocks WHERE tool_use_id LIKE 'img:%' ORDER BY rowid", [])?
+            assert rows.len() == 3u64 && rows[0].unchanged == 1 && rows[1].unchanged == 1 && rows[2].unchanged == 0
+        }
+    }
+}
+
+test "moving cache_control off a duplicate image keeps its raw pin across restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = dir.join("marked.sqlite")?
+        let data = "YWJj".repeat(256u64)
+        let img = "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"$data\"}}"
+        let marker = r#""cache_control":{"type":"ephemeral"}"#
+        let marked = "{$marker,\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"$data\"}}"
+        let head = r#"{"messages":[{"role":"user","content":"look"},{"role":"user","content":[{"type":"tool_result","tool_use_id":"id","content":["#
+        let first = "$head$img,$marked]}]}]}"
+        let next = "$head$img,$img]}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"continue\",$marker}]}]}"
+        let a = w4b_lifetime(db, .AnthropicMessages, .Safe, [first.clone()])
+        assert !a[0].fail_open && a[0].text == first
+        provide { sql.sqlite.Open(db, .{}) } {
+            let rows = sql.query_as<CompressedBlockRow>("SELECT * FROM compressed_blocks WHERE tool_use_id LIKE 'img:%'", [])?
+            assert rows.len() == 2u64 && rows[0].unchanged == 1 && rows[1].unchanged == 1
+        }
+        let b = w4b_lifetime(db, .AnthropicMessages, .Safe, [next.clone()])
+        assert !b[0].fail_open && b[0].text == next && b[0].fresh == 0u64
+    }
+}
+
+test "Gemini dangling image stub leaves only the orphan raw and replays compressed text" {
+    let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+    defer { let _ = std.sync.Mutex.into_inner(move mu) }
+    let log = w4b_json_str(make_p3_pytest_log())
+    let data = "YWJj".repeat(256u64)
+    let img = "{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"$data\"}}"
+    let head = r#"{"contents":[{"parts":[{"text":"run"}]},{"role":"model","parts":[{"functionCall":{"name":"bash","args":{"command":"pytest"}}}]}"#
+    let prefix = "$head,{\"parts\":[{\"functionResponse\":{\"name\":\"bash\",\"response\":{\"result\":$log}}},"
+    let a = process_request_prefix_mode(.GoogleGemini, "$prefix$img,$img]}]}", "", "", .Safe, mu, .None)
+    assert !a.fail_open && a.blocks_modified == 2u64
+    // Replace the earlier screenshot, keeping the remaining image's ordinal and cache key.
+    let other = img.replace(data, "QUJD".repeat(256u64))
+    let b = process_request_prefix_mode(.GoogleGemini, "$prefix$other,$img]}]}", "", "", .Safe, mu, .None)
+    assert !b.fail_open && b.cache_hits == 2u64 && b.blocks_modified == 1u64
+    assert b.replayed_stripped_bytes == a.pass_savings.logs
+    let .Some(wire) = b.rewritten else { assert false; return }
+    let sent = std.text.from_utf8_lossy(wire.view_of())
+    assert sent.contains("passing/progress lines omitted") && sent.ends_with("$other,$img]}]}")
+}
+
+test "Gemini image sessions replay pinned tools and stubs on read timeout and failed save" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = dir.join("stall.sqlite")?
+        let data = "YWJj".repeat(256u64)
+        let img = "{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"$data\"}}"
+        let pad = " ".repeat(320u64)
+        let head = "{\"tools\":[{\"functionDeclarations\":[{\"name\":\"read\"}]$pad}],\"contents\":[{\"parts\":[{\"text\":\"look\"},$img,$img]}"
+        let healthy = std.sync.Atomic.new<bool>(true)
+        let ch = std.sync.Channel.new<StoreCommand>(64)
+        let stuck = std.sync.Channel.new<StoreCommand>(64)
+        scope {
+            let worker = fork { run_store_worker(db, true, healthy, ch) }
+            assert await_store_ready(ch)
+            for read in [true, false] {
+                let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+                defer { let _ = std.sync.Mutex.into_inner(move mu) }
+                let a = process_request_prefix_mode(.GoogleGemini, "$head]}", "", "", .Balanced, mu, .Some(ch))
+                let .Some(first) = a.rewritten else { assert false; continue }
+                let sent = std.text.from_utf8_lossy(first.view_of())
+                assert !a.fail_open && sent.contains("duplicate image omitted") && !sent.contains(pad)
+                mu.with { mut st => st.blocks_db_may_have_more = read }
+                let b = process_request_prefix_mode(.GoogleGemini, "$head,{\"parts\":[$img]}]}", "", "", .Safe, mu, .Some(stuck))
+                assert b.fail_open && b.store_missed && b.blocks_modified == 1u64
+                let .Some(next) = b.rewritten else { assert false; continue }
+                let wire = std.text.from_utf8_lossy(next.view_of())
+                assert save_first_extends(sent, wire) && wire.ends_with(",{\"parts\":[$img]}]}")
+            }
+            std.sync.Channel.close(ch)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.close_drain(move ch) { move c => release_store_command(move c) }
+        std.sync.Channel.close_drain(move stuck) { move c => release_store_command(move c) }
+    }
+}
+
+test "Gemini optional args and unmatched responses preserve Balanced declarations" {
+    let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+    defer { let _ = std.sync.Mutex.into_inner(move mu) }
+    let pad = " ".repeat(320u64)
+    let head = "{\"tools\":[{\"functionDeclarations\":[{\"name\":\"read\"}]$pad}],\"contents\":[{\"parts\":[{\"text\":\"look\"}]}"
+    let a = process_request_prefix_mode(.GoogleGemini, "$head]}", "", "", .Balanced, mu, .None)
+    assert !a.fail_open && a.pass_savings.tools == 320u64
+    let calls = r#",{"role":"model","parts":[{"functionCall":{"name":"read"}},{"functionCall":{"name":"read","id":"old","args":{"offset":4}}}]}"#
+    let replies = r#",{"role":"function","parts":[{"functionResponse":{"name":"read","id":"new","response":{"text":"a"}}},{"functionResponse":{"name":"other","id":"old","response":{"text":"b"}}}]}]}"#
+    let next = "$head$calls$replies"
+    let scan = scan_llm_request(.GoogleGemini, next, "")
+    assert !scan.fail_open && scan.targets.len() == 2u64 && scan.recent_tool_arg_spans.len() == 1u64
+    for t in scan.targets.view_of() { assert !t.meta_known && !t.has_explicit_range }
+    let b = process_request_prefix_mode(.GoogleGemini, next, "", "", .Balanced, mu, .None)
+    assert !b.fail_open && b.replayed_stripped_bytes == 320u64
+    let .Some(wire) = b.rewritten else { assert false; return }
+    assert std.text.from_utf8_lossy(wire.view_of()) == next.replace(pad, "")
+}
+
+test "image dedup removes 100 KiB from the wire but credits at most 1600 estimated tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = dir.join("vision.sqlite")?
+        let data = "YWJj".repeat(25_600u64)
+        let img = "{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"$data\"}}"
+        let body = "{\"contents\":[{\"parts\":[$img,$img]}]}"
+        let first = w4b_lifetime(db, .GoogleGemini, .Safe, [body.clone(), body.clone()])
+        assert !first[0].fail_open && first[0].text.len() + 100_000u64 < body.len()
+        assert first[0].fresh == 6_400u64 && first[0].saved.dedup == 6_400u64
+        assert first[1].text == first[0].text && first[1].replayed == 6_400u64 && first[1].fresh == 0u64
+        let cold = w4b_lifetime(db, .GoogleGemini, .Safe, [body])
+        assert cold[0].text == first[0].text && cold[0].replayed == 6_400u64 && cold[0].fresh == 0u64
     }
 }
