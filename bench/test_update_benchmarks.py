@@ -681,8 +681,8 @@ class TestRunV3ABHelpers(unittest.TestCase):
                 run_v3_ab.main(argv)
             self.assertEqual(calls, [
                 (tasks[1], "vanilla"),
-                (tasks[0], "vanilla"), (tasks[0], "transfusion"),
-                (tasks[1], "transfusion"), (tasks[1], "vanilla"),
+                (tasks[0], "transfusion"), (tasks[0], "vanilla"),
+                (tasks[1], "vanilla"), (tasks[1], "transfusion"),
             ])
             rows = [json.loads(line) for line in out_path.read_text().splitlines()]
             self.assertEqual(rows[:3], legacy)
@@ -695,6 +695,32 @@ class TestRunV3ABHelpers(unittest.TestCase):
             with mock.patch.object(run_v3_ab, "attempt", side_effect=fake_attempt), redirect_stdout(io.StringIO()):
                 run_v3_ab.main(argv)
             self.assertEqual(calls, [])
+
+    def test_arm_order_flips_across_reps_with_even_task_list(self):
+        all_tasks = [t.task_id for t in run_v3_ab.TASKS]
+        self.assertEqual(len(all_tasks), 24)
+        two = list(run_v3_ab.DEFAULT_TASKS[:2])
+        for tasks, task_argv in ((two, ["--tasks", *two]), (all_tasks, ["--all-tasks"])):
+            with self.subTest(tasks=len(tasks)), tempfile.TemporaryDirectory() as tmp:
+                out_path = Path(tmp) / "ab.jsonl"
+
+                def fake_attempt(args, task, arm):
+                    return _job(model=args.model, task=task.task_id, arm=arm)
+
+                with mock.patch.object(run_v3_ab, "attempt", side_effect=fake_attempt), \
+                        redirect_stdout(io.StringIO()):
+                    run_v3_ab.main([*task_argv, "--reps", "2", "--out", str(out_path)])
+                order = {}
+                for line in out_path.read_text().splitlines():
+                    row = json.loads(line)
+                    order.setdefault((row["task"], row["rep"]), []).append(row["arm"])
+
+                self.assertEqual(len(order), 2 * len(tasks))
+                first = run_v3_ab.parse_args(task_argv).pairs[0][0]
+                self.assertEqual(order[first, 0], ["vanilla", "transfusion"])
+                self.assertEqual(order[first, 1], ["transfusion", "vanilla"])
+                for task_id in tasks:
+                    self.assertEqual(order[task_id, 1], order[task_id, 0][::-1], msg=task_id)
 
     def _run_concurrent(self, extra_argv, tasks):
         """Run with --concurrency 3; the barrier only opens if three pairs are really in flight."""

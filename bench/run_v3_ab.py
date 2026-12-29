@@ -396,7 +396,7 @@ def main(argv=None):
         with lock:
             if stop_event.is_set():
                 return
-            missing_arms = [arm for arm in pair_order(index) if (task_id, rep, arm) not in done]
+            missing_arms = [arm for arm in pair_order((index % len(args.tasks)) + rep) if (task_id, rep, arm) not in done]
             if missing_arms and args.max_usd is not None:
                 message = stop_message(label)
                 if message:
