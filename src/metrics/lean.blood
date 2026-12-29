@@ -2,17 +2,32 @@ namespace transfusion
 
 // Lean start profiler (`transfusion lean`):
 // Measures what each tool, MCP server, and skill costs in startup tokens and real billed USD
-// across the user's local Claude Code and Codex session logs, and whether it was ever used.
+// across the user's local Claude Code, Codex and OpenCode records, and whether it was ever used.
 //
 // Attribution is strictly per-session: each MCP server, skill, or tool is billed ONLY for the
 // sessions in which it was actually present in the prompt (never max-extrapolated across sessions).
 //
 // Read-only and advisory: never modifies agent configs, never disables tools or skills, and
 // never logs or stores credentials or private conversation text.
+//
+// The same scan feeds `transfusion audit`, one report of where the money goes across all three agents.
 
 priv const LEAN_MAX_FILE_BYTES: u64 = 128_000_000u64
 priv const LEAN_MAX_SKILL_FILE_BYTES: u64 = 65_536u64
 priv const LEAN_MAX_FILES_PER_AGENT: u64 = 2048u64
+
+/// Auto-compact sizes that `transfusion tune` sets in its balanced profile. The audit replays logs against them.
+pub const COMPACT_CLAUDE_TOKENS: u64 = 160_000u64
+pub const COMPACT_CODEX_TOKENS: u64 = 130_000u64
+// Context left after a compaction and how much of it was still cached, from the medians of real Claude Code and
+// Codex compactions. The rest is written again at the full write price, which is why compacting too early costs more.
+priv const COMPACT_CLAUDE_LEFT: u64 = 62_000u64
+priv const COMPACT_CLAUDE_KEPT: u64 = 24_000u64
+priv const COMPACT_CODEX_LEFT: u64 = 45_000u64
+priv const COMPACT_CODEX_KEPT: u64 = 12_000u64
+priv const COMPACT_SUMMARY_TOKENS: u64 = 8_000u64
+/// A prompt that shrinks by 40% from above this size was compacted. Below it, the session was cleared.
+priv const COMPACT_REAL_FROM: u64 = 100_000u64
 
 @derive(std.Eq, std.Show, Copy)
 pub struct LeanOptions {
@@ -24,6 +39,8 @@ pub struct LeanArgs {
     pub claude_dir: str = "",
     pub codex_dir: str = "",
     pub agents_skills_dir: str = "",
+    pub opencode_config_dir: str = "",
+    pub opencode_data_dir: str = "",
     pub opts: LeanOptions = LeanOptions {},
     pub color_choice: ColorChoice = ColorChoice.Auto,
 }
@@ -41,6 +58,34 @@ pub struct LeanItem {
     pub est_tokens: u64 = 0,
     pub est_usd: f64 = 0.0,
     pub status: str = "unused", // "unused", "rare", "active"
+}
+
+/// Token totals over every counted request. `input` is uncached input only.
+@derive(std.Eq, std.Show, Copy)
+pub struct LeanUsage {
+    pub input: u64 = 0,
+    pub cache_read: u64 = 0,
+    pub cache_write: u64 = 0,
+    pub output: u64 = 0,
+    pub reasoning: u64 = 0,
+}
+
+/// Avoidable spend found while reading the logs, request by request.
+@derive(std.Eq, std.Show, Copy)
+pub struct LeanLeaks {
+    /// What five-minute cache writes on the conversation tail would have saved, less the rewrites after pauses.
+    pub hour_write_usd: f64 = 0.0,
+    /// What compacting at the balanced size would have saved, less the cost of those compactions.
+    pub compact_usd: f64 = 0.0,
+    pub compact_requests: u64 = 0,
+    /// Extra paid on Haiku 5.5 requests above its 100,000-token price step.
+    pub haiku_usd: f64 = 0.0,
+    pub haiku_requests: u64 = 0,
+    /// Extra paid for requests sent in Codex Fast mode. Only GPT-6.3 Astra's 2x rate is known.
+    pub fast_usd: f64 = 0.0,
+    pub fast_requests: u64 = 0,
+    /// Requests the agent recorded without a cost.
+    pub unpriced_requests: u64 = 0,
 }
 
 @derive(std.Eq, std.Show)
@@ -61,12 +106,17 @@ pub struct LeanAgentSummary {
     pub unused_total_usd: f64 = 0.0,
     pub rare_total_tokens: u64 = 0,
     pub rare_total_usd: f64 = 0.0,
+    pub usage: LeanUsage = LeanUsage {},
+    pub leaks: LeanLeaks = LeanLeaks {},
+    /// What couldn't be read, in one sentence.
+    pub note: str = "",
 }
 
 @derive(std.Eq, std.Show)
 pub struct LeanReport {
     pub claude: LeanAgentSummary,
     pub codex: LeanAgentSummary,
+    pub opencode: LeanAgentSummary = LeanAgentSummary { agent: "OpenCode" },
 }
 
 // ---------------------------------------------------------------------------
@@ -115,6 +165,87 @@ priv struct ClaudeAcc {
     pub builtins: Vec<ItemAcc> = [],
     pub builtin_idx: std.Map<str, u64> = std.Map.new(),
     pub seen_tool_ids: std.Map<str, bool> = std.Map.new(),
+    pub usage: LeanUsage = LeanUsage {},
+    pub leaks: LeanLeaks = LeanLeaks {},
+}
+
+priv fn LeanUsage.note(mut t: LeanUsage, u: UsageTokens) {
+    t.input += u.input
+    t.cache_read += u.cache_read
+    t.cache_write += u.cache_write
+    t.output += u.output
+}
+
+/// Replays one session as if it compacted at `target` tokens, paying for each of those compactions and not for the
+/// real ones they replace. It assumes the agent reads nothing again after a compaction, so the result is an upper
+/// bound on the saving.
+@derive(Copy)
+pub struct CompactReplay {
+    pub target: u64,
+    pub left: u64,
+    pub kept: u64,
+    /// How much smaller the replayed context is than the real one. Negative after a real compaction it didn't need.
+    pub shed: f64 = 0.0,
+    pub prev: u64 = 0,
+    pub over: u64 = 0,
+    pub usd: f64 = 0.0,
+}
+
+/// Cost of one compaction: reading the context, writing the summary, and caching what is left.
+priv fn CompactReplay.price(r: CompactReplay, held: f64, left: f64, p: ModelPricing) -> f64 {
+    let kept = std.num.min<f64>(r.kept.to_f64(), left)
+    ((held + kept) * p.cache_read_per_mtok
+        + COMPACT_SUMMARY_TOKENS.to_f64() * p.output_per_mtok
+        + (left - kept) * p.cache_write_5m_per_mtok) / 1_000_000.0
+}
+
+pub fn CompactReplay.step(mut r: CompactReplay, prompt: u64, p: ModelPricing) {
+    if prompt * 10u64 < r.prev * 6u64 {
+        if r.prev > COMPACT_REAL_FROM {
+            // The session compacted. The replay carries on with what it held.
+            r.usd += r.price(r.prev.to_f64(), prompt.to_f64(), p)
+            r.shed = prompt.to_f64() - (r.prev.to_f64() - r.shed)
+        } else {
+            r.shed = 0.0
+        }
+    }
+    r.prev = prompt
+    if prompt > r.target { r.over += 1u64 }
+    let held = prompt.to_f64() - r.shed
+    let left = r.left.to_f64()
+    if held > r.target.to_f64() {
+        r.usd -= r.price(held, left, p)
+        r.shed += held - left
+    }
+    r.usd += r.shed * p.cache_read_per_mtok / 1_000_000.0
+}
+
+/// Replays one session's one-hour cache writes with the rule the proxy uses: five minutes on the tail until the
+/// session pauses. The first write is left out, because most of it is the system prompt, which keeps its hour.
+@derive(Copy)
+priv struct HourReplay {
+    usd: f64 = 0.0,
+    paused: bool = false,
+    last_ms: i64 = 0,
+    cached: u64 = 0,
+    short: bool = false,
+}
+
+priv fn HourReplay.step(mut r: HourReplay, first: bool, at_ms: i64, u: UsageTokens, p: ModelPricing) {
+    let gap: i64 = if r.last_ms > 0i64 && at_ms > r.last_ms { at_ms - r.last_ms } else { 0i64 }
+    if gap >= SHORT_CACHE_MS && gap < LONG_CACHE_MS {
+        r.paused = true
+        if r.short {
+            let lost: u64 = std.num.min<u64>(r.cached, u.cache_read)
+            r.usd -= lost.to_f64() * (p.cache_write_1h_per_mtok - p.cache_read_per_mtok) / 1_000_000.0
+        }
+    }
+    r.short = !r.paused && u.cache_write_1h > 0u64
+    if r.short && !first {
+        r.usd += u.cache_write_1h.to_f64() * (p.cache_write_1h_per_mtok - p.cache_write_5m_per_mtok) / 1_000_000.0
+    }
+    r.last_ms = at_ms
+    r.cached = u.cache_read + u.cache_write
 }
 
 priv fn ensure_item(mut items: Vec<ItemAcc>, mut idx_map: std.Map<str, u64>, name: str, kind: str) -> u64 {
@@ -203,7 +334,12 @@ priv struct ClaudeUsageLine {
     pub cache_write_5m: u64 = 0,
     pub cache_write_1h: u64 = 0,
     pub output: u64 = 0,
+    pub at_ms: i64 = 0,
     pub has_usage: bool = false,
+}
+
+priv fn rfc3339_ms(s: str) -> i64 {
+    try { std.time.parse_rfc3339(s)?.ns / 1_000_000i64 } catch { std.Malformed { .. } => 0i64 }
 }
 
 priv fn parse_claude_shape_line(line: [u8], mut sess: ClaudeSessAcc) {
@@ -411,6 +547,8 @@ priv fn parse_claude_assistant_line(
             if std.json.key_eq(k, "requestId") && p.peek_kind()? is .Str {
                 let rid = p.read_str()?
                 if out.mid.len() == 0u64 { out.mid = rid }
+            } else if std.json.key_eq(k, "timestamp") && p.peek_kind()? is .Str {
+                out.at_ms = rfc3339_ms(p.read_str()?)
             } else if std.json.key_eq(k, "message") && p.peek_kind()? is .Object {
                 p.enter_object()?
                 while true {
@@ -570,6 +708,8 @@ pub fn fold_claude_session_jsonl(content: str, session_tag: u64, mut acc: Claude
     acc.sessions += 1u64
     let sess_usd_per_1k: f64 = 0.0
     let prev_cached: u64 = 0u64
+    let hour = HourReplay {}
+    let compact = CompactReplay { target: COMPACT_CLAUDE_TOKENS, left: COMPACT_CLAUDE_LEFT, kept: COMPACT_CLAUDE_KEPT }
     for i in 0..msgs.len() {
         let m = msgs[i]
         let u = UsageTokens {
@@ -583,8 +723,17 @@ pub fn fold_claude_session_jsonl(content: str, session_tag: u64, mut acc: Claude
         if cost <= 0.0 { continue }
         acc.requests += 1u64
         acc.total_usd += cost
+        acc.usage.note(u)
 
         let .Some(p) = lookup_request_pricing(m.model, u) else { continue }
+        let prompt = u.input + u.cache_write + u.cache_read
+        hour.step(i == 0u64, m.at_ms, u, p)
+        compact.step(prompt, p)
+        if warn_is_haiku_5_5(m.model) && prompt > WARN_HAIKU_CLIFF_TOKENS {
+            // Every rate is five times higher above the step.
+            acc.leaks.haiku_requests += 1u64
+            acc.leaks.haiku_usd += cost * 0.8
+        }
         let is_cold = i == 0u64 || (prev_cached > 0u64 && m.cache_read + 2_000u64 < prev_cached && m.cache_write > 2_000u64)
         if is_cold {
             let rate = if m.cache_write_1h > 0u64 { p.cache_write_1h_per_mtok } else { p.cache_write_5m_per_mtok }
@@ -595,6 +744,9 @@ pub fn fold_claude_session_jsonl(content: str, session_tag: u64, mut acc: Claude
         prev_cached = m.cache_read + m.cache_write
     }
     acc.startup_usd_per_1k_acc += sess_usd_per_1k
+    acc.leaks.hour_write_usd += hour.usd
+    acc.leaks.compact_usd += compact.usd
+    acc.leaks.compact_requests += compact.over
 
     // Attribute ONLY items present in THIS session against THIS session's actual USD-per-1K!
     merge_session_items(sess.mcps.view_of(), sess_usd_per_1k, "mcp", mut acc.mcps, mut acc.mcp_idx)
@@ -713,6 +865,8 @@ priv fn finalize_claude_summary(acc: ClaudeAcc) -> LeanAgentSummary {
         unused_total_usd: unused_usd,
         rare_total_tokens: rare_tok,
         rare_total_usd: rare_usd,
+        usage: acc.usage,
+        leaks: acc.leaks,
     }
 }
 
@@ -724,6 +878,10 @@ priv struct CodexAcc {
     pub sessions: u64 = 0,
     pub requests: u64 = 0,
     pub total_usd: f64 = 0.0,
+    pub usage: LeanUsage = LeanUsage {},
+    pub leaks: LeanLeaks = LeanLeaks {},
+    /// What couldn't be read, in one sentence.
+    pub note: str = "",
     pub startup_usd_per_1k_acc: f64 = 0.0,
     pub mcps: Vec<ItemAcc> = [],
     pub mcp_idx: std.Map<str, u64> = std.Map.new(),
@@ -733,26 +891,87 @@ priv struct CodexAcc {
     pub builtin_idx: std.Map<str, u64> = std.Map.new(),
 }
 
+/// Server name of a `[mcp_servers.<name>]` header line, or `""`. `[mcp_servers.<name>.env]` names the same server.
+priv fn codex_mcp_header(line: str) -> str {
+    let t = line.trim()
+    if !t.starts_with("[mcp_servers.") { return "" }
+    let end = std.text.find(t, "]") ?? 0u64
+    if end <= 13u64 { return "" }
+    let inner = t[13..end].trim()
+    if inner.starts_with("\"") || inner.starts_with("'") {
+        let close = std.text.find_from(inner, inner[0..1], 1u64) ?? 0u64
+        return if close > 1u64 { inner[1..close].clone() } else { "" }
+    }
+    let dot = std.text.find(inner, ".") ?? inner.len()
+    inner[0..dot].trim()
+}
+
 /// Extracts `[mcp_servers.<name>]` table names from Codex `config.toml` (names only, never values/env).
+/// Servers with `enabled = false` cost nothing and are left out.
 pub fn parse_codex_mcp_servers(toml_text: str) -> Vec<str> {
     let out: Vec<str> = []
-    let seen = std.Map.new<str, bool>()
+    let off: Vec<str> = []
+    let cur = ""
     for line in toml_text.lines() {
-        let t = line.trim()
-        if !t.starts_with("[mcp_servers.") || !t.ends_with("]") { continue }
-        let inner = std.text.from_utf8_lossy(std.bytes.of_str(t).view_of()[13..t.len() - 1u64])
-        let p_opt: Option<std.text.Pair> = try { Option.Some(std.text.split_once(inner, ".")?) } catch { std.NotFound { .. } => Option.None }
-        let srv = match p_opt {
-            .Some(pair) => pair.before.trim(),
-            .None => inner.trim(),
+        if line.trim().starts_with("[") {
+            cur = codex_mcp_header(line)
+            if cur.len() > 0u64 && !out.contains(cur) { out.push(cur.clone()) }
+            continue
         }
-        if srv.len() > 0u64 && !seen.contains_str(srv) {
-            seen.insert(srv.clone(), true)
-            out.push(srv)
-        }
+        if cur.len() == 0u64 { continue }
+        let pair = std.text.split_once(line, "=") ?? std.text.Pair { before: "", after: "" }
+        if pair.before.trim() == "enabled" && pair.after.trim().starts_with("false") { off.push(cur.clone()) }
     }
+    out.retain { s => !off.contains(s) }
     out
 }
+
+/// Calls of one MCP server seen in one session. Newer Codex logs report a call twice, or only as a finished item
+/// when it ran inside a script, so the larger count is the real one.
+priv struct CodexMcpCalls {
+    name: str,
+    called: u64 = 0,
+    finished: u64 = 0,
+}
+
+/// Codex and OpenCode write `aws-mcp` as `aws_mcp` in tool names.
+priv fn mcp_key(name: str) -> str { std.text.replace(normalize_mcp_heading(name), "-", "_") }
+
+priv fn note_codex_mcp(mut seen: Vec<CodexMcpCalls>, name: str, finished: bool) {
+    let key = mcp_key(name)
+    let at = seen.len()
+    for i in 0..seen.len() { if mcp_key(seen[i].name) == key { at = i } }
+    if at == seen.len() { seen.push(CodexMcpCalls { name: name.clone() }) }
+    if finished { seen[at].finished += 1u64 } else { seen[at].called += 1u64 }
+}
+
+/// Adds a session's calls to the server they belong to.
+priv fn merge_codex_mcp(mut acc: CodexAcc, seen: [CodexMcpCalls]) {
+    for c in seen {
+        let key = mcp_key(c.name)
+        let at = acc.mcps.len()
+        for i in 0..acc.mcps.len() { if mcp_key(acc.mcps[i].name) == key { at = i } }
+        if at == acc.mcps.len() { at = ensure_item(mut acc.mcps, mut acc.mcp_idx, c.name, "mcp") }
+        acc.mcps[at].calls += std.num.max<u64>(c.called, c.finished)
+        acc.mcps[at].sessions_used += 1u64
+    }
+}
+
+/// Counts the installed skills whose `SKILL.md` a command opened. Codex has no skill tool, so this is the only trace.
+priv fn note_codex_skills(mut acc: CodexAcc, call: [u8], session_tag: u64) {
+    let needle: [u8] = b"/SKILL.md"
+    let at: u64 = std.bytes.find(call, 0u64, call.len, needle)
+    while at < call.len {
+        let from = at
+        while from > 0u64 && call[from - 1u64] != 47u8 && call[from - 1u64] != 34u8 && call[from - 1u64] != 32u8 { from -= 1u64 }
+        if acc.skill_idx.lookup_str(std.text.from_utf8_lossy(call[from..at])) is .Some(ix) {
+            note_item_call(mut acc.skills[ix], session_tag)
+        }
+        at = std.bytes.find(call, at + 1u64, call.len, needle)
+    }
+}
+
+priv fn codex_tier_is_fast(tier: str) -> bool { tier == "fast" || tier == "priority" || tier == "ultrafast" }
 
 /// Folds one Codex session JSONL into `acc`. Pure (no filesystem effects).
 pub fn fold_codex_session_jsonl(content: str, session_tag: u64, mut acc: CodexAcc) {
@@ -762,6 +981,9 @@ pub fn fold_codex_session_jsonl(content: str, session_tag: u64, mut acc: CodexAc
     let prev_tot_out: u64 = 0u64
     let has_prev_tot: bool = false
     let sess_reqs: u64 = 0u64
+    let mcp_calls: Vec<CodexMcpCalls> = []
+    let fast = false
+    let compact = CompactReplay { target: COMPACT_CODEX_TOKENS, left: COMPACT_CODEX_LEFT, kept: COMPACT_CODEX_KEPT }
 
     for line in content.lines() {
         if line.len() < 16u64 { continue }
@@ -770,7 +992,9 @@ pub fn fold_codex_session_jsonl(content: str, session_tag: u64, mut acc: CodexAc
             || std.bytes.find(raw, 0u64, raw.len, b"\"session_meta\"") < raw.len
         let is_resp = std.bytes.find(raw, 0u64, raw.len, b"\"response_item\"") < raw.len
         let is_tok = std.bytes.find(raw, 0u64, raw.len, b"\"token_count\"") < raw.len
-        if !is_ctx && !is_resp && !is_tok { continue }
+        let is_set = std.bytes.find(raw, 0u64, raw.len, b"\"thread_settings_applied\"") < raw.len
+        let is_mcp = std.bytes.find(raw, 0u64, raw.len, b"\"McpToolCall\"") < raw.len
+        if !is_ctx && !is_resp && !is_tok && !is_set && !is_mcp { continue }
 
         let _ = try {
             let p = std.json.Pull.new(raw)
@@ -804,6 +1028,7 @@ pub fn fold_codex_session_jsonl(content: str, session_tag: u64, mut acc: CodexAc
             } else if row_type == "response_item" {
                 let pt = ""
                 let tname = ""
+                let space = ""
                 let pp = std.json.Pull.new(payload_raw)
                 pp.enter_object()?
                 while true {
@@ -812,21 +1037,31 @@ pub fn fold_codex_session_jsonl(content: str, session_tag: u64, mut acc: CodexAc
                         pt = pp.read_str()?
                     } else if std.json.key_eq(pk, "name") && pp.peek_kind()? is .Str {
                         tname = pp.read_str()?
+                    } else if std.json.key_eq(pk, "namespace") && pp.peek_kind()? is .Str {
+                        space = pp.read_str()?
                     } else {
                         pp.skip_value()?
                     }
                 }
                 if (pt == "function_call" || pt == "custom_tool_call") && tname.len() > 0u64 {
-                    match mcp_server_from_tool_name(tname) {
-                        .Some(srv) => {
-                            let ix = ensure_item(mut acc.mcps, mut acc.mcp_idx, srv, "mcp")
-                            note_item_call(mut acc.mcps[ix], session_tag)
-                        },
+                    note_codex_skills(mut acc, payload_raw, session_tag)
+                    match mcp_server_from_tool_name(if space.starts_with("mcp__") { "${space}__$tname" } else { tname }) {
+                        .Some(srv) => note_codex_mcp(mut mcp_calls, srv, false),
                         .None => {
                             let ix = ensure_item(mut acc.builtins, mut acc.builtin_idx, tname, "builtin")
                             note_item_call(mut acc.builtins[ix], session_tag)
                         },
                     }
+                }
+            } else if row_type == "event_msg" && (is_set || is_mcp) {
+                let ev = std.json.Cursor.new(payload_raw)
+                let kind = ev.field("type")?.as_str()?
+                if kind == "thread_settings_applied" {
+                    // Absent or null means the standard tier.
+                    fast = codex_tier_is_fast(ev.field("thread_settings")?.field("service_tier")?.as_str() ?? "")
+                } else if kind == "item_completed" {
+                    let item = ev.field("item")?
+                    if item.field("type")?.as_str()? == "McpToolCall" { note_codex_mcp(mut mcp_calls, item.field("server")?.as_str()?, true) }
                 }
             } else if row_type == "event_msg" && cur_model.len() > 0u64 {
                 let ev_type = ""
@@ -892,6 +1127,11 @@ pub fn fold_codex_session_jsonl(content: str, session_tag: u64, mut acc: CodexAc
                     if cost > 0.0 {
                         acc.requests += 1u64
                         acc.total_usd += cost
+                        acc.usage.note(u)
+                        if fast {
+                            acc.leaks.fast_requests += 1u64
+                            if cur_model.contains("astra") { acc.leaks.fast_usd += cost }
+                        }
                         let .Some(pr) = lookup_request_pricing(cur_model, u) else { continue }
                         if sess_reqs == 0u64 {
                             acc.startup_usd_per_1k_acc += pr.input_per_mtok / 1000.0
@@ -899,6 +1139,7 @@ pub fn fold_codex_session_jsonl(content: str, session_tag: u64, mut acc: CodexAc
                             acc.startup_usd_per_1k_acc += pr.cache_read_per_mtok / 1000.0
                         }
                         sess_reqs += 1u64
+                        compact.step(last_in, pr)
                     }
                 }
             }
@@ -906,9 +1147,15 @@ pub fn fold_codex_session_jsonl(content: str, session_tag: u64, mut acc: CodexAc
         } catch { std.json.Bad { .. } => false }
     }
     if sess_reqs > 0u64 { acc.sessions += 1u64 }
+    acc.leaks.compact_usd += compact.usd
+    acc.leaks.compact_requests += compact.over
+    merge_codex_mcp(mut acc, mcp_calls.view_of())
 }
 
-priv fn finalize_codex_summary(acc: CodexAcc) -> LeanAgentSummary {
+priv fn finalize_codex_summary(acc: CodexAcc) -> LeanAgentSummary { finalize_flat_summary("Codex", acc) }
+
+/// Summary for an agent whose logs don't show which sessions loaded an item.
+priv fn finalize_flat_summary(agent: str, acc: CodexAcc) -> LeanAgentSummary {
     let per_1k = acc.startup_usd_per_1k_acc
     let mcps: Vec<LeanItem> = []
     let unused_tok: u64 = 0u64
@@ -975,7 +1222,7 @@ priv fn finalize_codex_summary(acc: CodexAcc) -> LeanAgentSummary {
     builtins.sort_by { a, b => b.calls.cmp(a.calls) }
 
     LeanAgentSummary {
-        agent: "Codex",
+        agent: agent.clone(),
         sessions: acc.sessions,
         requests: acc.requests,
         total_usd: acc.total_usd,
@@ -989,8 +1236,247 @@ priv fn finalize_codex_summary(acc: CodexAcc) -> LeanAgentSummary {
         builtins,
         unused_total_tokens: unused_tok,
         unused_total_usd: unused_usd,
+        usage: acc.usage,
+        leaks: acc.leaks,
+        note: acc.note.clone(),
     }
 }
+
+// ---------------------------------------------------------------------------
+// OpenCode reader (opencode.json + skills + opencode.db, all read-only)
+// ---------------------------------------------------------------------------
+
+/// Whether OpenCode's own script tool offers this namespace, so it is not an MCP server.
+priv fn opencode_own_space(name: str) -> bool { name == "opencode" || name == "browser" }
+
+/// Names of the MCP servers in `opencode.json` that are switched on. OpenCode 2 lists them under `mcp.servers`,
+/// OpenCode 1 directly under `mcp`.
+pub fn parse_opencode_mcp_servers(config: str) -> Vec<str> {
+    if !json_is_object(config) { return [] }
+    let nested = json_get(config, ["mcp", "servers"])
+    let raw = nested ?? (json_get(config, ["mcp"]) ?? "{}")
+    let out: Vec<str> = []
+    let ok = try {
+        let p = std.json.Pull.new(raw)
+        if p.peek_kind()? is .Object {
+            p.enter_object()?
+            while true {
+                let .Some(k) = p.next_field_key()? else { break }
+                let name = std.text.from_utf8_lossy(k)
+                if !(p.peek_kind()? is .Object) { p.skip_value()?; continue }
+                let server = std.text.from_utf8_lossy(p.read_raw()?)
+                let off = json_get(server, ["enabled"]) == Option.Some("false") || json_get(server, ["disabled"]) == Option.Some("true")
+                if !off { out.push(name) }
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if ok { out } else { [] }
+}
+
+/// Registers every `SKILL.md` below `dir` under the name in its front matter. OpenCode accepts nested folders.
+priv fn scan_opencode_skills(dir: str, depth: u64, mut acc: CodexAcc) needs { std.sys.Fs } {
+    if depth > 4u64 { return }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries.view_of() {
+        if e.name.starts_with(".") { continue }
+        let full = std.path.join(dir, e.name)
+        if e.kind == std.sys.FileKind.Dir { scan_opencode_skills(full, depth + 1u64, mut acc); continue }
+        if e.name != "SKILL.md" || depth == 0u64 { continue }
+        let md = read_bounded_text_opt(full, LEAN_MAX_SKILL_FILE_BYTES) ?? ""
+        let name = std.path.file_name(dir) ?? ""
+        for line in md.lines() {
+            if !line.starts_with("name:") { continue }
+            let v = line[5..line.len()].trim()
+            if v.len() >= 2u64 && (v.starts_with("\"") || v.starts_with("'")) { v = v[1..v.len() - 1u64].trim() }
+            if v.len() > 0u64 { name = v }
+            break
+        }
+        let bytes = skill_listing_bytes_from_md(name, md)
+        let ix = ensure_item(mut acc.skills, mut acc.skill_idx, name, "skill")
+        if bytes > acc.skills[ix].sum_instr_bytes { acc.skills[ix].sum_instr_bytes = bytes }
+    }
+}
+
+/// One tool call from `opencode.db`: names only, never its input or output.
+priv struct OpencodeCall {
+    session: str,
+    id: str,
+    tool: str,
+    skill: str,
+}
+
+/// Namespace of a dotted tool name without the per-session id some clients append (`t3-code-<uuid>`).
+priv fn opencode_space(tool: str) -> str {
+    let dot = std.text.find(tool, ".") ?? 0u64
+    let b: [u8] = tool[0..dot]
+    if b.len > 37u64 && b[b.len - 37u64] == 45u8 && b[b.len - 28u64] == 45u8 && b[b.len - 23u64] == 45u8 && b[b.len - 13u64] == 45u8 {
+        return std.text.from_utf8_lossy(b[0..b.len - 37u64])
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+/// The configured server that `tool` belongs to. Tools are named `server_tool`, or `server.tool` inside scripts.
+priv fn opencode_server_of(tool: str, servers: [ItemAcc]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let len: u64 = 0u64
+    for i in 0..servers.len {
+        let raw = servers[i].name.clone()
+        let name = mcp_key(raw)
+        let hit = tool.starts_with("$raw.") || tool.starts_with("${raw}_") || tool.starts_with("$name.") || tool.starts_with("${name}_")
+        if hit && raw.len() > len { best = .Some(i); len = raw.len() }
+    }
+    best
+}
+
+priv fn note_opencode_call(mut acc: CodexAcc, c: OpencodeCall, tag: u64) {
+    if opencode_server_of(c.tool, acc.mcps.view_of()) is .Some(ix) {
+        note_item_call(mut acc.mcps[ix], tag)
+        return
+    }
+    let space = opencode_space(c.tool)
+    if space.len() > 0u64 && !opencode_own_space(space) {
+        // A server from a project's own config, or one that has since been removed.
+        let ix = ensure_item(mut acc.mcps, mut acc.mcp_idx, space, "mcp")
+        note_item_call(mut acc.mcps[ix], tag)
+        return
+    }
+    let ix = ensure_item(mut acc.builtins, mut acc.builtin_idx, c.tool, "builtin")
+    note_item_call(mut acc.builtins[ix], tag)
+    if c.tool == "skill" && c.skill.len() > 0u64 {
+        let six = ensure_item(mut acc.skills, mut acc.skill_idx, c.skill, "skill")
+        note_item_call(mut acc.skills[six], tag)
+    }
+}
+
+/// Adds one usage query's rows: session, model, cost, input, cache read, cache write, output, reasoning.
+priv fn read_opencode_usage(mut db: bsqlite.Database, sql: str, mut acc: CodexAcc, mut sessions: std.Map<str, bool>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(sql)?
+    for i in 0..rows.len() {
+        let u = UsageTokens {
+            input: clamp_pos_u64(ro_val_i64(rows, i, 3u64)),
+            cache_read: clamp_pos_u64(ro_val_i64(rows, i, 4u64)),
+            cache_write: clamp_pos_u64(ro_val_i64(rows, i, 5u64)),
+            output: clamp_pos_u64(ro_val_i64(rows, i, 6u64)),
+        }
+        let reasoning = clamp_pos_u64(ro_val_i64(rows, i, 7u64))
+        if u.input + u.cache_read + u.cache_write + u.output + reasoning == 0u64 { continue }
+        let cost = ro_val_f64(rows, i, 2u64)
+        let session = ro_val_str(rows, i, 0u64)
+        let first = !sessions.contains_str(session)
+        sessions.insert(session, true)
+        acc.requests += 1u64
+        acc.usage.note(u)
+        acc.usage.reasoning += reasoning
+        if cost > 0.0 { acc.total_usd += cost } else { acc.leaks.unpriced_requests += 1u64; continue }
+        // Unlisted models have no known rate, so their startup tokens stay unpriced.
+        if lookup_request_pricing(ro_val_str(rows, i, 1u64), u) is .Some(p) {
+            acc.startup_usd_per_1k_acc += (if first { p.input_per_mtok } else { p.cache_read_per_mtok }) / 1000.0
+        }
+    }
+}
+
+/// Reads one query of tool calls: session, call id, tool, skill.
+priv fn read_opencode_calls(mut db: bsqlite.Database, sql: str, mut out: Vec<OpencodeCall>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(sql)?
+    for i in 0..rows.len() {
+        out.push(OpencodeCall {
+            session: ro_val_str(rows, i, 0u64),
+            id: ro_val_str(rows, i, 1u64),
+            tool: ro_val_str(rows, i, 2u64),
+            skill: ro_val_str(rows, i, 3u64),
+        })
+    }
+}
+
+/// Fills in the JSON column of a query. A damaged row reads as `{}`, so it can't lose the others.
+priv fn opencode_sql(sql: str, column: str) -> str {
+    std.text.replace(sql, "DATA", "CASE WHEN json_valid($column) THEN $column ELSE '{}' END")
+}
+
+/// Runs one usage query. A table that is shaped differently counts as empty and leaves a note in the summary.
+priv fn try_opencode_usage(mut db: bsqlite.Database, sql: str, mut acc: CodexAcc, mut sessions: std.Map<str, bool>) -> bool needs { std.sys.Fs } {
+    try { read_opencode_usage(mut db, sql, mut acc, mut sessions)?; true } catch {
+        e => { acc.note = "Some OpenCode usage couldn't be read: ${bsqlite.error_text(e)}"; false }
+    }
+}
+
+priv fn try_opencode_calls(mut db: bsqlite.Database, sql: str, mut out: Vec<OpencodeCall>) -> Result<(), str> needs { std.sys.Fs } {
+    try { .Ok(read_opencode_calls(mut db, sql, mut out)?) } catch {
+        e => .Err("Some OpenCode tool calls couldn't be read, so unused items may be wrong: ${bsqlite.error_text(e)}")
+    }
+}
+
+priv fn read_opencode_db(path: str, mut acc: CodexAcc) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Opens read-only: no schema change, no checkpoint, and no file is created.
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let sessions = std.Map.new<str, bool>()
+    let calls: Vec<OpencodeCall> = []
+    let v2 = ro_table_exists(mut db, "session_message")?
+    let read = false
+    if v2 {
+        let usage = r#"SELECT m.session_id, json_extract(DATA,'$.model.id'), json_extract(DATA,'$.cost'), json_extract(DATA,'$.tokens.input'), json_extract(DATA,'$.tokens.cache.read'), json_extract(DATA,'$.tokens.cache.write'), json_extract(DATA,'$.tokens.output'), json_extract(DATA,'$.tokens.reasoning') FROM session_message m WHERE m.type='assistant' ORDER BY m.rowid"#
+        read = try_opencode_usage(mut db, opencode_sql(usage, "m.data"), mut acc, mut sessions)
+        let tools = r#"SELECT m.session_id, json_extract(c.value,'$.id'), json_extract(c.value,'$.name'), CASE WHEN json_extract(c.value,'$.name')='skill' THEN coalesce(json_extract(c.value,'$.state.input.id'), json_extract(c.value,'$.state.input.name'), json_extract(c.value,'$.state.metadata.name')) ELSE '' END FROM session_message m, json_each(DATA,'$.content') c WHERE m.type='assistant' AND c.type='object' AND json_extract(c.value,'$.type')='tool'"#
+        if try_opencode_calls(mut db, opencode_sql(tools, "m.data"), mut calls) is .Err(why) { acc.note = why }
+        let scripted = r#"SELECT m.session_id, json_extract(c.value,'$.id') || '/' || t.key, json_extract(t.value,'$.tool'), '' FROM session_message m, json_each(DATA,'$.content') c, json_each(c.value,'$.state.metadata.toolCalls') t WHERE m.type='assistant' AND c.type='object' AND json_extract(c.value,'$.name')='execute' AND t.type='object'"#
+        if try_opencode_calls(mut db, opencode_sql(scripted, "m.data"), mut calls) is .Err(why) { acc.note = why }
+    }
+    // Newer versions move finished parts here. A call kept in both places has one id and counts once.
+    if ro_table_exists(mut db, "session_part")? {
+        let tools = r#"SELECT p.session_id, json_extract(DATA,'$.id'), json_extract(DATA,'$.name'), CASE WHEN json_extract(DATA,'$.name')='skill' THEN coalesce(json_extract(DATA,'$.state.input.id'), json_extract(DATA,'$.state.input.name'), json_extract(DATA,'$.state.metadata.name')) ELSE '' END FROM session_part p WHERE p.type='tool'"#
+        if try_opencode_calls(mut db, opencode_sql(tools, "p.data"), mut calls) is .Err(why) { acc.note = why }
+        let scripted = r#"SELECT p.session_id, json_extract(DATA,'$.id') || '/' || t.key, json_extract(t.value,'$.tool'), '' FROM session_part p, json_each(DATA,'$.state.metadata.toolCalls') t WHERE p.type='tool' AND t.type='object'"#
+        if try_opencode_calls(mut db, opencode_sql(scripted, "p.data"), mut calls) is .Err(why) { acc.note = why }
+    }
+    // OpenCode 1 tables. Sessions that were migrated are already counted above.
+    if ro_table_exists(mut db, "message")? {
+        let rest = if read { " AND m.session_id NOT IN (SELECT session_id FROM session_message)" } else { "" }
+        let usage = r#"SELECT m.session_id, json_extract(DATA,'$.modelID'), json_extract(DATA,'$.cost'), json_extract(DATA,'$.tokens.input'), json_extract(DATA,'$.tokens.cache.read'), json_extract(DATA,'$.tokens.cache.write'), json_extract(DATA,'$.tokens.output'), json_extract(DATA,'$.tokens.reasoning') FROM message m WHERE json_extract(DATA,'$.role')='assistant'"#
+        let _ = try_opencode_usage(mut db, "${opencode_sql(usage, "m.data")}$rest ORDER BY m.rowid", mut acc, mut sessions)
+        if ro_table_exists(mut db, "part")? {
+            let tools = r#"SELECT m.session_id, json_extract(DATA,'$.callID'), json_extract(DATA,'$.tool'), CASE WHEN json_extract(DATA,'$.tool')='skill' THEN json_extract(DATA,'$.state.input.name') ELSE '' END FROM part m WHERE json_extract(DATA,'$.type')='tool'"#
+            if try_opencode_calls(mut db, "${opencode_sql(tools, "m.data")}$rest", mut calls) is .Err(why) { acc.note = why }
+        }
+    }
+    acc.sessions = sessions.len()
+
+    // One session's calls come from several queries. Together again, each session counts once per tool.
+    calls.sort_by { a, b => a.session.cmp(b.session) }
+    let seen = std.Map.new<str, bool>()
+    let tag: u64 = 0u64
+    let last = ""
+    for c in calls.view_of() {
+        if c.session != last || tag == 0u64 { tag += 1u64; last = c.session.clone(); seen.clear() }
+        if c.tool.len() == 0u64 { continue }
+        if c.id.len() > 0u64 {
+            if seen.contains_str(c.id) { continue }
+            seen.insert(c.id.clone(), true)
+        }
+        note_opencode_call(mut acc, c, tag)
+    }
+}
+
+/// Everything known about OpenCode. A missing, locked or unfamiliar database leaves only the configured items.
+priv fn scan_opencode(config_dir: str, data_dir: str) -> LeanAgentSummary needs { std.sys.Fs } {
+    let acc = CodexAcc {}
+    if config_dir.len() > 0u64 {
+        let config = read_bounded_text_opt(std.path.join(config_dir, "opencode.json"), 1_048_576u64) ?? ""
+        for name in parse_opencode_mcp_servers(config).view_of() { let _ = ensure_item(mut acc.mcps, mut acc.mcp_idx, name, "mcp") }
+        scan_opencode_skills(std.path.join(config_dir, "skills"), 0u64, mut acc)
+    }
+    if data_dir.len() > 0u64 {
+        let db = std.path.join(data_dir, "opencode.db")
+        if std.sys.Fs.exists(db) ?? false {
+            try { read_opencode_db(db, mut acc)? } catch {
+                e => { acc.note = "opencode.db couldn't be read: ${bsqlite.error_text(e)}" }
+            }
+        }
+    }
+    finalize_flat_summary("OpenCode", acc)
+}
+
 
 // ---------------------------------------------------------------------------
 // Filesystem scanner (read-only)
@@ -1045,7 +1531,19 @@ priv fn scan_skill_dir(dir: str, mut items: Vec<ItemAcc>, mut idx_map: std.Map<s
     }
 }
 
-pub fn scan_lean_report(claude_dir: str, codex_dir: str, agents_skills_dir: str) -> LeanReport needs { std.sys.Fs } {
+/// Where each agent keeps its records. An empty path leaves that agent out.
+pub struct LeanDirs {
+    pub claude: str = "",
+    pub codex: str = "",
+    pub agents_skills: str = "",
+    pub opencode_config: str = "",
+    pub opencode_data: str = "",
+}
+
+pub fn scan_lean_report(dirs: LeanDirs) -> LeanReport needs { std.sys.Fs } {
+    let claude_dir = dirs.claude.clone()
+    let codex_dir = dirs.codex.clone()
+    let agents_skills_dir = dirs.agents_skills.clone()
     // 1. Claude Code (strictly per-session attribution from actual Turn-1 shapes & blobs)
     let c_acc = ClaudeAcc {}
     let c_files: Vec<str> = []
@@ -1072,6 +1570,8 @@ pub fn scan_lean_report(claude_dir: str, codex_dir: str, agents_skills_dir: str)
     let x_files: Vec<str> = []
     if codex_dir.len() > 0u64 {
         collect_jsonl_files(std.path.join(codex_dir, "sessions"), false, 0u64, mut x_files)
+        // Archiving a thread moves its log here. It was still paid for.
+        collect_jsonl_files(std.path.join(codex_dir, "archived_sessions"), false, 0u64, mut x_files)
     }
     for i in 0..x_files.len() {
         let .Some(text) = read_bounded_text_opt(x_files[i], LEAN_MAX_FILE_BYTES) else { continue }
@@ -1081,6 +1581,7 @@ pub fn scan_lean_report(claude_dir: str, codex_dir: str, agents_skills_dir: str)
     LeanReport {
         claude: finalize_claude_summary(c_acc),
         codex: finalize_codex_summary(x_acc),
+        opencode: scan_opencode(dirs.opencode_config, dirs.opencode_data),
     }
 }
 
@@ -1096,15 +1597,29 @@ priv fn lean_pct(part: f64, total: f64) -> str {
     "$whole.$frac%"
 }
 
+/// Share of prompt tokens read from cache, in tenths of a percent.
+priv fn lean_hit_tenths(u: LeanUsage) -> u64 {
+    let prompt = u.input + u.cache_read + u.cache_write
+    if prompt == 0u64 { return 0u64 }
+    (u.cache_read.to_f64() * 1000.0 / prompt.to_f64() + 0.5).to_u64()
+}
+
+priv fn lean_cache_hit(u: LeanUsage) -> str { "${show_tenths(lean_hit_tenths(u))}%" }
+
 priv fn push_agent_text(mut b: std.text.Builder, s: LeanAgentSummary) {
     b.push_str("=== ${s.agent} ===\n")
+    if s.note.len() > 0u64 { b.push_str("  ${sanitize_single_line(s.note)}\n") }
     if s.sessions == 0u64 && s.mcps.len() == 0u64 && s.skills_total == 0u64 {
         b.push_str("  No recorded sessions or configs found.\n\n")
         return
     }
     if s.sessions > 0u64 {
-        b.push_str("  Sessions: ${s.sessions} · Requests: ${s.requests} · Billed (list rates): ${warn_format_usd_short(s.total_usd)}\n")
-        b.push_str("  Cost of 1,000 startup tokens across all sessions: ${warn_format_usd_short(s.usd_per_1k_startup_tokens)}\n")
+        // OpenCode writes down a cost per request. The other two log tokens only, priced here at list rates.
+        let basis = if s.agent == "OpenCode" { "Recorded cost" } else { "Billed (list rates)" }
+        b.push_str("  Sessions: ${s.sessions} · Requests: ${s.requests} · $basis: ${warn_format_usd_short(s.total_usd)}\n")
+        if s.usd_per_1k_startup_tokens > 0.0 { b.push_str("  Cost of 1,000 startup tokens across all sessions: ${warn_format_usd_short(s.usd_per_1k_startup_tokens)}\n") }
+        b.push_str("  Cache hit: ${lean_cache_hit(s.usage)} · in ${format_tokens_short(s.usage.input)} · cached ${format_tokens_short(s.usage.cache_read)} · out ${format_tokens_short(s.usage.output)}\n")
+        if s.leaks.unpriced_requests > 0u64 { b.push_str("  ${s.leaks.unpriced_requests} requests have no recorded cost (free models or a plan).\n") }
     } else {
         b.push_str("  No recorded sessions yet (showing configured MCP servers and installed skills).\n")
     }
@@ -1174,11 +1689,14 @@ pub fn render_lean_text(rep: LeanReport) -> str {
     b.push_str("Transfusion never disables tools or skills silently — you choose what to turn off.\n\n")
     push_agent_text(mut b, rep.claude)
     push_agent_text(mut b, rep.codex)
+    push_agent_text(mut b, rep.opencode)
     b.push_str("How to turn off items you do not need:\n")
     b.push_str("  Claude MCPs:   claude mcp remove <name>  (or edit ~/.claude.json)\n")
     b.push_str("  Claude skills: remove unused folders from ~/.claude/skills/\n")
     b.push_str("  Codex MCPs:    remove unused [mcp_servers.<name>] blocks from ~/.codex/config.toml\n")
     b.push_str("  Codex skills:  remove unused folders from ~/.codex/skills/ or ~/.agents/skills/\n")
+    b.push_str("  OpenCode MCPs: remove the server from \"mcp\" in ~/.config/opencode/opencode.json\n")
+    b.push_str("  OpenCode skills: remove unused folders from ~/.config/opencode/skills/\n")
     b.push_str("  Short Claude:  transfusion run --mode=safe --local-tools -- claude -p \"...\"\n")
     b.finish()
 }
@@ -1212,6 +1730,8 @@ priv fn push_lean_item_json(mut out: std.bytes.Bytes, item: LeanItem) {
 priv fn push_agent_json(mut out: std.bytes.Bytes, s: LeanAgentSummary) {
     out.push_str("{\"agent\":")
     std.json.push_str(mut out, s.agent)
+    out.push_str(",\"note\":")
+    std.json.push_str(mut out, s.note)
     out.push_str(",\"sessions\":")
     out.push_u64(s.sessions)
     out.push_str(",\"requests\":")
@@ -1236,6 +1756,18 @@ priv fn push_agent_json(mut out: std.bytes.Bytes, s: LeanAgentSummary) {
     out.push_u64(s.rare_total_tokens)
     out.push_str(",\"rare_total_usd\":")
     out.push_str(format_f64_fixed(s.rare_total_usd, 4u64))
+    out.push_str(",\"input_tokens\":")
+    out.push_u64(s.usage.input)
+    out.push_str(",\"cache_read_tokens\":")
+    out.push_u64(s.usage.cache_read)
+    out.push_str(",\"cache_write_tokens\":")
+    out.push_u64(s.usage.cache_write)
+    out.push_str(",\"output_tokens\":")
+    out.push_u64(s.usage.output)
+    out.push_str(",\"reasoning_tokens\":")
+    out.push_u64(s.usage.reasoning)
+    out.push_str(",\"cache_hit_pct\":")
+    out.push_str(show_tenths(lean_hit_tenths(s.usage)))
     out.push_str(",\"mcps\":[")
     for i in 0..s.mcps.len() {
         if i > 0u64 { out.push_byte(44u8) }
@@ -1279,28 +1811,353 @@ pub fn render_lean_json(rep: LeanReport) -> str {
     push_agent_json(mut out, rep.claude)
     out.push_str(",\"codex\":")
     push_agent_json(mut out, rep.codex)
+    out.push_str(",\"opencode\":")
+    push_agent_json(mut out, rep.opencode)
     out.push_str("}\n")
     std.text.from_utf8_lossy(out.view_of())
 }
 
-pub fn run_lean_command(args: LeanArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+/// Fills in the default location of every directory the caller left empty.
+pub fn lean_dirs(args: LeanArgs) -> LeanDirs needs { std.sys.Env } {
     let home = std.sys.Env.var_non_empty("HOME") ?? "."
-    let claude_dir = if args.claude_dir.len() > 0u64 {
-        args.claude_dir.clone()
-    } else {
-        std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? "$home/.claude"
+    let pick: [str; 5] = [args.claude_dir.clone(), args.codex_dir.clone(), args.agents_skills_dir.clone(), args.opencode_config_dir.clone(), args.opencode_data_dir.clone()]
+    LeanDirs {
+        claude: if pick[0].len() > 0u64 { pick[0].clone() } else { std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? "$home/.claude" },
+        codex: if pick[1].len() > 0u64 { pick[1].clone() } else { std.sys.Env.var_non_empty("CODEX_HOME") ?? "$home/.codex" },
+        agents_skills: if pick[2].len() > 0u64 { pick[2].clone() } else { "$home/.agents/skills" },
+        opencode_config: if pick[3].len() > 0u64 { pick[3].clone() } else { "${std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"}/opencode" },
+        opencode_data: if pick[4].len() > 0u64 { pick[4].clone() } else { "${std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "$home/.local/share"}/opencode" },
     }
-    let codex_dir = if args.codex_dir.len() > 0u64 {
-        args.codex_dir.clone()
-    } else {
-        std.sys.Env.var_non_empty("CODEX_HOME") ?? "$home/.codex"
+}
+
+pub fn run_lean_command(args: LeanArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let rep = scan_lean_report(lean_dirs(args))
+    cli_output(if args.opts.json { render_lean_json(rep) } else { render_lean_text(rep) })
+}
+
+// ---------------------------------------------------------------------------
+// `transfusion audit`: all three agents in one report
+// ---------------------------------------------------------------------------
+
+/// What fixes a leak.
+@derive(std.Eq, std.Show, Copy)
+pub enum AuditFix {
+    /// The proxy, through `transfusion on`.
+    Proxy,
+    /// `transfusion tune --apply`.
+    Tune,
+    /// Something only the user can decide.
+    Manual,
+}
+
+@derive(std.Eq, std.Show)
+pub struct AuditLeak {
+    pub agent: str,
+    pub title: str,
+    pub detail: str,
+    /// Zero when the logs can't show it.
+    pub est_usd: f64,
+    /// The agent's spend that `est_usd` is a part of.
+    pub agent_usd: f64,
+    pub fix: AuditFix,
+    pub how: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct AuditAgent {
+    pub agent: str,
+    pub sessions: u64,
+    pub requests: u64,
+    pub usd: f64,
+    pub hit_tenths: u64,
+    pub unpriced_requests: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct AuditReport {
+    pub agents: Vec<AuditAgent>,
+    pub total_usd: f64,
+    pub total_requests: u64,
+    pub leaks: Vec<AuditLeak>,
+    /// `total_usd` with the proxy and tune fixes in place. Fixes that overlap are not counted twice.
+    pub after_usd: f64,
+    /// Command that applies every automatic fix found here, or `""` when there is none.
+    pub next_command: str,
+    /// Records that couldn't be read, so the totals may be low.
+    pub notes: Vec<str> = [],
+}
+
+/// A whole number in a config value such as `200000` or TOML's `200_000`.
+priv fn config_tokens(raw: str) -> Option<u64> {
+    try { .Some(std.text.parse_u64(std.text.replace(raw.trim(), "_", ""))?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn config_over(raw: Option<str>, target: u64) -> bool {
+    let .Some(text) = raw else { return true }
+    match config_tokens(text) { .Some(n) => n > target, .None => true }
+}
+
+priv fn audit_names(items: [LeanItem], status: str, most: u64) -> str {
+    let b = std.text.Builder.new()
+    let n: u64 = 0u64
+    for it in items {
+        if it.status != status { continue }
+        if n < most { b.push_str(if n > 0u64 { ", " } else { "" }); b.push_str(truncate_visible(sanitize_single_line(it.name), 24u64)) }
+        n += 1u64
     }
-    let agents_dir = if args.agents_skills_dir.len() > 0u64 {
-        args.agents_skills_dir.clone()
-    } else {
-        "$home/.agents/skills"
+    if n > most { b.push_str(" +${n - most}") }
+    b.finish()
+}
+
+priv fn audit_count(items: [LeanItem], status: str) -> u64 {
+    let n: u64 = 0u64
+    for it in items { if it.status == status { n += 1u64 } }
+    n
+}
+
+priv fn audit_plural(n: u64, one: str) -> str { if n == 1u64 { "1 $one" } else { "$n ${one}s" } }
+
+priv fn AuditReport.leak(mut r: AuditReport, agent: AuditAgent, title: str, detail: str, est_usd: f64, fix: AuditFix, how: str) {
+    r.leaks.push(AuditLeak {
+        agent: agent.agent.clone(),
+        title: title.clone(),
+        detail: detail.clone(),
+        est_usd: std.num.max<f64>(est_usd, 0.0),
+        agent_usd: agent.usd,
+        fix,
+        how: how.clone(),
+    })
+}
+
+priv fn audit_agent(s: LeanAgentSummary) -> AuditAgent {
+    AuditAgent {
+        agent: s.agent.clone(),
+        sessions: s.sessions,
+        requests: s.requests,
+        // List prices leave out the Fast surcharge, which was paid on top.
+        usd: s.total_usd + s.leaks.fast_usd,
+        hit_tenths: lean_hit_tenths(s.usage),
+        unpriced_requests: s.leaks.unpriced_requests,
     }
-    let rep = scan_lean_report(claude_dir, codex_dir, agents_dir)
-    let body = if args.opts.json { render_lean_json(rep) } else { render_lean_text(rep) }
-    cli_output(body)
+}
+
+/// Unused MCP servers and skills, which every request of a session that loads them carries.
+priv fn audit_unused(mut r: AuditReport, a: AuditAgent, s: LeanAgentSummary, how: str) {
+    if s.sessions == 0u64 { return }
+    let mcps = audit_count(s.mcps.view_of(), "unused")
+    let skills = s.unused_skills.len()
+    if mcps > 0u64 {
+        let usd: f64 = 0.0
+        for m in s.mcps.view_of() { if m.status == "unused" { usd += m.est_usd } }
+        let names = audit_names(s.mcps.view_of(), "unused", 3u64)
+        let size = if usd > 0.0 { "" } else { ", size not in the logs" }
+        r.leak(a, "${audit_plural(mcps, "MCP server")} never called", "$names$size", usd, .Manual, how)
+    }
+    let rare = audit_count(s.mcps.view_of(), "rare")
+    if rare > 0u64 && s.rare_total_usd > 0.0 {
+        r.leak(a, "${audit_plural(rare, "MCP server")} rarely called", "in under 5% of sessions: ${audit_names(s.mcps.view_of(), "rare", 2u64)}", s.rare_total_usd, .Manual, how)
+    }
+    if skills > 0u64 {
+        r.leak(a, "$skills of ${audit_plural(s.skills_total, "skill")} never used", "~${format_tokens_short(s.skills_unused_tokens)} tokens in every request", s.skills_unused_usd, .Manual, "remove folders you don't need")
+    }
+}
+
+/// Combines the scan with each agent's current settings. Pure: the same logs and settings give the same report.
+/// Settings are only looked at for the few keys named here, and none of their values are kept.
+pub fn build_audit_report(lean: LeanReport, claude_settings_text: str, codex_config_text: str, opencode_config_text: str) -> AuditReport {
+    let r = AuditReport { agents: [], total_usd: 0.0, total_requests: 0, leaks: [], after_usd: 0.0, next_command: "" }
+    let claude = audit_agent(lean.claude)
+    let codex = audit_agent(lean.codex)
+    let open = audit_agent(lean.opencode)
+    let linked = (json_get(claude_settings_text, ["env", "ANTHROPIC_BASE_URL"]) ?? "").starts_with("\"http://127.0.0.1:")
+
+    // Claude Code
+    let cl = lean.claude.leaks
+    if cl.hour_write_usd > 0.0 && !linked {
+        r.leak(claude, "1-hour cache writes", "5-minute writes on the conversation tail cost 1.25x input, not 2x", cl.hour_write_usd, .Proxy, "transfusion on")
+    }
+    let claude_off = json_get(claude_settings_text, ["autoCompactEnabled"]) == Option.Some("false")
+    if cl.compact_usd > 0.0 && (claude_off || config_over(json_get(claude_settings_text, ["autoCompactWindow"]), COMPACT_CLAUDE_TOKENS)) {
+        r.leak(claude, "Late auto-compact", "${audit_plural(cl.compact_requests, "request")} above ${COMPACT_CLAUDE_TOKENS / 1000u64}K tokens (default is about 365K)", cl.compact_usd, .Tune, "transfusion tune --apply")
+    }
+    if cl.haiku_requests > 0u64 {
+        r.leak(claude, "Haiku 5.5 above 100K tokens", "${audit_plural(cl.haiku_requests, "request")} paid 5x rates", cl.haiku_usd, .Manual, "/compact before 100K, or a new session")
+    }
+    audit_unused(mut r, claude, lean.claude, "claude mcp remove <name>, or /mcp")
+
+    // Codex
+    let co = lean.codex.leaks
+    let fast_now = codex_fast_of(codex_config_text)
+    if fast_now || co.fast_requests > 0u64 {
+        let seen = if co.fast_requests > 0u64 { "${audit_plural(co.fast_requests, "request")} ran Fast" } else { "set in config.toml" }
+        r.leak(codex, "Fast mode", "$seen; it bills 2x on GPT-6.3 Astra", co.fast_usd, if fast_now { .Tune } else { .Manual }, if fast_now { "transfusion tune --apply" } else { "/fast in Codex" })
+    }
+    if co.compact_usd > 0.0 && config_over(toml_get(codex_config_text, "model_auto_compact_token_limit"), COMPACT_CODEX_TOKENS) {
+        r.leak(codex, "Late auto-compact", "${audit_plural(co.compact_requests, "request")} above ${COMPACT_CODEX_TOKENS / 1000u64}K tokens (default is about 245K)", co.compact_usd, .Tune, "transfusion tune --apply")
+    }
+    audit_unused(mut r, codex, lean.codex, "transfusion tune --apply --disable-unused-mcps")
+
+    // OpenCode
+    if json_get(opencode_config_text, ["compaction", "prune"]) == Option.Some("true") {
+        r.leak(open, "compaction.prune is on", "removing old tool output breaks the cached prefix (OpenCode 1)", 0.0, .Tune, "transfusion tune --apply")
+    }
+    if lean.opencode.requests >= 20u64 && open.hit_tenths < 800u64 {
+        r.leak(open, "Low cache hit rate", "${show_tenths(open.hit_tenths)}% of prompt tokens came from cache", 0.0, .Manual, "prefer a provider with prompt caching")
+    }
+    audit_unused(mut r, open, lean.opencode, "remove it from opencode.json")
+
+    for s in [lean.claude.note.clone(), lean.codex.note.clone(), lean.opencode.note.clone()] { if s.len() > 0u64 { r.notes.push(s.clone()) } }
+    r.leaks.sort_by { a, b => b.est_usd.cmp(a.est_usd) }
+    let proxy = false
+    let tune = false
+    for a in [claude, codex, open] {
+        // Each fix saves a share of what the earlier ones left.
+        let left = a.usd
+        for l in r.leaks.view_of() {
+            if l.agent != a.agent || l.fix == .Manual { continue }
+            if l.fix == .Proxy { proxy = true } else { tune = true }
+            if a.usd > 0.0 { left *= 1.0 - std.num.min<f64>(l.est_usd / a.usd, 1.0) }
+        }
+        r.total_usd += a.usd
+        r.after_usd += left
+        r.total_requests += a.requests
+        r.agents.push(a.clone())
+    }
+    r.next_command = if proxy && tune { "transfusion on && transfusion tune --apply" }
+        else if proxy { "transfusion on" }
+        else if tune { "transfusion tune --apply" }
+        else { "" }
+    r
+}
+
+priv const AUDIT_WIDTH: u64 = 78u64
+
+priv fn audit_right(text: str, width: u64) -> str {
+    let w = visible_width(text)
+    if w >= width { text.clone() } else { "${std.text.repeat(" ", width - w)}$text" }
+}
+
+priv fn audit_usd(v: f64) -> str { if v > 0.0 { warn_format_usd_short(v) } else { "$0.00" } }
+
+pub fn render_audit_text(r: AuditReport, color: bool) -> str {
+    let b = std.text.Builder.new()
+    let bold = ansi_code(color, "\x1b[1m")
+    let dim = ansi_code(color, "\x1b[2m")
+    let red = ansi_code(color, "\x1b[1;31m")
+    let green = ansi_code(color, "\x1b[1;32m")
+    let off = ansi_code(color, "\x1b[0m")
+    let rule = std.text.repeat("─", AUDIT_WIDTH)
+
+    b.push_str("\n${bold}TRANSFUSION AUDIT$off  ${dim}read from logs on this computer, nothing sent anywhere$off\n$dim$rule$off\n")
+    b.push_str("$dim${pad_cell("Agent", 16u64)}${audit_right("Sessions", 10u64)}${audit_right("Requests", 14u64)}${audit_right("Cache hit", 16u64)}${audit_right("Spend", 22u64)}$off\n")
+    let unpriced: u64 = 0u64
+    for a in r.agents.view_of() {
+        unpriced += a.unpriced_requests
+        let hit = if a.requests > 0u64 { "${show_tenths(a.hit_tenths)}%" } else { "-" }
+        let usd = if a.requests > 0u64 { audit_usd(a.usd) } else { "-" }
+        b.push_str("${pad_cell(a.agent, 16u64)}${audit_right("${a.sessions}", 10u64)}${audit_right("${a.requests}", 14u64)}${audit_right(hit, 16u64)}${audit_right(usd, 22u64)}\n")
+    }
+    b.push_str("$bold${pad_cell("Total", 16u64)}${audit_right("${r.total_requests}", 24u64)}${audit_right(audit_usd(r.total_usd), 38u64)}$off\n")
+
+    for note in r.notes.view_of() { b.push_str("! ${truncate_visible(sanitize_single_line(note), AUDIT_WIDTH - 2u64)}\n") }
+
+    if r.leaks.len() == 0u64 {
+        b.push_str("\nNo cost leaks found.\n")
+    } else {
+        b.push_str("\n${bold}COST LEAKS$off\n$dim$rule$off\n")
+    }
+    let n: u64 = 0u64
+    for l in r.leaks.view_of() {
+        n += 1u64
+        let cost = if l.est_usd > 0.0 { "$red~${warn_format_usd_short(l.est_usd)}$off ${audit_right(lean_pct(l.est_usd, l.agent_usd), 6u64)}" } else { "${dim}not measurable$off" }
+        let head = "${audit_right("$n", 2u64)}  $bold${pad_cell(truncate_visible("${l.agent}: ${l.title}", 50u64), 50u64)}$off"
+        b.push_str("$head${audit_right(cost, AUDIT_WIDTH - 54u64)}\n")
+        b.push_str("    ${truncate_visible(l.detail, AUDIT_WIDTH - 4u64)}\n")
+        b.push_str("    ${dim}fix:$off ${l.how}\n")
+    }
+
+    b.push_str("\n$dim$rule$off\n")
+    if r.next_command.len() > 0u64 {
+        let saved = r.total_usd - r.after_usd
+        if saved > 0.0 {
+            b.push_str("${bold}BEFORE$off ${audit_usd(r.total_usd)}  →  ${bold}AFTER$off $green${audit_usd(r.after_usd)}$off   ${green}up to ${warn_format_usd_short(saved)} less (${lean_pct(saved, r.total_usd)})$off for the same work\n")
+        }
+        b.push_str("${bold}NEXT$off   $green${r.next_command}$off\n")
+        b.push_str("       ${dim}undo any time: transfusion tune --undo, transfusion off$off\n\n")
+    } else {
+        b.push_str("Nothing left for transfusion to change automatically.\n\n")
+    }
+    b.push_str("${dim}Spend is list price for Claude Code and Codex, and OpenCode's own recorded cost.\n")
+    b.push_str("On a subscription it is what the same tokens cost through the API, not your bill.\n")
+    if unpriced > 0u64 { b.push_str("$unpriced OpenCode requests have no recorded cost (free models or a plan).\n") }
+    b.push_str("Percentages are of that agent's spend. Leaks overlap, so AFTER is not a plain sum.\n")
+    b.push_str("Auto-compact is an upper bound: re-reading files after a compaction isn't counted.$off\n")
+    b.finish()
+}
+
+pub fn render_audit_json(r: AuditReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"total_usd\":")
+    out.push_str(format_f64_fixed(r.total_usd, 4u64))
+    out.push_str(",\"after_usd\":")
+    out.push_str(format_f64_fixed(r.after_usd, 4u64))
+    out.push_str(",\"total_requests\":")
+    out.push_u64(r.total_requests)
+    out.push_str(",\"next_command\":")
+    std.json.push_str(mut out, r.next_command)
+    out.push_str(",\"agents\":[")
+    for i in 0..r.agents.len() {
+        let a = r.agents[i]
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"agent\":")
+        std.json.push_str(mut out, a.agent)
+        out.push_str(",\"sessions\":")
+        out.push_u64(a.sessions)
+        out.push_str(",\"requests\":")
+        out.push_u64(a.requests)
+        out.push_str(",\"unpriced_requests\":")
+        out.push_u64(a.unpriced_requests)
+        out.push_str(",\"cache_hit_pct\":")
+        out.push_str(show_tenths(a.hit_tenths))
+        out.push_str(",\"usd\":")
+        out.push_str(format_f64_fixed(a.usd, 4u64))
+        out.push_str("}")
+    }
+    out.push_str("],\"leaks\":[")
+    for i in 0..r.leaks.len() {
+        let l = r.leaks[i]
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"agent\":")
+        std.json.push_str(mut out, l.agent)
+        out.push_str(",\"title\":")
+        std.json.push_str(mut out, l.title)
+        out.push_str(",\"detail\":")
+        std.json.push_str(mut out, l.detail)
+        out.push_str(",\"est_usd\":")
+        if l.est_usd > 0.0 { out.push_str(format_f64_fixed(l.est_usd, 4u64)) } else { out.push_str("null") }
+        out.push_str(",\"fix\":")
+        std.json.push_str(mut out, match l.fix { .Proxy => "proxy", .Tune => "tune", .Manual => "manual" })
+        out.push_str(",\"how\":")
+        std.json.push_str(mut out, l.how)
+        out.push_str("}")
+    }
+    out.push_str("],\"notes\":[")
+    for i in 0..r.notes.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        std.json.push_str(mut out, r.notes[i])
+    }
+    out.push_str("]}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Entry point for `transfusion audit`. Takes the same directories and options as `transfusion lean`.
+pub fn run_audit_command(args: LeanArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dirs = lean_dirs(args)
+    let rep = build_audit_report(
+        scan_lean_report(dirs),
+        read_bounded_text_opt(std.path.join(dirs.claude, "settings.json"), 1_048_576u64) ?? "",
+        read_bounded_text_opt(std.path.join(dirs.codex, "config.toml"), 1_048_576u64) ?? "",
+        read_bounded_text_opt(std.path.join(dirs.opencode_config, "opencode.json"), 1_048_576u64) ?? "",
+    )
+    cli_output(if args.opts.json { render_audit_json(rep) } else { render_audit_text(rep, args.opts.color) })
 }

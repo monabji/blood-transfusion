@@ -96,8 +96,8 @@ test "lean: end-to-end TempDir scan and deterministic text + JSON rendering" {
     std.sys.Fs.write_atomic(dir.join("codex/config.toml")?, "[mcp_servers.unused_mcp]\ncommand = \"echo\"\n")?
     std.sys.Fs.write_atomic(std.path.join(skills_dir, "SKILL.md"), "---\nname: unused-skill\ndescription: A test unused skill\n---\n")?
 
-    let r1 = scan_lean_report(dir.join("claude")?, dir.join("codex")?, dir.join("agents_skills")?)
-    let r2 = scan_lean_report(dir.join("claude")?, dir.join("codex")?, dir.join("agents_skills")?)
+    let r1 = scan_lean_report(LeanDirs { claude: dir.join("claude")?, codex: dir.join("codex")?, agents_skills: dir.join("agents_skills")? })
+    let r2 = scan_lean_report(LeanDirs { claude: dir.join("claude")?, codex: dir.join("codex")?, agents_skills: dir.join("agents_skills")? })
     assert r1 == r2
 
     let txt = render_lean_text(r1)
@@ -144,4 +144,224 @@ test "lean: per-session attribution never extrapolates a 1-session MCP across ot
     // USD for `only_s1` must be identical whether s2 ran or not!
     let diff = both.mcps[0].est_usd - only1.mcps[0].est_usd
     assert diff > -0.000001 && diff < 0.000001
+}
+
+test "lean: Codex MCP calls are found in scripts and under either spelling, and skills by the file they open" {
+    let log = r#"{"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}
+{"type":"response_item","payload":{"type":"function_call","name":"run","namespace":"mcp__aws_mcp","arguments":"{}"}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"McpToolCall","server":"aws-mcp","tool":"run"}}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"McpToolCall","server":"node_repl","tool":"js"}}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"cat /h/.codex/skills/brag/SKILL.md"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":20000,"cached_input_tokens":0,"output_tokens":500}}}}
+"#
+    let acc = CodexAcc {}
+    for name in parse_codex_mcp_servers("[mcp_servers.aws-mcp]\n[mcp_servers.node_repl]\n[mcp_servers.node_repl.env]\nA = \"1\"\n[mcp_servers.idle]\n[mcp_servers.off]\nenabled = false\n[mcp_servers.\"a.b\"]\n").view_of() {
+        let _ = ensure_item(mut acc.mcps, mut acc.mcp_idx, name, "mcp")
+    }
+    let _ = ensure_item(mut acc.skills, mut acc.skill_idx, "brag", "skill")
+    fold_codex_session_jsonl(log, 1u64, mut acc)
+    let sum = finalize_codex_summary(acc)
+    let seen = sum.mcps.map { m => "${m.name}=${m.calls}" }
+    seen.sort()
+    // A call logged both as a tool call and as a finished item counts once.
+    assert seen == ["a.b=0", "aws-mcp=1", "idle=0", "node_repl=1"]
+    assert sum.skills_used == 1u64 && sum.unused_skills.len() == 0u64
+}
+
+test "lean: Codex Fast requests are counted from the tier of each thread" {
+    let usage = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100000,"cached_input_tokens":0,"output_tokens":0}}}}"#
+    let tier = r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"service_tier":"TIER"}}}"#
+    let log = "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n${std.text.replace(tier, "TIER", "priority")}\n$usage\n${std.text.replace(tier, "TIER", "default")}\n$usage\n"
+    let acc = CodexAcc {}
+    fold_codex_session_jsonl(log, 1u64, mut acc)
+    assert acc.requests == 2u64 && acc.leaks.fast_requests == 1u64
+    // 100K input tokens at $8 per million, billed a second time.
+    assert acc.leaks.fast_usd > 0.799 && acc.leaks.fast_usd < 0.801
+}
+
+/// One Claude request that reads `read` cached tokens and writes `write` for an hour, at `minute` past midnight.
+priv fn lean_t_turn(id: u64, model: str, read: u64, write: u64, minute: u64) -> str {
+    "{\"type\":\"assistant\",\"timestamp\":\"2026-12-01T00:${if minute < 10u64 { "0" } else { "" }}$minute:00.000Z\",\"message\":{\"id\":\"m$id\",\"model\":\"$model\",\"usage\":{\"input_tokens\":0,\"cache_read_input_tokens\":$read,\"cache_creation_input_tokens\":$write,\"cache_creation\":{\"ephemeral_1h_input_tokens\":$write},\"output_tokens\":0},\"content\":[]}}\n"
+}
+
+test "lean: hour-long cache writes are replayed as five-minute ones until the session pauses" {
+    let steady = ClaudeAcc {}
+    fold_claude_session_jsonl("${lean_t_turn(1, "claude-opus-5-6", 0, 40000, 0)}${lean_t_turn(2, "claude-opus-5-6", 40000, 10000, 1)}", 1u64, mut steady)
+    // Only the second write counts: 10K tokens at $8 instead of $5 per million.
+    assert steady.leaks.hour_write_usd > 0.0299 && steady.leaks.hour_write_usd < 0.0301
+    let paused = ClaudeAcc {}
+    fold_claude_session_jsonl("${lean_t_turn(1, "claude-opus-5-6", 0, 40000, 0)}${lean_t_turn(2, "claude-opus-5-6", 40000, 10000, 20)}", 1u64, mut paused)
+    // After a 20-minute pause the 40K tokens would have been written again.
+    assert paused.leaks.hour_write_usd < -0.3
+}
+
+test "lean: an earlier auto-compact is only worth it when enough requests follow" {
+    let .Some(p) = lookup_model_pricing("claude-opus-5-6") else { assert false; return }
+    let short = CompactReplay { target: 160_000, left: 62_000, kept: 24_000 }
+    short.step(150_000, p)
+    short.step(170_000, p)
+    assert short.usd < 0.0 && short.over == 1u64
+    let long = CompactReplay { target: 160_000, left: 62_000, kept: 24_000 }
+    for i in 0..60u64 { long.step(170_000 + i * 1000, p) }
+    assert long.usd > 0.0
+    let small = CompactReplay { target: 160_000, left: 62_000, kept: 24_000 }
+    for i in 0..50u64 { small.step(20_000 + i * 1000, p) }
+    assert small.usd == 0.0
+}
+
+priv fn lean_t_db(path: str, script: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    for sql in script { let _ = db.exec(sql)? }
+}
+
+test "lean: OpenCode usage, MCP servers and skills come from its config and database" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let conf = dir.join("config")?
+        let data = dir.join("data")?
+        for sub in ["alpha", "group/beta", "gamma"] { std.sys.Fs.make_dir_all("$conf/skills/$sub")? }
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.Fs.write_atomic("$conf/opencode.json", r#"{"mcp":{"servers":{"browse":{"type":"local"},"aws-mcp":{},"idle":{},"off":{"enabled":false}}}}"#)?
+        std.sys.Fs.write_atomic("$conf/skills/alpha/SKILL.md", "---\nname: alpha\ndescription: First\n---\n")?
+        std.sys.Fs.write_atomic("$conf/skills/group/beta/SKILL.md", "---\nname: \"beta-skill\"\ndescription: Second\n---\n")?
+        std.sys.Fs.write_atomic("$conf/skills/gamma/SKILL.md", "no front matter")?
+
+        // No database yet: the configured items still show.
+        let bare = scan_opencode(conf, data)
+        assert bare.requests == 0u64 && bare.note == "" && bare.mcps.len() == 3u64 && bare.skills_total == 3u64
+        assert !std.sys.Fs.exists("$data/opencode.db")?
+
+        lean_t_db("$data/opencode.db", [
+            "CREATE TABLE session_message (id text PRIMARY KEY, session_id text, type text, data text)",
+            "CREATE TABLE session_part (message_id text, session_id text, type text, data text)",
+            "CREATE TABLE message (id text PRIMARY KEY, session_id text, data text)",
+            "CREATE TABLE part (id text PRIMARY KEY, session_id text, data text)",
+            r#"INSERT INTO session_message VALUES ('m1','s1','assistant','{"model":{"id":"deepseek-v4.1-flash"},"cost":0.25,"tokens":{"input":100,"output":10,"reasoning":5,"cache":{"read":900,"write":0}},"content":[{"type":"text","text":"PRIVATE PROMPT"},{"type":"tool","id":"c1","name":"shell","state":{"input":{"command":"PRIVATE"}}},{"type":"tool","id":"c2","name":"skill","state":{"input":{"id":"alpha"}}},{"type":"tool","id":"c3","name":"execute","state":{"metadata":{"toolCalls":[{"tool":"browse.navigate"},{"tool":"browse.click"},{"tool":"opencode.models"},{"tool":"t3-code-246e88bc-1921-450c-aca1-2004900c8e3e.task"}]}}}]}')"#,
+            // Same call in both tables, one that is only here, a free request, and one damaged row.
+            r#"INSERT INTO session_part VALUES ('m1','s1','tool','{"id":"c2","name":"skill","state":{"input":{"id":"alpha"}}}')"#,
+            r#"INSERT INTO session_part VALUES ('m1','s1','tool','{"id":"c9","name":"aws_mcp_run","state":{}}')"#,
+            r#"INSERT INTO session_message VALUES ('m2','s2','assistant','{"model":{"id":"x-free"},"cost":0,"tokens":{"input":1000,"output":1,"cache":{"read":0,"write":0}}}')"#,
+            "INSERT INTO session_message VALUES ('m3','s2','assistant','{broken')",
+            r#"INSERT INTO session_message VALUES ('m4','s2','user','{"text":"PRIVATE PROMPT"}')"#,
+            // OpenCode 1: s1 was migrated and is already counted, s0 was not.
+            r#"INSERT INTO message VALUES ('o1','s1','{"role":"assistant","modelID":"m","cost":9,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}')"#,
+            r#"INSERT INTO message VALUES ('o2','s0','{"role":"assistant","modelID":"m","cost":0.5,"tokens":{"input":500,"output":20,"reasoning":0,"cache":{"read":0,"write":0}}}')"#,
+            r#"INSERT INTO part VALUES ('p1','s0','{"type":"tool","callID":"k1","tool":"skill","state":{"input":{"name":"beta-skill"}}}')"#,
+        ])?
+        let before = std.sys.Fs.read("$data/opencode.db")?
+        let s = scan_opencode(conf, data)
+        assert s.note == ""
+        assert s.sessions == 3u64 && s.requests == 3u64 && s.leaks.unpriced_requests == 1u64
+        assert s.total_usd > 0.7499 && s.total_usd < 0.7501
+        assert s.usage == LeanUsage { input: 1600, cache_read: 900, cache_write: 0, output: 31, reasoning: 5 }
+        assert lean_cache_hit(s.usage) == "36.0%"
+        let mcps = s.mcps.map { m => "${m.name}=${m.calls}/${m.sessions_used}" }
+        mcps.sort()
+        assert mcps == ["aws-mcp=1/1", "browse=2/1", "idle=0/0", "t3-code=1/1"]
+        assert s.skills_total == 3u64 && s.skills_used == 2u64 && s.unused_skills[0].name == "gamma"
+        // Reading leaves the database as it was, and nothing private comes out.
+        assert std.sys.Fs.read("$data/opencode.db")? == before
+        let rep = LeanReport { claude: LeanAgentSummary { agent: "Claude Code" }, codex: LeanAgentSummary { agent: "Codex" }, opencode: s }
+        assert !render_lean_json(rep).contains("PRIVATE") && !render_lean_text(rep).contains("PRIVATE")
+        assert render_lean_text(rep).contains("=== OpenCode ===") && render_lean_json(rep).contains("\"opencode\":")
+
+        // A file that isn't a database, and tables with other columns, are reported and never fail.
+        std.sys.Fs.write_atomic("$data/opencode.db", "not a database at all")?
+        let bad = scan_opencode(conf, data)
+        assert bad.requests == 0u64 && bad.mcps.len() == 3u64 && bad.note.len() > 0u64
+        std.sys.Fs.remove("$data/opencode.db")?
+        lean_t_db("$data/opencode.db", ["CREATE TABLE session_message (id text, body text)"])?
+        let odd = scan_opencode(conf, data)
+        assert odd.requests == 0u64 && odd.note.contains("couldn't be read")
+    }
+}
+
+test "lean: OpenCode MCP servers are read from both config layouts" {
+    assert parse_opencode_mcp_servers(r#"{"mcp":{"a":{"type":"local"},"b":{"enabled":false},"c":{"disabled":true}}}"#) == ["a"]
+    assert parse_opencode_mcp_servers(r#"{"mcp":{"servers":{"a":{},"b":{}}}}"#) == ["a", "b"]
+    assert parse_opencode_mcp_servers("{ // comment\n}").len() == 0u64 && parse_opencode_mcp_servers("").len() == 0u64
+    assert parse_opencode_mcp_servers("{\"mcp\":[]}").len() == 0u64
+}
+
+priv fn lean_t_report() -> LeanReport {
+    LeanReport {
+        claude: LeanAgentSummary {
+            agent: "Claude Code", sessions: 10, requests: 100, total_usd: 100.0,
+            mcps: [LeanItem { name: "idle-srv", kind: "mcp", est_usd: 3.0 }],
+            usage: LeanUsage { input: 10, cache_read: 900, cache_write: 90 },
+            leaks: LeanLeaks { hour_write_usd: 10.0, compact_usd: 20.0, compact_requests: 40, haiku_usd: 1.0, haiku_requests: 7 },
+        },
+        codex: LeanAgentSummary {
+            agent: "Codex", sessions: 5, requests: 50, total_usd: 50.0,
+            leaks: LeanLeaks { compact_usd: 5.0, compact_requests: 9, fast_usd: 10.0, fast_requests: 4 },
+        },
+        opencode: LeanAgentSummary { agent: "OpenCode", sessions: 2, requests: 30, total_usd: 1.0, usage: LeanUsage { input: 600, cache_read: 400 } },
+    }
+}
+
+test "audit: leaks from all three agents, ranked, with overlapping fixes counted once" {
+    let r = build_audit_report(lean_t_report(), "{\"env\":{\"TOKEN\":\"sk-secret\"}}", "service_tier = \"fast\"\napi = \"sk-secret\"\n", "{\"compaction\":{\"prune\":true}}")
+    assert r.total_requests == 180u64
+    // Fast was paid on top of Codex's list price.
+    assert r.total_usd > 160.99 && r.total_usd < 161.01
+    assert r.leaks.map { l => "${l.agent}|${l.title}" } == [
+        "Claude Code|Late auto-compact",
+        "Claude Code|1-hour cache writes",
+        "Codex|Fast mode",
+        "Codex|Late auto-compact",
+        "Claude Code|1 MCP server never called",
+        "Claude Code|Haiku 5.5 above 100K tokens",
+        "OpenCode|compaction.prune is on",
+        "OpenCode|Low cache hit rate",
+    ]
+    // Claude 100 * 0.8 * 0.9, Codex 60 * (1 - 1/6) * (1 - 1/12), OpenCode unchanged.
+    assert r.after_usd > 118.82 && r.after_usd < 118.85
+    assert r.next_command == "transfusion on && transfusion tune --apply"
+
+    let text = render_audit_text(r, false)
+    assert text == render_audit_text(build_audit_report(lean_t_report(), "{\"env\":{\"TOKEN\":\"sk-secret\"}}", "service_tier = \"fast\"\napi = \"sk-secret\"\n", "{\"compaction\":{\"prune\":true}}"), false)
+    assert !text.contains("sk-secret") && !render_audit_json(r).contains("sk-secret")
+    assert !contains_byte(text, 27u8) && strip_ansi(render_audit_text(r, true)) == text
+    for line in text.lines() { assert visible_width(line) <= 100u64 }
+    assert text.contains("BEFORE $161.00") && text.contains("AFTER $118.83") && text.contains("NEXT   transfusion on && transfusion tune --apply")
+    let doc = std.json.Cursor.new(render_audit_json(r))
+    assert doc.field("leaks")?.index(0)?.field("fix")?.as_str()? == "tune"
+    assert doc.field("leaks")?.index(6)?.field("est_usd")?.kind()? == std.json.Kind.Null
+}
+
+test "audit: settings that are already right are not leaks" {
+    let r = build_audit_report(
+        lean_t_report(),
+        "{\"autoCompactWindow\":160000,\"env\":{\"ANTHROPIC_BASE_URL\":\"http://127.0.0.1:7777\"}}",
+        "model_auto_compact_token_limit = 110_000\n",
+        "{}",
+    )
+    for l in r.leaks.view_of() { assert l.fix == .Manual }
+    // Fast requests in the logs without the setting came from single threads.
+    assert r.next_command == "" && r.after_usd == r.total_usd
+    assert render_audit_text(r, false).contains("Nothing left for transfusion to change automatically.")
+    // Compacting earlier that would have cost more is never suggested.
+    let loss = lean_t_report()
+    loss.claude.leaks.compact_usd = -4.0
+    for l in build_audit_report(loss, "{}", "", "{}").leaks.view_of() { assert !(l.agent == "Claude Code" && l.title == "Late auto-compact") }
+    let none = build_audit_report(LeanReport { claude: LeanAgentSummary { agent: "Claude Code" }, codex: LeanAgentSummary { agent: "Codex" } }, "", "", "")
+    assert none.leaks.len() == 0u64 && render_audit_text(none, false).contains("No cost leaks found.")
+}
+
+test "lean: archived Codex threads count like any other" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let codex = dir.join("codex")?
+        let log = r#"{"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":20000,"cached_input_tokens":0,"output_tokens":500}}}}
+"#
+        for sub in ["sessions/2026/12/01", "archived_sessions"] {
+            std.sys.Fs.make_dir_all("$codex/$sub")?
+            std.sys.Fs.write_atomic("$codex/$sub/a.jsonl", log)?
+        }
+        assert scan_lean_report(LeanDirs { codex }).codex.sessions == 2u64
+    }
 }
