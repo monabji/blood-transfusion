@@ -1,0 +1,1 @@
+{"date": "2026-12-29T09:09:24+00:00", "commit": "dda32c7", "summary": "v3.1 launch prep: Cache-Bust Diff Detector, arterial Donor Card PNG receipt, OpenCode smart provider filter, Sonnet 193K calibration, 30 live paired A/B pairs (Sonnet 5.6, DeepSeek Flash Free, Muse Ember Free)", "spike_cold_bal_p95_us": 295, "spike_warm_e2e_p95_us": 4}
