@@ -254,3 +254,11 @@ test "public tools feed accumulates successive arrays like a single ordered tool
     assert ok
     assert acc.finish(route, "") == combined.fingerprint
 }
+
+test "Gemini systemInstruction scalar and text parts share a stable session across turns" {
+    let a = compute_session_fingerprint(.GoogleGemini, r#"{"systemInstruction":"review","contents":[{"parts":[{"text":"begin"}]}]}"#)
+    let b = compute_session_fingerprint(.GoogleGemini, r#"{"contents":[{"role":"user","parts":[{"text":"begin"}]},{"role":"model","parts":[{"text":"ok"}]},{"parts":[{"text":"continue"}]}],"systemInstruction":{"parts":[{"text":"review"}]}}"#)
+    let c = compute_session_fingerprint(.GoogleGemini, r#"{"systemInstruction":{"parts":[{"text":"review"},{"text":"again"}]},"contents":[{"parts":[{"text":"begin"}]}]}"#)
+    assert a.valid && a.has_first_user && a.system_hash.len() == 64u64
+    assert a == b && a.session_id != c.session_id
+}

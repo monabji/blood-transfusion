@@ -2684,3 +2684,63 @@ test "multimodal tool results skip image bytes and retain text indices and error
     assert ctx.recent_error_text.contains("actual error") && !ctx.recent_error_text.contains("abcd")
     assert scan_llm_request(.AnthropicMessages, "$head$pad\\q$tail", "").fail_open
 }
+
+test "Gemini positional and named calls preserve ranges and replay after checkpoint rewind" {
+    let log = w4b_json_str(make_p3_pytest_log())
+    let system = "test ".repeat(3500u64)
+    let head = "{\"systemInstruction\":{\"parts\":[{\"text\":\"$system\"}]},\"contents\":[{\"parts\":[{\"text\":\"run\"}]}"
+    let calls = r#",{"parts":[{"functionCall":{"name":"read","args":{"filePath":"a.rs","offset":1}}},{"functionCall":{"name":"bash","id":"i","args":{"command":"pytest"}}}],"role":"model"}"#
+    let results = ",{\"role\":\"function\",\"parts\":[{\"functionResponse\":{\"name\":\"read\",\"response\":{\"content\":$log}}},{\"functionResponse\":{\"name\":\"bash\",\"id\":\"i\",\"response\":{\"result\":$log,\"status\":0}}}]}"
+    let tail = ",{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"limit\":50}}}]},{\"parts\":[{\"functionResponse\":{\"name\":\"read\",\"response\":{\"text\":$log}}}]}"
+    let first = "$head$calls$results]}"
+    let next = "$head$calls$results$tail]}"
+    let scan = scan_llm_request(.GoogleGemini, next, "")
+    assert !scan.fail_open && scan.targets.len() == 3u64 && scan.system_spans.len() == 1u64
+    assert scan.targets[0].has_explicit_range && scan.targets[0].file_path == "a.rs"
+    assert scan.targets[1].tool_name == "bash" && scan.targets[1].block_key == "gfr:i:3:1:r0"
+    assert scan.targets[2].has_explicit_range && scan.recent_tool_arg_spans.len() == 3u64
+    let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+    defer { let _ = std.sync.Mutex.into_inner(move mu) }
+    for body in [first.clone(), next.clone(), first.clone(), next] {
+        let result = process_request_prefix_mode(.GoogleGemini, body, "", "", .Balanced, mu, .None)
+        assert !result.fail_open && result.blocks_modified == 1u64
+        let .Some(wire) = result.rewritten else { assert false; return }
+        let sent = std.text.from_utf8_lossy(wire.view_of())
+        assert sent.contains("\"content\":$log") && sent.contains("passing/progress lines omitted")
+        assert body == first || sent.contains("\"text\":$log")
+    }
+    assert mu.with { mut st => st.checkpoints.resumed } == 3u64
+}
+
+test "Gemini declarations stay pinned after restart and mode changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let tools = "[{\"functionDeclarations\":[{\"name\":\"read\"}]${" ".repeat(320u64)}}]"
+        let body = "{\"tools\":$tools,\"contents\":[{\"parts\":[{\"text\":\"begin\"}]}]}"
+        for mode in [transfusion.compress.CompressionMode.Balanced, .Aggressive] {
+            let db = dir.join("${transfusion.compress.compression_mode_name(mode)}.sqlite")?
+            let first = w4b_lifetime(db, .GoogleGemini, mode, [body.clone()])
+            let replay = w4b_lifetime(db, .GoogleGemini, .Safe, [body.clone()])
+            assert !first[0].fail_open && first[0].saved.tools == 320u64
+            assert !replay[0].fail_open && first[0].text == replay[0].text && replay[0].replayed == 320u64
+        }
+    }
+}
+
+test "Gemini malformed shapes and ambiguous response keys fail open before any edit" {
+    let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+    defer { let _ = std.sync.Mutex.into_inner(move mu) }
+    for bad in [
+        r#"{"parts":{}}"#, r#"{"role":"user","role":"model","parts":[]}"#,
+        r#"{"parts":[{"functionResponse":{"name":"x","response":{"output":"x","output":"y"}}}]}"#,
+        r#"{"parts":[{"functionResponse":{"name":"x","response":{"text":"x","result":"y"}}}]}"#,
+        r#"{"parts":[{"functionResponse":{"name":"x","response":"not an object"}}]}"#,
+        r#"{"role":"model","parts":[{"functionCall":{"name":"read","args":{},"args":{"limit":1}}}]}"#,
+        r#"{"parts":[{"text":"x","text":"y"}]}"#, "null",
+    ] {
+        let body = "{\"contents\":[{\"parts\":[{\"text\":\"start\"}]},$bad]}"
+        let result = process_request_prefix_mode(.GoogleGemini, body, "", "", .Aggressive, mu, .None)
+        assert result.fail_open && result.rewritten is .None
+    }
+}

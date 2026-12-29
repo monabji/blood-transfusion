@@ -287,6 +287,7 @@ priv fn rewind_scan(mut st: ScanState, marks: u64) {
     let at: u64 = marks - 1u64
     st.group = ToolTurnGroup { turn: st.marks[at].turn, prev_was_tool: st.marks[at].prev_was_tool }
     rewind_tool_calls(mut st.calls, st.marks[at].calls)
+    st.gemini_responses = st.marks[at].gemini_responses
     st.targets.truncate(st.marks[at].targets)
     st.ctx.user_spans.truncate(st.marks[at].user_spans)
     st.ctx.latest_user_from = st.marks[at].latest_user_from

@@ -580,6 +580,43 @@ pub fn FingerprintAccumulator.feed_system_pull(
     }
 }
 
+/// Gemini's systemInstruction wraps ordinary system text in Content.parts.
+/// Hash the same framed strings as the scalar spelling and retain only their
+/// quoted spans, so a role or other sibling can never become a rewrite target.
+priv fn feed_gemini_system(
+    mut acc: FingerprintAccumulator,
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    body: [u8],
+    mut spans: Vec<(u64, u64)>,
+) -> bool fails { std.json.Bad } {
+    p.enter_object()?
+    let found = false
+    while true {
+        let .Some(k) = p.next_field_key()? else { break }
+        if !std.json.key_eq(k, "parts") { p.skip_value()?; continue }
+        if found { return false }
+        found = true
+        p.enter_array()?
+        while true {
+            let .Some(_) = p.next_elem_kind()? else { break }
+            p.enter_object()?
+            let text = false
+            while true {
+                let .Some(field) = p.next_field_key()? else { break }
+                if !std.json.key_eq(field, "text") { p.skip_value()?; continue }
+                if text || !(p.peek_kind()? is .Str) { return false }
+                text = true
+                let start = skip_json_ws(body, p.offset())
+                acc.feed_system_pull(mut p, mut scratch)?
+                if p.offset() - start >= SYS_SPAN_MIN_RAW_BYTES { spans.push((start, p.offset())) }
+            }
+            if !text { return false }
+        }
+    }
+    found
+}
+
 /// Feeds a raw JSON slice representing a leading `system` / `developer` message `content`.
 pub fn FingerprintAccumulator.feed_system_content_raw(
     mut acc: FingerprintAccumulator,

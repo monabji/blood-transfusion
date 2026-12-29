@@ -1942,6 +1942,145 @@ priv fn scan_openai_responses_item(
     true
 }
 
+/// Match explicit ids independently of the positional fallback. The call log
+/// and response counter are rewound together at each checkpoint boundary.
+priv fn scan_gemini_function(
+    body: [u8], mut p: std.json.Pull, mut st: ScanState, call: bool, turn: u64, part: u64, base: u64,
+) -> bool fails { std.json.Bad } {
+    let id = ""
+    let name = ""
+    let data = 0u64
+    let end = 0u64
+    p.enter_object()?
+    while true {
+        let .Some(k) = p.next_field_key()? else { break }
+        if std.json.key_eq(k, "id") {
+            if id.len() > 0u64 { return false }
+            id = p.read_str()?
+            if id.len() == 0u64 { return false }
+        } else if std.json.key_eq(k, "name") {
+            if name.len() > 0u64 { return false }
+            name = p.read_str()?
+            if name.len() == 0u64 { return false }
+        } else if std.json.key_eq(k, if call { "args" } else { "response" }) {
+            if data != 0u64 || !(p.peek_kind()? is .Object) { return false }
+            data = skip_json_ws(body, p.offset())
+            p.skip_value()?
+            end = p.offset()
+        } else {
+            p.skip_value()?
+        }
+    }
+    if name.len() == 0u64 || data == 0u64 { return false }
+    let seq = if call { st.calls.log.len() } else { st.gemini_responses }
+    let key = if id.len() > 0u64 { "gid:$id" } else { "gcall:$name:$seq" }
+    if call {
+        if st.calls.index.contains_str(key) { return false }
+        let meta = ToolCallMeta { name, meta_known: true }
+        parse_tool_input_meta(body[data..end], mut meta)?
+        push_span(mut st.ctx.tool_arg_spans, base + data, base + end)
+        st.calls.insert(key, move meta)
+        return true
+    }
+    st.gemini_responses += 1u64
+    let meta = st.calls.lookup(key)
+    if (meta.meta_known && meta.name != name) || (!meta.meta_known && st.calls.log.len() > 0u64) { return false }
+    let raw = body[data..end]
+    let output = std.json.Pull.with_surrogates(raw, .Reject)
+    output.enter_object()?
+    let fields = std.Map.new<str, bool>()
+    let found = false
+    while true {
+        let .Some(k) = output.next_field_key()? else { break }
+        let field = std.json.key_str(k)?
+        if fields.contains_str(field) { return false }
+        fields.insert(field, true)
+        if !(std.json.key_eq(k, "output") || std.json.key_eq(k, "result")
+            || std.json.key_eq(k, "content") || std.json.key_eq(k, "text")) {
+            output.skip_value()?
+            continue
+        }
+        if found { return false }
+        found = true
+        if !(output.peek_kind()? is .Str) { output.skip_value()?; continue }
+        save_previous_decode(mut st.ctx, st.targets, mut st.target_scratch)
+        let start = base + data + skip_json_ws(raw, output.offset())
+        let decoded = output.read_str_bytes(mut st.target_scratch)?
+        let tag = if meta.has_explicit_range { "r1" } else { "r0" }
+        let label = if id.len() > 0u64 { id.clone() } else { name.clone() }
+        st.targets.push(ToolResultTarget {
+            tool_use_id: label.clone(), block_key: "gfr:$label:$turn:$part:$tag",
+            tool_name: name.clone(), file_path: meta.file_path.clone(), meta_known: meta.meta_known,
+            has_explicit_range: meta.has_explicit_range, has_sensitive_path: meta.has_sensitive_path,
+            ambiguous_path: meta.ambiguous_path, is_error: false, is_multi_part: false,
+            turn_index: turn, span_start: start, span_end: base + data + output.offset(),
+            content_hash: sha256_hex(decoded), orig_bytes: decoded.len,
+        })
+        st.ctx.last_decoded_tidx = Option.Some(st.targets.len() - 1u64)
+        st.ctx.last_decoded_span_start = start
+        st.ctx.last_decoded_span_end = base + data + output.offset()
+    }
+    true
+}
+
+/// Content fields may arrive in either order. Save the parts span until
+/// role is known, preserving absolute offsets even in a checkpoint tail.
+priv fn scan_gemini_content(body: [u8], mut p: std.json.Pull, mut st: ScanState) -> bool fails { std.json.Bad } {
+    let role = ""
+    let base = 0u64
+    let end = 0u64
+    p.enter_object()?
+    while true {
+        let .Some(k) = p.next_field_key()? else { break }
+        if std.json.key_eq(k, "role") {
+            if role.len() > 0u64 { return false }
+            role = p.read_str()?
+            if role != "model" && role != "user" && role != "function" { return false }
+        } else if std.json.key_eq(k, "parts") {
+            if base != 0u64 { return false }
+            base = skip_json_ws(body, p.offset())
+            p.skip_value()?
+            end = p.offset()
+        } else {
+            p.skip_value()?
+        }
+    }
+    if base == 0u64 { return false }
+    let raw = body[base..end]
+    let parts = std.json.Pull.with_surrogates(raw, .Reject)
+    let model = role == "model"
+    if model { st.ctx.last_assistant_end = p.offset() }
+    let turn = st.group.next(false)
+    let part = 0u64
+    parts.enter_array()?
+    while true {
+        let .Some(_) = parts.next_elem_kind()? else { break }
+        parts.enter_object()?
+        let seen = false
+        while true {
+            let .Some(k) = parts.next_field_key()? else { break }
+            let call = std.json.key_eq(k, "functionCall")
+            if call || std.json.key_eq(k, "functionResponse") {
+                if seen || call != model || !scan_gemini_function(raw, mut parts, mut st, call, turn, part, base)? { return false }
+            } else if std.json.key_eq(k, "text") {
+                if seen { return false }
+                let start = base + skip_json_ws(raw, parts.offset())
+                let text = parts.read_str_bytes(mut st.fp_scratch)?
+                if !model {
+                    st.top.acc.feed_user_str(text)
+                    st.ctx.set_user_span(start, base + parts.offset())
+                }
+            } else {
+                parts.skip_value()?
+                continue
+            }
+            seen = true
+        }
+        part += 1u64
+    }
+    part > 0u64
+}
+
 /// Top-level request state: everything outside the conversation array.
 priv struct TopFields {
     model: str = "",
@@ -1966,6 +2105,7 @@ priv struct MessageMark {
     prev_was_tool: bool,
     targets: u64,
     calls: u64,
+    gemini_responses: u64,
     user_spans: u64,
     latest_user_from: u64,
     latest_user_turn: u64,
@@ -1985,6 +2125,7 @@ priv struct ScanState {
     items_start: u64 = 0,
     group: ToolTurnGroup = ToolTurnGroup {},
     calls: ToolCallTable,
+    gemini_responses: u64 = 0,
     ctx: ScanContextMeta = ScanContextMeta {},
     targets: Vec<ToolResultTarget> = [],
     /// Recorded only once the first user message is hashed, from where on messages never touch `top.acc`.
@@ -2012,6 +2153,7 @@ priv fn ScanState.mark(mut st: ScanState, end: u64) {
         prev_was_tool: st.group.prev_was_tool,
         targets: st.targets.len(),
         calls: st.calls.log.len(),
+        gemini_responses: st.gemini_responses,
         user_spans: st.ctx.user_spans.len(),
         latest_user_from: st.ctx.latest_user_from,
         latest_user_turn: st.ctx.latest_user_turn,
@@ -2080,7 +2222,7 @@ priv fn scan_remaining_fields(
 ) -> bool fails { std.json.Bad } {
     while true {
         match scan_top_fields(route, body, mut p, tools_memo, mut st)? {
-            .End => return p.at_end(),
+            .End => return p.at_end() && (route != .GoogleGemini || (st.top.items_count == 1u64 && st.group.turn > 0u64)),
             .Rejected => return false,
             .Items => {
                 st.head = Option.Some(st.top.clone())
@@ -2116,6 +2258,7 @@ priv fn scan_top_fields(
     let anthropic: bool = route == RouteKind.AnthropicMessages || route == RouteKind.AnthropicCountTokens
     let chat: bool = route == RouteKind.OpenAiChatCompletions
     let responses: bool = route == RouteKind.OpenAiResponses
+    let gemini = route == RouteKind.GoogleGemini
     while true {
         let k_opt = p.next_field_key()?
         let .Some(k) = k_opt else { break }
@@ -2133,11 +2276,17 @@ priv fn scan_top_fields(
             } else {
                 p.skip_value()?
             }
-        } else if (anthropic && std.json.key_eq(k, "system")) || (responses && std.json.key_eq(k, "instructions")) {
+        } else if (anthropic && std.json.key_eq(k, "system")) || (responses && std.json.key_eq(k, "instructions"))
+            || (gemini && std.json.key_eq(k, "systemInstruction")) {
             st.top.sys_count += 1u64
             if st.top.sys_count > 1u64 { return .Rejected }
             let ss = skip_json_ws(body, p.offset())
+            if gemini && (p.peek_kind()? is .Object) {
+                if !feed_gemini_system(mut st.top.acc, mut p, mut st.fp_scratch, body, mut st.top.system_spans)? { return .Rejected }
+                continue
+            }
             let recordable: bool = anthropic || p.peek_kind()? is .Str
+            if gemini && !recordable { return .Rejected }
             st.top.acc.feed_system_pull(mut p, mut st.fp_scratch)?
             if recordable {
                 record_system_spans(ss, body[ss..p.offset()], mut st.top.system_spans)?
@@ -2147,6 +2296,7 @@ priv fn scan_top_fields(
             if st.top.tools_count > 1u64 { return .Rejected }
             let ts_off = skip_json_ws(body, p.offset())
             let tk = p.peek_kind()?
+            if gemini && !(tk is .Array) { return .Rejected }
             feed_tools_pull_memo(mut st.top.acc, mut p, mut st.fp_scratch, tools_memo)?
             let te_off = p.offset()
             if tk is .Array && te_off > ts_off && te_off <= body.len {
@@ -2161,6 +2311,7 @@ priv fn scan_top_fields(
                 st.items_start = skip_json_ws(body, p.offset())
                 return .Items
             }
+            if gemini { return .Rejected }
             if responses && (kind is .Str) {
                 let ls = skip_json_ws(body, p.offset())
                 let text = p.read_str_bytes(mut st.fp_scratch)?
@@ -2181,6 +2332,7 @@ priv fn scan_top_fields(
 
 /// Top-level key of the conversation array.
 priv fn items_key(route: RouteKind) -> str {
+    if route == .GoogleGemini { return "contents" }
     if route == RouteKind.OpenAiResponses { "input" } else { "messages" }
 }
 
@@ -2198,6 +2350,7 @@ priv fn scan_items(
         let is_str: bool = ek is .Str
         if is_object {
             let kept: bool = match route {
+                .GoogleGemini => scan_gemini_content(body, mut p, mut st)?,
                 .OpenAiChatCompletions => scan_openai_chat_message(
                     body,
                     mut p,
@@ -2238,6 +2391,7 @@ priv fn scan_items(
             }
             if !kept { return false }
         } else {
+            if route == .GoogleGemini { return false }
             // Anthropic turns count every element, exactly like a non-tool OpenAI item.
             let _ = st.group.next(false)
             if is_str && route == RouteKind.OpenAiResponses {
@@ -3252,8 +3406,9 @@ priv fn policy_content_hash(part_hash: str) -> str {
     if part_hash.len() > 0u64 { part_hash.clone() } else { sha256_hex("") }
 }
 
-/// Tools policy pinned by a NEW session. Only the opt-in Aggressive mode rewrites tool definitions.
-priv fn tools_policy_for_mode(mode: transfusion.compress.CompressionMode) -> str {
+/// Only native Gemini opts into Balanced declaration minification.
+priv fn tools_policy_for_mode(route: RouteKind, mode: transfusion.compress.CompressionMode) -> str {
+    if route == .GoogleGemini && mode == .Balanced { return "tools_bal_v2" }
     match mode {
         .Aggressive => "tools_agg_v2",
         .Safe | .Balanced | .Passthrough => "tools_raw",
@@ -3265,7 +3420,7 @@ priv fn tools_policy_for_mode(mode: transfusion.compress.CompressionMode) -> str
 priv const NEW_SESSION_SYS_POLICY: str = "sys_raw"
 
 /// Compression mode a pinned policy replays with. Raw and unrecognized names map to `Passthrough`.
-/// `sys_safe_v1`, `sys_bal_v1`, `sys_agg_v1`, `tools_bal_v2` and `tools_minified_v1` are never pinned
+/// `sys_safe_v1`, `sys_bal_v1`, `sys_agg_v1` and `tools_minified_v1` are never pinned
 /// anymore, but must stay here: persisted sessions replay the bytes they already sent.
 priv fn policy_mode(name: str) -> transfusion.compress.CompressionMode {
     match name {
@@ -3871,7 +4026,7 @@ priv fn resolve_scanned_request(
             policies[sl].name = pe.pass_name.clone()
         } else if policies[sl].active && !misses_stay_raw {
             let pinned: str = if sl == POLICY_TOOLS {
-                tools_policy_for_mode(mode)
+                tools_policy_for_mode(route, mode)
             } else {
                 NEW_SESSION_SYS_POLICY
             }
