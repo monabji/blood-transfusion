@@ -1,0 +1,97 @@
+namespace transfusion
+
+priv fn cache_test_wire(
+    mu: view std.sync.Mutex<PrefixCacheState>,
+    body: str,
+    mode: transfusion.compress.CompressionMode = .Safe,
+) -> str {
+    let r = process_request_prefix_mode_with_policy(.AnthropicMessages, body, "", "", mode, .MemoryOnly, mu, .None, true)
+    assert !r.fail_open
+    let wire = if r.rewritten is .Some(nb) { std.text.from_utf8_lossy(nb.view_of()) } else { body.clone() }
+    assert r.sent_bytes == wire.len()
+    wire
+}
+
+test "cache injection respects client markers at every depth, including escaped keys" {
+    let mu = lt_cache()
+    defer { let _ = std.sync.Mutex.into_inner(move mu) }
+    let pad = w4b_repeat("p", 4200u64)
+    let head = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"$pad\"}]}],"
+    for tail in [
+        r#""cache_control":{"type":"ephemeral"}}"#,
+        r#""metadata":{"nested":[{"cache_control":null}]}}"#,
+        r#""metadata":{"nested":[{"cache_\u0063ontrol":{}}]}}"#,
+        r#""tools":[{"name":"x","cache_control":{"type":"ephemeral"}}]}"#,
+        r#""system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral"}}]}"#,
+    ] {
+        let body = "$head$tail"
+        assert cache_test_wire(mu, body) == body
+        assert inject_cache_breakpoints(body, body, .Safe)? is .None
+    }
+}
+
+test "cache injection respects threshold, passthrough, scalar prompts and count_tokens" {
+    let mu = lt_cache()
+    defer { let _ = std.sync.Mutex.into_inner(move mu) }
+    let short = r#"{"system":"literal","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}"#
+    let small = "$short${w4b_repeat(" ", 4095u64 - short.len())}"
+    let body = "$small "
+    assert cache_test_wire(mu, small) == small
+    assert cache_test_wire(mu, body, .Passthrough) == body
+    assert cache_test_wire(mu, body) == std.text.replace(body, "\"hi\"", "\"hi\"$CACHE_INSERT")
+    let ct = process_request_prefix_mode_with_policy(.AnthropicCountTokens, body, "", "", .Safe, .MemoryOnly, mu, .None, true)
+    assert !ct.fail_open && ct.rewritten is .None
+    let scalar = "{\"system\":\"literal\",\"tools\":[],\"messages\":[{\"role\":\"user\",\"content\":\"${w4b_repeat("x", 4096u64)}\"}]}"
+    assert cache_test_wire(mu, scalar) == scalar
+}
+
+test "cache injection preserves bytes and appends only four ordered breakpoints" {
+    let mu = lt_cache()
+    defer { let _ = std.sync.Mutex.into_inner(move mu) }
+    let pad = w4b_repeat("a", 4096u64)
+    let first = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"$pad\"}]}"
+    let user = r#"{"content":[{"type":"text","text":"one"},{"type":"text","text":"two" }],"role":"user"}"#
+    let assistant = r#"{"role":"assistant","content":[{"type":"text","text":"ok"}]}"#
+    let last = r#"{"role":"user","content":[{"type":"text","text":"last"}]}"#
+    let body = "{\"messages\":[$first,$assistant,$user,$assistant,$last],\"system\":[{\"text\":\"a\"},{\"text\":\"b\"}],\"tools\":[{\"name\":\"T\"},{\"name\":\"U\"}]}"
+    let sent = cache_test_wire(mu, body)
+    let p = std.json.Pull.with_surrogates(sent, .Reject)
+    p.skip_value()?
+    assert p.at_end()
+    assert sent.contains("\"two\" $CACHE_INSERT}") && sent.contains("\"last\"$CACHE_INSERT}")
+    assert sent.contains("\"b\"$CACHE_INSERT}") && sent.contains("\"U\"$CACHE_INSERT}")
+    assert sent.len() == body.len() + 4u64 * CACHE_INSERT.len()
+    assert std.text.replace(sent, CACHE_INSERT, "") == body
+    assert cache_test_wire(mu, body) == sent && cache_test_wire(mu, sent) == sent
+}
+
+test "cache injection replays compressed literals and stable tools and system across turns" {
+    let mu = lt_cache()
+    defer { let _ = std.sync.Mutex.into_inner(move mu) }
+    let pad = w4b_repeat("a", 17_000u64)
+    let head = "{\"tools\":[${w4b_tool("Bash")}],\"system\":[{\"type\":\"text\",\"text\":\"sys\"}],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"$pad\"}]}"
+    let tail = ",{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"Bash\",\"input\":{\"command\":\"pytest\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":${w4b_json_str(make_p3_pytest_log())}}]}"
+    let first = cache_test_wire(mu, "$head]}", .Aggressive)
+    let second = cache_test_wire(mu, "$head$tail]}", .Aggressive)
+    let first_bytes: [u8] = first
+    assert starts_with_bytes(second, first_bytes[0..first_bytes.len - 2u64])
+    assert first.len() > 3u64 * CACHE_INSERT.len() && first.contains("\"sys\"$CACHE_INSERT")
+    assert second.contains("passing/progress lines omitted")
+    assert second == cache_test_wire(mu, "$head$tail]}", .Aggressive)
+    let third = cache_test_wire(mu, "$head$tail,{\"role\":\"assistant\",\"content\":\"ok\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"next\"}]}]}", .Aggressive)
+    // As the two user markers roll, the serialized prompt and all historical literals remain identical.
+    let prev = std.text.replace(second, CACHE_INSERT, "")
+    let bytes: [u8] = prev
+    assert starts_with_bytes(std.text.replace(third, CACHE_INSERT, ""), bytes[0..bytes.len - 2u64])
+}
+
+test "cache injection fails open on malformed, duplicate or incomplete input" {
+    let mu = lt_cache()
+    defer { let _ = std.sync.Mutex.into_inner(move mu) }
+    let head = "{\"system\":[{\"type\":\"text\",\"text\":\"${w4b_repeat("x", 4096u64)}\"}],"
+    for tail in [r#""messages":[]} trailing"#, r#""messages":[{"content":[],"content":[]}]}"#, r#""tools":[],"tools":[]}"#, r#""messages":[{}"#] {
+        let body = "$head$tail"
+        let r = process_request_prefix_mode_with_policy(.AnthropicMessages, body, "", "", .Safe, .MemoryOnly, mu, .None, true)
+        assert r.fail_open && r.rewritten is .None
+    }
+}

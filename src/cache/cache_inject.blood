@@ -1,0 +1,126 @@
+namespace transfusion
+
+// A breakpoint is metadata on an existing object. Keep all client bytes, including whitespace,
+// and never put it in the tool-result store or a session fingerprint.
+priv const CACHE_INSERT: str = ",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"5m\"}"
+
+/// Only needed when the client used Unicode escapes. A raw search alone would miss, for
+/// example, a nested "cache_\u0063ontrol". Pull enforces its own maximum nesting depth.
+priv fn has_escaped_cache_key(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    match p.peek_kind()? {
+        .Object => {
+            p.enter_object()?
+            while true {
+                let .Some(k) = p.next_field_key()? else { break }
+                if std.json.key_eq(k, "cache_control") || has_escaped_cache_key(mut p)? { return true }
+            }
+        },
+        .Array => {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                if has_escaped_cache_key(mut p)? { return true }
+            }
+        },
+        _ => p.skip_value()?,
+    }
+    false
+}
+
+/// Offset of the final object's closing brace. Zero means no eligible block. Mixed arrays,
+/// scalar prompts and empty objects are left alone, never converted to another shape.
+priv fn cache_array_tail(mut p: std.json.Pull) -> u64 fails { std.json.Bad } {
+    if !(p.peek_kind()? is .Array) { p.skip_value()?; return 0u64 }
+    p.enter_array()?
+    let eligible = true
+    let end = 0u64
+    while true {
+        let .Some(kind) = p.next_elem_kind()? else { break }
+        if !(kind is .Object) { eligible = false }
+        let raw = p.read_raw()?
+        if eligible && raw[skip_json_ws(raw, 1u64)] != 125u8 { end = p.offset() - 1u64 }
+        else { end = 0u64 }
+    }
+    end
+}
+
+priv fn cache_message_tails(mut p: std.json.Pull, mut offsets: Vec<u64>) fails { std.json.Bad } {
+    p.enter_array()?
+    let count = 0u64
+    let last = 0u64
+    let user = 0u64
+    let previous_user = 0u64
+    while p.next_elem_kind()? is .Some(_) {
+        count += 1u64
+        last = 0u64
+        let is_user = false
+        let role_seen = false
+        let content_seen = false
+        p.enter_object()?
+        while true {
+            let .Some(k) = p.next_field_key()? else { break }
+            if std.json.key_eq(k, "role") {
+                if role_seen { fail std.json.Bad { at: p.offset(), expected: "unique role", found: .Other } }
+                role_seen = true
+                is_user = std.json.key_eq(p.read_str_raw()?, "user")
+            } else if std.json.key_eq(k, "content") {
+                if content_seen { fail std.json.Bad { at: p.offset(), expected: "unique content", found: .Other } }
+                content_seen = true
+                last = cache_array_tail(mut p)?
+            } else { p.skip_value()? }
+        }
+        if is_user { previous_user = user; user = last }
+    }
+    if count >= 3u64 && previous_user > 0u64 { offsets.push(previous_user) }
+    if last > 0u64 { offsets.push(last) }
+}
+
+/// Inspect the original for client-managed markers and eligibility, then locate insertion
+/// points in the outgoing document. Pass 5 may have replaced the entire tools array.
+priv fn inject_cache_breakpoints(
+    original: [u8],
+    outgoing: [u8],
+    mode: transfusion.compress.CompressionMode,
+) -> Option<Vec<u8>> fails { std.json.Bad } {
+    if mode == .Passthrough || original.len < 4096u64
+        || std.bytes.find(original, 0u64, original.len, b"\"cache_control\"") < original.len {
+        return .None
+    }
+    if std.bytes.find(original, 0u64, original.len, b"\\u") < original.len {
+        let check = std.json.Pull.with_surrogates(original, .Reject)
+        if has_escaped_cache_key(mut check)? { return .None }
+    }
+    let offsets = Vec.with_capacity<u64>(4u64)
+    let p = std.json.Pull.with_surrogates(outgoing, .Reject)
+    p.enter_object()?
+    let seen = 0u8
+    while true {
+        let .Some(k) = p.next_field_key()? else { break }
+        let field: u8 = if std.json.key_eq(k, "tools") { 1u8 }
+            else if std.json.key_eq(k, "system") { 2u8 }
+            else if std.json.key_eq(k, "messages") { 4u8 }
+            else { 0u8 }
+        if field == 0u8 { p.skip_value()?; continue }
+        if (seen & field) != 0u8 { fail std.json.Bad { at: p.offset(), expected: "unique prompt field", found: .Other } }
+        seen = seen | field
+        if field == 4u8 {
+            cache_message_tails(mut p, mut offsets)?
+        } else {
+            let tail = cache_array_tail(mut p)?
+            if tail > 0u64 { offsets.push(tail) }
+        }
+    }
+    if !p.at_end() { fail std.json.Bad { at: p.offset(), expected: "end of request", found: .Other } }
+    if offsets.len() == 0u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(outgoing.len + offsets.len() * CACHE_INSERT.len())
+    let pos = 0u64
+    for at in offsets.view_of() {
+        if at <= pos || at >= outgoing.len || outgoing[at] != 125u8 {
+            fail std.json.Bad { at, expected: "ordered cache insertion point", found: .Other }
+        }
+        out.push_bytes(outgoing[pos..at])
+        out.push_str(CACHE_INSERT)
+        pos = at
+    }
+    out.push_bytes(outgoing[pos..outgoing.len])
+    .Some(out.into_vec())
+}

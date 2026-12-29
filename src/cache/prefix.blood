@@ -3371,10 +3371,30 @@ pub fn process_request_prefix_mode_with_policy(
     store_policy: StorePolicy,
     cache_mu: view std.sync.Mutex<PrefixCacheState>,
     store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
+    inject_cache: bool = false,
 ) -> PrefixProcessResult {
-    process_request_prefix_fixed_repair(
+    let res = process_request_prefix_fixed_repair(
         route, body, content_encoding, client_session_id, mode, store_policy, cache_mu, store_ch_opt, false,
     )
+    // The live proxy alone requests wire metadata. Offline compression, count_tokens and
+    // checkpoint literals continue to describe prompt content without synthetic markers.
+    if inject_cache && route == .AnthropicMessages && !res.fail_open && content_encoding.len() == 0u64 {
+        let added: Option<Vec<u8>> = try {
+            match res.rewritten {
+                .Some(sent) => inject_cache_breakpoints(body, sent.view_of(), mode)?,
+                .None => inject_cache_breakpoints(body, body, mode)?,
+            }
+        } catch {
+            std.json.Bad { .. } => return PrefixProcessResult {
+                fail_open: true, orig_bytes: body.len, sent_bytes: body.len, model: res.model, stream: res.stream,
+            }
+        }
+        if move added is .Some(wire) {
+            res.sent_bytes = wire.len()
+            res.rewritten = Option.Some(move wire)
+        }
+    }
+    res
 }
 
 /// Body of `process_request_prefix_mode_with_policy`, with `CompressContext.preserve_repair_targets` fixed by
