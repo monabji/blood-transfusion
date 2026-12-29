@@ -28,6 +28,11 @@ priv fn svg_shows(svg: str, text: str) -> bool {
     svg.contains(">$text</text>")
 }
 
+/// The headline is drawn as block digits with its value in the group's title.
+priv fn svg_headline(svg: str, value: str) -> bool {
+    svg.contains("<g><title>$value</title><path ")
+}
+
 /// Envelope, balanced text elements, and no value that failed to format.
 priv fn svg_well_formed(svg: str) -> bool {
     svg.starts_with("<svg ") && svg.contains("viewBox=\"0 0 1200 630\"") && svg.ends_with("</svg>\n")
@@ -41,14 +46,15 @@ test "receipt svg: envelope is a 1200x630 card with brand and footer" {
     assert svg_well_formed(svg)
     assert svg.contains("width=\"1200\" height=\"630\"")
     assert svg_shows(svg, "BLOOD TRANSFUSION")
-    assert svg_shows(svg, "LOCAL PROXY • WRITTEN IN BLOOD")
-    assert svg_shows(svg, "100% local • 0 extra LLM calls • provider-billed API usage • github.com/monabji/blood-transfusion")
+    assert svg_shows(svg, "DONOR RECEIPT") && svg_shows(svg, "WRITTEN IN BLOOD")
+    assert svg_shows(svg, "100% local · 0 extra LLM calls · provider-billed usage")
+    assert svg_shows(svg, "github.com/monabji/blood-transfusion")
 }
 
 test "receipt svg: a populated summary shows its exact numbers" {
     let svg = render_receipt_svg(svg_sample())
     assert svg_shows(svg, "Last 7 days")
-    assert std.text.count(svg, ">${format_usd_compact(100.0)}</text>") == 1u64
+    assert std.text.count(svg, ">${format_usd_compact(100.0)}</") == 1u64 && svg_headline(svg, format_usd_compact(100.0))
     assert svg_shows(svg, format_usd_compact(300.0))
     assert svg_shows(svg, "25.0% saved")
     assert svg_shows(svg, "90.0%")
@@ -67,10 +73,10 @@ test "receipt svg: attribution segments follow pass bytes and fill the bar" {
     for label in ["Logs 50.0%", "Dedup 25.0%", "Junk 10.0%", "Slicer 10.0%", "Tools 5.0%", "System 0.0%", "5m Cache Writes —"] {
         assert svg_shows(svg, label)
     }
-    assert svg.contains("<rect x=\"72\" y=\"462\" width=\"340\"")
-    assert svg.contains("<rect x=\"412\" y=\"462\" width=\"170\"")
-    // The last segment that has any bytes ends at 72 + 680.
-    assert svg.contains("<rect x=\"718\" y=\"462\" width=\"34\"")
+    assert svg.contains("<rect x=\"356\" y=\"446\" width=\"220\"")
+    assert svg.contains("<rect x=\"576\" y=\"446\" width=\"110\"")
+    // The last segment that has any bytes ends at 356 + 440.
+    assert svg.contains("<rect x=\"774\" y=\"446\" width=\"22\"")
 }
 
 test "receipt svg: cache writes own the bar only when no text was removed" {
@@ -88,7 +94,7 @@ test "receipt svg: an empty summary renders without invalid numbers" {
     let svg = render_receipt_svg(ReceiptSummary {})
     assert svg_well_formed(svg)
     assert svg_shows(svg, "All time")
-    assert svg_shows(svg, format_usd_compact(0.0))
+    assert svg_headline(svg, format_usd_compact(0.0)) && svg_shows(svg, format_usd_compact(0.0))
     assert svg_shows(svg, "No requests recorded yet")
     assert svg_shows(svg, "No prompt tokens recorded yet")
     assert svg_shows(svg, "No timings recorded yet")
@@ -100,12 +106,12 @@ test "receipt svg: an empty summary renders without invalid numbers" {
 test "receipt svg: losses, unpriced usage and broken floats stay honest" {
     let loss = render_receipt_svg(ReceiptSummary { requests: 2, cost_usd: 5.0, saved_usd: -1.25 })
     assert svg_well_formed(loss)
-    assert svg_shows(loss, format_saved_usd(-1.25))
+    assert svg_headline(loss, format_saved_usd(-1.25))
     assert !loss.contains("% saved")
     assert !loss.contains("5m Cache Writes 100%")
 
     let partial = render_receipt_svg(ReceiptSummary { requests: 2, cost_usd: 5.0, saved_usd: 1.0, unpriced_requests: 1 })
-    assert svg_shows(partial, "${format_usd_compact(5.0)}+")
+    assert svg_shows(partial, "${format_usd_compact(5.0)}+") && svg_headline(partial, "${format_usd_compact(1.0)}+")
     let unpriced = render_receipt_svg(ReceiptSummary { requests: 2, unpriced_requests: 2 })
     assert svg_shows(unpriced, "unpriced")
 
@@ -183,9 +189,9 @@ priv fn svg_free_example() -> ReceiptSummary {
 test "receipt svg: mixed savings use dollars then byte proportions" {
     let svg = render_receipt_svg(svg_paid_example())
     assert svg_shows(svg, "5m Cache Writes $25.00") && svg_shows(svg, "Text $75.00")
-    assert svg.contains(r#"<rect x="72" y="462" width="170""#)
-    assert svg.contains(r#"<rect x="242" y="462" width="255""#)
-    assert svg.contains(r#"<rect x="497" y="462" width="128""#)
+    assert svg.contains(r#"<rect x="356" y="446" width="110""#)
+    assert svg.contains(r#"<rect x="466" y="446" width="165""#)
+    assert svg.contains(r#"<rect x="631" y="446" width="83""#)
     assert svg_shows(svg, "Tokens Trimmed ~2.5K")
     assert svg_shows(svg, "Muse Ember 1.1 Free") && svg_shows(svg, "+2 more")
     assert svg == render_receipt_svg(svg_paid_example())
@@ -194,12 +200,33 @@ test "receipt svg: mixed savings use dollars then byte proportions" {
 test "receipt svg: free tier features estimated token savings without dollar claims" {
     let sum = svg_free_example()
     let svg = render_receipt_svg(sum)
-    assert svg_shows(svg, "14.2M") && svg_shows(svg, "TOKENS TRIMMED · EST.")
-    assert svg_shows(svg, "Free-tier context trimmed") && svg_shows(svg, "(faster TTFT, fewer compactions)")
+    assert svg_headline(svg, "14.2M") && svg_shows(svg, "TOKENS TRIMMED · EST.")
+    assert svg_shows(svg, "Free-tier context trimmed · faster TTFT, fewer compactions")
     assert !svg.contains("$0.00") && !svg.contains("unpriced")
     assert svg == render_receipt_svg(sum)
     sum.unpriced_requests = 1u64
     assert svg_shows(render_receipt_svg(sum), "unpriced")
+}
+
+test "receipt svg: the bag fills to the cache hit rate" {
+    // The fluid surface starts at the chamber's left wall and rises 360px from y=458.
+    assert render_receipt_svg(svg_sample()).contains("<path d='M54 134C")
+    let half = render_receipt_svg(ReceiptSummary { requests: 1, api_input: 50, api_cache_read: 50 })
+    assert half.contains("<path d='M54 278C") && svg_shows(half, "50.0%")
+    let none = render_receipt_svg(ReceiptSummary { requests: 1, api_input: 50 })
+    assert !none.contains("url(#blood)") && svg_shows(none, "0.0%")
+}
+
+test "receipt svg: the headline never reaches its badges" {
+    for saved in [0.0042f64, 0.02, 12.45, 1234.56, 9_999_999.99, 999_999_999.0] {
+        let value = "${format_saved_usd(saved)}+"
+        let badge = svg_tag_width("Tokens Trimmed ~${svg_trimmed(std.u64.MAX)}", 14u64)
+        let room = SVG_COL_W - badge - 32u64
+        let px = std.num.min(room / svg_big_cols(value), 16u64)
+        assert px >= 7u64 && svg_big_cols(value) * px <= room
+    }
+    for value in ["-$1.25", "4.2M", "310.5K", "$0.00"] { assert svg_big_cols(value) > 0u64 }
+    assert svg_big_cols("unpriced") == 0u64
 }
 
 test "receipt svg: known models get clean labels" {
