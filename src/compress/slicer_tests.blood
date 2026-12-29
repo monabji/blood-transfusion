@@ -1261,3 +1261,67 @@ test "a quoted nested callback keeps its outer function even after an earlier me
     let other = slice_code_query_aware(inp, CompressContext { latest_user_prompt: "Inspect `compute_digest`" })
     assert !other.comp_text.contains("def onexc(")
 }
+
+/// An OpenCode `read` result: the header line, then `N: ` before every line of `code`.
+priv fn opencode_read(path: str, code: str) -> str {
+    let bytes: [u8] = code
+    let spans = split_line_spans(bytes)
+    let b = std.bytes.Bytes.new()
+    b.push_str("Read file $path, lines 1-${spans.len()}\n")
+    let i: u64 = 0u64
+    while i < spans.len() {
+        b.push_str("${i + 1u64}: ")
+        b.push_bytes(bytes[spans[i].start..spans[i].end])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+test "OpenCode Read file output slices with its header, exact line numbers and an escape hatch" {
+    let path = "/path/to/file.ts"
+    let b = std.bytes.Bytes.new()
+    b.push_str("import { a } from \"./a\";\n\n")
+    push_js_pads(mut b, "before", 20u64)
+    b.push_str("export function targetThing(n: number): number {\n  return n + 1;\n}\n\n")
+    push_js_pads(mut b, "after", 14u64)
+    let code = std.text.from_utf8_lossy(b.view_of())
+    for blank_trimmed in [false, true] {
+        // Some clients drop the space after the colon on blank lines.
+        let raw = opencode_read(path, code)
+        if blank_trimmed { raw = raw.replace(": \n", ":\n") }
+        let ctx = CompressContext { latest_user_prompt: "fix targetThing" }
+        let out = slice_code_query_aware(CompressInput { tool_name: "read", file_path: path.clone(), meta_known: true, content: raw.clone() }, ctx)
+        assert out.changed && out.pass_name == "slicer"
+        assert out.comp_text.starts_with("Read file $path, lines 1-414\n1: import { a } from \"./a\";\n")
+        assert out.comp_text.contains("\n243: export function targetThing(n: number): number {\n244:   return n + 1;\n245: }\n")
+        assert out.comp_text.contains("// ... [lines ")
+
+        // Every line is an untouched source line or a marker covering exactly the numbers it skips.
+        let bytes: [u8] = out.comp_text
+        let spans = split_line_spans(bytes)
+        let next: u64 = 1u64
+        let i: u64 = 1u64
+        while i + 1u64 < spans.len() {
+            let line = std.text.from_utf8_lossy(bytes[spans[i].start..spans[i].content_end])
+            if line.starts_with("// ... [lines ") {
+                assert line.starts_with("// ... [lines $next-") && line.ends_with("] ...") && line.contains(" omitted by transfusion")
+                next = 0u64
+                let d: u64 = std.bytes.find_byte(line, 14u64, line.len(), 45u8) + 1u64
+                let lb: [u8] = line
+                while lb[d] >= 48u8 && lb[d] <= 57u8 {
+                    next = next * 10u64 + (lb[d] - 48u8).to_u64()
+                    d += 1u64
+                }
+            } else {
+                assert line.starts_with("$next:") && raw.contains("\n$line\n")
+            }
+            next += 1u64
+            i += 1u64
+        }
+        assert next == 415u64
+
+        let ranged = CompressInput { tool_name: "read", file_path: path.clone(), meta_known: true, has_explicit_range: true, content: raw.clone() }
+        assert slice_code_query_aware(ranged, ctx).comp_text == raw
+        assert !run_compression_pipeline(CompressionMode.Aggressive, ranged, Option.None, ctx).changed
+    }
+}
