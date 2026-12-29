@@ -79,3 +79,20 @@ test "keepalive table tool_use vs end_turn schedule" {
     tbl.cancel("s-tool")
     assert(tbl.len() == 0u64)
 }
+
+test "keepalive superseded responses and late failures cannot replace a newer turn" {
+    let t = KeepaliveTable.new(KeepalivePolicy { enabled: true, interval_ms: 10 })
+    t.begin_turn("s", 1)
+    t.begin_turn("s", 2)
+    assert(!t.finish_turn(1))
+    assert(t.finish_turn(2))
+    let headers = http.ClientHeaders.new()
+    headers.set("anthropic-version", "2023-06-01")?
+    assert(t.arm("s", "model", 0, 100000, false, [123u8, 125u8], "https://example.org", headers, 2))
+    t.cancel_generation("s", 1)
+    let due = t.take_due(10)
+    assert(due.len() == 1 && due[0].upstream_url == "https://example.org")
+    assert((due[0].headers.get("anthropic-version") ?? "") == "2023-06-01")
+    t.begin_turn("s", 3)
+    assert(t.len() == 0)
+}

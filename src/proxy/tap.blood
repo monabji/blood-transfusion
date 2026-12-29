@@ -54,6 +54,7 @@ pub struct TapSummary {
     pub model: str = "",
     pub usage: UsageTokens = UsageTokens {},
     pub sse_events: u64 = 0,
+    pub ended_with_tool_use: bool = false,
     pub tap_ok: bool = true,
     pub recorded_body: str = "",
     pub recorded_truncated: bool = false,
@@ -75,6 +76,7 @@ pub struct ResponseTap {
     priv model: str = "",
     priv usage: UsageTokens = UsageTokens {},
     priv sse_events: u64 = 0,
+    priv ended_with_tool_use: bool = false,
     priv saw_output: bool = false,
     priv at_event_boundary: bool = false,
 }
@@ -274,6 +276,7 @@ pub fn ResponseTap.finish(mut tap: ResponseTap) -> TapSummary {
         model: tap.model.clone(),
         usage: tap.usage,
         sse_events: tap.sse_events,
+        ended_with_tool_use: tap.ended_with_tool_use,
         tap_ok: !tap.degraded && !tap.had_parse_err,
         recorded_body: rec_body,
         recorded_truncated: tap.rec_truncated,
@@ -430,7 +433,7 @@ priv fn ResponseTap.parse_sse_event(mut tap: ResponseTap, ev: http.SseEvent) {
             tap.saw_output = sse_has_output(tap.cfg.route, ev.event, cur) ?? false
         }
         match tap.cfg.route {
-            .AnthropicMessages => parse_anthropic_sse(ev.event, cur, mut tap.model, mut tap.usage)?,
+            .AnthropicMessages => parse_anthropic_sse(ev.event, cur, mut tap.model, mut tap.usage, mut tap.ended_with_tool_use)?,
             .AnthropicCountTokens => parse_anthropic_count_tokens(cur, mut tap.usage)?,
             .OpenAiResponses => parse_openai_responses_sse(ev.event, cur, mut tap.model, mut tap.usage)?,
             .OpenAiChatCompletions => parse_openai_chat_obj(cur, mut tap.model, mut tap.usage)?,
@@ -449,7 +452,10 @@ priv fn ResponseTap.parse_json_body(mut tap: ResponseTap, body: [u8]) {
     let ok: bool = try {
         let cur = std.json.Cursor.new(body)
         match tap.cfg.route {
-            .AnthropicMessages => parse_anthropic_message_obj(cur, mut tap.model, mut tap.usage)?,
+            .AnthropicMessages => {
+                parse_anthropic_message_obj(cur, mut tap.model, mut tap.usage)?
+                tap.ended_with_tool_use = stopped_for_tool(cur)
+            },
             .AnthropicCountTokens => parse_anthropic_count_tokens(cur, mut tap.usage)?,
             .OpenAiResponses => parse_openai_responses_obj(cur, mut tap.model, mut tap.usage)?,
             .OpenAiChatCompletions => parse_openai_chat_obj(cur, mut tap.model, mut tap.usage)?,
@@ -518,11 +524,18 @@ priv fn parse_anthropic_message_obj(
     }
 }
 
+priv fn stopped_for_tool(cur: std.json.Cursor) -> bool {
+    let reason = cur.opt_str_raw("stop_reason") ?? Option.None
+    if reason is .Some(raw) { return std.bytes.eq(raw, b"tool_use") }
+    false
+}
+
 priv fn parse_anthropic_sse(
     event_name: str,
     cur: std.json.Cursor,
     mut model: str,
     mut usage: UsageTokens,
+    mut ended_with_tool_use: bool,
 ) fails { std.json.Bad } {
     if !(cur.kind()? is .Object) { return }
     let ev_type = cur.opt_str("type")? ?? event_name
@@ -533,6 +546,11 @@ priv fn parse_anthropic_sse(
         return
     }
     if ev_type == "message_delta" || event_name == "message_delta" {
+        if tap_object(cur, "delta")? is .Some(delta) {
+            ended_with_tool_use = stopped_for_tool(delta)
+        } else {
+            ended_with_tool_use = stopped_for_tool(cur)
+        }
         // Merge only explicitly present fields so message_start counts are never clobbered.
         if tap_object(cur, "usage")? is .Some(u) {
             merge_anthropic_usage(u, mut usage)?

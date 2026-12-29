@@ -39,6 +39,9 @@ pub struct KeepaliveSession {
     pub pings_sent: u64 = 0,
     pub max_pings: u64,
     pub ping_body: Vec<u8>,
+    pub upstream_url: str = "",
+    pub headers: http.ClientHeaders = http.ClientHeaders.new(),
+    pub generation: u64 = 0,
 }
 
 pub struct KeepaliveDue {
@@ -47,10 +50,15 @@ pub struct KeepaliveDue {
     pub cached_tokens: u64,
     pub ping_index: u64,
     pub ping_body: Vec<u8>,
+    pub upstream_url: str = "",
+    pub headers: http.ClientHeaders = http.ClientHeaders.new(),
+    pub generation: u64 = 0,
 }
 
 pub struct KeepaliveTable {
     pub policy: KeepalivePolicy = KeepalivePolicy {},
+    // At most one current generation per active live session. No credentials here.
+    priv live: Vec<(str, u64)> = [],
     priv rows: Vec<KeepaliveSession> = [],
 }
 
@@ -95,6 +103,34 @@ pub fn KeepaliveTable.cancel(mut t: KeepaliveTable, session_id: str) {
     }
 }
 
+pub fn KeepaliveTable.begin_turn(mut t: KeepaliveTable, session_id: str, generation: u64) {
+    t.cancel(session_id)
+    for i in 0..t.live.len() {
+        if t.live[i].0 == session_id {
+            t.live[i].1 = generation
+            return
+        }
+    }
+    t.live.push((session_id.clone(), generation))
+}
+
+pub fn KeepaliveTable.finish_turn(mut t: KeepaliveTable, generation: u64) -> bool {
+    for i in 0..t.live.len() {
+        if t.live[i].1 == generation {
+            let _ = t.live.swap_remove(i) ?? ("", 0u64)
+            return true
+        }
+    }
+    false
+}
+
+/// A late failure must never cancel a newer live turn.
+pub fn KeepaliveTable.cancel_generation(mut t: KeepaliveTable, session_id: str, generation: u64) {
+    if find_keepalive_row(t, session_id) is .Some(i) {
+        if t.rows[i].generation == generation { t.cancel(session_id) }
+    }
+}
+
 /// Arms or refreshes keepalive tracking after a successful 5m-tail Anthropic response completes.
 pub fn KeepaliveTable.arm(
     mut t: KeepaliveTable,
@@ -104,6 +140,9 @@ pub fn KeepaliveTable.arm(
     cached_tokens: u64,
     ended_with_tool_use: bool,
     move ping_body: Vec<u8>,
+    upstream_url: str = "",
+    headers: http.ClientHeaders = http.ClientHeaders.new(),
+    generation: u64 = 0,
 ) -> bool {
     if !t.policy.enabled
         || session_id.len() == 0u64
@@ -133,6 +172,9 @@ pub fn KeepaliveTable.arm(
         pings_sent: 0u64,
         max_pings,
         ping_body: move ping_body,
+        upstream_url: upstream_url.clone(),
+        headers: headers.clone(),
+        generation,
     }
     if find_keepalive_row(t, session_id) is .Some(idx) {
         t.rows[idx] = move entry
@@ -154,7 +196,7 @@ pub fn KeepaliveTable.arm(
 
 /// Collects all sessions due for a keepalive ping at `now_ms`, advancing their schedule and
 /// evicting any session that has reached its ping cap.
-pub fn KeepaliveTable.take_due(mut t: KeepaliveTable, now_ms: i64) -> Vec<KeepaliveDue> {
+pub fn KeepaliveTable.take_due(mut t: KeepaliveTable, now_ms: i64, limit: u64 = KEEPALIVE_MAX_SESSIONS) -> Vec<KeepaliveDue> {
     let due: Vec<KeepaliveDue> = []
     if !t.policy.enabled {
         t.rows.clear()
@@ -166,7 +208,7 @@ pub fn KeepaliveTable.take_due(mut t: KeepaliveTable, now_ms: i64) -> Vec<Keepal
         if row.pings_sent >= row.max_pings {
             continue
         }
-        if now_ms >= row.next_ping_ms {
+        if now_ms >= row.next_ping_ms && due.len() < limit {
             let next_sent = row.pings_sent + 1u64
             due.push(KeepaliveDue {
                 session_id: row.session_id.clone(),
@@ -174,6 +216,9 @@ pub fn KeepaliveTable.take_due(mut t: KeepaliveTable, now_ms: i64) -> Vec<Keepal
                 cached_tokens: row.cached_tokens,
                 ping_index: next_sent,
                 ping_body: row.ping_body.clone(),
+                upstream_url: row.upstream_url.clone(),
+                headers: row.headers.clone(),
+                generation: row.generation,
             })
             if next_sent < row.max_pings {
                 let updated = row
