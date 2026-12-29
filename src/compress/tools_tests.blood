@@ -189,7 +189,7 @@ test "tools mode gate and description caps differ between balanced and aggressiv
 
     let long = "alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta"
     for cap in [160u64, 100u64, 80u64, 50u64] {
-        let d = compact_description_text(long, cap)
+        let d = compact_description_text(long.clone(), cap)
         assert d.len() <= cap
         assert d.len() > cap / 2u64
         let expect_in: str = if cap == 160u64 || cap == 80u64 { bal } else { agg }
@@ -454,4 +454,122 @@ test "tools BalancedV3 keeps critical 260B edit rules while trimming verbose pro
     let s = std.text.from_utf8_lossy(min1.view_of())
     assert s.contains("Never include the prefix in oldString or newString.")
     assert s.contains("\"required\":[\"path\",\"oldString\",\"newString\"]")
+}
+
+priv fn tools_round_trip(json: [u8]) -> bool {
+    try {
+        let p = std.json.Pull.with_surrogates(json, std.json.Surrogates.Reject)
+        p.skip_value()?
+        p.at_end()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+test "BalancedV4 reorders no fields and applies edit caps even to earlier schemas" {
+    let text = sys_repeat("alpha beta gamma delta ", 15u64)
+    for name in ["Edit", "str_replace_editor", "str_replace_based_edit_tool", "text_editor", "APPLY_PATCH",
+        "Read", "read_file", "view_file", "write", "write_file", "NotebookEdit", "bash", "mcp__read"] {
+        let edit = name != "bash" && name != "mcp__read"
+        let top = compact_description_text(text.clone(), if edit { 220u64 } else { 120u64 })
+        let prop = compact_description_text(text.clone(), if edit { 80u64 } else { 56u64 })
+        let def = "{\"description\":\"$text\",\"parameters\":{\"properties\":{\"path\":{\"description\":\"$text\"}}},\"name\":\"$name\"}"
+        let want = "{\"description\":\"$top\",\"parameters\":{\"properties\":{\"path\":{\"description\":\"$prop\"}}},\"name\":\"$name\"}"
+        for arr in ["[$def]", "[{\"function\":$def}]", "[{\"functionDeclarations\":[$def]}]"] {
+            let .Some(min) = minify_tools_json_balanced_v4(arr) else { assert false; return }
+            assert tools_round_trip(min)
+            assert std.text.from_utf8_lossy(min).contains(want)
+        }
+        let add = "{\"type\":\"tool_addition\",\"tool\":{\"definition\":$def,\"type\":\"tool_definition\"}}"
+        let .Some(min) = minify_tool_addition_json_balanced_v4(add) else { assert false; return }
+        assert tools_round_trip(min)
+        assert std.text.from_utf8_lossy(min).contains(want)
+    }
+}
+
+test "BalancedV4 Codex namespace preserves custom APIs and independently caps nested tools" {
+    let api = sys_repeat("execute(code: string): Promise<Result>;  ", 7u64)
+    let desc = sys_repeat("Run a command in the shell with the selected working directory. ", 6u64)
+    let raw = sys_cat([r#"[{"tools":[{"description":" "#, api.clone(), r#"","name":"exec","type":"custom"},"#,
+        r#"{"name":"exec2","description":"declare const tools: "#, api.clone(), r#""},"#,
+        r#"{"name":"exec3","description":"```ts\n"#, api.clone(), r#"\n```"},"#,
+        r#"{"description":""#, desc.clone(), r#"","name":"shell","parameters":{"examples":[1],"properties":{"command":{"description":""#,
+        desc.clone(), r#""}}}}],"name":"functions","type":"namespace"}]"#])
+    let .Some(min) = minify_tools_json_balanced_v4(raw) else { assert false; return }
+    let .Some(again) = minify_tools_json_balanced_v4(raw) else { assert false; return }
+    assert min == again && tools_round_trip(min)
+    let s = std.text.from_utf8_lossy(min)
+    assert s.contains("\"description\":\" $api\"")
+    assert s.contains("declare const tools: $api\"")
+    assert s.contains("```ts\\n$api\\n```")
+    assert !s.contains(desc)
+    assert !s.contains("examples")
+    assert minify_tools_json_balanced_v3(raw) is .None
+}
+
+test "BalancedV4 prioritizes late and mixed-case prohibitions within the extended cap" {
+    let filler = sys_repeat("More documentation for advanced scenarios. ", 8u64)
+    for directive in ["NEVER", "must", "Do not", "Don't", "Only use", "Confirm", "Forbid", "Prohibit"] {
+        let raw = "[{\"name\":\"grep\",\"description\":\"Search files. $filler$directive delete files. $filler\"}]"
+        let .Some(min) = minify_tools_json_balanced_v4(raw) else { assert false; return }
+        assert std.text.from_utf8_lossy(min) == "[{\"name\":\"grep\",\"description\":\"Search files. $directive delete files.\"}]"
+    }
+    let rule = sys_cat(["NEVER ", sys_repeat("silently ", 30u64), "overwrite data. Confirm first."])
+    let raw = "[{\"name\":\"write\",\"description\":\"Writes files. $filler$rule\"}]"
+    let .Some(min) = minify_tools_json_balanced_v4(raw) else { assert false; return }
+    assert std.text.from_utf8_lossy(min).contains("NEVER silently")
+    assert !std.text.from_utf8_lossy(min).contains(rule)
+    let general = tool_description_v4("NEVER publish @acme. $rule", 120u64, ToolProfile.Ordinary)
+    let edit = tool_description_v4(rule.clone(), 220u64, ToolProfile.Edit)
+    assert general.contains("@acme") && general.len() <= 180u64
+    assert edit.len() > 220u64 && edit.len() <= 280u64
+    assert tool_description_v4("Do not  delete @path.", 120u64, ToolProfile.Ordinary) == "Do not delete @path."
+    assert tool_description_v4("Run @path. $filler", 120u64, ToolProfile.Ordinary).len() <= 120u64
+}
+
+test "BalancedV4 drops schema examples but leaves property names and literal subtrees intact" {
+    let raw = r####"[{"name":"test","input_schema":{
+        "examples":[1],"$comment":"drop","x-google-enum-descriptions":["drop"],
+        "properties":{"examples":{"type":"number","examples":[1]},"default":{"type":"string"},
+        "$comment":{"type":"string"},"description":{"type":"boolean"},"tools":{"type":"array"}},
+        "const":{"examples":[1],"description":"x  y"},"enum":[{"examples":[true]}],
+        "default":{"examples":[false],"description":"p  q"}},
+        "cache_control":{"examples":[null],"description":"s  t"}}]"####
+    let .Some(min) = minify_tools_json_balanced_v4(raw) else { assert false; return }
+    assert tools_round_trip(min)
+    assert std.text.from_utf8_lossy(min) == r####"[{"name":"test","input_schema":{"properties":{"examples":{"type":"number"},"default":{"type":"string"},"$comment":{"type":"string"},"description":{"type":"boolean"},"tools":{"type":"array"}},"const":{"examples":[1],"description":"x  y"},"enum":[{"examples":[true]}],"default":{"examples":[false],"description":"p  q"}},"cache_control":{"examples":[null],"description":"s  t"}}]"####
+}
+
+test "tools writer round trips strict JSON for every policy and rejects malformed dropped values" {
+    let raw = r####"[ {"name":"a\u0000b","description":"line  1\nline 2","k\"\\\t":[{},[],null,true,false,-3.14e+22,"\uD83D\uDE80"],"input_schema":{"$comment":{},"examples":[[]]}} ]"####
+    let rb: [u8] = raw
+    let addition = sys_cat([r#"{"type":"tool_addition","tool":{"type":"tool_definition","definition":"#, std.text.from_utf8_lossy(rb[1u64..raw.len() - 1u64]), "}}"])
+    for rules in [ToolRules.LegacyV1, ToolRules.Balanced, ToolRules.Aggressive, ToolRules.BalancedV3, ToolRules.BalancedV4] {
+        let .Some(a) = minify_tools_json_with_rules(raw, rules) else { assert false; return }
+        let .Some(b) = minify_tool_addition_json_with_rules(addition, rules) else { assert false; return }
+        assert tools_round_trip(a) && tools_round_trip(b)
+        assert std.text.from_utf8_lossy(a).contains("-3.14e+22")
+        for bad in [r#"[ {"input_schema":{"examples":[{"n":1,"\u006e":2}]}} ]"#,
+            r#"[ {"input_schema":{"examples":["\ud800"]}} ]"#, r#"[ {"x":01} ]"#, r#"[ {"x":0.} ]"#,
+            r#"[ {"x":true,} ]"#, r#"[ {"x":2} ] trailing"#, r#"[ {"\uD800":1} ]"#] {
+            assert minify_tools_json_with_rules(bad, rules) is .None
+        }
+    }
+}
+
+test "description fast path preserves frozen Markdown and examples semantics" {
+    assert description_is_clean("normal text\nsecond line", 30u64)
+    for s in [" x", "x ", "x\n", "\nx", "x\n y", "x \ny", "x\n\ny", "x\ty", "x\ry", "x  y", "# z", "- - -", "___", "***", "<EXAMPLE>"] {
+        assert !description_is_clean(s, 50u64)
+    }
+    let text = "Intro\nExamples:\na second section spanning many words and instructions\nExamples:\nlots of details follow here"
+    assert compact_description_text(text.clone(), 90u64).contains("instructions\nExamples:...")
+}
+
+test "BalancedV4 normalizes annotated descriptions and validates duplicates after map promotion" {
+    let raw = r####"[ {"name":"scan","parameters":{"examples":[1],"$comment":"Do not write.","type":"string","description":"@pattern  ^foo  bar","x-google-enum-descriptions":["drop"]}} ]"####
+    let .Some(min) = minify_tools_json_balanced_v4(raw) else { assert false; return }
+    assert tools_round_trip(min)
+    assert std.text.from_utf8_lossy(min) == r####"[{"name":"scan","parameters":{"$comment":"Do not write.","type":"string","description":"@pattern ^foo bar"}}]"####
+    assert minify_tools_json_balanced_v4(wide_schema_tools(12u64, ", \"\\u006b0\": {}")) is .None
 }

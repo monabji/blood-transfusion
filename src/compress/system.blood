@@ -572,7 +572,7 @@ priv fn sys_skill_tags_known(block: [u8]) -> bool {
 /// Compacts one `<skill>...</skill>` element directly into `out` as `- <id>: <short_desc>\n`
 /// (including `(<name>)` when `<name>` differs from `<id>`). Returns `false` on any unexpected
 /// structure so the caller keeps the original bytes verbatim.
-priv fn sys_push_compact_skill(mut out: std.bytes.Bytes, block: [u8], desc_cap: u64) -> bool {
+priv fn sys_push_compact_skill(mut out: std.bytes.Bytes, block: [u8], desc_cap: u64, v3: bool) -> bool {
     let .Some((ds, de, dafter)) = sys_xml_tag_span(block, b"<description>", b"</description>") else {
         return false
     }
@@ -614,7 +614,7 @@ priv fn sys_push_compact_skill(mut out: std.bytes.Bytes, block: [u8], desc_cap: 
         out.push_bytes(trim_ascii_slice(block[ns0..ne0]))
     }
     out.push_str(": ")
-    if !sys_push_short_desc(mut out, desc_raw, desc_cap) {
+    if !sys_push_skill_desc(mut out, desc_raw, desc_cap, v3) {
         out.truncate(saved_len)
         return false
     }
@@ -629,7 +629,8 @@ priv fn sys_compact_available_skills(
     spans: [LineSpan],
     kinds: [SysLineKind],
     at: u64,
-    mode: CompressionMode,
+    desc_cap: u64,
+    v3: bool,
 ) -> Option<(u64, std.bytes.Bytes)> {
     let first = trim_ascii_slice(bytes[spans[at].start..spans[at].content_end])
     if first != b"<available_skills>" {
@@ -655,7 +656,6 @@ priv fn sys_compact_available_skills(
     }
     let orig_start: u64 = spans[at].start
     let orig_end: u64 = spans[close_idx].end
-    let desc_cap: u64 = sys_skill_desc_cap(mode)
     let out = std.bytes.Bytes.with_capacity((orig_end - orig_start) / 3u64 + 256u64)
     out.push_str("<available_skills>\n")
 
@@ -678,7 +678,7 @@ priv fn sys_compact_available_skills(
             }
             if sk_end < close_idx {
                 let inner: [u8] = bytes[spans[i].end..spans[sk_end].start]
-                if sys_push_compact_skill(mut out, inner, desc_cap) {
+                if sys_push_compact_skill(mut out, inner, desc_cap, v3) {
                     i = sk_end + 1u64
                     continue
                 }
@@ -702,7 +702,7 @@ priv fn sys_compact_available_skills(
 
 /// Compacts one Markdown skill-catalog bullet (`- skill-name: <verbose description>`) while keeping
 /// the indentation and `- skill-name: ` prefix verbatim. Returns `.None` if unchanged.
-priv fn sys_compact_md_skill_line(line: [u8], desc_cap: u64) -> Option<std.bytes.Bytes> {
+priv fn sys_compact_md_skill_line(line: [u8], desc_cap: u64, v3: bool) -> Option<std.bytes.Bytes> {
     let indent: u64 = 0u64
     while indent < line.len && (line[indent] == 32u8 || line[indent] == 9u8) {
         indent += 1u64
@@ -712,6 +712,12 @@ priv fn sys_compact_md_skill_line(line: [u8], desc_cap: u64) -> Option<std.bytes
     }
     let name_start: u64 = indent + 2u64
     let colon: u64 = std.bytes.find_byte(line, name_start, line.len, 58u8)
+    // Namespaced Codex skills can contain colons before the ": " delimiter.
+    if v3 {
+        while colon + 1u64 < line.len && line[colon + 1u64] > 32u8 {
+            colon = std.bytes.find_byte(line, colon + 1u64, line.len, 58u8)
+        }
+    }
     if colon <= name_start || colon >= line.len || colon - name_start > 80u64 {
         return .None
     }
@@ -723,7 +729,15 @@ priv fn sys_compact_md_skill_line(line: [u8], desc_cap: u64) -> Option<std.bytes
     while desc_start < line.len && (line[desc_start] == 32u8 || line[desc_start] == 9u8) {
         desc_start += 1u64
     }
-    let desc_raw: [u8] = trim_ascii_slice(line[desc_start..line.len])
+    let desc_end = line.len
+    if v3 {
+        if find_subbytes(line, desc_start, b"(file:") is .Some(file) { desc_end = file }
+        if find_subbytes(line, desc_start, b"</system-reminder>") is .Some(close) {
+            desc_end = std.num.min(desc_end, close)
+        }
+        while desc_end > desc_start && line[desc_end - 1u64] <= 32u8 { desc_end -= 1u64 }
+    }
+    let desc_raw: [u8] = trim_ascii_slice(line[desc_start..desc_end])
     if desc_raw.len <= desc_cap + 16u64 {
         return .None
     }
@@ -731,9 +745,10 @@ priv fn sys_compact_md_skill_line(line: [u8], desc_cap: u64) -> Option<std.bytes
     out.push_bytes(line[0u64..colon + 1u64])
     out.push_byte(32u8)
     let before_desc: u64 = out.len()
-    if !sys_push_short_desc(mut out, desc_raw, desc_cap) || out.len() - before_desc >= desc_raw.len {
+    if !sys_push_skill_desc(mut out, desc_raw, desc_cap, v3) || out.len() - before_desc >= desc_raw.len {
         return .None
     }
+    out.push_bytes(line[desc_end..line.len])
     .Some(move out)
 }
 
@@ -745,21 +760,34 @@ priv fn sys_compact_codemode_jsdoc(
     kinds: [SysLineKind],
     at: u64,
     mode: CompressionMode,
+    v3: bool,
 ) -> Option<(u64, std.bytes.Bytes)> {
     let first_line: [u8] = bytes[spans[at].start..spans[at].content_end]
     let tr0 = trim_ascii_slice(first_line)
     if !bytes_starts_with(tr0, b"/**") {
         return .None
     }
-    // Single-line `/** ... */`: keep as-is unless verbose prose without @tags or prohibitions.
+    let v3_cap = if mode == CompressionMode.Aggressive { 36u64 } else { 48u64 }
+    // A declaration can follow the closing delimiter on the very same line.
+    if v3 && find_subbytes(tr0, 2u64, b"*/") is .Some(close) {
+        if close + 2u64 != tr0.len || close < 3u64 { return .None }
+    }
+    // In v3 shorten only the prose preceding any inline validation tags.
     if tr0.len >= 5u64 && bytes_ends_with(tr0, b"*/") {
-        if tr0.len <= 96u64 || std.bytes.find_byte(tr0, 3u64, tr0.len - 2u64, 64u8) < tr0.len - 2u64 || sys_has_prohibition(tr0) {
+        let end = tr0.len - 2u64
+        let tag = std.bytes.find_byte(tr0, 3u64, end, 64u8)
+        if !v3 && (tr0.len <= 96u64 || tag < end || sys_has_prohibition(tr0)) {
             return .None
         }
-        let inner = trim_ascii_slice(tr0[3u64..tr0.len - 2u64])
-        let cap: u64 = if mode == CompressionMode.Aggressive { 56u64 } else { 76u64 }
-        let short = compact_description_text(std.text.from_utf8_lossy(inner), cap)
-        if short.len() + 8u64 >= tr0.len {
+        let inner = trim_ascii_slice(tr0[3u64..tag])
+        let cap: u64 = if v3 { v3_cap } else if mode == CompressionMode.Aggressive { 56u64 } else { 76u64 }
+        if v3 && inner.len <= cap { return .None }
+        let short = if v3 && sys_has_prohibition(inner) {
+            sys_required_sentences(inner, 0u64)
+        } else {
+            compact_description_text(std.text.from_utf8_lossy(inner), cap)
+        }
+        if short.len() + 8u64 + (end - tag) >= tr0.len {
             return .None
         }
         let indent_end: u64 = 0u64
@@ -770,7 +798,12 @@ priv fn sys_compact_codemode_jsdoc(
         out.push_bytes(first_line[0u64..indent_end])
         out.push_str("/** ")
         out.push_str(short)
-        out.push_str(" */")
+        if tag < end {
+            out.push_byte(32u8)
+            out.push_bytes(tr0[tag..tr0.len])
+        } else {
+            out.push_str(" */")
+        }
         out.push_bytes(bytes[spans[at].content_end..spans[at].end])
         return .Some((at + 1u64, move out))
     }
@@ -784,6 +817,10 @@ priv fn sys_compact_codemode_jsdoc(
             return .None
         }
         let jtr = trim_ascii_slice(bytes[spans[j].start..spans[j].content_end])
+        if v3 && (kinds[j] == SysLineKind.H1 || bytes_starts_with(jtr, b"/**")) { return .None }
+        if v3 && find_subbytes(jtr, 0u64, b"*/") is .Some(close) {
+            if close + 2u64 != jtr.len { return .None }
+        }
         if bytes_ends_with(jtr, b"*/") {
             end_idx = j
             break
@@ -794,6 +831,24 @@ priv fn sys_compact_codemode_jsdoc(
         return .None
     }
 
+    // Keep wrapped directives and validation arguments together. A prose
+    // introduction before the first protected line can still be removed.
+    if v3 {
+        let k = at
+        while k <= end_idx {
+            let part = bytes[spans[k].start..spans[k].content_end]
+            if sys_has_prohibition(part) || bytes_contains(part, b"@") {
+                let out = std.bytes.Bytes.new()
+                if k > at {
+                    out.push_str("/**")
+                    out.push_bytes(bytes[spans[at].content_end..spans[at].end])
+                }
+                out.push_bytes(bytes[spans[k].start..spans[end_idx].end])
+                return .Some((end_idx + 1u64, move out))
+            }
+            k += 1u64
+        }
+    }
     let kept_parts: Vec<str> = []
     let first_prose: str = ""
     let k: u64 = at
@@ -816,7 +871,7 @@ priv fn sys_compact_codemode_jsdoc(
             if has_at || sys_has_prohibition(mid) {
                 kept_parts.push(std.text.from_utf8_lossy(mid))
             } else if first_prose.len() == 0u64 {
-                let pcap: u64 = if mode == CompressionMode.Aggressive { 52u64 } else { 72u64 }
+                let pcap: u64 = if v3 { v3_cap } else if mode == CompressionMode.Aggressive { 52u64 } else { 72u64 }
                 first_prose = compact_description_text(std.text.from_utf8_lossy(mid), pcap)
             }
         }
@@ -862,6 +917,15 @@ priv fn sys_compact_codemode_jsdoc(
 /// OpenCode `# Code Mode` JSDoc essays (preserving signatures, `@tags`, and prohibitions), large
 /// `<example>` blocks, and redundant Markdown whitespace outside fenced code blocks.
 pub fn compact_system_text_v2(raw: str, mode: CompressionMode) -> Option<CompressOutcome> {
+    sys_compact_prompt(raw, mode, false)
+}
+
+/// Pass 6 for new sessions. Keep the v2 byte stream available for pinned prefixes.
+pub fn compact_system_text_v3(raw: str, mode: CompressionMode) -> Option<CompressOutcome> {
+    sys_compact_prompt(raw, mode, true)
+}
+
+priv fn sys_compact_prompt(raw: str, mode: CompressionMode, v3: bool) -> Option<CompressOutcome> {
     let bytes: [u8] = raw
     if mode == CompressionMode.Passthrough || mode == CompressionMode.Safe || bytes.len < SYSTEM_MIN_BYTES {
         return .None
@@ -877,7 +941,8 @@ pub fn compact_system_text_v2(raw: str, mode: CompressionMode) -> Option<Compres
     let in_md_skills: bool = false
     let prev_had_cm_comment: bool = false
     let prev_blank: bool = false
-    let desc_cap: u64 = sys_skill_desc_cap(mode)
+    let desc_cap: u64 = if !v3 { sys_skill_desc_cap(mode) }
+        else if mode == CompressionMode.Aggressive { 40u64 } else { 52u64 }
 
     let i: u64 = 0u64
     while i < spans.len() {
@@ -892,6 +957,12 @@ pub fn compact_system_text_v2(raw: str, mode: CompressionMode) -> Option<Compres
             continue
         }
         let tr = trim_ascii_slice(line)
+        let catalog = v3 && sys_catalog_start(tr)
+        if catalog {
+            in_mcp_instructions = false
+            in_code_mode = false
+            prev_had_cm_comment = false
+        }
         if kind == SysLineKind.H1 {
             in_mcp_instructions = bytes_contains_ci(line, b"mcp") && bytes_contains_ci(line, b"instruction")
             in_code_mode = bytes_starts_with(line, b"# Code Mode")
@@ -904,7 +975,7 @@ pub fn compact_system_text_v2(raw: str, mode: CompressionMode) -> Option<Compres
                 in_code_mode = false
                 in_md_skills = false
                 prev_had_cm_comment = false
-                if sys_compact_available_skills(bytes, spans, kinds, i, mode) is .Some((after, block)) {
+                if sys_compact_available_skills(bytes, spans, kinds, i, desc_cap, v3) is .Some((after, block)) {
                     out.push_bytes(block.view_of())
                     prev_blank = false
                     i = after
@@ -912,9 +983,11 @@ pub fn compact_system_text_v2(raw: str, mode: CompressionMode) -> Option<Compres
                 }
             }
             if sys_example_block_end(bytes, spans, kinds, i) is .Some(after) {
-                prev_had_cm_comment = false
-                i = after
-                continue
+                if !v3 || sys_example_safe(bytes, spans, kinds, i, after) {
+                    prev_had_cm_comment = false
+                    i = after
+                    continue
+                }
             }
             if bytes_starts_with(tr, b"<env>") || bytes_starts_with(tr, b"Today's date:") {
                 in_code_mode = false
@@ -923,7 +996,7 @@ pub fn compact_system_text_v2(raw: str, mode: CompressionMode) -> Option<Compres
             }
             if in_code_mode {
                 if bytes_starts_with(tr, b"/**") {
-                    if sys_compact_codemode_jsdoc(bytes, spans, kinds, i, mode) is .Some((after, jsdoc)) {
+                    if sys_compact_codemode_jsdoc(bytes, spans, kinds, i, mode, v3) is .Some((after, jsdoc)) {
                         out.push_bytes(jsdoc.view_of())
                         prev_blank = false
                         prev_had_cm_comment = false
@@ -938,7 +1011,7 @@ pub fn compact_system_text_v2(raw: str, mode: CompressionMode) -> Option<Compres
                 }
             }
             // Track Markdown skill catalogs (Claude Code / Codex).
-            if bytes_starts_with(tr, b"The following skills are available")
+            if catalog || bytes_starts_with(tr, b"The following skills are available")
                 || tr == b"Available skills:"
                 || (kind == SysLineKind.H2 && bytes_contains_ci(tr, b"available skills"))
             {
@@ -949,7 +1022,7 @@ pub fn compact_system_text_v2(raw: str, mode: CompressionMode) -> Option<Compres
                 } else if tr.len > 0u64 && !bytes_starts_with(tr, b"- ") {
                     in_md_skills = false
                 } else if bytes_starts_with(tr, b"- ") {
-                    if sys_compact_md_skill_line(line, desc_cap) is .Some(comp_line) {
+                    if sys_compact_md_skill_line(line, desc_cap, v3) is .Some(comp_line) {
                         out.push_bytes(comp_line.view_of())
                         out.push_bytes(bytes[sp.content_end..sp.end])
                         prev_blank = false
@@ -961,6 +1034,12 @@ pub fn compact_system_text_v2(raw: str, mode: CompressionMode) -> Option<Compres
             }
         }
 
+        if v3 && (in_mcp_instructions || (in_md_skills && bytes_starts_with(tr, b"- "))) {
+            out.push_bytes(bytes[sp.start..sp.end])
+            prev_blank = tr.len == 0u64
+            i += 1u64
+            continue
+        }
         let is_setext: bool = sys_is_setext_underline(bytes, spans, kinds, i)
         i += 1u64
 
@@ -968,8 +1047,12 @@ pub fn compact_system_text_v2(raw: str, mode: CompressionMode) -> Option<Compres
             continue
         }
         prev_blank = tr.len == 0u64
-        prev_had_cm_comment = in_code_mode && (bytes_starts_with(tr, b"// ") || find_subbytes(tr, 0u64, b" // ") is .Some(_))
-        sys_push_normalized(mut out, line)
+        if v3 && in_code_mode {
+            prev_had_cm_comment = sys_push_code_line(mut out, line)
+        } else {
+            prev_had_cm_comment = in_code_mode && (bytes_starts_with(tr, b"// ") || find_subbytes(tr, 0u64, b" // ") is .Some(_))
+            sys_push_normalized(mut out, line)
+        }
         out.push_bytes(bytes[sp.content_end..sp.end])
     }
 
@@ -990,4 +1073,197 @@ pub fn compact_system_text_v2(raw: str, mode: CompressionMode) -> Option<Compres
         pass_ver: PIPELINE_PASS_VER,
         changed: true,
     })
+}
+
+/// Keep all safety sentences verbatim, including those beyond a description's cap.
+/// Tool descriptions also keep an introductory sentence when it fits. With a zero
+/// cap (trailing Code Mode comments) keep just the directives.
+priv fn sys_required_sentences(raw: [u8], cap: u64) -> str {
+    let required = std.bytes.Bytes.with_capacity(raw.len)
+    let first_end: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len {
+        let c = raw[i]
+        if c == 96u8 {
+            let end = sys_code_span_end(raw, i, raw.len)
+            if end > i { i = end - 1u64 }
+        }
+        i += 1u64
+        if i < raw.len && !((c == 46u8 || c == 33u8 || c == 63u8) && raw[i] <= 32u8) {
+            continue
+        }
+        let part = trim_ascii_slice(raw[start..i])
+        if sys_has_prohibition(part) {
+            if required.len() > 0u64 { required.push_byte(32u8) }
+            required.push_bytes(part)
+        } else if start == 0u64 {
+            first_end = i
+        }
+        start = i
+    }
+    if required.len() == 0u64 { return std.text.from_utf8_lossy(raw) }
+    if cap > 0u64 && first_end > 0u64 && required.len() + 1u64 < cap + 60u64 {
+        let out = std.bytes.Bytes.with_capacity(cap + 60u64)
+        if first_end + 1u64 + required.len() <= cap + 60u64 {
+            out.push_bytes(raw[0..first_end])
+        } else if required.len() + 25u64 < cap {
+            let _ = sys_push_clause(mut out, raw[0..first_end], cap - required.len() - 1u64)
+        }
+        if out.len() > 0u64 {
+            out.push_byte(32u8)
+            out.push_bytes(required.view_of())
+            return out.into_str_lossy()
+        }
+    }
+    required.into_str_lossy()
+}
+
+priv fn sys_skill_lead(raw: [u8]) -> u64 {
+    for lead in ["use this skill whenever the user wants to ", "use this skill whenever you are about to ",
+        "use this skill any time ", "use this skill when ", "use when ",
+        "read this skill before the first step ", "read this before the first step "] {
+        if match_ci_at(raw, 0u64, lead) && trim_ascii_slice(raw[lead.len()..raw.len]).len >= 18u64 {
+            return lead.len()
+        }
+    }
+    0u64
+}
+
+/// Treat a code span as a single word. Record only boundaries that leave room
+/// for an ellipsis, even if a later word would fit without it.
+priv fn sys_push_clause(mut out: std.bytes.Bytes, raw: [u8], cap: u64) -> bool {
+    let start = out.len()
+    let cut = start
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw[i] <= 32u8 {
+            while i < raw.len && raw[i] <= 32u8 { i += 1u64 }
+            if i == raw.len { break }
+            let n = out.len() - start
+            if n == 0u64 { continue }
+            let last = out.view_of()[out.len() - 1u64]
+            if n >= 24u64 {
+                if last == 46u8 { return true }
+                if last == 59u8 || last == 44u8 {
+                    out.truncate(out.len() - 1u64)
+                    return true
+                }
+                if match_exact_at(raw, i, b"- ") || match_exact_at(raw, i, "— ") { return true }
+            }
+            if n + 3u64 <= cap { cut = out.len() }
+            if n >= cap { break }
+            out.push_byte(32u8)
+        }
+        if raw[i] == 96u8 {
+            let end = sys_code_span_end(raw, i, raw.len)
+            if end == i || out.len() - start + end - i > cap { break }
+            out.push_bytes(raw[i..end])
+            i = end
+        } else {
+            if out.len() - start == cap { break }
+            out.push_byte(raw[i])
+            i += 1u64
+        }
+    }
+    if i == raw.len { return out.len() > start }
+    // A single long word (including text without ASCII spaces) can fill the
+    // budget. Back up to a code point boundary without splitting a code span.
+    if cut == start && out.len() >= start + cap {
+        cut = start + cap - 3u64
+        while cut > start && (out.view_of()[cut] & 192u8) == 128u8 { cut -= 1u64 }
+        if std.bytes.find_byte(out.view_of(), start, cut, 96u8) < cut { cut = start }
+    }
+    out.truncate(cut)
+    if cut == start { return false }
+    out.push_str("...")
+    true
+}
+
+priv fn sys_push_skill_desc(mut out: std.bytes.Bytes, raw: [u8], cap: u64, v3: bool) -> bool {
+    if !v3 { return sys_push_short_desc(mut out, raw, cap) }
+    // Catalog summaries aid discovery. Invoking a skill loads its full instructions.
+    let body = raw[sys_skill_lead(raw)..raw.len]
+    if sys_push_clause(mut out, body, cap) { return true }
+    sys_push_short_desc(mut out, body, cap)
+}
+
+priv fn sys_catalog_start(tr: [u8]) -> bool {
+    tr == b"<available_skills>" || tr == b"<skills_instructions>"
+        || bytes_starts_with(tr, b"The following skills are available") || tr == b"Available skills:"
+        || ((bytes_starts_with(tr, b"## ") || bytes_starts_with(tr, b"### "))
+            && bytes_contains_ci(tr, b"available skills"))
+}
+
+/// A trailing comment must follow a space outside string literals, inline code,
+/// and block comments. URL slashes therefore never start a comment.
+priv fn sys_comment_start(line: [u8]) -> Option<u64> {
+    let i: u64 = 0u64
+    let quote: u8 = 0u8
+    while i < line.len {
+        let c = line[i]
+        if quote != 0u8 {
+            if c == 92u8 && i + 1u64 < line.len {
+                i += 2u64
+                continue
+            }
+            if c == quote { quote = 0u8 }
+        } else if c == 96u8 {
+            let end = sys_code_span_end(line, i, line.len)
+            if end == i { return .None }
+            i = end
+            continue
+        } else if c == 34u8 || c == 39u8 {
+            quote = c
+        } else if c == 47u8 && match_exact_at(line, i, b"/*") {
+            let .Some(close) = find_subbytes(line, i + 2u64, b"*/") else { return .None }
+            i = close + 2u64
+            continue
+        } else if c == 32u8 && match_exact_at(line, i, b" // ") {
+            return .Some(i + 4u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Write the signature verbatim apart from leading spaces. Never run generic
+/// Markdown whitespace normalization over literal types or annotation values.
+priv fn sys_push_code_line(mut out: std.bytes.Bytes, line: [u8]) -> bool {
+    let spaces = sys_run_len(line, 32u8)
+    let skip = if spaces >= 4u64 { spaces - 2u64 } else if spaces == 2u64 { 1u64 } else { 0u64 }
+    let content = line[spaces..line.len]
+    if bytes_starts_with(content, b"// ") {
+        out.push_bytes(line[skip..line.len])
+        return !sys_has_prohibition(content) && !bytes_contains(content, b"@")
+    }
+    let .Some(pos) = sys_comment_start(content) else {
+        out.push_bytes(line[skip..line.len])
+        return false
+    }
+    let comment = content[pos..content.len]
+    out.push_bytes(line[skip..spaces + pos])
+    if bytes_contains(comment, b"@") {
+        out.push_bytes(comment)
+        return false
+    }
+    if sys_has_prohibition(comment) {
+        out.push_str(sys_required_sentences(comment, 0u64))
+        return false
+    }
+    if comment.len <= 72u64 || !sys_push_clause(mut out, comment, 60u64) {
+        out.push_bytes(comment)
+    }
+    true
+}
+
+/// Never remove a fenced sample or safety directive with an enclosing example.
+priv fn sys_example_safe(bytes: [u8], spans: [LineSpan], kinds: [SysLineKind], at: u64, after: u64) -> bool {
+    let block = bytes[spans[at].start..spans[after - 1u64].end]
+    if sys_has_prohibition(block) || bytes_contains(block, b"@")
+        || bytes_contains(block, b"<system-reminder>") || bytes_contains(block, b"</system-reminder>") { return false }
+    for k in kinds[at..after] {
+        if k == SysLineKind.Fenced || k == SysLineKind.H1 { return false }
+    }
+    true
 }

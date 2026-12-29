@@ -244,3 +244,125 @@ test "system pass v2 compacts available_skills, markdown skills, and Code Mode J
     assert s.contains("- aws-storage: Builds generative AI applications on Amazon Bedrock.\n")
     assert s.contains("- short-skill: Concise description.\n")
 }
+
+priv const SYS_VERBOSE_SKILL: str = "Use this skill whenever the user wants to inspect deployment configuration, review the current infrastructure settings and explain how to resolve any unexpected differences."
+
+test "system v3 Claude Code ends MCP at the catalog without an H1 or rule" {
+    let mcp = "# MCP Server Instructions\n\n## prod\nNEVER deploy   before approval.  \n\n\nServer   notes.\n\n"
+    let entry = sys_cat(["- deploy: ", SYS_VERBOSE_SKILL, "\n"])
+    let intro = "The following skills are available for use with the Skill tool:\n"
+    let raw = sys_cat([mcp.clone(), intro.clone(), sys_repeat(entry, 12u64)])
+    assert compact_system_text_v2(raw, CompressionMode.Balanced) is .None
+    assert compact_system_text_v3(raw, CompressionMode.Safe) is .None
+    assert compact_system_text_v3(raw, CompressionMode.Passthrough) is .None
+    assert compact_system_text_v3(sys_cat(["x-anthropic-billing-header: abc\n", raw.clone()]), CompressionMode.Balanced) is .None
+    for mode in [CompressionMode.Balanced, CompressionMode.Aggressive] {
+        let .Some(a) = compact_system_text_v3(raw, mode) else { assert false; return }
+        let .Some(b) = compact_system_text_v3(raw, mode) else { assert false; return }
+        assert a == b
+        assert a.comp_text == sys_cat([mcp.clone(), intro.clone(), sys_repeat("- deploy: inspect deployment configuration\n", 12u64)])
+    }
+    for heading in ["Available skills:", "## AVAILABLE SKILLS", "### Available skills", "<skills_instructions>"] {
+        let prompt = sys_cat([mcp.clone(), heading.clone(), "\n", sys_repeat(entry, 12u64)])
+        let .Some(a) = compact_system_text_v3(prompt, CompressionMode.Balanced) else { assert false; return }
+        assert a.comp_text.contains("- deploy: inspect deployment configuration\n")
+    }
+}
+
+test "system v3 preserves XML IDs, file references and reminder boundaries while shortening discovery summaries" {
+    let xml = sys_cat(["<skill>\n<id>never-release</id>\n<name>Release Tool</name>\n<description>", SYS_VERBOSE_SKILL, "\n# Notes\nDo not publish @acme.</description>\n</skill>\n"])
+    let reference = "- pkg:echo: (file: /path/with  spaces/and/a/very/long/skill/filename/that/is/kept/intact/SKILL.md)\n"
+    let risky = sys_cat(["- risky: ", SYS_VERBOSE_SKILL, " Do not publish without @approval.\n"])
+    let raw = sys_cat(["# MCP Server Instructions\n## Alpha\nAlpha   notes\n\n<available_skills>\n", sys_repeat(xml, 5u64),
+        "</available_skills>\n<system-reminder>\nThe following skills are available:\n- clean: ", SYS_VERBOSE_SKILL,
+        "\n</system-reminder>\n<skills_instructions>\n### Available skills\n", reference.clone(), "- pkg:run: ", SYS_VERBOSE_SKILL,
+        " (file: /run/SKILL.md)\n", risky, "</skills_instructions>\n"])
+    let .Some(o) = compact_system_text_v3(raw, CompressionMode.Balanced) else { assert false; return }
+    assert o.comp_text.contains("- never-release (Release Tool): inspect deployment configuration\n")
+    assert o.comp_text.contains("<system-reminder>\nThe following skills are available:\n- clean: inspect deployment configuration\n</system-reminder>")
+    assert o.comp_text.contains(reference)
+    assert o.comp_text.contains("- pkg:run: inspect deployment configuration (file: /run/SKILL.md)\n")
+    assert o.comp_text.contains("- risky: inspect deployment configuration\n")
+    assert o.comp_text.contains("</skills_instructions>")
+}
+
+test "system v3 clauses respect backticks, UTF-8, lead lengths and mode caps" {
+    for lead in ["Use this skill whenever the user wants to ", "Use this skill whenever you are about to ",
+        "Use this skill any time ", "Use this skill when ", "USE WHEN ",
+        "Read this skill before the first step ", "Read this before the first step "] {
+        let text = sys_cat([lead.clone(), "inspect `multiple values, here` — and extra words"])
+        let out = std.bytes.Bytes.new()
+        assert sys_push_skill_desc(mut out, text, 52u64, true)
+        assert out.into_str_lossy() == "inspect `multiple values, here`"
+    }
+    assert sys_skill_lead("Use when short.") == 0u64
+    let raw = sys_cat(["### Available skills\n", sys_repeat("- foo: Analyze 世界 🚀 and inspect deployment configuration across many similar production environments.\n", 15u64)])
+    for mode in [CompressionMode.Balanced, CompressionMode.Aggressive] {
+        let .Some(o) = compact_system_text_v3(raw, mode) else { assert false; return }
+        let cap = if mode == CompressionMode.Balanced { 52u64 } else { 40u64 }
+        assert !o.comp_text.contains("\u{FFFD}")
+        let spans = split_line_spans(o.comp_text)
+        assert spans[1].content_end - spans[1].start <= cap + 7u64
+        assert o.comp_text.contains("...\n")
+    }
+}
+
+test "system v3 OpenCode keeps signatures, literal types, directives, tags and fences" {
+    let prose = "Schedule recurring or one-off jobs in the current workspace with an optional schedule and a configurable set of notifications."
+    let api = sys_cat(["- automation // ", prose.clone(), "\n  // Example: schedule(@acme)\n  // NEVER delete jobs.\n  tools.schedule({\n    /** ", prose.clone(),
+        " */\n    limit?: number,\n    /**\n     * ", prose.clone(), "\n     * @minLength 1\n     * @integer\n     * @pattern ^a  b\n     */\n",
+        "    value: 'http://site/a // b' | `p // q` | \"a  //  b\",\n",
+        "    /** inline */ required: string,\n    /** a second comment */\n",
+        "}): Promise<Result> // ", prose.clone(), " NEVER publish without approval. More filler. Confirm the selected time.\n"])
+    let fence = "```ts\n    value?:  string, // example\n\n\n---\n```\n"
+    let raw = sys_cat(["# Code Mode\n", sys_repeat(api, 4u64), fence.clone()])
+    for mode in [CompressionMode.Balanced, CompressionMode.Aggressive] {
+        let .Some(o) = compact_system_text_v3(raw, mode) else { assert false; return }
+        assert o.comp_text.contains("- automation // Schedule recurring")
+        assert !o.comp_text.contains("Example: schedule(@acme)")
+        assert o.comp_text.contains("// NEVER delete jobs.")
+        assert o.comp_text.contains(" tools.schedule({")
+        assert o.comp_text.contains("\n  limit?: number,")
+        assert o.comp_text.contains("value: 'http://site/a // b' | `p // q` | \"a  //  b\",")
+        assert o.comp_text.contains("/** inline */ required: string,")
+        assert o.comp_text.contains("@minLength 1\n     * @integer\n     * @pattern ^a  b")
+        assert o.comp_text.contains("}): Promise<Result> // NEVER publish without approval. Confirm the selected time.")
+        assert !o.comp_text.contains("set of notifications")
+        assert o.comp_text.contains(fence)
+    }
+}
+
+test "system v3 strips ordinary large examples but retains protected examples and Setext" {
+    let body = sys_repeat("Illustrative example text.\n", 25u64)
+    let raw = sys_cat(["Title\n---\n\n\n<good-example>\n", body.clone(), "</good-example>\n<bad-example>\n", body.clone(),
+        "Only use safe commands.\n</bad-example>\n<example>\n", body.clone(), "```\n    x   y\n```\n</example>\n"])
+    let .Some(o) = compact_system_text_v3(raw, CompressionMode.Balanced) else { assert false; return }
+    assert o.comp_text.contains("Title\n---\n\n<bad-example>")
+    assert o.comp_text.contains("Only use safe commands.")
+    assert o.comp_text.contains("```\n    x   y\n```")
+}
+
+test "system v3 trailing comments ignore quoted slashes and keep all final directives" {
+    let code = "    url?: 'https://host/ // value' | \"a // b\" | `foo // bar`,"
+    let long = sys_repeat("東京", 30u64)
+    let raw = sys_cat([code.clone(), " // ", long.clone()])
+    let out = std.bytes.Bytes.new()
+    assert sys_push_code_line(mut out, raw)
+    let s = out.into_str_lossy()
+    assert s.contains("url?: 'https://host/ // value' | \"a // b\" | `foo // bar`, // ")
+    assert !s.contains("\u{FFFD}") && bytes_ends_with(s, b"...")
+    assert s.len() <= code.len() - 2u64 + 4u64 + 60u64
+    assert sys_required_sentences("Filler. Must confirm. More filler. Never invoke `rm`", 0u64) == "Must confirm. Never invoke `rm`"
+}
+
+test "system v3 trims JSDoc prose without eating inline tags or adjacent declarations" {
+    let prose = sys_repeat("Give a clear concise description of the expected input. ", 6u64)
+    let raw = sys_cat(["# Code Mode\n/** ", prose.clone(), "@pattern ^a  b @minLength 1 */\n    path?: string,\n/** ",
+        prose.clone(), "Do not overwrite a file. */\n/** inline */ value: string, /** trailing */\n/** ", prose.clone(), "*/\n"])
+    let .Some(o) = compact_system_text_v3(raw, CompressionMode.Balanced) else { assert false; return }
+    assert o.comp_text.contains("@pattern ^a  b @minLength 1 */")
+    assert o.comp_text.contains("  path?: string,")
+    assert o.comp_text.contains("/** Do not overwrite a file. */")
+    assert o.comp_text.contains("/** inline */ value: string, /** trailing */")
+    assert !o.comp_text.contains(prose)
+}

@@ -52,8 +52,9 @@ pub fn explain_skip(inp: CompressInput) -> SkipReport {
     let out = run_compression_pipeline(.Aggressive, inp, .None, CompressContext {})
     if out.changed {
         let sent: u64 = out.comp_text.len()
-        if out.pass_name == "slicer" && whole - sent < BALANCED_MIN_SLICE_SAVINGS {
-            return SkipReport { reason: "below_floor", sent_bytes: whole }
+        if out.pass_name == "slicer"
+            && balanced_slice_skip(whole, sent, BALANCED_MIN_SLICE_SAVINGS, is_test_file_path(inp.file_path), false) is .Some(reason) {
+            return SkipReport { reason, sent_bytes: whole }
         }
         return SkipReport { reason: out.pass_name, sent_bytes: sent }
     }

@@ -196,17 +196,19 @@ test "prose after the word basic is not a credential while real Basic tokens sti
     }
 }
 
-test "Balanced leaves source whole unless the cut clears its savings floor and Aggressive always slices" {
-    let ctx = CompressContext { latest_user_prompt: "Fix validate_sig" }
+test "unanchored source respects the full Balanced floor unless near the tier" {
+    let ctx = CompressContext { latest_user_prompt: "Investigate an unrelated timeout" }
     let small = CompressInput { tool_name: "Read", file_path: "src/parser.rs", meta_known: true, content: make_rust_file(true, false) }
     let large = CompressInput { tool_name: "Read", file_path: "src/parser.rs", meta_known: true, content: make_rust_file_sized(40u64, true, false) }
+    assert small.content.len() >= 11_000u64 && small.content.len() < BALANCED_MIN_SLICE_SAVINGS
+    assert !run_compression_pipeline(.Balanced, small, .None, CompressContext {}).changed
     let whole = run_compression_pipeline(CompressionMode.Balanced, small, Option.None, ctx)
     assert !whole.changed && whole.comp_text == small.content
     assert run_compression_pipeline(CompressionMode.Aggressive, small, Option.None, ctx).pass_name == "slicer"
     let cut = run_compression_pipeline(CompressionMode.Balanced, large, Option.None, ctx)
     assert cut.pass_name == "slicer" && large.content.len() - cut.comp_text.len() >= BALANCED_MIN_SLICE_SAVINGS
     // On the way to a long-prompt price a smaller cut is enough.
-    let near = CompressContext { latest_user_prompt: "Fix validate_sig", min_slice_savings: balanced_slice_floor(60_000u64, 100_000u64) }
+    let near = CompressContext { latest_user_prompt: ctx.latest_user_prompt.clone(), min_slice_savings: balanced_slice_floor(60_000u64, 100_000u64) }
     assert run_compression_pipeline(CompressionMode.Balanced, small, Option.None, near).pass_name == "slicer"
 }
 
@@ -227,4 +229,55 @@ test "pipeline sends snapshots to the log pass although their boxes look like CS
     let nodes = repeat_lines(150u64, "- button \"Save #\" [ref=e#] [cursor=pointer]")
     assert out.pass_name == "logs"
     assert out.comp_text == "$nodes[transfusion: snapshot compacted, 150 box attributes and 0 unlabeled generic wrappers omitted]\n"
+}
+
+test "Balanced keeps a targeted 150-line class verbatim while slicing 300 lines of module helpers" {
+    let methods = std.bytes.Bytes.new()
+    methods.push_str("class Parser {\n")
+    for i in 0u64..12u64 {
+        methods.push_str("  parse$i(input) {\n")
+        for k in 0u64..9u64 { methods.push_str("    const n$k = input.length + $k;\n") }
+        methods.push_str("    return n0;\n  }\n")
+    }
+    methods.push_str("  reset() {\n    this.index = 0;\n    return this;\n  }\n}\n")
+    let cls = std.text.from_utf8_lossy(methods.view_of())
+    let helpers = std.bytes.Bytes.new()
+    push_js_pads(mut helpers, "unused", 25u64)
+    let src = "${"\n".repeat(35u64)}$cls${std.text.from_utf8_lossy(helpers.view_of())}${"\n".repeat(15u64)}"
+    let inp = CompressInput { tool_name: "Read", file_path: "src/parser.js", meta_known: true, content: src.clone() }
+    let ctx = CompressContext { latest_user_prompt: "Fix parse5" }
+    let out = run_compression_pipeline(.Balanced, inp, .None, ctx)
+    assert out.pass_name == "slicer" && out.comp_text.contains(cls)
+    assert out.comp_text.contains("[lines 186-485 omitted by transfusion: function unused0 186-197")
+    assert src.len() < BALANCED_MIN_SLICE_SAVINGS
+    assert src.len() - out.comp_text.len() >= ANCHORED_MIN_SLICE_SAVINGS
+    assert out.comp_text.len() * 100u64 <= src.len() * 65u64
+    assert_edit_safe(src, out.comp_text)
+    assert out == run_compression_pipeline(.Balanced, inp, .None, CompressContext { recent_error_text: "parse5" })
+    assert out == run_compression_pipeline(.Balanced, inp, .None, CompressContext { recent_tool_args: "parse5" })
+
+    // A test suite and a 151-line class both keep only the matching method.
+    let suite = CompressInput { file_path: "test/parser.js", ..inp.clone() }
+    let larger = CompressInput { content: src.replace("class Parser {", "class Parser {\n"), ..inp }
+    for other in [suite, larger] {
+        let cut = run_compression_pipeline(.Balanced, other, .None, ctx)
+        assert cut.pass_name == "slicer" && cut.comp_text.contains("  parse5(input) {\n    const n0")
+        assert !cut.comp_text.contains("  parse4(input)") && !cut.comp_text.contains("  parse6(input)")
+        assert_edit_safe(other.content, cut.comp_text)
+    }
+}
+
+test "Balanced enforces inclusive byte and percentage thresholds only where applicable" {
+    let floor = BALANCED_MIN_SLICE_SAVINGS
+    assert balanced_slice_skip(8_000u64, 4_928u64, floor, true, false) is .None
+    assert balanced_slice_skip(8_000u64, 4_929u64, floor, true, true) == Option.Some("below_floor")
+    assert balanced_slice_skip(10_000u64, 5_904u64, floor, false, true) is .None
+    assert balanced_slice_skip(10_000u64, 5_905u64, floor, false, true) == Option.Some("below_floor")
+    for test_file in [true, false] {
+        assert balanced_slice_skip(20_000u64, 13_000u64, floor, test_file, !test_file) is .None
+        assert balanced_slice_skip(20_000u64, 13_001u64, floor, test_file, !test_file) == Option.Some("small_cut")
+        assert balanced_slice_skip(4_000u64, 2_000u64, 2_000u64, test_file, !test_file) is .None
+    }
+    assert balanced_slice_skip(60_000u64, 43_616u64, floor, false, false) is .None
+    assert balanced_slice_skip(60_000u64, 43_617u64, floor, false, false) == Option.Some("below_floor")
 }

@@ -11,6 +11,13 @@ priv enum SliceLang {
     CCpp,
 }
 
+@derive(std.Eq, Copy)
+priv enum SliceLine {
+    Keep,
+    Omit,
+    RunStart,
+}
+
 priv struct SymbolBlock {
     name: str,
     kind_label: str,
@@ -81,6 +88,37 @@ priv fn fnv1a_64_ascii_lower(bytes: [u8]) -> u64 {
         i += 1u64
     }
     h
+}
+
+/// Match complete directory components and conventional test basenames on either path style.
+pub fn is_test_file_path(path: str) -> bool {
+    let bytes: [u8] = path
+    let start = 0u64
+    let i = 0u64
+    while i < bytes.len {
+        if bytes[i] == 47u8 || bytes[i] == 92u8 {
+            let n = i - start
+            if (n == 4u64 && match_ci_at(bytes, start, b"test"))
+                || (n == 5u64 && match_ci_at(bytes, start, b"tests"))
+                || (n == 9u64 && match_ci_at(bytes, start, b"__tests__")) {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let base = bytes[start..bytes.len]
+    if match_ci_at(base, 0u64, b"test_") { return true }
+    for suffix in [
+        "_test.py", ".test.js", ".test.ts", ".test.jsx", ".test.tsx",
+        ".spec.js", ".spec.ts", ".spec.jsx", ".spec.tsx", "_test.go",
+        "_test.rs", "_tests.blood", "_test.c", "_test.cpp", "_test.cc",
+    ] {
+        if base.len >= suffix.len() && match_ci_at(base, base.len - suffix.len(), suffix) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn detect_slice_lang(file_path: str, bytes: [u8]) -> SliceLang {
@@ -473,16 +511,16 @@ priv const DROPPED_HEAD_LINES: u64 = 12u64
 /// A block that is not itself a known container is searched for definitions when it is at least this long and
 /// covers half the file, such as a module wrapper, `extern "C"` or one function holding a whole module.
 priv const MIN_WRAPPER_LINES: u64 = 200u64
-/// Most definitions one omission marker lists.
-priv const MAX_MARKER_LABELS: u64 = 256u64
 priv const HEADER_KEEP_LINES: u64 = 35u64
 priv const TAIL_KEEP_LINES: u64 = 15u64
 /// Symbols starting inside the header window are kept whole up to this many lines.
 priv const HEADER_SYMBOL_MAX_LINES: u64 = 60u64
-/// Symbols this short are always kept: a marker would not save anything.
+/// Symbols this short are kept unless they share a marker with a substantial run.
 priv const SMALL_SYMBOL_MAX_LINES: u64 = 6u64
 /// Shortest run of adjacent omitted symbols that collapses into a single marker.
-priv const MIN_COALESCED_SYMBOLS: u64 = 3u64
+priv const MIN_COALESCED_SYMBOLS: u64 = 4u64
+priv const MIN_COALESCED_LINES: u64 = 20u64
+priv const MAX_SIBLING_CONTAINER_LINES: u64 = 150u64
 priv const MAX_PROMOTED_CALLEES: u64 = 8u64
 priv const CALLEE_SCORE: u64 = 40u64
 priv const MAX_TEST_LABEL_LEN: u64 = 40u64
@@ -2095,13 +2133,41 @@ priv fn symbol_line_count(sym: SymbolBlock) -> u64 {
     sym.body_end - sym.sig_start + 1u64
 }
 
-/// True when the symbol is kept whatever its score: too short to be worth a marker, or starting
-/// inside the header window and small enough to keep whole rather than bisect.
-priv fn is_always_kept_symbol(sym: SymbolBlock, hdr_keep_end: u64) -> bool {
-    let n: u64 = symbol_line_count(sym)
-    n <= SMALL_SYMBOL_MAX_LINES
-        || sym.body_end <= sym.sig_end
-        || (sym.sig_start < hdr_keep_end && n <= HEADER_SYMBOL_MAX_LINES)
+/// Never hide a declaration without a body or bisect a short definition in the header.
+priv fn hard_kept(sym: SymbolBlock, hdr_keep_end: u64) -> bool {
+    sym.body_end <= sym.sig_end
+        || (sym.sig_start < hdr_keep_end && symbol_line_count(sym) <= HEADER_SYMBOL_MAX_LINES)
+}
+
+/// Both scanners emit enclosing definitions first. Limit each search to its own small body,
+/// including nested members, so unrelated classes with the same name stay independent.
+priv fn promote_siblings(mut symbols: Vec<SymbolBlock>) {
+    let i = 0u64
+    while i < symbols.len() {
+        let c = symbols[i]
+        i += 1u64
+        if !c.is_container || symbol_line_count(c) > MAX_SIBLING_CONTAINER_LINES { continue }
+        let start = c.sig_start
+        let end = c.body_end
+        let j = i
+        let matched = false
+        while j < symbols.len() && symbols[j].sig_start <= end {
+            let member = symbols[j]
+            if !member.is_container && member.sig_start >= start && member.body_end <= end && member.score >= RELEVANT_SCORE {
+                matched = true
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            while i < symbols.len() && symbols[i].sig_start <= end {
+                if !symbols[i].is_container && symbols[i].sig_start >= start && symbols[i].body_end <= end {
+                    symbols[i].score = std.num.max(symbols[i].score, RELEVANT_SCORE)
+                }
+                i += 1u64
+            }
+        }
+    }
 }
 
 /// An identifier refers to a symbol on an exact match, or ignoring ASCII case from 4 bytes up.
@@ -2149,7 +2215,7 @@ priv fn promote_local_callees(mut symbols: Vec<SymbolBlock>, bytes: [u8], spans:
             && sym.score < RELEVANT_SCORE
             && nb.len >= 3u64
             && sym.kind_label != "test"
-            && !is_always_kept_symbol(sym, hdr_keep_end)
+            && !hard_kept(sym, hdr_keep_end)
         {
             cand_sym.push(si)
             cand_hash.push(fnv1a_64_ascii_lower(nb))
@@ -2324,7 +2390,8 @@ priv fn prompt_quotes_symbol(prompt: str, symbols: [SymbolBlock]) -> bool {
     false
 }
 
-priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> Option<CompressOutcome> {
+/// The flag records an actual query match before any context is promoted.
+priv fn slice_code_query_aware_detailed(inp: CompressInput, ctx: CompressContext) -> Option<(CompressOutcome, bool)> {
     if inp.has_explicit_range || inp.is_error || inp.is_multi_part {
         return .None
     }
@@ -2395,7 +2462,9 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
     if q.has_compound {
         for sym in symbols.view_of() {
             let name: [u8] = sym.name
-            if !sym.is_container && std.bytes.find_byte(name, 0u64, name.len, 95u8) < name.len
+            if !sym.is_container && name.len >= q.min_term_len && name.len <= q.max_term_len
+                && (q.first_char_mask & ident_first_char_bit(name[0])) != 0u64
+                && std.bytes.find_byte(name, 0u64, name.len, 95u8) < name.len
                 && q.term_set.contains_str(ascii_lower_str(sym.name)) {
                 q = collect_query(ctx, inp.file_path, true)
                 break
@@ -2427,25 +2496,28 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
     let hdr_keep_end: u64 = if first_code_idx + HEADER_KEEP_LINES < code_end_idx { first_code_idx + HEADER_KEEP_LINES } else { code_end_idx }
     let tail_keep_start: u64 = if code_end_idx > first_code_idx + TAIL_KEEP_LINES { code_end_idx - TAIL_KEEP_LINES } else { first_code_idx }
     if any_relevant {
+        if !is_test_file_path(inp.file_path) {
+            promote_siblings(mut symbols)
+        }
         promote_local_callees(mut symbols, bytes, spans.view_of(), hdr_keep_end)
     }
 
-    let keep: Vec<bool> = Vec.with_capacity<bool>(spans.len())
+    let lines = Vec.with_capacity<SliceLine>(spans.len())
     let ki: u64 = 0u64
     while ki < spans.len() {
-        keep.push(true)
+        lines.push(.Keep)
         ki += 1u64
     }
 
-    // `dropped[k]`: the k-th non-container symbol is irrelevant and loses its body.
-    let non_container_indices: Vec<u64> = []
-    let dropped: Vec<bool> = []
+    // A drop candidate can join a run. Only larger candidates can lose their body in isolation.
+    let non_container_indices = Vec.with_capacity<u64>(symbols.len())
+    let dropped = Vec.with_capacity<bool>(symbols.len())
     let sj: u64 = 0u64
     while sj < symbols.len() {
         let sym = symbols[sj]
         if !sym.is_container {
             non_container_indices.push(sj)
-            dropped.push(!is_always_kept_symbol(sym, hdr_keep_end) && !(any_relevant && sym.score >= RELEVANT_SCORE))
+            dropped.push(!hard_kept(sym, hdr_keep_end) && !(any_relevant && sym.score >= RELEVANT_SCORE))
         }
         sj += 1u64
     }
@@ -2465,7 +2537,7 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
                 || sym.kind_label == "interface"
             if is_type_def && symbol_line_count(sym) <= 25u64 {
                 dropped[fi] = false
-            } else if sym.kind_label == "fn" || sym.kind_label == "function" || sym.kind_label == "func" || sym.kind_label == "def" || sym.kind_label == "method" {
+            } else if sym.kind_label == "fn" || sym.kind_label == "function" || sym.kind_label == "func" || sym.kind_label == "def" || sym.kind_label == "method" || sym.kind_label == "test" {
                 if kept_fn_head < 2u64 {
                     dropped[fi] = false
                     kept_fn_head += 1u64
@@ -2482,12 +2554,12 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
     // Dropped symbols keep their signature (and closing brace line).
     let di: u64 = 0u64
     while di < nc_len {
-        if dropped[di] {
+        if dropped[di] && symbol_line_count(symbols[non_container_indices[di]]) > SMALL_SYMBOL_MAX_LINES {
             let sym = symbols[non_container_indices[di]]
             let last_omit: u64 = if lang == SliceLang.Python { sym.body_end + 1u64 } else { sym.body_end }
             let oi: u64 = std.num.min(sym.sig_end + 1u64, sym.decl + DROPPED_HEAD_LINES)
             while oi < last_omit {
-                keep[oi] = false
+                lines[oi] = .Omit
                 oi += 1u64
             }
         }
@@ -2496,12 +2568,12 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
     // Leading wrapper lines precede the header window; trailing metadata follows the tail window.
     let hi: u64 = 0u64
     while hi < hdr_keep_end {
-        keep[hi] = true
+        lines[hi] = .Keep
         hi += 1u64
     }
     let ti: u64 = tail_keep_start
     while ti < spans.len() {
-        keep[ti] = true
+        lines[ti] = .Keep
         ti += 1u64
     }
 
@@ -2528,9 +2600,14 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
         }
         if rb - ra >= MIN_COALESCED_SYMBOLS {
             let oi: u64 = coalesced_run_start(lang, bytes, spans.view_of(), code_starts.view_of(), first)
-            while oi <= run_last_line {
-                keep[oi] = false
-                oi += 1u64
+            if run_last_line - oi + 1u64 >= MIN_COALESCED_LINES {
+                // A Python class can end immediately before another run at module scope.
+                // Keep their markers distinct even when no blank line separates them.
+                lines[oi] = .RunStart
+                while oi < run_last_line {
+                    oi += 1u64
+                    lines[oi] = .Omit
+                }
             }
         }
         ra = rb
@@ -2539,15 +2616,15 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
     // Never omit tiny gaps (< 4 contiguous lines).
     let gi: u64 = first_code_idx
     while gi < code_end_idx {
-        if !keep[gi] {
-            let ge: u64 = gi
-            while ge < code_end_idx && !keep[ge] {
+        if lines[gi] != .Keep {
+            let ge: u64 = gi + 1u64
+            while ge < code_end_idx && lines[ge] == .Omit {
                 ge += 1u64
             }
             if ge - gi < 4u64 {
                 let gf: u64 = gi
                 while gf < ge {
-                    keep[gf] = true
+                    lines[gf] = .Keep
                     gf += 1u64
                 }
             }
@@ -2567,7 +2644,7 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
 
     let ei: u64 = 0u64
     while ei < spans.len() {
-        if keep[ei] {
+        if lines[ei] == .Keep {
             let sp = spans[ei]
             out.push_bytes(bytes[sp.start..sp.end])
             if ei >= first_code_idx && ei < code_end_idx {
@@ -2575,41 +2652,13 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
             }
             ei += 1u64
         } else {
-            let run_end: u64 = ei
-            while run_end < spans.len() && !keep[run_end] {
+            let run_end: u64 = ei + 1u64
+            while run_end < spans.len() && lines[run_end] == .Omit {
                 run_end += 1u64
             }
             let last_idx: u64 = run_end - 1u64
             omitted_code += run_end - ei
             omission_markers += 1u64
-
-            // O(R + S) monotonic symbol cursor + zero-map linear dedup over <= 5 labels.
-            while sym_cursor < nc_len && symbols[non_container_indices[sym_cursor]].body_end < ei {
-                sym_cursor += 1u64
-            }
-            // Every hidden definition is listed with its own lines, so one ranged read can fetch exactly it.
-            let labels: Vec<str> = []
-            let total_labels: u64 = 0u64
-            let last_owner: str = ""
-            let whole: bool = sym_cursor + 1u64 < nc_len && symbols[non_container_indices[sym_cursor + 1u64]].sig_start <= last_idx
-            let sc_i: u64 = sym_cursor
-            while sc_i < nc_len {
-                let sym = symbols[non_container_indices[sc_i]]
-                if sym.sig_start > last_idx {
-                    break
-                }
-                if sym.body_end >= ei {
-                    total_labels += 1u64
-                    if labels.len() < MAX_MARKER_LABELS {
-                        // The kind and class are written once per stretch of siblings.
-                        let owner: str = if sym.container_name.len() > 0u64 { "${sym.kind_label} ${sym.container_name}$sep_str" } else { "${sym.kind_label} " }
-                        let lbl: str = if owner == last_owner { sym.name.clone() } else { "$owner${sym.name}" }
-                        last_owner = owner
-                        labels.push(if whole { "$lbl ${line_nums[sym.sig_start]}-${line_nums[sym.body_end]}" } else { lbl })
-                    }
-                }
-                sc_i += 1u64
-            }
 
             out.push_str(comment_pfx)
             out.push_str(" ... [lines ")
@@ -2617,19 +2666,35 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
             out.push_str("-")
             out.push_u64(line_nums[last_idx])
             out.push_str(" omitted by transfusion")
-            if labels.len() > 0u64 {
-                out.push_str(": ")
-                let lb_i: u64 = 0u64
-                while lb_i < labels.len() {
-                    if lb_i > 0u64 { out.push_str(", ") }
-                    out.push_str(labels[lb_i])
-                    lb_i += 1u64
+
+            // Stream every hidden name and range directly, even in runs of thousands of symbols.
+            while sym_cursor < nc_len && symbols[non_container_indices[sym_cursor]].body_end < ei {
+                sym_cursor += 1u64
+            }
+            let whole = sym_cursor + 1u64 < nc_len && symbols[non_container_indices[sym_cursor + 1u64]].sig_start <= last_idx
+            let sc_i = sym_cursor
+            while sc_i < nc_len {
+                let sym = symbols[non_container_indices[sc_i]]
+                if sym.sig_start > last_idx { break }
+                out.push_str(if sc_i == sym_cursor { ": " } else { ", " })
+                if sc_i == sym_cursor
+                    || symbols[non_container_indices[sc_i - 1u64]].kind_label != sym.kind_label
+                    || symbols[non_container_indices[sc_i - 1u64]].container_name != sym.container_name {
+                    out.push_str(sym.kind_label)
+                    out.push_str(" ")
+                    if sym.container_name.len() > 0u64 {
+                        out.push_str(sym.container_name)
+                        out.push_str(sep_str)
+                    }
                 }
-                if total_labels > labels.len() {
-                    out.push_str(", +")
-                    out.push_u64(total_labels - labels.len())
-                    out.push_str(" more")
+                out.push_str(sym.name)
+                if whole {
+                    out.push_str(" ")
+                    out.push_u64(line_nums[sym.sig_start])
+                    out.push_str("-")
+                    out.push_u64(line_nums[sym.body_end])
                 }
+                sc_i += 1u64
             }
             out.push_str("] ...\n")
             ei = run_end
@@ -2654,7 +2719,7 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
             if shown == 3u64 { break }
             if sym.is_container || sym.score < RELEVANT_SCORE || !q.quoted.contains_str(ascii_lower_str(sym.name)) { continue }
             let line = sym.decl
-            while line <= sym.body_end && keep[line] && line_nums[line] == line_nums[sym.decl] + (line - sym.decl) {
+            while line <= sym.body_end && lines[line] == .Keep && line_nums[line] == line_nums[sym.decl] + (line - sym.decl) {
                 line += 1u64
             }
             if line > sym.body_end {
@@ -2671,20 +2736,25 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
         && comp_text.len() * 100u64 < inp.content.len() * 80u64
         && !is_ws_only_str(comp_text)
     {
-        return Option.Some(CompressOutcome {
+        return Option.Some((CompressOutcome {
             comp_text,
             pass_name: "slicer",
             pass_ver: PIPELINE_PASS_VER,
             changed: true,
-        })
+        }, any_relevant))
     }
     .None
+}
+
+priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> Option<CompressOutcome> {
+    let .Some((out, _)) = slice_code_query_aware_detailed(inp, ctx) else { return .None }
+    Option.Some(move out)
 }
 
 /// Pass 4 — Line-Number-Preserving Query-Aware Code Slicer (Balanced Mode).
 /// Triggers only on supported languages with `> 250` code lines and no explicit line range.
 /// Keeps verbatim code + exact line numbers for relevant symbols, the same-file helpers they call,
-/// the file header and the file footer; runs of 3+ adjacent irrelevant symbols share one marker.
+/// the file header and the file footer; runs of 4+ irrelevant symbols spanning 20+ lines share one marker.
 /// Fails open on unbalanced lexical/brace state, and emits O(R + S) line-numbered omission markers with qualified names.
 pub fn slice_code_query_aware(inp: CompressInput, ctx: CompressContext) -> CompressOutcome {
     slice_code_query_aware_opt(inp, ctx) ?? unchanged_outcome(inp.content)

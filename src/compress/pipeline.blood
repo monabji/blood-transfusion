@@ -14,18 +14,16 @@ priv fn accept_opt(orig_len: u64, move out_opt: Option<CompressOutcome>) -> Opti
     Option.Some(move out)
 }
 
-/// Pure orchestrator executing the Phase 3 compression pipeline in strict ROI-to-safety order.
-/// - `Passthrough`: returns input untouched.
-/// - `Safe`: Passes 1 (logs), 2 (dedup/diff), and 3 (junk guard).
-/// - `Balanced` / `Aggressive`: Passes 1–4 (adds query-aware code slicer; Pass 5 runs on `tools[]`).
-/// Balanced slices source only when it removes at least this much. In matched live coding runs each sliced
-/// task made about one extra request, which costs more than the 4K tokens a smaller cut can save. Aggressive
-/// has no floor.
+/// Balanced's default floor for unanchored source. Smaller cuts may cost an extra read.
 pub const BALANCED_MIN_SLICE_SAVINGS: u64 = 16_384u64
 
 /// Floor while a session is on its way to a model's long-prompt price. Crossing that line raises the price of
 /// every token in every later request, so keeping the session below it for longer pays for smaller cuts.
 pub const NEAR_TIER_MIN_SLICE_SAVINGS: u64 = 4_096u64
+
+/// Smaller cuts are worthwhile for tests and targeted edits when they save at least 35%.
+pub const TEST_FILE_MIN_SLICE_SAVINGS: u64 = 3_072u64
+pub const ANCHORED_MIN_SLICE_SAVINGS: u64 = 4_096u64
 
 /// The Balanced floor for new content in a request of about `prompt_tokens`, where every request above
 /// `tier_tokens` costs more (0 when the model has one price). Past the line nothing can bring the session back
@@ -38,6 +36,20 @@ pub fn balanced_slice_floor(prompt_tokens: u64, tier_tokens: u64) -> u64 {
     }
 }
 
+priv fn slice_floor(floor: u64, test_file: bool, anchored: bool) -> u64 {
+    if test_file { std.num.min(floor, TEST_FILE_MIN_SLICE_SAVINGS) }
+    else if anchored { std.num.min(floor, ANCHORED_MIN_SLICE_SAVINGS) }
+    else { floor }
+}
+
+/// Shared with the offline scan so its skip reasons reflect the same byte and percentage gates.
+priv fn balanced_slice_skip(orig: u64, sent: u64, floor: u64, test_file: bool, anchored: bool) -> Option<str> {
+    if orig - sent < slice_floor(floor, test_file, anchored) { return .Some("below_floor") }
+    if (test_file || anchored) && sent * 100u64 > orig * 65u64 { return .Some("small_cut") }
+    .None
+}
+
+/// Safe runs dedup, junk and log passes. Balanced and Aggressive also try the code slicer.
 pub fn run_compression_pipeline(
     mode: CompressionMode,
     inp: CompressInput,
@@ -86,12 +98,18 @@ pub fn run_compression_pipeline(
     }
 
     // 4. Pass 4 (query-aware line-number-preserving code slicer — Balanced / Aggressive only).
-    // A nonempty slice cannot save as many bytes as the entire input.
-    if mode == CompressionMode.Aggressive || (mode == CompressionMode.Balanced && orig_len > ctx.min_slice_savings) {
-        if accept_opt(orig_len, slice_code_query_aware_opt(inp, ctx)) is .Some(slice_out) {
-            if mode == CompressionMode.Aggressive || orig_len - slice_out.comp_text.len() >= ctx.min_slice_savings {
+    if mode == CompressionMode.Balanced {
+        let test_file = is_test_file_path(inp.file_path)
+        let has_query = ctx.latest_user_prompt.len() > 0u64 || ctx.recent_error_text.len() > 0u64 || ctx.recent_tool_args.len() > 0u64
+        let min_possible = slice_floor(ctx.min_slice_savings, test_file, has_query)
+        if orig_len > min_possible && slice_code_query_aware_detailed(inp, ctx) is .Some((slice_out, anchored)) {
+            if balanced_slice_skip(orig_len, slice_out.comp_text.len(), ctx.min_slice_savings, test_file, anchored) is .None {
                 return slice_out
             }
+        }
+    } else if mode == CompressionMode.Aggressive {
+        if accept_opt(orig_len, slice_code_query_aware_opt(inp, ctx)) is .Some(slice_out) {
+            return slice_out
         }
     }
 
