@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en" data-base="../">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How Blood Transfusion works</title>
+<meta name="description" content="Your agent sends the whole conversation every time. See what Blood Transfusion takes out before the AI reads it.">
+<meta name="theme-color" content="#000000">
+<meta property="og:title" content="How Blood Transfusion works">
+<meta property="og:description" content="Your agent sends the whole conversation every time. See what Blood Transfusion takes out before the AI reads it.">
+<meta property="og:image" content="https://monabji.github.io/blood-transfusion/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../icon.svg" type="image/svg+xml">
+<link rel="preload" href="../fonts/caslon-condensed.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="../fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../site.css">
+<script>document.documentElement.classList.add("js")</script>
+<script src="../bridge.js" defer></script>
+</head>
+<body class="how">
+<a class="skip" href="#main">Skip to the page</a>
+<header class="top"><a class="mark" href="../">Blood Transfusion</a><nav class="tabs" aria-label="Main"><a href="../">Home</a><a href="../how/" aria-current="page">How it works</a><a href="../under-the-hood/">Under the hood</a><a href="../questions/">Questions</a><a href="../benchmarks/">Benchmarks</a><a href="../install/">Install</a></nav><button class="menu" type="button" popovertarget="sheet">Menu</button></header>
+<nav id="sheet" popover aria-label="Main"><button type="button" popovertarget="sheet" popovertargetaction="hide">Close</button><a href="../">Home</a><a href="../how/" aria-current="page">How it works</a><a href="../under-the-hood/">Under the hood</a><a href="../questions/">Questions</a><a href="../benchmarks/">Benchmarks</a><a href="../install/">Install</a></nav>
+<main id="main">
+<header class="lead"><h1>How it works</h1><p>AI has no memory. So every time you press enter, your agent sends the whole conversation again, with every log and file it has opened. That's what you keep paying for.</p></header>
+<ol class="steps"><li><img src="../media/step-send.webp" width="900" height="1000" alt="A tall stack of printed log lines, nearly all of it noise"><h2>Your agent sends everything</h2><p>One question from you goes out with thousands of lines of old output stuck to it.</p></li><li><img src="../media/step-crush.webp" width="900" height="1000" alt="The same stack flattened under a steel press, with four red lines still readable"><h2>Transfusion crushes the junk</h2><p>It runs on your computer and catches the message on its way out. The noise gets flattened. The lines that matter stay.</p></li><li><img src="../media/step-read.webp" width="900" height="1000" alt="A long hall of servers with red lights"><h2>The AI reads what's left</h2><p>It has less to read, so it costs you less. The answer comes straight back, word by word.</p></li></ol>
+<section class="part"><h2>One test run, before and after</h2><div class='squeeze'><figure><figcaption>Your agent sends 83 lines</figcaption><pre><b>&gt; notes-app@2.1.0 test</b>
+<b>&gt; jest</b>
+
+PASS src/notes.test.ts
+  ✓ notes opens an empty page (18 ms)
+  ✓ notes saves on close (41 ms)
+  ✓ notes keeps the title (38 ms)
+  ✓ notes handles long names (17 ms)
+  ✓ notes sorts by date (34 ms)
+  ✓ notes undoes the last edit (30 ms)
+  ✓ notes loads in the dark theme (2 ms)
+  ✓ notes works offline (11 ms)
+  ✓ notes prints (33 ms)
+  ✓ notes remembers the cursor (23 ms)
+PASS src/search.test.ts
+  ✓ search opens an empty page (35 ms)
+  ✓ search saves on close (37 ms)
+  ✓ search keeps the title (10 ms)
+  ✓ search handles long names (26 ms)
+  ✓ search sorts by date (15 ms)
+  ✓ search undoes the last edit (20 ms)
+  ✓ search loads in the dark theme (14 ms)
+  ✓ search works offline (13 ms)
+  ✓ search prints (6 ms)
+  ✓ search remembers the cursor (39 ms)
+PASS src/export.test.ts
+  ✓ export opens an empty page (24 ms)
+  ✓ export saves on close (1 ms)
+  ✓ export keeps the title (4 ms)
+  ✓ export handles long names (25 ms)
+  ✓ export sorts by date (8 ms)
+  ✓ export undoes the last edit (12 ms)
+  ✓ export loads in the dark theme (40 ms)
+  ✓ export works offline (31 ms)
+  ✓ export prints (9 ms)
+  ✓ export remembers the cursor (19 ms)
+PASS src/calendar.test.ts
+  ✓ calendar opens an empty page (7 ms)
+  ✓ calendar saves on close (5 ms)
+  ✓ calendar keeps the title (32 ms)
+  ✓ calendar handles long names (16 ms)
+  ✓ calendar sorts by date (27 ms)
+  ✓ calendar undoes the last edit (22 ms)
+  ✓ calendar loads in the dark theme (28 ms)
+  ✓ calendar works offline (29 ms)
+  ✓ calendar prints (36 ms)
+  ✓ calendar remembers the cursor (3 ms)
+PASS src/login.test.ts
+  ✓ login opens an empty page (18 ms)
+  ✓ login saves on close (41 ms)
+  ✓ login keeps the title (38 ms)
+  ✓ login handles long names (17 ms)
+  ✓ login sorts by date (34 ms)
+  ✓ login undoes the last edit (30 ms)
+  ✓ login loads in the dark theme (2 ms)
+  ✓ login works offline (11 ms)
+  ✓ login prints (33 ms)
+  ✓ login remembers the cursor (23 ms)
+PASS src/sync.test.ts
+  ✓ sync opens an empty page (35 ms)
+  ✓ sync saves on close (37 ms)
+  ✓ sync keeps the title (10 ms)
+  ✓ sync handles long names (26 ms)
+  ✓ sync sorts by date (15 ms)
+  ✓ sync undoes the last edit (20 ms)
+  ✓ sync loads in the dark theme (14 ms)
+  ✓ sync works offline (13 ms)
+  ✓ sync prints (6 ms)
+  ✓ sync remembers the cursor (39 ms)
+<b>FAIL src/reminders.test.ts</b>
+<b>  ✕ reminders fire on the right day (12 ms)</b>
+
+<b>    Expected: &quot;2026-03-01&quot;</b>
+<b>    Received: &quot;2026-02-29&quot;</b>
+
+<b>      41 |   const day = nextDay(&quot;2026-02-28&quot;)</b>
+<b>    &gt; 42 |   expect(day).toBe(&quot;2026-03-01&quot;)</b>
+<b>         |               ^</b>
+
+<b>      at Object.&lt;anonymous&gt; (src/reminders.test.ts:42:15)</b>
+
+<b>Tests:       1 failed, 60 passed, 61 total</b>
+<b>Time:        3.482 s</b>
+</pre></figure><figure><figcaption>The AI reads 18 lines</figcaption><pre>&gt; notes-app@2.1.0 test
+&gt; jest
+
+<i>[transfusion: 66 passing/progress lines omitted]</i>
+FAIL src/reminders.test.ts
+  ✕ reminders fire on the right day (12 ms)
+
+    Expected: &quot;2026-03-01&quot;
+    Received: &quot;2026-02-29&quot;
+
+      41 |   const day = nextDay(&quot;2026-02-28&quot;)
+    &gt; 42 |   expect(day).toBe(&quot;2026-03-01&quot;)
+         |               ^
+
+      at Object.&lt;anonymous&gt; (src/reminders.test.ts:42:15)
+
+Tests:       1 failed, 60 passed, 61 total
+Time:        3.482 s
+</pre></figure></div></section>
+<section class="part split"><div><h2>You get the discount on repeats</h2><p>AI companies charge far less for text they have seen before, as long as every letter matches. Transfusion crushes each piece once and sends that same copy every time, so the discount sticks.</p></div><div><h2>Your message always gets through</h2><p>Transfusion holds on to your original message. If anything goes wrong, it sends that one instead, and your agent keeps working.</p></div></section>
+<nav class="next" aria-label="Next"><a href="../under-the-hood/">Try the filters yourself</a><a href="../benchmarks/">See what it saves</a></nav>
+</main>
+<footer class="foot"><p>Blood Transfusion is free and open source under Apache 2.0. The program and this website are both written in <a href="https://blood-lang.org">Blood</a>.</p><p><a href="https://github.com/monabji/blood-transfusion">Source on GitHub</a><a href="../install/">Install</a><a href="../questions/">Questions</a></p></footer>
+</body>
+</html>

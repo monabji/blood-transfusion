@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en" data-base="../">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install Blood Transfusion</title>
+<meta name="description" content="Install Blood Transfusion with curl, Node, Homebrew, or WSL on Windows. Open the app and keep using your agent as you always have.">
+<meta name="theme-color" content="#000000">
+<meta property="og:title" content="Install Blood Transfusion">
+<meta property="og:description" content="Install Blood Transfusion with curl, Node, Homebrew, or WSL on Windows. Open the app and keep using your agent as you always have.">
+<meta property="og:image" content="https://monabji.github.io/blood-transfusion/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../icon.svg" type="image/svg+xml">
+<link rel="preload" href="../fonts/caslon-condensed.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="../fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../site.css">
+<script>document.documentElement.classList.add("js")</script>
+<script src="../bridge.js" defer></script>
+</head>
+<body class="install">
+<a class="skip" href="#main">Skip to the page</a>
+<header class="top"><a class="mark" href="../">Blood Transfusion</a><nav class="tabs" aria-label="Main"><a href="../">Home</a><a href="../how/">How it works</a><a href="../under-the-hood/">Under the hood</a><a href="../questions/">Questions</a><a href="../benchmarks/">Benchmarks</a><a href="../install/" aria-current="page">Install</a></nav><button class="menu" type="button" popovertarget="sheet">Menu</button></header>
+<nav id="sheet" popover aria-label="Main"><button type="button" popovertarget="sheet" popovertargetaction="hide">Close</button><a href="../">Home</a><a href="../how/">How it works</a><a href="../under-the-hood/">Under the hood</a><a href="../questions/">Questions</a><a href="../benchmarks/">Benchmarks</a><a href="../install/" aria-current="page">Install</a></nav>
+<main id="main">
+<header class="lead"><h1>Install</h1><div><p>Two steps. Free, and it runs on macOS, Linux, and Windows through WSL.</p></div></header>
+<ol class="setup"><li><h2>Install it</h2><div><div class="exhibit x-install" data-view="install"><form autocomplete="off"><input type="hidden" name="by" value="script"></form><div data-out><div class='choices' role='group'><button type='button' data-set='by=script' aria-pressed='true'>curl</button><button type='button' data-set='by=node' aria-pressed='false'>Node</button><button type='button' data-set='by=brew' aria-pressed='false'>Homebrew</button><button type='button' data-set='by=wsl' aria-pressed='false'>Windows (WSL)</button><button type='button' data-set='by=agent' aria-pressed='false'>Ask your agent</button><button type='button' data-set='by=source' aria-pressed='false'>From source</button></div><div class='cmd' data-copybox><code>curl -fsSL https://raw.githubusercontent.com/monabji/blood-transfusion/main/install.sh | sh</code><button type='button' data-copy>Copy</button></div><p class='gloss'>Open the Terminal app on macOS or Linux, paste this in and press enter. It checks the download before installing it.</p></div></div></div></li>
+<li><h2>Open the app</h2><div><div class="cmd" data-copybox><code>transfusion</code><button type="button" data-copy>Copy</button></div><p>Run transfusion in your terminal (or wsl transfusion on Windows). The app turns filtering on or off, connects your agents, lets you switch modes, and shows what you saved.</p></div></li></ol>
+<nav class="next" aria-label="Next"><a href="../questions/">Questions before you start?</a></nav>
+</main>
+<footer class="foot"><p>Blood Transfusion is free and open source under Apache 2.0. The program and this website are both written in <a href="https://blood-lang.org">Blood</a>.</p><p><a href="https://github.com/monabji/blood-transfusion">Source on GitHub</a><a href="../install/">Install</a><a href="../questions/">Questions</a></p></footer>
+</body>
+</html>
