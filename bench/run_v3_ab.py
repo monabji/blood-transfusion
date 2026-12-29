@@ -32,7 +32,7 @@ MODELS = {
     "ember-free": "opencode/muse-ember-1.1-free",
     "deepseek": "opencode/deepseek-v4.1-flash",
     "ember": "opencode/muse-ember-1.1",
-    "gemini-helium": "openrouter/google/gemini-helium",
+    "gemini-helium": "opencode/gemini-helium",
 }
 CODEX_UPSTREAM = "https://chatgpt.com/backend-api/codex"
 ALL_TASKS = [t.task_id for pair in zip(

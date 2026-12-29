@@ -483,7 +483,7 @@ class TestRunV3ABHelpers(unittest.TestCase):
             ("ember-free", "opencode", "opencode/muse-ember-1.1-free"),
             ("deepseek", "opencode", "opencode/deepseek-v4.1-flash"),
             ("ember", "opencode", "opencode/muse-ember-1.1"),
-            ("gemini-helium", "openrouter", "openrouter/google/gemini-helium"),
+            ("gemini-helium", "opencode", "opencode/gemini-helium"),
         ):
             cmd_van, env_van = run_v3_ab.agent(model, "vanilla", "http://127.0.0.1:8888", "Fix bug")
             cmd_tf, env_tf = run_v3_ab.agent(model, "transfusion", "http://127.0.0.1:8888", "Fix bug")
