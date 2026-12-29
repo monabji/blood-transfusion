@@ -2,7 +2,7 @@
 
 Six pages written in Blood. `src/page` and `src/view` produce the HTML, `src/style` produces the CSS, and the few buttons run as WebAssembly built from the same code. The charts are drawn at build time. The drawing on Under the hood is made by the filters from `../src/compress`.
 
-A browser can't start WebAssembly or touch the page without JavaScript, so there is one small script. It lives in `src/web/bridge.blood`.
+A browser can't start WebAssembly or touch the page without JavaScript, so there is one small script in `src/web/bridge.blood`. The star button on Home has its own, `src/web/splatter.blood`, which draws the blood with WebGL and loads only when someone goes for the button.
 
 ## Run it
 

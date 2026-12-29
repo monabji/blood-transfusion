@@ -1,4 +1,4 @@
-/// The only JavaScript on the site. A browser will not start WebAssembly or let it touch the
+/// The JavaScript every page loads. The one other script is splatter.blood. A browser will not start WebAssembly or let it touch the
 /// page without some, so this file carries clicks and typing into the Blood module and
 /// carries HTML back out. It makes no decisions about content.
 namespace site.web
@@ -112,6 +112,20 @@ $$("video[data-end]").forEach((v) => {
   const rest = () => { v.pause(); v.removeAttribute("autoplay"); v.poster = v.dataset.end; v.load(); };
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) return rest();
   new IntersectionObserver((seen, io) => { if (seen[0].isIntersecting) { io.disconnect(); v.play().catch(rest); } }, { threshold: 0.35 }).observe(v);
+});
+
+/* The star on Home bleeds before it opens GitHub. Its script loads once someone goes near it */
+$$("[data-star]").forEach((a) => {
+  const load = () => import(new URL(base + "splatter.js", document.baseURI));
+  const open = () => { const tab = window.open(a.href, "_blank"); if (tab) tab.opener = null; else location.href = a.href; };
+  const near = () => { load().catch(() => {}); };
+  a.addEventListener("pointerenter", near, { once: true });
+  a.addEventListener("focus", near, { once: true });
+  a.addEventListener("click", (e) => {
+    if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    e.preventDefault();
+    load().then((m) => m.bleed(a, open)).catch(open);
+  });
 });
 
 (async () => {
