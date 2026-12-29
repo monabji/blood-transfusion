@@ -222,10 +222,10 @@ priv struct ClaudeAcc {
 }
 
 priv fn LeanUsage.note(mut t: LeanUsage, u: UsageTokens) {
-    t.input += u.input
-    t.cache_read += u.cache_read
-    t.cache_write += u.cache_write
-    t.output += u.output
+    t.input = t.input.saturating_add(u.input)
+    t.cache_read = t.cache_read.saturating_add(u.cache_read)
+    t.cache_write = t.cache_write.saturating_add(u.cache_write)
+    t.output = t.output.saturating_add(u.output)
 }
 
 /// Index of the entry for `kind`, added when it is new.
@@ -236,7 +236,7 @@ priv fn lean_model_at(mut models: Vec<LeanModel>, kind: LeanModelKind) -> u64 {
 }
 
 priv fn LeanModel.note(mut m: LeanModel, u: UsageTokens, usd: f64) {
-    let prompt = u.input + u.cache_read + u.cache_write
+    let prompt = u.input.saturating_add(u.cache_read).saturating_add(u.cache_write)
     m.requests += 1u64
     m.usage.note(u)
     if usd > 0.0 { m.usd += usd } else { m.unpriced_requests += 1u64 }
@@ -280,7 +280,7 @@ priv fn CompactReplay.price(r: CompactReplay, held: f64, left: f64, p: ModelPric
 }
 
 pub fn CompactReplay.step(mut r: CompactReplay, prompt: u64, p: ModelPricing) {
-    if prompt * 10u64 < r.prev * 6u64 {
+    if prompt.saturating_mul(10u64) < r.prev.saturating_mul(6u64) {
         if r.prev > COMPACT_REAL_FROM {
             // The session compacted. The replay carries on with what it held.
             r.usd += r.price(r.prev.to_f64(), prompt.to_f64(), p)
@@ -325,7 +325,7 @@ priv fn HourReplay.step(mut r: HourReplay, first: bool, at_ms: i64, u: UsageToke
         r.usd += u.cache_write_1h.to_f64() * (p.cache_write_1h_per_mtok - p.cache_write_5m_per_mtok) / 1_000_000.0
     }
     r.last_ms = at_ms
-    r.cached = u.cache_read + u.cache_write
+    r.cached = u.cache_read.saturating_add(u.cache_write)
 }
 
 priv fn ensure_item(mut items: Vec<ItemAcc>, mut idx_map: std.Map<str, u64>, name: str, kind: str) -> u64 {
@@ -883,7 +883,7 @@ pub fn fold_claude_session_jsonl(content: str, session_tag: u64, mut acc: Claude
         acc.usage.note(u)
 
         let .Some(p) = lookup_request_pricing(m.model, u) else { continue }
-        let prompt = u.input + u.cache_write + u.cache_read
+        let prompt = u.input.saturating_add(u.cache_write).saturating_add(u.cache_read)
         hour.step(i == 0u64, m.at_ms, u, p)
         compact.step(prompt, p)
         if is_sonnet_5_6(m.model) {
@@ -899,14 +899,14 @@ pub fn fold_claude_session_jsonl(content: str, session_tag: u64, mut acc: Claude
             acc.leaks.haiku_requests += 1u64
             acc.leaks.haiku_usd += cost * 0.8
         }
-        let is_cold = i == 0u64 || (prev_cached > 0u64 && m.cache_read + 2_000u64 < prev_cached && m.cache_write > 2_000u64)
+        let is_cold = i == 0u64 || (prev_cached > 0u64 && m.cache_read.saturating_add(2_000u64) < prev_cached && m.cache_write > 2_000u64)
         if is_cold {
             let rate = if m.cache_write_1h > 0u64 { p.cache_write_1h_per_mtok } else { p.cache_write_5m_per_mtok }
             sess_usd_per_1k += rate / 1000.0
         } else {
             sess_usd_per_1k += p.cache_read_per_mtok / 1000.0
         }
-        prev_cached = m.cache_read + m.cache_write
+        prev_cached = m.cache_read.saturating_add(m.cache_write)
     }
     acc.startup_usd_per_1k_acc += sess_usd_per_1k
     acc.leaks.hour_write_usd += hour.usd
@@ -1539,15 +1539,15 @@ priv fn note_opencode_model(mut acc: CodexAcc, model: str, variant: str, provide
     let .Some(kind) = opencode_model_kind(model) else { return }
     let ix = lean_model_at(mut acc.models, kind)
     acc.models[ix].note(u, usd)
-    acc.models[ix].usage.reasoning += reasoning
+    acc.models[ix].usage.reasoning = acc.models[ix].usage.reasoning.saturating_add(reasoning)
     if provider.len() > 0u64 && !acc.models[ix].providers.contains(provider) { acc.models[ix].providers.push(provider.clone()) }
     if is_deepseek_fast(model) { acc.models[ix].fast_requests += 1u64 }
     if variant == "max" {
         acc.models[ix].max_requests += 1u64
-        acc.models[ix].max_reasoning += reasoning
+        acc.models[ix].max_reasoning = acc.models[ix].max_reasoning.saturating_add(reasoning)
     } else if variant == "high" {
         acc.models[ix].high_requests += 1u64
-        acc.models[ix].high_reasoning += reasoning
+        acc.models[ix].high_reasoning = acc.models[ix].high_reasoning.saturating_add(reasoning)
     }
 }
 
@@ -1563,7 +1563,7 @@ priv fn read_opencode_usage(mut db: bsqlite.Database, sql: str, mut acc: CodexAc
             output: clamp_pos_u64(ro_val_i64(rows, i, 6u64)),
         }
         let reasoning = clamp_pos_u64(ro_val_i64(rows, i, 7u64))
-        if u.input + u.cache_read + u.cache_write + u.output + reasoning == 0u64 { continue }
+        if u.input.saturating_add(u.cache_read).saturating_add(u.cache_write).saturating_add(u.output).saturating_add(reasoning) == 0u64 { continue }
         let cost = ro_val_f64(rows, i, 2u64)
         let model = ro_val_str(rows, i, 1u64)
         note_opencode_model(mut acc, model, ro_val_str(rows, i, 8u64), ro_val_str(rows, i, 9u64), u, reasoning, cost)
@@ -1575,7 +1575,7 @@ priv fn read_opencode_usage(mut db: bsqlite.Database, sql: str, mut acc: CodexAc
         sessions.insert(session, true)
         acc.requests += 1u64
         acc.usage.note(u)
-        acc.usage.reasoning += reasoning
+        acc.usage.reasoning = acc.usage.reasoning.saturating_add(reasoning)
         if cost > 0.0 { acc.total_usd += cost } else { acc.leaks.unpriced_requests += 1u64; continue }
         // Unlisted models have no known rate, so their startup tokens stay unpriced.
         if lookup_request_pricing(model, u) is .Some(p) {
@@ -1818,7 +1818,7 @@ priv fn lean_pct(part: f64, total: f64) -> str {
 
 /// Share of prompt tokens read from cache, in tenths of a percent.
 priv fn lean_hit_tenths(u: LeanUsage) -> u64 {
-    let prompt = u.input + u.cache_read + u.cache_write
+    let prompt = u.input.saturating_add(u.cache_read).saturating_add(u.cache_write)
     if prompt == 0u64 { return 0u64 }
     (u.cache_read.to_f64() * 1000.0 / prompt.to_f64() + 0.5).to_u64()
 }
@@ -1893,7 +1893,7 @@ priv fn push_agent_text(mut b: std.text.Builder, s: LeanAgentSummary) {
             b.push_str("    Unused MCPs + skills:        ~${format_tokens_short(s.unused_total_tokens)} avg tok/turn (~${warn_format_usd_short(s.unused_total_usd)}, ${lean_pct(s.unused_total_usd, s.total_usd)})\n")
         }
         if s.rare_total_usd > 0.0 {
-            let comb_tok = s.unused_total_tokens + s.rare_total_tokens
+            let comb_tok = s.unused_total_tokens.saturating_add(s.rare_total_tokens)
             let comb_usd = s.unused_total_usd + s.rare_total_usd
             b.push_str("    Plus rarely-used MCPs (<5%): ~${format_tokens_short(comb_tok)} avg tok/turn (~${warn_format_usd_short(comb_usd)}, ${lean_pct(comb_usd, s.total_usd)})\n")
         }
@@ -2330,7 +2330,7 @@ priv fn lean_model_lines(m: LeanModel) -> Vec<str> {
         },
         .Astra => if m.fast_requests > 0u64 { out.push("${audit_plural(m.fast_requests, "request")} in Fast mode at 2x (${lean_share(m.fast_requests, m.requests)})") },
         .DeepSeekFlash | .DeepSeekFlashFree | .MuseEmber => {
-            let all = m.usage.output + m.usage.reasoning
+            let all = m.usage.output.saturating_add(m.usage.reasoning)
             if all > 0u64 { out.push("reasoning is ${lean_share(m.usage.reasoning, all)} of output tokens") }
             if m.max_requests > 0u64 {
                 let line = "variant max on ${lean_share(m.max_requests, m.requests)} of requests"

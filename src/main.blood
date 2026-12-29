@@ -248,7 +248,8 @@ priv fn run_bench_spike() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let cold_bal_p95 = bench_cold_req(50u64, cold_rs_req.view_of(), transfusion.compress.CompressionMode.Balanced, "bench-phase3-cold-bal")?
 
     let stream_p95 = bench_stream_tap(100u64)?
-    if stream_p95 >= 1000u64 || log_p95 >= 1000u64
+    let stream_openai_p95 = bench_stream_tap_openai(100u64)?
+    if stream_p95 >= 1000u64 || stream_openai_p95 >= 1000u64 || log_p95 >= 1000u64
         || dedup_p95 >= 1000u64
         || junk_p95 >= 1000u64
         || slice_p95 >= 1000u64
@@ -299,6 +300,35 @@ priv fn bench_stream_tap(iters: u64) -> u64 needs { std.sys.Stdio } fails { std.
         i += 1u64
     }
     report_samples("bench-stream-tap-1000-deltas", mut samples, iters)?
+}
+
+// The same timing for OpenAI Chat Completions, in the shape DeepSeek sends:
+// a null usage on every delta, then one usage chunk and [DONE].
+priv fn bench_stream_tap_openai(iters: u64) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let samples: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let cfg = TapConfig {
+        route: .OpenAiChatCompletions, status: 200, is_sse: true, is_json: false,
+        encoding: .Identity, record_body: false, record_max_bytes: 0,
+    }
+    let i = 0u64
+    while i < iters {
+        let start = std.perf.now_ns()
+        let tap = ResponseTap.new(cfg)
+        let j = 0u64
+        while j < 1000u64 {
+            tap.on_chunk(b"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1780000000,\"model\":\"deepseek-v4.1-flash\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"example\"},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\n")
+            j += 1u64
+        }
+        tap.on_chunk(b"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1780000000,\"model\":\"deepseek-v4.1-flash\",\"choices\":[],\"usage\":{\"prompt_tokens\":128,\"completion_tokens\":1000,\"total_tokens\":1128}}\n\n")
+        tap.on_chunk(b"data: [DONE]\n\n")
+        let result = tap.finish()
+        let elapsed = std.perf.now_ns() - start
+        if result.tap_ok && result.sse_events == 1002u64 && result.usage.input == 128 && result.usage.output == 1000 {
+            samples.push(elapsed)
+        }
+        i += 1u64
+    }
+    report_samples("bench-stream-tap-openai-1000-deltas", mut samples, iters)?
 }
 
 priv fn bench_pure_pass(iters: u64, log_str: str, label: str) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -582,9 +612,9 @@ priv fn audit_card_command(args: AuditArgs) -> u8 needs {
     let lean = scan_lean_report(dirs)
     let usage = LeanUsage {}
     for u in [lean.claude.usage, lean.codex.usage, lean.opencode.usage] {
-        usage.input += u.input
-        usage.cache_read += u.cache_read
-        usage.cache_write += u.cache_write
+        usage.input = usage.input.saturating_add(u.input)
+        usage.cache_read = usage.cache_read.saturating_add(u.cache_read)
+        usage.cache_write = usage.cache_write.saturating_add(u.cache_write)
     }
     let report = build_audit_report(
         lean,

@@ -538,3 +538,42 @@ test "audit: silent cache busts use timestamps and per-session usage in all thre
         assert render_audit_json(rep).contains("\"cache_busts\":1")
     }
 }
+
+priv fn lean_t_huge_turn(id: u64, model: str) -> str {
+    let huge: u64 = 18446744073709551000u64
+    "{\"type\":\"assistant\",\"message\":{\"id\":\"m$id\",\"model\":\"$model\",\"usage\":{\"input_tokens\":$huge,\"cache_read_input_tokens\":$huge,\"cache_creation_input_tokens\":$huge,\"output_tokens\":$huge},\"content\":[]}}\n"
+}
+
+test "audit: near-u64::MAX token counts in a corrupt log saturate and still render" {
+    let codex_log = """
+        {"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}
+        {"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":18446744073709551000,"cached_input_tokens":18446744073709551000,"output_tokens":18446744073709551000}}}}
+        {"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":18446744073709551000,"cached_input_tokens":0,"output_tokens":18446744073709551000}}}}
+        """
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let claude_proj = dir.join("claude/projects/demo")?
+        let codex_sess = dir.join("codex/sessions/2026")?
+        std.sys.Fs.make_dir_all(claude_proj)?
+        std.sys.Fs.make_dir_all(codex_sess)?
+        // Two requests per model, so the running totals pass the limit as well as each prompt.
+        std.sys.Fs.write_atomic(std.path.join(claude_proj, "s1.jsonl"),
+            "${lean_t_huge_turn(1, "claude-sonnet-5-6")}${lean_t_huge_turn(2, "claude-sonnet-5-6")}${lean_t_huge_turn(3, "claude-haiku-5-5")}${lean_t_huge_turn(4, "claude-opus-5-6")}")?
+        std.sys.Fs.write_atomic(std.path.join(codex_sess, "rollout-1.jsonl"), codex_log)?
+        let lean = scan_lean_report(LeanDirs { claude: dir.join("claude")?, codex: dir.join("codex")?, agents_skills: dir.join("agents_skills")? })
+        assert lean.claude.requests == 4u64 && lean.codex.requests == 2u64
+        assert lean.claude.usage.input == std.u64.MAX && lean.claude.usage.cache_read == std.u64.MAX
+        assert lean.claude.usage.cache_write == std.u64.MAX && lean.claude.usage.output == std.u64.MAX
+        assert lean.codex.usage.output == std.u64.MAX
+
+        let report = build_audit_report(lean, "", "", "")
+        assert report.total_requests == 6u64
+        let text = render_audit_text(report, false)
+        assert text.contains("Sonnet 5.6 (Claude Code)") && text.contains("GPT-6.3 Astra (Codex)")
+        assert !text.contains("NaN") && !text.contains("inf")
+        assert std.json.Cursor.new(render_audit_json(report)).field("models")?.index(0)?.field("model")?.as_str()? == "Sonnet 5.6"
+        assert render_lean_text(lean).contains("Transfusion Lean Start Audit") && render_lean_json(lean).contains("\"claude\":")
+        assert render_audit_svg(report, lean.claude.usage).contains("</svg>")
+    }
+}
