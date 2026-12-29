@@ -11,8 +11,15 @@ priv fn install(s: site.core.State) -> str {
         "agent" => (site.data.ASK_AGENT, "Paste this into Claude Code, Codex, OpenCode or Gemini and let it do the work."),
         _ => (site.data.SCRIPT, "Prebuilt for Linux (x86_64 and ARM64) with SHA-256 verification. Falls back to source build on macOS."),
     }
-    let out = choices("by", by, [("script", "curl"), ("node", "Node"), ("brew", "Homebrew"), ("wsl", "Windows (WSL)"), ("agent", "Ask your agent"), ("source", "From source")])
-    let code = site.core.esc(text)
+    let ways: Vec<(str, str)> = [("script", "curl"), ("node", "Node"), ("brew", "Homebrew"), ("wsl", "Windows (WSL)")]
+    // Home shows the four commands. The Install page adds the other two ways.
+    if s.get("few", "") == "" {
+        ways.push(("agent", "Ask your agent"))
+        ways.push(("source", "From source"))
+    }
+    let out = choices("by", by, ways)
+    // Where the command wraps, it breaks after a slash and keeps its last words together.
+    let code = site.core.esc(text).replace("/", "/<wbr>").replace("install.sh | sh", "<span>install.sh | sh</span>")
     out.push("<div class='cmd' data-copybox><code>$code</code><button type='button' data-copy>Copy</button></div><p class='gloss'>$note</p>")
     out
 }
