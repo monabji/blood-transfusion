@@ -97,6 +97,169 @@ priv fn ui_turn(mut s: UiState, home: str, on: bool) needs {
     }
 }
 
+/// Extracts `X.Y.Z` from a GitHub release redirect URL (`.../releases/tag/v0.2.0`) or tag string.
+pub fn parse_release_version(text: str) -> str {
+    let trimmed = text.trim()
+    let tail = (std.text.rsplit_once(trimmed, "/") ?? std.text.Pair { before: "", after: trimmed.clone() }).after
+    let clean = if tail.starts_with("v") || tail.starts_with("V") { tail[1..tail.len()].clone() } else { tail.clone() }
+    if clean.len() == 0 || clean == "latest" || clean == "releases" { return "" }
+    // Must start with an ASCII digit.
+    if clean.byte(0) < 48u8 || clean.byte(0) > 57u8 { return "" }
+    clean
+}
+
+priv fn parse_semver_part(s: str) -> u64 {
+    let n = 0u64
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { break }
+        n = n * 10u64 + (c - 48u8).to_u64()
+    }
+    n
+}
+
+priv fn split_semver(v: str) -> (u64, u64, u64) {
+    let p1 = std.text.split_once(v, ".") ?? std.text.Pair { before: v.clone(), after: "" }
+    let p2 = std.text.split_once(p1.after, ".") ?? std.text.Pair { before: p1.after.clone(), after: "" }
+    (parse_semver_part(p1.before), parse_semver_part(p2.before), parse_semver_part(p2.after))
+}
+
+/// True when `latest` is strictly newer than `current` in major.minor.patch order.
+pub fn semver_is_newer(latest: str, current: str) -> bool {
+    if latest.len() == 0 || current.len() == 0 { return false }
+    let (a1, a2, a3) = split_semver(latest)
+    let (b1, b2, b3) = split_semver(current)
+    if a1 != b1 { return a1 > b1 }
+    if a2 != b2 { return a2 > b2 }
+    a3 > b3
+}
+
+priv fn ui_is_homebrew_path(path: str) -> bool {
+    path.contains("/Cellar/") || path.contains("/homebrew/") || path.contains("/linuxbrew/")
+}
+
+priv fn ui_self_path() -> Option<str> needs { std.sys.Process } {
+    try { Option.Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => Option.None }
+}
+
+priv fn ui_detect_update_method() -> str needs { std.sys.Process } {
+    match ui_self_path() {
+        .Some(me) => if ui_is_homebrew_path(me) { "Homebrew (brew upgrade)" } else { "GitHub release (install.sh)" },
+        .None => "GitHub release (install.sh)",
+    }
+}
+
+priv fn ui_install_target_dir() -> str needs { std.sys.Process, std.sys.Env } {
+    if ui_self_path() is .Some(me) {
+        let dir = (std.text.rsplit_once(me, "/") ?? std.text.Pair { before: "", after: "" }).before
+        if dir.len() > 0 { return dir.clone() }
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if home.len() > 0 { std.path.join(home, ".local/bin") } else { "." }
+}
+
+priv fn ui_last_error_line(out: std.sys.Output) -> str {
+    let best = ""
+    for src in [out.stderr.clone(), out.stdout.clone()] {
+        for line in src.lines() {
+            let t = line.trim()
+            if t.len() > 0 { best = t.clone() }
+        }
+    }
+    if best.len() > 120 { best[0..120].clone() } else { best }
+}
+
+priv fn ui_check_update(mut s: UiState) needs { std.sys.Process } {
+    s.now_ns = std.perf.now_ns()
+    if s.demo {
+        s.update_latest = "0.2.1"
+        s.update_status = .Available
+        s.update_note = "Sample update available. Click Update now to preview."
+        return
+    }
+    let cmd = std.sys.command("curl")
+    cmd.args = ["-fsSLI", "--max-time", "6", "-o", "/dev/null", "-w", "%{url_effective}", "https://github.com/monabji/blood-transfusion/releases/latest"]
+    cmd.timeout_ns = 8_000_000_000
+    let res: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(out) = res else {
+        s.update_status = .Failed
+        s.update_note = "Could not run curl to check GitHub releases."
+        return
+    }
+    if out.status != (std.sys.Exit.Code { code: 0u8 }) {
+        s.update_status = .Failed
+        let detail = ui_last_error_line(out)
+        s.update_note = if detail.len() > 0 { "Check failed: $detail" } else { "Could not reach GitHub releases." }
+        return
+    }
+    let latest = parse_release_version(out.stdout)
+    if latest.len() == 0 {
+        s.update_status = .Failed
+        s.update_note = "No published GitHub release found yet."
+        return
+    }
+    s.update_latest = latest.clone()
+    if semver_is_newer(latest, TRANSFUSION_VERSION) {
+        s.update_status = .Available
+        s.update_note = "Release v$latest is ready to install."
+        s.say("Update available: v$latest")
+    } else {
+        s.update_status = .UpToDate
+        s.update_note = "You are running the latest release (v${TRANSFUSION_VERSION})."
+    }
+}
+
+priv fn ui_run_update(mut s: UiState, home: str) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.os.Libc,
+} {
+    s.now_ns = std.perf.now_ns()
+    if s.demo {
+        s.update_status = .UpToDate
+        s.update_note = "Demo mode doesn't modify your installed binary."
+        s.say("Demo mode: skipped modifying binary")
+        return
+    }
+    let is_brew = match ui_self_path() {
+        .Some(me) => ui_is_homebrew_path(me),
+        .None => false,
+    }
+    let cmd = if is_brew {
+        let c = std.sys.command("brew")
+        c.args = ["upgrade", "transfusion"]
+        c.timeout_ns = 120_000_000_000
+        c
+    } else {
+        let dir = ui_install_target_dir()
+        let c = std.sys.command("sh")
+        c.args = ["-c", "curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/monabji/blood-transfusion/main/install.sh | sh -s -- --dir \"$1\"", "--", dir]
+        c.timeout_ns = 120_000_000_000
+        c
+    }
+    let res: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => Option.None }
+    let .Some(out) = res else {
+        s.update_status = .Failed
+        s.update_note = "Could not start the updater command."
+        s.warn("Update failed to start.")
+        return
+    }
+    if out.status != (std.sys.Exit.Code { code: 0u8 }) {
+        s.update_status = .Failed
+        let detail = ui_last_error_line(out)
+        s.update_note = if detail.len() > 0 { "Update failed: $detail" } else { "Update exited with an error." }
+        s.warn("Update failed.")
+        return
+    }
+    s.update_status = .Updated
+    // If the background service is running, re-run switch_on so the installed copy updates too.
+    if s.on {
+        let conf = switch_load(home)
+        let _ = switch_on(home, mut conf)
+        ui_read_switch(mut s, home)
+    }
+    s.update_note = "Updated cleanly! Reopen transfusion to use the new version."
+    s.say("Blood Transfusion updated. Reopen to use the new version.")
+}
+
 /// Opens the full-screen control panel. `demo` shows labelled sample data and changes nothing.
 pub fn run_ui(demo: bool) -> u8 needs {
     std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio,
@@ -120,9 +283,11 @@ pub fn run_ui(demo: bool) -> u8 needs {
         for i in 0..14 { history.all.push(demo_live_row(mut warm, 1_000 + i, s.now_ms - (118 - i.to_i64() * 8) * 1000, "balanced")) }
         s.set_switch(SwitchConf { on: true, mode: "balanced" }, true, [LinkState.On, LinkState.On, LinkState.Off])
         s.skipped[2] = true
+        s.update_method = "GitHub release (install.sh)"
     } else {
         ui_apply_prefs(mut s, std.sys.Fs.read_text(std.path.join(home, "ui.conf")) ?? "")
         ui_read_switch(mut s, home)
+        s.update_method = ui_detect_update_method()
         let _ = history.refresh(mut s)
         if !s.on { s.switched_ns = 0 }
     }
@@ -153,6 +318,8 @@ pub fn run_ui(demo: bool) -> u8 needs {
     let next_check = s.now_ns + 1_500_000_000
     let next_rows = 0u64
     let turn: Option<bool> = Option.None
+    let pending_update_check = false
+    let pending_update_run = false
     let running = true
     while running && host.is_tty() {
         s.now_ns = std.perf.now_ns()
@@ -229,6 +396,8 @@ pub fn run_ui(demo: bool) -> u8 needs {
                         s.warn("No clipboard tool found. Install wl-copy, xclip or xsel.")
                     }
                 },
+                .CheckUpdate => { pending_update_check = true },
+                .RunUpdate => { pending_update_run = true },
             }
         }
         s.effects.clear()
@@ -243,10 +412,21 @@ pub fn run_ui(demo: bool) -> u8 needs {
         let _ = rt.render_with_canvas(s.now_ns, { mut v => ui_draw(mut s, mut v) }, { d, l, mut g => ui_paint(d, l, mut g, frame) })
         if !rt.flush(mut host) { break }
 
-        // Turning the switch takes a moment, so the frame that says so goes out first.
+        // Turning the switch or running an update takes a moment, so paint the busy state first.
         if turn is .Some(on) {
             turn = .None
             ui_turn(mut s, home, on)
+            next_check = s.now_ns + 2_000_000_000
+            continue
+        }
+        if pending_update_check {
+            pending_update_check = false
+            ui_check_update(mut s)
+            continue
+        }
+        if pending_update_run {
+            pending_update_run = false
+            ui_run_update(mut s, home)
             next_check = s.now_ns + 2_000_000_000
             continue
         }

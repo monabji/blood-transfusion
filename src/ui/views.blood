@@ -101,6 +101,7 @@ priv fn draw_top(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16) {
         ui_pill(mut v, k, names[i], ui_screen_index(s.screen) == i, .Go(ui_screen_at(i)))
     }
     ui_gap_w(mut v)
+    draw_update_button(mut v, s, k, w)
     let st = v.open_row(.{ gap: 1, height: .Fixed(1) })
     if s.busy { ui_txt(mut v, "◌ working", k.muted) }
     else if !s.on { ui_txt(mut v, "○ off", k.muted) }
@@ -114,6 +115,33 @@ priv fn draw_top(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16) {
         v.end(move g)
     }
     v.end(move bar)
+}
+
+/// Clickable top-bar update button. Highlights in accent color when a newer release is available.
+priv fn draw_update_button(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16) {
+    let compact = w < 76
+    let (bg, hover, icon, label, icon_fg, label_fg, bold_lbl) = match s.update_status {
+        .Available => (
+            k.accent, k.accent_hi, "↑",
+            if compact { "" } else if s.update_latest.len() > 0 { "v${s.update_latest}" } else { "update" },
+            k.on_accent, k.on_accent, true,
+        ),
+        .Checking => (k.raised, k.line, "◌", if compact { "" } else { "checking" }, k.muted, k.muted, false),
+        .Updating => (k.raised, k.line, "◌", if compact { "" } else { "updating" }, k.accent_hi, k.muted, false),
+        .Updated => (k.raised, k.line, "✓", if compact { "" } else { "updated" }, k.good, k.good, true),
+        .Failed => (k.raised, k.line, "!", if compact { "" } else { "update" }, k.warn, k.text, false),
+        _ => (k.raised, k.line, "↑", if compact { "" } else { "update" }, k.accent_hi, k.text, false),
+    }
+    let g = v.open_row(.{
+        background: bg, hover_background: hover,
+        padding: .{ left: 1, right: 1 }, gap: if label.len() > 0 { 1 } else { 0 }, height: .Fixed(1),
+    })
+    if bold_lbl { ui_bold(mut v, icon, icon_fg) } else { ui_txt(mut v, icon, icon_fg) }
+    if label.len() > 0 {
+        if bold_lbl { ui_bold(mut v, label, label_fg) } else { ui_txt(mut v, label, label_fg) }
+    }
+    v.end(move g)
+    v.on_click(.Open(.Update))
 }
 
 priv fn draw_footer(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16) {
@@ -141,6 +169,7 @@ priv fn draw_footer(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16) {
         },
     }
     ui_gap_w(mut v)
+    if w >= 96 { ui_hint(mut v, k, "u", "update", .Open(.Update)) }
     ui_hint(mut v, k, "ctrl+p", "commands", .Open(.Palette))
     if w >= 76 { ui_hint(mut v, k, "?", "help", .Open(.Help)) }
     v.end(move bar)
@@ -756,6 +785,7 @@ priv fn draw_overlay(mut v: tui.View<UiMsg>, mut s: UiState, k: UiSkin, w: u16, 
         },
         .Help => draw_help(mut v, k, w, h),
         .Receipt => draw_receipt(mut v, s, k, w),
+        .Update => draw_update_dialog(mut v, s, k, w),
     }
 }
 
@@ -791,7 +821,7 @@ priv fn draw_palette(mut v: tui.View<UiMsg>, mut s: UiState, k: UiSkin, w: u16, 
 
 priv fn draw_help(mut v: tui.View<UiMsg>, k: UiSkin, w: u16, h: u16) {
     let g = open_dialog(mut v, k, "Keyboard", 58, w)
-    let keys: [(str, str); 11] = [
+    let keys: [(str, str); 12] = [
         ("space", "Change the highlighted item"),
         ("↑ ↓", "Choose, or scroll"),
         ("← →", "Move between screens"),
@@ -801,6 +831,7 @@ priv fn draw_help(mut v: tui.View<UiMsg>, k: UiSkin, w: u16, h: u16) {
         ("esc", "Go back"),
         ("r", "Show your donor card"),
         ("t", "Change theme"),
+        ("u", "Check for updates"),
         ("ctrl+p", "Search every command"),
         ("q", "Quit. Filtering keeps running"),
     ]
@@ -880,6 +911,83 @@ priv fn draw_receipt(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16) {
     ui_gap_w(mut v)
     ui_txt(mut v, "esc", soft)
     v.end(move foot)
+    v.end(move body)
+    v.end(move g)
+}
+
+priv fn draw_update_dialog(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16) {
+    let g = open_dialog(mut v, k, "Update Blood Transfusion", 60, w)
+    let body = v.open_col(.{ width: .Fill, padding: .{ left: 3, right: 3 } })
+
+    let latest_text: str = if s.update_status is .Checking {
+        "checking..."
+    } else if s.update_latest.len() > 0 {
+        "v${s.update_latest}"
+    } else {
+        "—"
+    }
+    let latest_fg = match s.update_status {
+        .Available => k.accent_hi,
+        .UpToDate | .Updated => k.good,
+        .Failed => k.warn,
+        _ => k.muted,
+    }
+    let facts: [(str, str, tui.Color); 3] = [
+        ("Installed", "v${TRANSFUSION_VERSION}", k.text),
+        ("Latest", latest_text, latest_fg),
+        ("Method", s.update_method.clone(), k.muted),
+    ]
+    for row_data in facts {
+        let (label, value, fg) = row_data
+        let row = v.open_row(.{ width: .Fill, height: .Fixed(1) })
+        ui_txt(mut v, label, k.faint)
+        ui_gap_w(mut v)
+        ui_bold(mut v, value, fg)
+        v.end(move row)
+    }
+
+    ui_gap_h(mut v, 1)
+    let status_fg = match s.update_status {
+        .Available => k.accent_hi,
+        .UpToDate | .Updated => k.good,
+        .Failed => k.warn,
+        _ => k.muted,
+    }
+    let note = if s.update_note.len() > 0 {
+        s.update_note.clone()
+    } else if s.demo {
+        "Demo mode. Updates are disabled here."
+    } else {
+        "Press Update now to install the latest release."
+    }
+    v.text_untrusted(note, .{ foreground: status_fg, wrap: true, width: .Fill })
+
+    ui_gap_h(mut v, 1)
+    let actions = v.open_row(.{ width: .Fill, height: .Fixed(1), gap: 2 })
+    let busy = s.update_status is .Checking | .Updating
+    let primary_lbl = match s.update_status {
+        .Updating => "◌ Updating...",
+        .Checking => "◌ Checking...",
+        .Available => "↑ Update now",
+        .Updated => "✓ Reinstall",
+        _ => "↑ Update now",
+    }
+    let p_bg = if busy { k.raised } else { k.accent }
+    let p_hover = if busy { k.raised } else { k.accent_hi }
+    let p_fg = if busy { k.muted } else { k.on_accent }
+    let p_btn = v.open_row(.{ background: p_bg, hover_background: p_hover, padding: .{ left: 2, right: 2 }, height: .Fixed(1) })
+    ui_bold(mut v, primary_lbl, p_fg)
+    v.end(move p_btn)
+    if !busy { v.on_click(.RunUpdate) }
+
+    let c_btn = v.open_row(.{ background: k.raised, hover_background: k.line, padding: .{ left: 1, right: 1 }, height: .Fixed(1) })
+    ui_txt(mut v, "c check", if busy { k.faint } else { k.text })
+    v.end(move c_btn)
+    if !busy { v.on_click(.CheckUpdate) }
+
+    ui_gap_w(mut v)
+    ui_hint(mut v, k, "esc", "close", .Close)
+    v.end(move actions)
     v.end(move body)
     v.end(move g)
 }

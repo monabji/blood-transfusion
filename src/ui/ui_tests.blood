@@ -176,3 +176,48 @@ test "UI comparison hides credentials" {
     let rows = ui_diff_rows("Authorization: Bearer sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789", "ok")
     for r in rows.view_of() { assert !r.before.contains("abcdefghijklmnop") }
 }
+
+test "UI update button renders, clicks open the update dialog, and semver compares cleanly" {
+    assert parse_release_version("https://github.com/monabji/blood-transfusion/releases/tag/v0.2.1\n") == "0.2.1"
+    assert parse_release_version("https://github.com/monabji/blood-transfusion/releases") == ""
+    assert semver_is_newer("0.2.1", "0.2.0")
+    assert semver_is_newer("1.0.0", "0.9.9")
+    assert !semver_is_newer("0.2.0", "0.2.0")
+    assert !semver_is_newer("0.1.9", "0.2.0")
+
+    let a = tui.TestApp.new<UiMsg>(100, 30)
+    let s = ui_test_state()
+    let home_text = ui_test_draw(mut a, mut s)
+    assert home_text.contains("↑ update")
+    // Clicking the top-bar update button routes to Open(.Update).
+    let clicked = false
+    for c in 0..100 {
+        if a.click(c.to_u16(), 1) is .Some(ix) {
+            if a.rt.msg_at(ix) is .Some(msg) {
+                if msg is .Open { overlay: .Update } { clicked = true }
+            }
+        }
+    }
+    assert clicked
+
+    // Pressing 'u' opens the update dialog and queues a release check.
+    ui_test_key(mut s, 'u')
+    assert s.overlay is .Update && s.update_status == .Checking && s.effects.len() == 1
+    assert s.effects[0] is .CheckUpdate
+
+    // Available state highlights the button and dialog cleanly across all sizes.
+    s.effects.clear()
+    s.update_status = .Available
+    s.update_latest = "0.2.1"
+    s.update_note = "Release v0.2.1 is ready to install."
+    let dialog_text = ui_test_draw(mut a, mut s)
+    assert dialog_text.contains("Update Blood Transfusion")
+    assert dialog_text.contains("v0.2.1")
+    assert dialog_text.contains("↑ Update now")
+    // Pressing Enter inside the dialog triggers RunUpdate once.
+    ui_test_key(mut s, terminal.KEY_ENTER)
+    assert s.update_status == .Updating && s.effects.len() == 1 && s.effects[0] is .RunUpdate
+    // Escape closes the dialog.
+    ui_test_key(mut s, terminal.KEY_ESCAPE)
+    assert s.overlay is .None
+}

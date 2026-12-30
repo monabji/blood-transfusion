@@ -4,7 +4,10 @@ namespace transfusion
 pub enum UiScreen { Home, Vitals, Requests, Charts }
 
 @derive(Copy)
-pub enum UiOverlay { None, Palette, Help, Receipt, Skins }
+pub enum UiOverlay { None, Palette, Help, Receipt, Skins, Update }
+
+@derive(Copy, std.Eq)
+pub enum UiUpdateStatus { Idle, Checking, UpToDate, Available, Updating, Updated, Failed }
 
 /// Every action a click, key or palette entry can trigger.
 @derive(Copy)
@@ -24,12 +27,14 @@ pub enum UiMsg {
     Day { ix: u64 },
     CopyReceipt,
     ToggleMotion,
+    CheckUpdate,
+    RunUpdate,
     Quit,
 }
 
 /// Work the host loop performs after an update. Keeps `ui_update` free of effects.
 @derive(Copy)
-pub enum UiEffect { Quit, Switch { on: bool }, SaveMode, SetAgent { ix: u64 }, CopyReceipt, LoadRows, LoadBlocks, SavePrefs }
+pub enum UiEffect { Quit, Switch { on: bool }, SaveMode, SetAgent { ix: u64 }, CopyReceipt, LoadRows, LoadBlocks, SavePrefs, CheckUpdate, RunUpdate }
 
 /// One line pair of the before and after view. Line number 0 means that side is empty.
 pub struct UiDiffRow {
@@ -80,6 +85,10 @@ pub struct UiState {
     pub toast: str = "",
     pub toast_warn: bool = false,
     pub toast_until: u64 = 0,
+    pub update_status: UiUpdateStatus = .Idle,
+    pub update_latest: str = "",
+    pub update_note: str = "",
+    pub update_method: str = "install.sh",
     pub motion: bool = true,
     pub focused: bool = true,
     pub demo: bool = false,
@@ -130,9 +139,10 @@ pub fn ui_commands() -> Vec<tui.CommandSpec> {
     for i in 0..UI_SKIN_COUNT {
         out.push(ui_command(CMD_SKIN + i.to_u32(), "Theme", "Theme: ${ui_skin_name(i)}", ui_skin_about(i), if i == 0 { "t" } else { "" }))
     }
-    out.push(ui_command(CMD_MISC + 2, "App", "Turn motion on or off", "", ""))
-    out.push(ui_command(CMD_MISC + 3, "App", "Keyboard help", "", "?"))
-    out.push(ui_command(CMD_MISC + 4, "App", "Quit", "filtering keeps running", "q"))
+    out.push(ui_command(CMD_MISC + 2, "App", "Update Transfusion", "check for latest release", "u"))
+    out.push(ui_command(CMD_MISC + 3, "App", "Turn motion on or off", "", ""))
+    out.push(ui_command(CMD_MISC + 4, "App", "Keyboard help", "", "?"))
+    out.push(ui_command(CMD_MISC + 5, "App", "Quit", "filtering keeps running", "q"))
     out
 }
 
@@ -141,8 +151,9 @@ pub fn ui_command_msg(id: u32) -> UiMsg {
         return match id - CMD_MISC {
             0 => UiMsg.Toggle,
             1 => UiMsg.Open { overlay: .Receipt },
-            2 => UiMsg.ToggleMotion,
-            3 => UiMsg.Open { overlay: .Help },
+            2 => UiMsg.Open { overlay: .Update },
+            3 => UiMsg.ToggleMotion,
+            4 => UiMsg.Open { overlay: .Help },
             _ => UiMsg.Quit,
         }
     }
@@ -409,6 +420,13 @@ pub fn ui_update(mut s: UiState, msg: UiMsg) {
             match overlay {
                 .Palette => { s.query.clear(); ui_filter(mut s) },
                 .Skins => { s.sel = s.skin_ix; s.saved_skin = s.skin_ix },
+                .Update => {
+                    if s.update_status is .Idle | .Failed {
+                        s.update_status = .Checking
+                        s.update_note = "Checking GitHub releases..."
+                        s.effects.push(.CheckUpdate)
+                    }
+                },
                 _ => (),
             }
         },
@@ -443,6 +461,18 @@ pub fn ui_update(mut s: UiState, msg: UiMsg) {
             s.motion = !s.motion
             s.say(if s.motion { "Motion on" } else { "Motion off" })
             s.effects.push(.SavePrefs)
+        },
+        .CheckUpdate => {
+            if s.update_status is .Checking | .Updating { return }
+            s.update_status = .Checking
+            s.update_note = "Checking GitHub releases..."
+            s.effects.push(.CheckUpdate)
+        },
+        .RunUpdate => {
+            if s.update_status is .Checking | .Updating { return }
+            s.update_status = .Updating
+            s.update_note = "Downloading and verifying the latest release..."
+            s.effects.push(.RunUpdate)
         },
         .Quit => s.effects.push(.Quit),
     }
@@ -480,6 +510,12 @@ priv fn ui_overlay_key(mut s: UiState, code: u32, mods: u8, kind: u8) {
         },
         .Receipt => {
             if code == 'c' { ui_update(mut s, .CopyReceipt) } else if enter || code == 'q' { s.overlay = .None }
+        },
+        .Update => {
+            if code == 'c' { ui_update(mut s, .CheckUpdate) }
+            else if enter || code == ' ' || code == 'u' {
+                if !(s.update_status is .Checking | .Updating) { ui_update(mut s, .RunUpdate) }
+            } else if code == 'q' { s.overlay = .None }
         },
         _ => { if enter || code == 'q' || code == '?' { s.overlay = .None } },
     }
@@ -534,6 +570,7 @@ priv fn ui_screen_key(mut s: UiState, code: u32) {
         'm' => { ui_update(mut s, .Go(.Home)); ui_update(mut s, .PickMode((s.mode_ix + 1) % UI_MODES)) },
         't' => ui_update(mut s, .Open(.Skins)),
         'r' => ui_update(mut s, .Open(.Receipt)),
+        'u' => ui_update(mut s, .Open(.Update)),
         'q' => ui_update(mut s, .Quit),
         _ => (),
     }
