@@ -1,0 +1,280 @@
+/// The score and sound of SPIN, the 18-second Blood Transfusion film. Written in Blood.
+/// Argument: the output WAV, and an optional stem (music, foley).
+namespace bloodshot.score
+
+priv const SR: u32 = 48000u32
+priv fn ns(s: f64) -> u64 { (s * 1.0e9).to_u64() }
+priv fn hz(midi: f64) -> f64 { 440.0 * std.f64.pow(2.0, (midi - 69.0) / 12.0) }
+priv fn h(i: u64, k: u64) -> f64 { bloodshot.spin.hash(i, k).to_f64() }
+priv fn db(x: f64) -> f64 { std.f64.pow(10.0, x / 20.0) }
+
+priv fn put(mut tr: audio.sfx.Track, i: u64, l: f64, r: f64) {
+    if i * 2 + 1 < tr.samples.len() {
+        tr.samples[i * 2] += l.to_f32()
+        tr.samples[i * 2 + 1] += r.to_f32()
+    }
+}
+
+// ---------------------------------------------------------------- the machine
+
+/// How loud the motor is, shot by shot: it screams in the spin and sits under the figures.
+priv fn motor_level(t: f64) -> f64 {
+    if t < bloodshot.spin.RISE { return -13.0 }
+    if t < bloodshot.spin.LOGO { return -27.0 }
+    -16.0
+}
+
+/// The centrifuge itself: a turbine whine that follows the rotor, air tearing past the
+/// buckets, and a throb at the rotor's own turn rate.
+priv fn motor(mut tr: audio.sfx.Track) {
+    let sr = SR.to_f64()
+    let n = (bloodshot.spin.TOTAL * sr).to_u64()
+    let al = audio.sfx.biquad_bandpass(sr, 300.0, 0.7)
+    let ar = audio.sfx.biquad_bandpass(sr, 330.0, 0.7)
+    let ph: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let turn: f64 = 0.0
+    let k: f64 = 0.0
+    let g: f64 = 0.0
+    for i in 0..n {
+        let t = i.to_f64() / sr
+        // The rotor follows its curve; the level slews so a cut is a cut, not a click.
+        let want = bloodshot.spin.rotor(t)
+        k += (want - k) * (if want > k { 0.0009 } else { 0.0030 })
+        let gw = if want > 0.001 { db(motor_level(t)) } else { 0.0 }
+        g += (gw - g) * 0.004
+        if g < 1.0e-5 && k < 1.0e-4 { continue }
+        let f = 48.0 + 760.0 * std.f64.pow(k, 1.25)
+        let mul: [f64; 4] = [1.0, 2.0, 3.01, 5.04]
+        let amp: [f64; 4] = [0.50, 0.32, 0.20, 0.10]
+        let x: f64 = 0.0
+        for q in 0..4 {
+            ph[q] += f * mul[q] / sr
+            ph[q] -= std.f64.floor(ph[q])
+            x += std.f64.sin(std.f64.TAU * ph[q]) * amp[q]
+        }
+        // Eight buckets passing the ear on every turn.
+        turn += (0.3 + 4.9 * k) * 8.0 / sr
+        turn -= std.f64.floor(turn)
+        let throb = 0.75 + 0.25 * std.f64.sin(std.f64.TAU * turn)
+        if i % 64 == 0 {
+            al.set_bandpass(sr, 260.0 + 2600.0 * k, 0.8)
+            ar.set_bandpass(sr, 290.0 + 2900.0 * k, 0.8)
+        }
+        let air_l = al.step(tr.white_noise()) * (0.4 + 2.2 * k)
+        let air_r = ar.step(tr.white_noise()) * (0.4 + 2.2 * k)
+        let body = std.f64.tanh(x * (1.0 + 1.6 * k)) * k * throb
+        put(mut tr, i, (body + air_l) * g, (body * 0.94 + air_r) * g)
+    }
+}
+
+/// Glass into a steel fork: the tick of the rim, the ring, the pin taking the weight.
+priv fn seat(mut tr: audio.sfx.Track, t: f64) {
+    tr.strike(ns(t), .Glass, 2480.0, 900.0, 0.8, 0.25, 0.20)
+    tr.strike(ns(t + 0.004), .Glass, 3720.0, 600.0, 0.85, 0.30, 0.10)
+    tr.strike(ns(t + 0.002), .Metal, 640.0, 260.0, 0.6, 0.20, 0.22)
+    tr.sub_lock(ns(t), 120.0, 60.0, 160.0, 0.35)
+    // The tube rocks in its fork and taps twice more.
+    tr.strike(ns(t + 0.31), .Glass, 2480.0, 500.0, 0.7, 0.25, 0.05)
+    tr.strike(ns(t + 0.58), .Glass, 2490.0, 400.0, 0.7, 0.25, 0.025)
+}
+
+/// The noise in the tubes: dry digital chatter, more and more of it.
+priv fn chatter(mut tr: audio.sfx.Track, t0: f64, t1: f64, n: u64, k: f64, key: u64) {
+    for i in 0..n {
+        let u = h(i, key)
+        let t = t0 + (t1 - t0) * std.f64.sqrt(u)
+        let f = 1800.0 + 5200.0 * h(i, key + 1)
+        tr.strike(ns(t), .Wood, f, 8.0 + 14.0 * h(i, key + 2), 0.95, (h(i, key + 3) * 1.8 - 0.9).to_f32(), k * (0.3 + 0.7 * u))
+    }
+}
+
+/// A heavy machine sets down: edge, body and room.
+priv fn slam(mut tr: audio.sfx.Track, t: f64, k: f64) {
+    tr.add_cinema_impact(t, 0.70, (-6.0 + 20.0 * std.f64.log10(k)).to_f32())
+    tr.strike(ns(t), .Metal, 118.0, 1100.0, 0.45, -0.2, 0.40 * k)
+    tr.strike(ns(t), .Metal, 187.0, 800.0, 0.55, 0.25, 0.28 * k)
+    tr.strike(ns(t), .Metal, 1460.0, 220.0, 0.85, 0.0, 0.12 * k)
+    tr.sub_lock(ns(t), 92.0, 28.0, 700.0, 0.80 * k)
+}
+
+/// One beat of a heart: two chambers.
+priv fn heart(mut tr: audio.sfx.Track, t: f64, gain: f64) {
+    tr.sub_lock(ns(t), 72.0, 36.0, 230.0, gain)
+    tr.strike(ns(t), .Felt, 82.0, 140.0, 0.25, 0.0, gain * 0.40)
+}
+
+/// A burning fragment torn off the rotor, past the ear.
+priv fn zip(mut tr: audio.sfx.Track, t: f64, pan: f32, k: f64) {
+    tr.sweep(ns(t), 110.0 + 120.0 * k, 5200.0, 900.0, 3.0, pan, -pan, 0.10 * k)
+    tr.strike(ns(t + 0.01), .Glass, 3100.0 + 1500.0 * k, 40.0, 0.9, pan, 0.03 * k)
+}
+
+/// A long wash of noise that climbs into a cut.
+priv fn rise_into(mut tr: audio.sfx.Track, t0: f64, t1: f64, f0: f64, f1: f64, level: f64) {
+    let sr = SR.to_f64()
+    let a = (t0 * sr).to_u64()
+    let n = ((t1 - t0) * sr).to_u64()
+    let bl = audio.sfx.biquad_bandpass(sr, f0, 0.9)
+    let br = audio.sfx.biquad_bandpass(sr, f0, 0.9)
+    let g = db(level)
+    for i in 0..n {
+        let u = i.to_f64() / n.to_f64()
+        if i % 64 == 0 {
+            let f = f0 * std.f64.pow(f1 / f0, u * u)
+            bl.set_bandpass(sr, f, 0.9)
+            br.set_bandpass(sr, f * 1.06, 0.9)
+        }
+        let env = std.f64.pow(u, 2.2) * std.f64.min((1.0 - u) * 400.0, 1.0)
+        put(mut tr, a + i, bl.step(tr.white_noise()) * 2.6 * env * g, br.step(tr.white_noise()) * 2.6 * env * g)
+    }
+}
+
+/// The time passing, in clean ticks: a very fast clock.
+priv fn ticks(mut tr: audio.sfx.Track, t0: f64, n: u64, step: f64) {
+    for i in 0..n {
+        let t = t0 + i.to_f64() * step
+        tr.strike(ns(t), .Metal, 4200.0, 18.0, 0.95, if i % 2 == 0 { -0.35 } else { 0.35 }, 0.045 * (1.0 - i.to_f64() / n.to_f64()))
+    }
+}
+
+priv fn foley(mut tr: audio.sfx.Track) {
+    motor(mut tr)
+    // I. Load. The room, the chatter of noise, the tube seating.
+    chatter(mut tr, 0.15, bloodshot.spin.SPIN, 70, 0.07, 10)
+    seat(mut tr, bloodshot.spin.SEAT)
+    // II. Spin. The lid's latch, the motor biting, and the junk thrown out.
+    tr.strike(ns(bloodshot.spin.SPIN + 0.02), .Metal, 310.0, 500.0, 0.7, 0.0, 0.40)
+    tr.sub_lock(ns(bloodshot.spin.SPIN + 0.02), 90.0, 40.0, 300.0, 0.6)
+    tr.strike(ns(bloodshot.spin.ENGAGE), .Metal, 92.0, 900.0, 0.5, 0.0, 0.35)
+    for i in 0..44 {
+        let u = h(i, 40)
+        let t = bloodshot.spin.SPIN + 1.05 + 1.95 * u
+        zip(mut tr, t, (h(i, 41) * 1.8 - 0.9).to_f32(), 0.35 + 0.65 * h(i, 42))
+    }
+    chatter(mut tr, bloodshot.spin.SPIN, bloodshot.spin.SPIN + 2.0, 60, 0.06, 20)
+    rise_into(mut tr, 4.0, bloodshot.spin.RISE, 220.0, 5200.0, -13.0)
+    // III. Rise. Everything drops away, and one clean tone is left.
+    slam(mut tr, bloodshot.spin.RISE, 1.2)
+    tr.strike(ns(bloodshot.spin.RISE), .Bell, 1174.66, 2600.0, 0.5, 0.0, 0.16)
+    tr.strike(ns(bloodshot.spin.RISE + 0.01), .Glass, 2349.3, 1800.0, 0.6, 0.15, 0.07)
+    // IV. Proof. A hit for each figure.
+    slam(mut tr, bloodshot.spin.CHEAP, 0.75)
+    slam(mut tr, bloodshot.spin.QUICK, 0.65)
+    ticks(mut tr, bloodshot.spin.QUICK + 0.10, 22, 0.045)
+    slam(mut tr, bloodshot.spin.SAFE, 0.70)
+    for k in 0..2 { heart(mut tr, bloodshot.spin.beats()[k], 0.70) }
+    // V. The name. The rotor winds down, locks, and the heart takes over.
+    rise_into(mut tr, 13.6, bloodshot.spin.LOCK, 3200.0, 180.0, -18.0)
+    slam(mut tr, bloodshot.spin.LOCK, 1.6)
+    tr.add_cinema_impact(bloodshot.spin.LOCK, 0.95, -3.5)
+    tr.strike(ns(bloodshot.spin.LOCK + 0.004), .Metal, 2210.0, 260.0, 0.9, -0.3, 0.15)
+    tr.strike(ns(bloodshot.spin.LOCK + 0.009), .Metal, 2930.0, 200.0, 0.9, 0.3, 0.10)
+    for k in 2..8 { heart(mut tr, bloodshot.spin.beats()[k], if k % 2 == 0 { 0.95 } else { 0.70 }) }
+}
+
+// ---------------------------------------------------------------- the music
+
+priv fn swell(a: f64, c: f64, b: f64, midi: f64, level: f32, pan: f32) -> bloodshot.Swell {
+    bloodshot.Swell { start_s: a, crest_s: c, end_s: b, hz: hz(midi), level_db: level, pan }
+}
+
+priv fn strings(mut e: bloodshot.Ensemble, a: f64, c: f64, b: f64, notes: [f64], level: f32) {
+    for i in 0..notes.len {
+        let side: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+        e.bow(swell(a, c, b, notes[i], level - 1.0 * i.to_f32(), side * 0.14 * i.to_f32()))
+    }
+}
+
+priv fn choir(mut e: bloodshot.Ensemble, a: f64, c: f64, b: f64, notes: [f64], level: f32) {
+    for i in 0..notes.len {
+        let side: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+        e.sing(swell(a, c, b, notes[i], level, side * (0.12 + 0.14 * i.to_f32())), .U, .A)
+    }
+}
+
+/// A low pulse that runs with the rotor: its rate climbs as the rotor does.
+priv fn pulse(mut e: bloodshot.Ensemble, t0: f64, t1: f64, slow: f64, fast: f64, level: f32) {
+    let t = t0
+    let i: u64 = 0
+    while t < t1 {
+        let k = bloodshot.spin.rotor(t)
+        let accent: f32 = if i % 4 == 0 { 3.0 } else { -2.0 }
+        e.drum(t, if i % 4 == 0 { 44.0 } else { 58.0 }, if i % 4 == 0 { 0.6 } else { 0.25 }, level + accent)
+        e.bow(swell(t, t + 0.02, t + 0.16, if i % 8 == 6 { 38.0 } else { 26.0 }, level - 3.0 + accent, 0.0))
+        t += 1.0 / (slow + (fast - slow) * k)
+        i += 1
+    }
+}
+
+priv fn players() -> audio.sfx.Track {
+    let e = bloodshot.Ensemble.new(ns(bloodshot.spin.TOTAL))
+    // I. A low, uneasy floor, and a thin cluster above it.
+    strings(mut e, 0.0, 2.2, 2.42, [26.0, 38.0], -17.0)
+    strings(mut e, 0.6, 2.3, 2.42, [74.0, 75.0], -27.0)
+    e.bronze(swell(0.05, 0.25, 2.4, 50.0, -22.0, -0.2))
+    // II. The pulse locks to the rotor; brass and strings climb into the cut.
+    pulse(mut e, bloodshot.spin.SPIN + 0.02, bloodshot.spin.RISE - 0.05, 3.0, 8.0, -15.0)
+    e.brass(swell(bloodshot.spin.SPIN, 4.6, bloodshot.spin.RISE - 0.01, 26.0, -11.0, 0.0), 1.0, 0.7)
+    e.brass(swell(3.6, 5.5, bloodshot.spin.RISE - 0.01, 33.0, -14.0, 0.2), 1.0, 0.8)
+    strings(mut e, 3.2, 5.55, bloodshot.spin.RISE - 0.01, [50.0, 51.0, 57.0, 62.0, 63.0], -19.0)
+    strings(mut e, 4.4, 5.56, bloodshot.spin.RISE - 0.01, [74.0, 75.0, 81.0, 86.0], -21.0)
+    // III. Clean: an open D major, high and still.
+    e.drum(bloodshot.spin.RISE, 40.0, 1.6, -5.0)
+    choir(mut e, bloodshot.spin.RISE, 6.4, bloodshot.spin.PROOF + 0.05, [50.0, 57.0, 62.0, 66.0, 69.0], -15.0)
+    strings(mut e, bloodshot.spin.RISE + 0.1, 6.8, bloodshot.spin.PROOF + 0.05, [74.0, 78.0, 81.0, 86.0], -19.5)
+    e.bronze(swell(bloodshot.spin.RISE - 0.03, bloodshot.spin.RISE + 0.05, 7.9, 74.0, -12.0, 0.25))
+    strings(mut e, bloodshot.spin.RISE, 6.2, bloodshot.spin.PROOF + 0.05, [26.0, 38.0, 45.0], -17.0)
+    // IV. The figures: a hit, a held chord, the pulse under them.
+    let roots: [f64; 3] = [26.0, 29.0, 31.0]
+    let at: [f64; 3] = [bloodshot.spin.CHEAP, bloodshot.spin.QUICK, bloodshot.spin.SAFE]
+    for k in 0..3 {
+        let a = at[k]
+        let b = a + 1.8
+        e.drum(a, 41.0, 1.3, -6.0)
+        e.brass(swell(a - 0.02, a + 0.18, b, roots[k], -9.0, 0.0), 0.0, 0.75)
+        e.brass(swell(a - 0.02, a + 0.22, b, roots[k] + 12.0, -13.0, 0.2), 0.0, 0.55)
+        choir(mut e, a, a + 0.5, b, [roots[k] + 24.0, roots[k] + 31.0, roots[k] + 36.0], -17.0)
+    }
+    pulse(mut e, bloodshot.spin.CHEAP + 0.4, bloodshot.spin.LOGO, 5.0, 5.0, -18.0)
+    // V. Wind-down, then the name: one big chord that holds and breathes.
+    strings(mut e, bloodshot.spin.LOGO, 14.4, bloodshot.spin.LOCK, [62.0, 63.0, 69.0, 74.0], -22.0)
+    e.brass(swell(bloodshot.spin.LOGO + 0.2, 14.55, bloodshot.spin.LOCK, 33.0, -15.0, 0.0), 1.0, 0.6)
+    let z = bloodshot.spin.LOCK
+    e.drum(z, 38.0, 2.0, -3.5)
+    e.brass(swell(z - 0.02, z + 0.25, bloodshot.spin.TOTAL, 26.0, -7.5, 0.0), 0.0, 0.8)
+    e.brass(swell(z - 0.02, z + 0.28, bloodshot.spin.TOTAL, 38.0, -8.5, -0.3), 0.0, 0.7)
+    e.brass(swell(z - 0.02, z + 0.30, bloodshot.spin.TOTAL - 0.2, 45.0, -12.0, 0.3), 0.0, 0.6)
+    choir(mut e, z - 0.03, z + 0.8, bloodshot.spin.TOTAL, [50.0, 57.0, 62.0, 66.0, 69.0, 74.0], -13.0)
+    strings(mut e, z, z + 1.2, bloodshot.spin.TOTAL, [74.0, 78.0, 81.0, 86.0], -16.0)
+    strings(mut e, z, z + 0.6, bloodshot.spin.TOTAL, [26.0, 38.0, 45.0, 50.0], -15.0)
+    e.bronze(swell(z - 0.05, z + 0.04, bloodshot.spin.TOTAL, 74.0, -11.0, 0.3))
+    e.bronze(swell(z - 0.05, z + 0.03, bloodshot.spin.TOTAL, 81.0, -13.0, -0.4))
+    for k in 2..8 { let t = bloodshot.spin.beats()[k]; e.drum(t, 46.0, 0.7, if k % 2 == 0 { -7.0 } else { -10.0 }) }
+    e.hall(3.0, -8.0)
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        let args = std.os.args()
+        if args.len() < 1 { std.sys.Stdio.eprintln("score <out.wav> [music|foley]"); return 2u8 }
+        let only = if args.len() > 1 { args[1].clone() } else { "" }
+        try {
+            let long = ns(bloodshot.spin.TOTAL)
+            let mix = bloodshot.MixGraph.new(long, SR)
+            if only != "foley" {
+                let score = players()
+                mix.add_music(score.to_buffer(), 0, 0, long, 0.0)
+            }
+            if only != "music" { foley(mut mix.foley) }
+            mix.set_reverb_sends(0.0, 0.0, 0.14)
+            mix.reverb = bloodshot.AuxReverbConfig { decay_s: 2.2, return_db: -4.0 }
+            mix.target_lufs = -14.0
+            mix.max_dbtp = -1.0
+            let out = mix.bounce_report()
+            bloodshot.write_wav_i24(args[0], out.buffer)?
+            let r = out.report
+            std.sys.Stdio.eprintln("lufs ${r.audio.integrated_lufs} tp ${r.audio.true_peak_dbtp} music ${r.music_rms_dbfs} foley ${r.foley_rms_dbfs}")
+        } catch { e => { std.sys.Stdio.eprintln(e.detail); return 1u8 } }
+        0u8
+    }
+}

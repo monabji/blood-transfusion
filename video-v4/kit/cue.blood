@@ -1,0 +1,33 @@
+/// The clock of the film: when each thing happens, in seconds, and what is said over it.
+namespace bloodshot.pulse
+
+pub const TOTAL: f64 = 19.6
+pub const WRAP: f64 = 1.62
+pub const WRAPPED: f64 = 5.35
+pub const BURST: f64 = 7.20
+pub const EYES: f64 = 8.10
+pub const CHEAP: f64 = 8.55
+pub const FAST: f64 = 10.65
+pub const SMART: f64 = 12.75
+pub const ARMY: f64 = 14.35
+pub const WAVE: f64 = 15.35
+pub const NAME: f64 = 16.75
+/// Four beats to a figure: the figures arrive on the bar.
+pub const BEAT: f64 = 0.525
+
+/// The heart, once it hears there is blood coming.
+pub fn hearts() -> [f64; 4] { [5.50, 6.06, 6.55, 6.93] }
+
+pub struct Line { pub file: str, pub at: f64, pub trim: f32 }
+
+pub fn lines() -> Vec<Line> {
+    [
+        Line { file: "01", at: 0.15, trim: 1.5 }
+        Line { file: "02", at: 2.62, trim: 1.5 }
+        Line { file: "03", at: 6.15, trim: 2.5 }
+        Line { file: "04", at: 8.95, trim: 2.0 }
+        Line { file: "05", at: 10.82, trim: 2.0 }
+        Line { file: "06", at: 13.35, trim: 2.0 }
+        Line { file: "07", at: 16.05, trim: 3.0 }
+    ]
+}

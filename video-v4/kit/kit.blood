@@ -1,0 +1,156 @@
+/// Small shared tools for the Blood Transfusion launch film.
+namespace bloodshot.pulse
+
+pub fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+pub fn grey(k: f32) -> bloodshot.V3 { bloodshot.v3(k, k, k) }
+pub fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+pub fn sat(x: f32) -> f32 { ui.clamp01(x) }
+
+/// 0 to 1 between a and b, eased at both ends.
+pub fn ease(x: f32, a: f32, b: f32) -> f32 {
+    let t = sat((x - a) / (b - a))
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+/// Leaves fast, arrives slow.
+pub fn out(x: f32, a: f32, b: f32) -> f32 {
+    let t = 1.0 - sat((x - a) / (b - a))
+    1.0 - t * t * t
+}
+
+/// Struck at `at`, then dying away.
+pub fn flash(x: f32, at: f32, rate: f32) -> f32 {
+    if x < at { return 0.0 }
+    std.f32.exp(-(x - at) * rate)
+}
+
+@overflow(wrap)
+pub fn hash(i: u64, k: u64) -> f32 {
+    let x = (i * 0x9E37_79B9_7F4A_7C15) ^ (k * 0xBF58_476D_1CE4_E5B9)
+    x = (x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9
+    x = (x ^ (x >> 27)) * 0x94D0_49BB_1331_11EB
+    x = x ^ (x >> 31)
+    (x >> 40).to_f32() / 16777216.0
+}
+
+pub fn env_u64(name: str, or: u64) -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(s) { return std.num.parse_u64(s) ?? or }
+    or
+}
+
+pub fn home() -> str needs { std.sys.Env } { std.sys.Env.var("TX_HOME") ?? "." }
+
+/// A mesh file: vertex and index counts, then position, normal and uv per vertex, then indices.
+pub fn load_mesh(path: str) -> bloodshot.Mesh3D needs { std.sys.Fs } fails { bloodshot.Error } { load(path, false)? }
+
+/// Printed strips: eight rows of text share one picture, each read the right way up.
+pub fn load_paper(path: str) -> bloodshot.Mesh3D needs { std.sys.Fs } fails { bloodshot.Error } { load(path, true)? }
+
+priv fn load(path: str, paper: bool) -> bloodshot.Mesh3D needs { std.sys.Fs } fails { bloodshot.Error } {
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => fail bloodshot.Error { kind: bloodshot.ErrorKind.Host, detail: "missing mesh $path" } }
+    let d = raw.view_of()
+    let m = bloodshot.Mesh3D {}
+    let nv = std.bytes.load_u32_le(d, 0).to_u64()
+    let ni = std.bytes.load_u32_le(d, 4).to_u64()
+    for i in 0..nv {
+        let o = 8 + i * 32
+        m.vertex(v(word(d, o), word(d, o + 4), word(d, o + 8)), v(word(d, o + 12), word(d, o + 16), word(d, o + 20)), word(d, o + 24), if paper { row_flip(word(d, o + 28)) } else { word(d, o + 28) })
+    }
+    let base = 8 + nv * 32
+    for i in 0..ni / 3 {
+        let o = base + i * 12
+        m.triangle(std.bytes.load_u32_le(d, o).to_u64(), std.bytes.load_u32_le(d, o + 4).to_u64(), std.bytes.load_u32_le(d, o + 8).to_u64())
+    }
+    m
+}
+
+priv fn row_flip(y: f32) -> f32 { (2.0 * std.f32.floor(y * 8.0) + 1.0) / 8.0 - y }
+
+priv fn word(d: [u8], o: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(d, o)) }
+
+/// A backlit silk with a soft falloff, seen only in reflections.
+pub fn silk(mut s: bloodshot.Scene3D, panel: bloodshot.MeshId, soft: bloodshot.Map3D, at: bloodshot.V3, to: bloodshot.V3, up: bloodshot.V3, w: f32, h: f32, peak: bloodshot.V3) {
+    let z = to.sub(at).unit()
+    let x = up.cross(z).unit()
+    s.scrim(panel, bloodshot.Transform3D { origin: at, x: x.mul(w), y: z.cross(x).mul(h), z }, soft, peak, 1u32)
+}
+
+/// Solid letters: the shaped outline triangles as a front face plus side walls.
+pub fn letters(text: str, slot: u8, height: f32, depth: f32, tracking: f32) -> bloodshot.Mesh3D
+    needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    let style = bloodshot.TypeStyle.new(200.0, slot, ui.Color.srgb(255u8, 255u8, 255u8, 1.0)).tracking(tracking)
+    let layout = try {
+        bloodshot.SfText { line: 1.2, ascent: 0.0 }.animator_layout_bounded(text, style, 20000)?
+    } catch { _ => fail bloodshot.Error { kind: bloodshot.ErrorKind.Verify, detail: "could not shape letters" } }
+    // Cap height drives the scale. Measure it from the ink.
+    let lo_x: f32 = 1000000.0
+    let hi_x: f32 = -1000000.0
+    let lo_y: f32 = 1000000.0
+    let hi_y: f32 = -1000000.0
+    let tris: Vec<[bloodshot.V3; 3]> = []
+    for t in layout.triangles {
+        let c = layout.clusters[t.cluster.to_u64()]
+        let ox = c.x
+        let oy = c.y
+        let p: [bloodshot.V3; 3] = [v(ox + t.ax, -(oy + t.ay), 0.0), v(ox + t.bx, -(oy + t.by), 0.0), v(ox + t.cx, -(oy + t.cy), 0.0)]
+        for q in p {
+            lo_x = std.f32.min(lo_x, q.x)
+            hi_x = std.f32.max(hi_x, q.x)
+            lo_y = std.f32.min(lo_y, q.y)
+            hi_y = std.f32.max(hi_y, q.y)
+        }
+        tris.push(p)
+    }
+    let k = height / (hi_y - lo_y)
+    let mid = (lo_x + hi_x) * 0.5
+    let m = bloodshot.Mesh3D {}
+    let edges: Vec<(u64, u64, bloodshot.V3, bloodshot.V3)> = []
+    for raw in tris {
+        let a = v((raw[0].x - mid) * k, (raw[0].y - lo_y) * k, 0.0)
+        let b = v((raw[1].x - mid) * k, (raw[1].y - lo_y) * k, 0.0)
+        let c = v((raw[2].x - mid) * k, (raw[2].y - lo_y) * k, 0.0)
+        let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+        if area.abs() < 0.0000000001 { continue }
+        if area < 0.0 {
+            let t = b
+            b = c
+            c = t
+        }
+        let z = depth * 0.5
+        let nf = v(0.0, 0.0, 1.0)
+        let nb = v(0.0, 0.0, -1.0)
+        let base = m.positions.len()
+        for q in [a, b, c] { m.vertex(v(q.x, q.y, z), nf, q.x / height, q.y / height) }
+        m.triangle(base, base + 1, base + 2)
+        for q in [a, c, b] { m.vertex(v(q.x, q.y, -z), nb, q.x / height, q.y / height) }
+        m.triangle(base + 3, base + 4, base + 5)
+        edges.push((edge_key(a), edge_key(b), a, b))
+        edges.push((edge_key(b), edge_key(c), b, c))
+        edges.push((edge_key(c), edge_key(a), c, a))
+    }
+    // An edge without its reverse twin is on the outline.
+    let seen: std.Set<(u64, u64)> = std.Set.new()
+    for e in edges { let _ = seen.insert((e.0, e.1)) }
+    for e in edges {
+        if seen.contains((e.1, e.0)) { continue }
+        let a = e.2
+        let b = e.3
+        let d = b.sub(a)
+        let n = v(d.y, -d.x, 0.0).unit()
+        let z = depth * 0.5
+        let base = m.positions.len()
+        m.vertex(v(a.x, a.y, z), n, a.x / height, a.y / height)
+        m.vertex(v(a.x, a.y, -z), n, a.x / height, a.y / height)
+        m.vertex(v(b.x, b.y, -z), n, b.x / height, b.y / height)
+        m.vertex(v(b.x, b.y, z), n, b.x / height, b.y / height)
+        m.triangle(base, base + 1, base + 2)
+        m.triangle(base, base + 2, base + 3)
+    }
+    m
+}
+
+priv fn edge_key(p: bloodshot.V3) -> u64 {
+    let x = ((p.x + 100.0) * 20000.0 + 0.5).to_u64()
+    let y = ((p.y + 100.0) * 20000.0 + 0.5).to_u64()
+    x * 10000000 + y
+}

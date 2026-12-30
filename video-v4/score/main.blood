@@ -1,0 +1,427 @@
+/// The music, the sound and the voice of the third Blood Transfusion film. Written in Blood.
+/// Arguments: narration folder, output WAV, and an optional stem (voice, music, beat, foley).
+namespace bloodshot.sound4
+
+priv const SR: u32 = 48000u32
+priv const SRF: f64 = 48000.0
+priv fn ns(s: f64) -> u64 { (s * 1.0e9).to_u64() }
+priv fn hz(midi: f64) -> f64 { 440.0 * std.f64.pow(2.0, (midi - 69.0) / 12.0) }
+priv fn h(i: u64, k: u64) -> f64 { bloodshot.pulse.hash(i, k).to_f64() }
+priv fn db(x: f64) -> f64 { std.f64.pow(10.0, x / 20.0) }
+priv fn side(i: u64, k: u64) -> f32 { (h(i, k) * 1.8 - 0.9).to_f32() }
+
+priv fn put(mut tr: audio.sfx.Track, i: u64, l: f64, r: f64) {
+    if i * 2 + 1 < tr.samples.len() {
+        tr.samples[i * 2] += l.to_f32()
+        tr.samples[i * 2 + 1] += r.to_f32()
+    }
+}
+
+// ---------------------------------------------------------------- the engine
+
+/// How far the kick pushes everything else down, `s` seconds after it.
+priv fn pump(s: f64) -> f64 { if s < 0.0 || s > 0.5 { 1.0 } else { 1.0 - 0.80 * std.f64.exp(-s * 11.0) } }
+
+/// Three detuned saws through a filter that bites and closes. One note.
+priv fn bass(mut tr: audio.sfx.Track, t: f64, len: f64, midi: f64, bite: f64, level: f64, since_kick: f64) {
+    let a = (t * SRF).to_u64()
+    let n = ((len + 0.03) * SRF).to_u64()
+    let f = hz(midi)
+    let ph: [f64; 4] = [0.13, 0.57, 0.81, 0.0]
+    let det: [f64; 4] = [1.0, 1.007, 0.9935, 0.5]
+    let l1: f64 = 0.0
+    let l2: f64 = 0.0
+    let r1: f64 = 0.0
+    let r2: f64 = 0.0
+    let g = db(level)
+    for i in 0..n {
+        let s = i.to_f64() / SRF
+        for q in 0..4 { ph[q] += f * det[q] / SRF; ph[q] -= std.f64.floor(ph[q]) }
+        let c = ph[0] * 2.0 - 1.0
+        let wl = c + (ph[1] * 2.0 - 1.0)
+        let wr = c + (ph[2] * 2.0 - 1.0)
+        let cut = 90.0 + bite * std.f64.exp(-s * 13.0)
+        let k = 1.0 - std.f64.exp(-std.f64.TAU * cut / SRF)
+        l1 += (wl - l1) * k
+        l2 += (l1 - l2) * k
+        r1 += (wr - r1) * k
+        r2 += (r1 - r2) * k
+        let sub = std.f64.sin(std.f64.TAU * ph[3] * 1.0) * 0.55
+        let env = std.f64.min(s * 400.0, 1.0) * std.f64.min(std.f64.max((len + 0.03 - s) / 0.03, 0.0), 1.0) * pump(since_kick + s)
+        put(mut tr, a + i, std.f64.tanh((l2 * 1.5 + sub) * 1.5) * env * g, std.f64.tanh((r2 * 1.5 + sub) * 1.5) * env * g)
+    }
+}
+
+/// A heart hit hard enough to dance to: click, fall, floor.
+priv fn kick(mut tr: audio.sfx.Track, t: f64, level: f64) {
+    let a = (t * SRF).to_u64()
+    let n = (0.42 * SRF).to_u64()
+    let ph: f64 = 0.0
+    let g = db(level)
+    for i in 0..n {
+        let s = i.to_f64() / SRF
+        ph += (43.0 + 150.0 * std.f64.exp(-s * 34.0) + 420.0 * std.f64.exp(-s * 260.0)) / SRF
+        let x = std.f64.tanh(std.f64.sin(std.f64.TAU * ph) * 2.1) * std.f64.exp(-s * 8.0) * std.f64.min((0.42 - s) * 40.0, 1.0)
+        put(mut tr, a + i, x * g, x * g)
+    }
+}
+
+/// Paper torn on the backbeat, over a body.
+priv fn crack(mut tr: audio.sfx.Track, t: f64, level: f64) {
+    let a = (t * SRF).to_u64()
+    let n = (0.30 * SRF).to_u64()
+    let g = db(level)
+    let bl = audio.sfx.biquad_bandpass(SRF, 2100.0, 0.5)
+    let br = audio.sfx.biquad_bandpass(SRF, 2500.0, 0.5)
+    for i in 0..n {
+        let s = i.to_f64() / SRF
+        let e = std.f64.exp(-s * 19.0) + 0.7 * std.f64.exp(-std.f64.abs(s - 0.013) * 420.0) + 0.6 * std.f64.exp(-std.f64.abs(s - 0.025) * 420.0)
+        let tone = std.f64.sin(std.f64.TAU * 188.0 * s) * std.f64.exp(-s * 30.0) * 0.7
+        put(mut tr, a + i, (bl.step(tr.white_noise()) * 1.9 * e + tone) * g, (br.step(tr.white_noise()) * 1.9 * e + tone) * g)
+    }
+}
+
+/// A closed breath of noise.
+priv fn hat(mut tr: audio.sfx.Track, t: f64, decay: f64, pan: f64, level: f64) {
+    let a = (t * SRF).to_u64()
+    let n = (0.14 * SRF).to_u64()
+    let g = db(level)
+    let b = audio.sfx.biquad_highpass(SRF, 7800.0, 0.8)
+    for i in 0..n {
+        let x = b.step(tr.white_noise()) * std.f64.exp(-i.to_f64() / SRF * decay) * g
+        put(mut tr, a + i, x * (1.0 - pan), x * (1.0 + pan))
+    }
+}
+
+/// A bright plucked line that opens as it repeats.
+priv fn pluck(mut tr: audio.sfx.Track, t: f64, midi: f64, bright: f64, pan: f64, level: f64) {
+    let a = (t * SRF).to_u64()
+    let n = (0.34 * SRF).to_u64()
+    let g = db(level)
+    let f = hz(midi)
+    let p1: f64 = 0.0
+    let p2: f64 = 0.4
+    let y1: f64 = 0.0
+    let y2: f64 = 0.0
+    for i in 0..n {
+        let s = i.to_f64() / SRF
+        p1 += f / SRF
+        p1 -= std.f64.floor(p1)
+        p2 += f * 1.006 / SRF
+        p2 -= std.f64.floor(p2)
+        let k = 1.0 - std.f64.exp(-std.f64.TAU * (300.0 + bright * std.f64.exp(-s * 16.0)) / SRF)
+        y1 += ((p1 + p2) * 2.0 - 2.0 - y1) * k
+        y2 += (y1 - y2) * k
+        let x = y2 * std.f64.exp(-s * 9.0) * std.f64.min(s * 600.0, 1.0) * std.f64.min((0.34 - s) * 50.0, 1.0) * g
+        put(mut tr, a + i, x * (1.0 - pan), x * (1.0 + pan))
+    }
+}
+
+/// The body running again. It starts at the first figure and is let go at the wave.
+priv fn engine() -> audio.sfx.Track {
+    let tr = audio.sfx.Track.new(ns(bloodshot.pulse.TOTAL), SR)
+    let q = bloodshot.pulse.BEAT
+    let roots: [f64; 3] = [28.0, 24.0, 26.0]
+    let runs: [f64; 8] = [64.0, 71.0, 76.0, 71.0, 79.0, 76.0, 71.0, 67.0]
+    for bar in 0..3 {
+        let t0 = bloodshot.pulse.CHEAP + bar.to_f64() * 4.0 * q
+        for b in 0..4 { kick(mut tr, t0 + b.to_f64() * q, if b == 0 { -4.0 } else { -6.0 }) }
+        if bar > 0 { kick(mut tr, t0 + 2.75 * q, -9.0) }
+        crack(mut tr, t0 + q, -13.0)
+        crack(mut tr, t0 + 3.0 * q, -12.0)
+        for s in 0..16 {
+            let t = t0 + s.to_f64() * q * 0.25
+            let on = s % 4
+            // The low line leaves the kick its room and jumps an octave on the way round.
+            if on != 0 { bass(mut tr, t, q * 0.21, roots[bar] + (if s == 7 || s == 14 { 12.0 } else { 0.0 }), 900.0 + 500.0 * bar.to_f64() + 70.0 * s.to_f64(), -12.0, on.to_f64() * q * 0.25) }
+            hat(mut tr, t, if on == 2 { 34.0 } else { 80.0 }, if s % 2 == 0 { -0.3 } else { 0.3 }, if on == 2 { -20.0 } else { -26.0 })
+            if bar > 0 || s >= 8 { pluck(mut tr, t, runs[s % 8] + roots[bar] - 28.0, 900.0 + 1500.0 * bar.to_f64() + 120.0 * s.to_f64(), 0.55 * std.f64.sin(s.to_f64() * 1.9), -20.0 + 2.0 * bar.to_f64()) }
+        }
+        // The held floor under it, breathing with the kick.
+        for b in 0..4 { bass(mut tr, t0 + b.to_f64() * q, q * 0.98, roots[bar], 240.0, -13.0, 0.0) }
+    }
+    // The bar that never finishes: it doubles, doubles again, and the wave takes it.
+    let t0 = bloodshot.pulse.CHEAP + 12.0 * q
+    for s in 0..8 { let t = t0 + s.to_f64() * 0.0625; if t < bloodshot.pulse.WAVE - 0.05 { crack(mut tr, t, -20.0 + 1.1 * s.to_f64()) } }
+    kick(mut tr, t0, -5.0)
+    // Under the name: the heart, on its own time.
+    for t in [16.40f64, 17.45, 18.50] { kick(mut tr, t, -8.0); kick(mut tr, t + 0.24, -12.0) }
+    move tr
+}
+
+// ---------------------------------------------------------------- the players
+
+priv fn swell(a: f64, c: f64, b: f64, midi: f64, level: f32, pan: f32) -> bloodshot.Swell {
+    bloodshot.Swell { start_s: a, crest_s: c, end_s: b, hz: hz(midi), level_db: level, pan }
+}
+
+priv fn strings(mut e: bloodshot.Ensemble, a: f64, c: f64, b: f64, notes: [f64], level: f32) {
+    for i in 0..notes.len {
+        let s: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+        e.bow(swell(a, c, b, notes[i], level - 0.8 * i.to_f32(), s * 0.15 * i.to_f32()))
+    }
+}
+
+priv fn choir(mut e: bloodshot.Ensemble, a: f64, c: f64, b: f64, notes: [f64], level: f32) {
+    for i in 0..notes.len {
+        let s: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+        e.sing(swell(a, c, b, notes[i], level, s * (0.10 + 0.14 * i.to_f32())), .U, .A)
+    }
+}
+
+priv fn players() -> audio.sfx.Track {
+    let end = bloodshot.pulse.TOTAL
+    let e = bloodshot.Ensemble.new(ns(end))
+    // I. Something comes up out of the dark. E, and the note beside it.
+    e.bronze(swell(0.0, 0.06, 3.0, 40.0, -13.0, 0.0))
+    strings(mut e, 0.0, 1.2, 5.40, [28.0, 40.0], -13.0)
+    choir(mut e, 0.2, 1.7, 3.0, [52.0, 53.0], -21.0)
+    strings(mut e, 1.6, 5.2, 5.42, [64.0, 65.0, 71.0, 77.0], -21.0)
+    strings(mut e, 3.4, 5.3, 5.42, [82.0, 83.0, 88.0, 89.0], -24.0)
+    e.brass(swell(2.6, 5.25, 5.42, 28.0, -12.0, 0.0), 1.0, 0.75)
+    e.brass(swell(3.9, 5.30, 5.42, 35.0, -15.0, 0.25), 1.0, 0.85)
+    // Bound tighter: short strokes that crowd each other.
+    let t = bloodshot.pulse.WRAP
+    let i: u64 = 0
+    while t < 5.25 {
+        let u = (t - 1.62) / 3.7
+        e.bow(swell(t, t + 0.02, t + 0.13, if i % 6 == 4 { 41.0 } else { 40.0 }, (-21.0 + 8.0 * u).to_f32(), if i % 2 == 0 { -0.35 } else { 0.35 }))
+        if i % 8 == 0 { e.drum(t, 50.0, 0.7, (-16.0 + 8.0 * u).to_f32()) }
+        t += 0.175 - 0.075 * u
+        i += 1
+    }
+    // II. Nothing. One thread of sound, and a heart.
+    strings(mut e, 5.5, 6.9, 7.17, [88.0], -27.0)
+    for k in 0..4 { e.drum(bloodshot.pulse.hearts()[k], 40.0, 0.8, -9.0 + 1.6 * k.to_f32()) }
+    // III. Free. The whole hall opens and hangs there.
+    let z = bloodshot.pulse.BURST
+    e.drum(z, 34.0, 2.2, -2.5)
+    e.brass(swell(z - 0.02, z + 0.12, 8.60, 28.0, -6.5, 0.0), 0.0, 0.85)
+    e.brass(swell(z - 0.02, z + 0.16, 8.55, 40.0, -9.0, 0.3), 0.0, 0.7)
+    e.brass(swell(z - 0.02, z + 0.18, 8.50, 47.0, -11.0, -0.3), 0.0, 0.6)
+    choir(mut e, z - 0.02, z + 0.55, 10.7, [52.0, 59.0, 64.0, 67.0, 71.0, 76.0], -13.5)
+    strings(mut e, z, z + 0.7, 10.7, [76.0, 79.0, 83.0, 90.0], -18.0)
+    // IV. The figures. A blow for each and a chord that climbs.
+    let low: [f64; 3] = [28.0, 24.0, 26.0]
+    let at: [f64; 3] = [bloodshot.pulse.CHEAP, bloodshot.pulse.FAST, bloodshot.pulse.SMART]
+    let up: [[f64; 4]; 3] = [[64.0, 67.0, 71.0, 76.0], [64.0, 67.0, 72.0, 79.0], [66.0, 69.0, 74.0, 81.0]]
+    for k in 0..3 {
+        let a = at[k]
+        let b = if k == 2 { bloodshot.pulse.WAVE } else { a + 2.12 }
+        e.drum(a, 38.0, 1.4, -5.5)
+        e.brass(swell(a - 0.02, a + 0.10, a + 1.0, low[k], -8.5, 0.0), 0.0, 0.85)
+        e.brass(swell(a - 0.02, a + 0.12, a + 0.9, low[k] + 12.0, -11.0, 0.25), 0.0, 0.7)
+        strings(mut e, a, a + 0.9, b, up[k], -18.5 + 1.2 * k.to_f32())
+        if k > 0 { choir(mut e, a, a + 0.8, b, up[k], -18.0 + 1.0 * k.to_f32()) }
+    }
+    // V. The ranks rise. Everything leans in.
+    let w = bloodshot.pulse.WAVE
+    e.brass(swell(14.0, w - 0.08, w - 0.01, 35.0, -10.0, 0.0), 1.0, 0.9)
+    strings(mut e, 13.9, w - 0.06, w - 0.01, [59.0, 66.0, 71.0, 78.0, 83.0, 90.0], -16.0)
+    // VI. The wave, and the name. E major: the lights come on.
+    e.drum(w, 32.0, 2.4, -2.0)
+    e.brass(swell(w - 0.02, w + 0.14, 17.2, 28.0, -6.0, 0.0), 0.0, 0.85)
+    e.brass(swell(w - 0.02, w + 0.20, 17.2, 40.0, -8.0, -0.3), 0.0, 0.7)
+    choir(mut e, w - 0.02, w + 0.7, 17.4, [52.0, 59.0, 64.0, 68.0, 71.0, 76.0], -12.5)
+    let nm = bloodshot.pulse.NAME
+    e.drum(nm, 36.0, 2.2, -3.5)
+    e.brass(swell(nm - 0.25, nm + 0.12, end, 28.0, -7.0, 0.0), 0.0, 0.8)
+    e.brass(swell(nm - 0.25, nm + 0.16, end - 0.1, 47.0, -10.0, 0.3), 0.0, 0.65)
+    e.brass(swell(nm - 0.25, nm + 0.20, end - 0.1, 52.0, -11.5, -0.3), 0.0, 0.6)
+    choir(mut e, nm - 0.2, nm + 0.8, end, [52.0, 59.0, 64.0, 68.0, 71.0, 76.0, 80.0], -12.5)
+    strings(mut e, w, nm + 0.7, end, [76.0, 80.0, 83.0, 88.0, 95.0], -16.0)
+    strings(mut e, w, nm + 0.4, end, [28.0, 40.0, 47.0, 52.0], -14.5)
+    e.bronze(swell(w - 0.03, w + 0.04, end, 76.0, -11.0, 0.35))
+    e.bronze(swell(nm - 0.03, nm + 0.04, end, 88.0, -13.0, -0.35))
+    e.hall(3.0, -8.5)
+}
+
+// ---------------------------------------------------------------- the sound of it
+
+/// Moving air: opens as it arrives, or falls away once it has passed.
+priv fn air(mut tr: audio.sfx.Track, t0: f64, t1: f64, f0: f64, f1: f64, level: f64, bend: f64, pan: f64) {
+    let g = db(level)
+    let a = (std.f64.max(t0, 0.0) * SRF).to_u64()
+    let n = ((t1 - t0) * SRF).to_u64()
+    let bl = audio.sfx.biquad_bandpass(SRF, f0, 0.6)
+    let br = audio.sfx.biquad_bandpass(SRF, f0, 0.6)
+    for i in 0..n {
+        let u = i.to_f64() / n.to_f64()
+        if i % 64 == 0 {
+            let f = f0 * std.f64.pow(f1 / f0, u)
+            bl.set_bandpass(SRF, f, 0.6)
+            br.set_bandpass(SRF, f * 1.08, 0.6)
+        }
+        let env = if bend < 0.75 { std.f64.pow(1.0 - u, 2.4) * std.f64.min(u * 40.0, 1.0) } else { std.f64.pow(u, bend) * std.f64.min((1.0 - u) * 50.0, 1.0) }
+        let p = pan * (1.0 - 2.0 * u)
+        put(mut tr, a + i, bl.step(tr.white_noise()) * 2.5 * env * g * (1.0 - p), br.step(tr.white_noise()) * 2.5 * env * g * (1.0 + p))
+    }
+}
+
+/// Paper: hundreds of dry fibres letting go. `shape` below one crowds them at the start.
+priv fn paper(mut tr: audio.sfx.Track, t: f64, long: f64, n: u64, shape: f64, pan: f64, gain: f64, key: u64) {
+    for i in 0..n {
+        let u = std.f64.pow(h(i, key), 1.0 / shape)
+        let a = ((t + long * u) * SRF).to_u64()
+        let m = (90.0 + 700.0 * h(i, key + 1) * h(i, key + 1)).to_u64()
+        let k = gain * (0.25 + 0.75 * h(i, key + 2)) * (1.0 - 0.55 * u)
+        let p = pan + (h(i, key + 3) - 0.5) * 0.9
+        let f = 1100.0 + 5200.0 * h(i, key + 4)
+        let b = audio.sfx.biquad_bandpass(SRF, f, 0.7)
+        for j in 0..m {
+            let w = j.to_f64() / m.to_f64()
+            let x = b.step(tr.white_noise()) * 2.2 * k * (1.0 - w) * (1.0 - w) * std.f64.min(j.to_f64() / 12.0, 1.0)
+            put(mut tr, a + j, x * (1.0 - p), x * (1.0 + p))
+        }
+    }
+}
+
+/// One strip arrives: the whip of it round the head, the slap, the crackle as it settles.
+priv fn whip(mut tr: audio.sfx.Track, t: f64, pan: f32, k: f64, key: u64) {
+    tr.sweep(ns(t - 0.20), 210.0, 600.0, 4300.0, 1.8, -pan, pan, 0.16 * k)
+    tr.strike(ns(t), .Felt, 150.0 + 120.0 * h(key, 5), 60.0, 0.8, pan * 0.7, 0.26 * k)
+    paper(mut tr, t, 0.16, 22, 0.55, pan.to_f64() * 0.7, 0.16 * k, key * 11 + 900)
+}
+
+/// Dark water let go of something heavy: body, skin, drops.
+priv fn water(mut tr: audio.sfx.Track, t0: f64, t1: f64, level: f64, key: u64) {
+    let g = db(level)
+    let a = (t0 * SRF).to_u64()
+    let n = ((t1 - t0) * SRF).to_u64()
+    let bl = audio.sfx.biquad_bandpass(SRF, 420.0, 0.9)
+    let br = audio.sfx.biquad_bandpass(SRF, 460.0, 0.9)
+    let hl = audio.sfx.biquad_bandpass(SRF, 3100.0, 0.6)
+    let hr = audio.sfx.biquad_bandpass(SRF, 3500.0, 0.6)
+    for i in 0..n {
+        let u = i.to_f64() / n.to_f64()
+        let s = i.to_f64() / SRF
+        if i % 128 == 0 {
+            let k = 1.0 + 0.40 * std.f64.sin(s * 13.0 + 2.0 * std.f64.sin(s * 6.1)) + 0.22 * std.f64.sin(s * 31.0)
+            bl.set_bandpass(SRF, 400.0 * k, 0.9)
+            br.set_bandpass(SRF, 470.0 * (2.0 - k), 0.9)
+        }
+        let env = std.f64.min(u * 6.0, 1.0) * std.f64.pow(1.0 - u, 1.6)
+        let x = tr.white_noise()
+        let y = tr.white_noise()
+        put(mut tr, a + i, (bl.step(x) * 2.2 + hl.step(x) * 0.5) * env * g, (br.step(y) * 2.2 + hr.step(y) * 0.5) * env * g)
+    }
+    for i in 0..30 {
+        let u = h(i, key)
+        let f = 380.0 * std.f64.pow(2.0, 2.2 * h(i, key + 1))
+        let p = side(i, key + 2)
+        tr.glide_tone(ns(t0 + 0.1 + (t1 - t0) * u), 22.0 + 30.0 * h(i, key + 3), f, f * 2.1, p, p, db(level) * 0.22 * (1.1 - u))
+    }
+}
+
+/// Weight arriving.
+priv fn blow(mut tr: audio.sfx.Track, t: f64, k: f64) {
+    tr.add_cinema_impact(t, 0.66, (-7.0 + 20.0 * std.f64.log10(k)).to_f32())
+    tr.strike(ns(t), .Metal, 104.0, 1200.0, 0.4, -0.2, 0.32 * k)
+    tr.strike(ns(t), .Metal, 163.0, 900.0, 0.5, 0.25, 0.22 * k)
+    tr.sub_lock(ns(t), 88.0, 26.0, 760.0, 0.72 * k)
+}
+
+/// Both chambers, close to the ear.
+priv fn heart(mut tr: audio.sfx.Track, t: f64, gain: f64) {
+    tr.sub_lock(ns(t), 78.0, 36.0, 200.0, gain)
+    tr.strike(ns(t), .Felt, 90.0, 80.0, 0.25, 0.0, gain * 0.40)
+    tr.sub_lock(ns(t + 0.17), 96.0, 46.0, 150.0, gain * 0.55)
+    tr.strike(ns(t + 0.17), .Felt, 122.0, 55.0, 0.3, 0.0, gain * 0.2)
+}
+
+priv fn foley(mut tr: audio.sfx.Track) {
+    let z = bloodshot.pulse.BURST
+    // It comes up through the blood.
+    blow(mut tr, 0.02, 0.45)
+    air(mut tr, 0.0, 1.5, 50.0, 190.0, -13.0, 1.0, 0.0)
+    water(mut tr, 0.25, 2.6, -13.0, 20)
+    // The junk arrives: strip after strip, faster and faster.
+    let t = bloodshot.pulse.WRAP
+    let i: u64 = 0
+    while t < bloodshot.pulse.WRAPPED {
+        let u = (t - 1.62) / 3.73
+        whip(mut tr, t, if i % 2 == 0 { -0.8 } else { 0.8 }, 0.45 + 0.65 * u, i)
+        t += 0.26 - 0.17 * u
+        i += 1
+    }
+    paper(mut tr, 1.7, 3.7, 420, 1.7, 0.0, 0.055, 50)
+    air(mut tr, 3.0, 5.42, 200.0, 2600.0, -15.0, 2.4, 0.0)
+    // Pulled tight. Shut.
+    tr.strike(ns(5.40), .Felt, 74.0, 200.0, 0.3, 0.0, 0.6)
+    tr.sub_lock(ns(5.40), 90.0, 32.0, 360.0, 0.55)
+    paper(mut tr, 5.42, 1.6, 34, 1.0, 0.0, 0.035, 60)
+    // A heart that had been waiting.
+    for k in 0..4 { heart(mut tr, bloodshot.pulse.hearts()[k], 0.55 + 0.12 * k.to_f64()); paper(mut tr, bloodshot.pulse.hearts()[k] + 0.01, 0.10, 14, 0.6, 0.0, 0.05 + 0.02 * k.to_f64(), 70 + 5 * k) }
+    air(mut tr, 6.45, z - 0.03, 160.0, 5200.0, -9.0, 3.0, 0.0)
+    // Everything lets go at once.
+    blow(mut tr, z, 2.1)
+    tr.add_cinema_impact(z, 0.92, -1.0)
+    paper(mut tr, z, 0.55, 420, 0.42, 0.0, 0.24, 100)
+    paper(mut tr, z + 0.3, 2.6, 260, 0.7, 0.0, 0.075, 110)
+    air(mut tr, z, z + 1.5, 2400.0, 160.0, -7.0, 0.2, 0.4)
+    for k in 0..14 { let p = side(k, 120); tr.sweep(ns(z + 0.10 + 1.2 * h(k, 121)), 260.0, 900.0, 3600.0, 1.4, p, -p, 0.07) }
+    // The eyes.
+    tr.glide_tone(ns(bloodshot.pulse.EYES - 0.02), 420.0, 330.0, 659.3, -0.1, 0.1, 0.07)
+    tr.strike(ns(8.36), .Glass, 1318.5, 1500.0, 0.6, -0.15, 0.13)
+    tr.strike(ns(8.37), .Bell, 2637.0, 1200.0, 0.5, 0.15, 0.05)
+    // The figures stand up out of the blood.
+    for k in 0..3 {
+        let a = [bloodshot.pulse.CHEAP, bloodshot.pulse.FAST, bloodshot.pulse.SMART][k]
+        blow(mut tr, a, 0.72 + 0.08 * k.to_f64())
+        water(mut tr, a, a + 1.0, -17.0, 200 + 10 * k)
+        tr.strike(ns(a + 0.03), .Metal, 740.0, 420.0, 0.85, 0.2, 0.08)
+    }
+    // A clock far too fast to hear, slowed down until you can.
+    for k in 0..24 { tr.strike(ns(bloodshot.pulse.FAST + 0.28 + k.to_f64() * 0.036), .Metal, 3700.0 + 50.0 * k.to_f64(), 16.0, 0.95, if k % 2 == 0 { -0.45 } else { 0.45 }, 0.05 * (1.0 - k.to_f64() / 26.0)) }
+    // The lens swings.
+    air(mut tr, 10.36, 11.05, 380.0, 1700.0, -13.0, 1.4, 0.8)
+    air(mut tr, 12.72, 13.45, 1500.0, 260.0, -16.0, 0.3, -0.8)
+    // Ranks of them, wrapped, coming up.
+    water(mut tr, bloodshot.pulse.ARMY, 15.5, -10.0, 300)
+    air(mut tr, bloodshot.pulse.ARMY - 0.1, bloodshot.pulse.WAVE - 0.02, 60.0, 3800.0, -7.0, 2.2, 0.0)
+    // One wave, and all of it tears.
+    let w = bloodshot.pulse.WAVE
+    blow(mut tr, w, 1.6)
+    tr.add_cinema_impact(w, 0.95, -3.5)
+    paper(mut tr, w, 1.7, 900, 0.65, 0.0, 0.17, 400)
+    air(mut tr, w, w + 2.0, 1900.0, 120.0, -6.0, 0.25, 0.0)
+    for k in 0..26 { let p = side(k, 420); tr.sweep(ns(w + 0.05 + 1.3 * h(k, 421)), 220.0, 700.0, 4600.0, 1.6, p * 0.2, p, 0.07) }
+    // The name.
+    air(mut tr, 15.9, bloodshot.pulse.NAME - 0.02, 180.0, 2600.0, -14.0, 2.0, 0.0)
+    blow(mut tr, bloodshot.pulse.NAME, 1.15)
+    tr.strike(ns(bloodshot.pulse.NAME + 0.01), .Bell, 1318.5, 2600.0, 0.5, 0.0, 0.10)
+    water(mut tr, bloodshot.pulse.NAME, 19.0, -20.0, 500)
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        let args = std.os.args()
+        if args.len() < 2 { std.sys.Stdio.eprintln("score <narration folder> <out.wav> [voice|music|beat|foley]"); return 2u8 }
+        let only = if args.len() > 2 { args[2].clone() } else { "" }
+        try {
+            let long = ns(bloodshot.pulse.TOTAL)
+            let mix = bloodshot.MixGraph.new(long, SR)
+            if only == "" || only == "music" { let score = players(); mix.add_music(score.to_buffer(), 0, 0, long, 0.0) }
+            if only == "" || only == "beat" { let beat = engine(); mix.add_music(beat.to_buffer(), 0, 0, long, -1.0) }
+            if only == "" || only == "foley" { foley(mut mix.foley) }
+            if only == "" || only == "voice" {
+                for l in bloodshot.pulse.lines() {
+                    let clip = bloodshot.read_wav("${args[0]}/${l.file}.wav")?
+                    let end = clip.frames() * 1_000_000_000 / clip.sample_rate.to_u64()
+                    mix.add_voice(clip, ns(l.at), 0, end, l.trim)
+                }
+            }
+            mix.music_duck = bloodshot.DuckConfig { depth_db: -7.0, lookahead_ms: 50.0, attack_ms: 50.0, release_ms: 300.0 }
+            mix.duck = bloodshot.DuckConfig { depth_db: -4.0, lookahead_ms: 20.0, attack_ms: 20.0, release_ms: 220.0 }
+            mix.set_reverb_sends(0.09, 0.0, 0.14)
+            mix.reverb = bloodshot.AuxReverbConfig { decay_s: 2.2, return_db: -3.5 }
+            mix.target_lufs = -13.5
+            mix.max_dbtp = -1.0
+            let out = mix.bounce_report()
+            bloodshot.write_wav_i24(args[1], out.buffer)?
+            let r = out.report
+            std.sys.Stdio.eprintln("lufs ${r.audio.integrated_lufs} tp ${r.audio.true_peak_dbtp} voice ${r.voice_rms_dbfs} music ${r.music_rms_dbfs} foley ${r.foley_rms_dbfs}")
+        } catch { e => { std.sys.Stdio.eprintln(e.detail); return 1u8 } }
+        0u8
+    }
+}

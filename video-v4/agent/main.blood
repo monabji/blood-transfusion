@@ -1,0 +1,366 @@
+/// The film's one unbroken take, path traced: a head in a pool of blood.
+/// TX_FROM and TX_TO name the frames whose simulated paper is loaded.
+namespace bloodshot.agent
+
+fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+fn grey(k: f32) -> bloodshot.V3 { bloodshot.v3(k, k, k) }
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+fn ease(x: f32, a: f32, b: f32) -> f32 { bloodshot.pulse.ease(x, a, b) }
+fn out(x: f32, a: f32, b: f32) -> f32 { bloodshot.pulse.out(x, a, b) }
+fn sat(x: f32) -> f32 { ui.clamp01(x) }
+
+const POOL: f32 = -2.12
+const BURST: f32 = 7.20
+const WAVE: f32 = 15.35
+const HEADS: u64 = 13
+const BINS: u64 = 64
+const END: f32 = 19.6
+
+/// Where the camera stands: degrees around the head, distance, height, the point it
+/// looks at (sideways in screen, up) and the lens.
+struct Shot { t: f32, turn: f32, far: f32, high: f32, side: f32, aim: f32, lens: f32 }
+
+fn path() -> [Shot; 13] {
+    [
+        Shot { t: 0.0, turn: 0.0, far: 9.6, high: -1.25, side: 0.0, aim: -1.05, lens: 24.0 },
+        Shot { t: 2.0, turn: 3.0, far: 8.0, high: -0.75, side: 0.0, aim: -0.62, lens: 25.0 },
+        Shot { t: 4.0, turn: 30.0, far: 8.2, high: 0.25, side: 0.0, aim: -0.55, lens: 25.0 },
+        Shot { t: 5.4, turn: 13.0, far: 7.6, high: 0.0, side: 0.0, aim: -0.45, lens: 24.0 },
+        Shot { t: 7.15, turn: 0.0, far: 6.4, high: -0.10, side: 0.0, aim: -0.06, lens: 24.0 },
+        Shot { t: 7.75, turn: -5.0, far: 9.8, high: -0.75, side: 0.0, aim: -0.55, lens: 27.0 },
+        Shot { t: 8.75, turn: -24.0, far: 8.8, high: -0.85, side: 0.4, aim: -0.40, lens: 27.0 },
+        Shot { t: 9.35, turn: -46.0, far: 9.4, high: -1.0, side: 2.7, aim: 0.0, lens: 28.0 },
+        Shot { t: 10.75, turn: -40.0, far: 9.0, high: -1.0, side: 2.7, aim: 0.0, lens: 28.0 },
+        Shot { t: 11.3, turn: 40.0, far: 9.0, high: -1.0, side: -2.6, aim: 0.0, lens: 28.0 },
+        Shot { t: 12.85, turn: 45.0, far: 9.4, high: -0.9, side: -2.6, aim: 0.0, lens: 28.0 },
+        Shot { t: 13.55, turn: 1.0, far: 10.4, high: -1.1, side: 0.0, aim: 0.55, lens: 29.0 },
+        Shot { t: 14.65, turn: 0.0, far: 9.9, high: -1.0, side: 0.0, aim: 0.55, lens: 29.0 },
+    ]
+}
+
+/// Monotone cubic through the path, so holds hold and moves never overshoot.
+fn track(p: [f32; 13], at: [f32; 13], t: f32) -> f32 {
+    if t <= at[0] { return p[0] }
+    if t >= at[12] { return p[12] }
+    let i: u64 = 0
+    while i < 11 && t > at[i + 1] { i = i + 1 }
+    let h = at[i + 1] - at[i]
+    let slope = [0.0f32, 0.0]
+    for e in 0..2 {
+        let j = i + e
+        if j == 0 || j == 12 { continue }
+        let a = (p[j] - p[j - 1]) / (at[j] - at[j - 1])
+        let b = (p[j + 1] - p[j]) / (at[j + 1] - at[j])
+        if a * b > 0.0 { slope[e] = 2.0 * a * b / (a + b) }
+    }
+    let k = (t - at[i]) / h
+    let k2 = k * k
+    let k3 = k2 * k
+    p[i] * (2.0 * k3 - 3.0 * k2 + 1.0) + slope[0] * h * (k3 - 2.0 * k2 + k) + p[i + 1] * (3.0 * k2 - 2.0 * k3) + slope[1] * h * (k3 - k2)
+}
+
+struct View3 { eye: bloodshot.V3, aim: bloodshot.V3, lens: f32 }
+
+fn camera(t: f32) -> View3 {
+    let s = path()
+    let at: [f32; 13] = [0.0f32; 13]
+    let ch: [[f32; 13]; 6] = [[0.0f32; 13]; 6]
+    for i in 0..13 {
+        at[i] = s[i].t
+        ch[0][i] = s[i].turn
+        ch[1][i] = s[i].far
+        ch[2][i] = s[i].high
+        ch[3][i] = s[i].side
+        ch[4][i] = s[i].aim
+        ch[5][i] = s[i].lens
+    }
+    let turn = track(ch[0], at, t) * std.f32.PI / 180.0
+    let far = track(ch[1], at, t)
+    let side = track(ch[3], at, t)
+    // The finish: up and back over the army.
+    let rise = ease(t, 14.45, 17.3)
+    let drift = sat((t - 16.0) / 3.6)
+    let s1 = std.f32.sin(turn)
+    let c1 = std.f32.cos(turn)
+    let d = far + rise * 17.0 + drift * 1.4
+    let eye = v(s1 * d, track(ch[2], at, t) + rise * 4.6, c1 * d)
+    let aim = v(c1 * side, track(ch[4], at, t) + rise * 0.65, -s1 * side - rise * 5.0)
+    // A blow you can feel.
+    let hit = bloodshot.pulse.flash(t, BURST, 5.0) * 0.10
+    let shake = v(std.f32.sin(t * 71.0) * hit, std.f32.sin(t * 83.0 + 1.0) * hit, 0.0)
+    View3 { eye: eye.add(shake), aim: aim.add(shake.mul(0.6)), lens: track(ch[5], at, t) + rise * 1.0 }
+}
+
+pub struct Rig {
+    head: Vec<bloodshot.MeshId>, low: [bloodshot.MeshId; 2], vein: Vec<bloodshot.MeshId>, veins: bloodshot.MeshId
+    tape: Vec<bloodshot.MeshId>, shed: Vec<bloodshot.MeshId>, water: Vec<bloodshot.MeshId>, from: u64
+    ball: bloodshot.MeshId, core: bloodshot.MeshId, glow: bloodshot.Map3D, panel: bloodshot.MeshId, soft: bloodshot.Map3D, paper: bloodshot.Map3D
+    words: Vec<bloodshot.MeshId>
+    spp: u32, hops: u32
+}
+
+/// How hard the heart is beating at t.
+fn beat(t: f32) -> f32 {
+    let k: f32 = 0.0
+    for at in [5.50f32, 6.06, 6.55, 6.93] { k = k + bloodshot.pulse.flash(t, at, 5.5) }
+    k
+}
+
+/// Height of the head above its resting place.
+fn lift(t: f32) -> f32 { -1.55 * (1.0 - ease(t, -0.55, 1.75)) }
+
+/// Eyelids, 0 shut to 1 open.
+fn lids(t: f32) -> f32 { ease(t, 8.02, 8.42) - 0.0 }
+
+impl bloodshot.Painter for Rig {
+    fn draw(r: Rig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("s", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let t = bloodshot.secs(sample.t_ns)
+        let f = (t * 60.0 + 0.5).to_u64()
+        t = f.to_f32() / 60.0
+        let cam = camera(t)
+        let gather = ease(t, 14.4, 16.4)
+        let trace = bloodshot.Trace3D {
+            spp: r.spp, bounces: r.hops, exposure: 1.0, environment: grey(0.0), coverage_filter: 0.5, firefly_limit: 5.0
+            fog: bloodshot.Fog { density: 0.010 * gather, start_m: 14.0, color: v(0.020, 0.0012, 0.0014), max_opacity: 0.7 }
+        }
+        stage.scene3d.begin(bloodshot.Camera3D { eye: cam.eye, target: cam.aim, fov_y_deg: cam.lens, focus_distance: cam.eye.sub(v(0.0, 0.0, 0.7)).length(), lens_radius: 0.022 * (1.0 - gather) }, trace)
+        lights(r, mut stage.scene3d, t)
+        hero(r, mut stage.scene3d, t, f)
+        army(r, mut stage.scene3d, t, f)
+        signs(r, mut stage.scene3d, t)
+        stage.scene3d.instance(r.water[f - r.from], bloodshot.Transform3D.at(v(0.0, POOL, 0.0)), bloodshot.Material3D { albedo: v(0.11, 0.002, 0.003), roughness: 0.045, base_ior: 1.5, clearcoat: 1.0, coat_roughness: 0.0 })
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.35, bloom_threshold: 0.9, bloom_intensity: 0.0, bloom_radius_px: 40.0, star_intensity: 0.0, vignette: 0.0 })
+    }
+}
+
+fn lights(r: Rig, mut s: bloodshot.Scene3D, t: f32) {
+    let up = v(0.0, 1.0, 0.0)
+    let o = v(0.0, -0.4, 0.0)
+    let c = v(0.0, -0.8, 0.0)
+    let hush = 1.0 - 0.62 * ease(t, 5.3, 6.3) * (1.0 - ease(t, BURST, BURST + 0.12))
+    let open = ease(t, 0.0, 0.9)
+    let k = hush * (0.25 + 0.75 * open)
+    let hot = 1.0 + 1.3 * bloodshot.pulse.flash(t, BURST, 3.0)
+    bloodshot.pulse.silk(mut s, r.panel, r.soft, v(-5.0, 1.0, -3.6), c, up, 2.4, 9.0, v(9.0, 9.4, 10.4).mul(k))
+    bloodshot.pulse.silk(mut s, r.panel, r.soft, v(5.2, 0.6, -3.2), c, up, 2.4, 9.0, v(13.0, 1.1, 0.8).mul(k * hot))
+    bloodshot.pulse.silk(mut s, r.panel, r.soft, v(-5.4, 1.6, 4.2), o, up, 3.4, 5.5, v(2.6, 2.7, 2.9).mul(k))
+    bloodshot.pulse.silk(mut s, r.panel, r.soft, v(0.6, 6.0, 2.6), o, v(0.0, 0.0, 1.0), 5.0, 3.6, v(3.0, 3.0, 3.1).mul(k))
+    bloodshot.pulse.silk(mut s, r.panel, r.soft, v(5.6, -0.6, 3.6), o, up, 2.6, 5.0, v(1.3, 0.10, 0.08).mul(k))
+    // The crowd's own light, gone once the wave has passed.
+    let dusk = ease(t, 14.35, 15.0) * (1.0 - 0.85 * ease(t, 15.9, 17.0))
+    if dusk > 0.0 { s.push_area_light(r.panel, bloodshot.AreaLight { position: v(-9.0, 15.0, 13.0), target: v(0.0, -1.0, -12.0), width: 14.0, height: 8.0, flux: v(5200.0, 5000.0, 5100.0).mul(dusk), specular_scale: 0.0, one_sided: true }) }
+    // Lamps for the paper only; polished things do not see them.
+    let lamp = k * (1.0 - 0.75 * ease(t, 16.0, 17.2))
+    s.push_area_light(r.panel, bloodshot.AreaLight { position: v(-5.5, 3.4, 2.6), target: o, width: 2.6, height: 2.6, flux: v(250.0, 252.0, 268.0).mul(lamp), specular_scale: 0.0, one_sided: true })
+    s.push_area_light(r.panel, bloodshot.AreaLight { position: v(1.5, 2.6, 6.5), target: o, width: 3.0, height: 2.0, flux: v(70.0, 66.0, 66.0).mul(lamp), specular_scale: 0.0, one_sided: true })
+    s.push_area_light(r.panel, bloodshot.AreaLight { position: v(4.6, 1.6, -5.0), target: o, width: 2.0, height: 4.0, flux: v(330.0, 30.0, 22.0).mul(lamp * hot), specular_scale: 0.0, one_sided: true })
+}
+
+fn skin(set: u32) -> bloodshot.Material3D { bloodshot.Material3D { albedo: grey(0.10), metallic: 1.0, roughness: 0.34, clearcoat: 1.0, coat_roughness: 0.04, coat_ior: 1.5, reflection_set: set } }
+fn sheet(map: bloodshot.Map3D, lit: f32) -> bloodshot.Material3D { bloodshot.Material3D { emission: v(lit, 0.0, 0.0), emissive_map: map, albedo: v(0.86, 0.83, 0.77), albedo_map: map, roughness: 0.75, diffuse_transmission: 0.4 } }
+
+fn hero(r: Rig, mut s: bloodshot.Scene3D, t: f32, f: u64) {
+    let up = bloodshot.Transform3D.at(v(0.0, lift(t), 0.0))
+    let lid = lids(t)
+    let n = (lid * 12.0 + 0.5).to_u64()
+    s.instance(r.head[n], up, skin(1u32))
+    // Blood climbs from the pool: a front of light, a glow that stays, and the beat.
+    let front = if t < BURST { 0.16 + 0.62 * ease(t, 5.45, 7.1) } else { 0.78 + 0.5 * out(t, BURST, BURST + 1.1) }
+    let pulse = beat(t)
+    let after = if t > 8.6 { 0.5 + 0.5 * std.f32.sin((t - 8.6) * 5.2) } else { 0.5 }
+    if t > 5.45 {
+        for i in 0..BINS {
+            let q = i.to_f32() / 64.0
+            let on = sat((front - q) * 9.0)
+            if on <= 0.0 { continue }
+            let edge = std.f32.exp(-((front - q) * 11.0) * ((front - q) * 11.0))
+            let wave = std.f32.sin((q * 5.0 - t * 1.35) * std.f32.TAU)
+            let run = std.f32.max(0.0, wave)
+            let base = if t < BURST { 0.8 + 3.0 * pulse } else { 1.0 + 0.9 * run * run * run + 2.4 * bloodshot.pulse.flash(t, BURST, 2.2) + 0.2 * after }
+            let k = on * (base + 2.0 * edge) * (1.0 + 1.2 * ease(t, 15.3, 16.2))
+            s.instance(r.vein[i], up, bloodshot.Material3D { albedo: v(0.05, 0.0, 0.0), roughness: 0.3, emission: v(0.85, 0.0, 0.0).mul(k), reflection_set: 1u32 })
+        }
+    }
+    let gaze = if lid > 0.02 { ease(t, 8.05, 8.6) * (1.0 + 1.6 * bloodshot.pulse.flash(t, 8.42, 3.0)) } else { 0.0 }
+    if lid > 0.02 { for k in [0.28743f32, -0.28743] {
+        s.instance(r.ball, bloodshot.Transform3D.at(v(k, lift(t), 0.85)), bloodshot.Material3D { albedo: grey(0.02), roughness: 0.1, emission: v(9.0, 5.5, 3.6).mul(gaze), reflection_set: 1u32 })
+    } }
+    // Light inside the wrapping, seen through the paper and between the turns.
+    let ember = if t < BURST { ease(t, 5.45, 5.6) * (0.10 + 0.25 * ease(t, 5.6, 7.1) + pulse * (0.5 + 0.5 * ease(t, 5.4, 7.0))) } else { 0.9 * bloodshot.pulse.flash(t, BURST, 26.0) }
+    if ember > 0.01 { s.instance(r.core, up, bloodshot.Material3D { albedo: grey(0.01), emission: v(5.0, 0.0, 0.0).mul(ember) }) }
+    if f >= 97 && f < 792 && f - r.from < r.tape.len() {
+        let warm = if t < BURST { ember * 0.24 } else { 0.20 * bloodshot.pulse.flash(t, BURST, 5.0) }
+        s.instance(r.tape[f - r.from], bloodshot.Transform3D.at(v(0.0, -1.5 * ease(t, 12.5, 13.2), 0.0)), sheet(r.paper, warm))
+    }
+}
+
+/// Everyone else's agent: rows of wrapped heads, woken by a wave that spreads from ours.
+fn army(r: Rig, mut s: bloodshot.Scene3D, t: f32, f: u64) {
+    if t < 14.35 || r.shed.len() == 0 { return }
+    let paper = sheet(r.paper, 0.0)
+    for row in 0..13 {
+        for col in 0..23 {
+            let gx = col.to_f32() - 11.0
+            let gz = row.to_f32() - 9.0
+            if gx == 0.0 && gz == 0.0 { continue }
+            let odd = (if row % 2 == 0 { 0.0 } else { 0.5 }) - 0.0
+            let id = row * 64 + col
+            let x = (gx + odd * (if gz == 0.0 { 0.0 } else { 1.0 })) * 4.3 + (bloodshot.pulse.hash(id, 1) - 0.5) * 0.5
+            let z = gz * 4.6 + (bloodshot.pulse.hash(id, 2) - 0.5) * 0.5
+            // Keep the lane in front of the lens clear.
+            if z > 3.0 && std.f32.abs(x) < 1.6 + z * 0.05 { continue }
+            // And nobody right behind our crown.
+            if z < 0.0 && z > -21.0 && std.f32.abs(x) < 1.2 { continue }
+            let far = std.f32.sqrt(x * x + z * z)
+            let own = WAVE + far * 0.030 + bloodshot.pulse.hash(id, 3) * 0.10
+            let up = ease(t, 14.35 + far * 0.012, 15.15 + far * 0.012)
+            let turn = (bloodshot.pulse.hash(id, 4) - 0.5) * 0.22
+            let pose = bloodshot.Transform3D.at(v(x, -3.6 * (1.0 - up), z)).yaw(turn)
+            let lit = ease(t, own, own + 0.25)
+            s.instance(if t > own + 0.12 { r.low[1] } else { r.low[0] }, pose, skin(0u32))
+            if t < own {
+                s.instance(r.shed[0], pose, paper)
+            } else {
+                // Theirs comes off faster and drops straight into the pool.
+                let dt = t - own
+                let k = (dt * 60.0 * 0.55).to_u64()
+                if k < r.shed.len() { s.instance(r.shed[k], bloodshot.Transform3D.at(v(x, -11.0 * dt * dt, z)).yaw(turn), sheet(r.paper, 0.45 * bloodshot.pulse.flash(t, own, 3.0))) }
+            }
+            if lit > 0.0 {
+                let glow = lit * (1.0 + 2.2 * bloodshot.pulse.flash(t, own, 2.5))
+                s.instance(r.veins, pose, bloodshot.Material3D { albedo: v(0.05, 0.0, 0.0), roughness: 0.3, emission: v(1.0, 0.0, 0.0).mul(glow) })
+                for e in [0.28743f32, -0.28743] {
+                    s.instance(r.ball, bloodshot.Transform3D.compose(pose, bloodshot.Transform3D.at(v(e, 0.0, 0.85))), bloodshot.Material3D { albedo: grey(0.02), emission: v(9.0, 5.5, 3.6).mul(glow) })
+                }
+            }
+        }
+    }
+}
+
+/// Giant letters standing in the pool.
+fn signs(r: Rig, mut s: bloodshot.Scene3D, t: f32) {
+    // word, turn, away, side, rises at, sinks at
+    let plan: [(u64, f32, f32, f32, f32, f32); 3] = [
+        (0, -43.0, 6.0, 6.7, 8.55, 11.05), (1, 41.5, 6.0, -6.3, 10.65, 13.2), (2, 0.0, 5.0, 0.0, 12.75, 14.9),
+    ]
+    for p in plan {
+        let up = out(t, p.4, p.4 + 0.75) * (1.0 - ease(t, p.5, p.5 + 0.5))
+        if up <= 0.001 { continue }
+        let a = p.1 * std.f32.PI / 180.0
+        let sn = std.f32.sin(a)
+        let cs = std.f32.cos(a)
+        let y = if p.0 == 2 { mix(-6.5, 1.75, up) } else { mix(-6.5, POOL + 0.10, up) }
+        let at = v(-sn * p.2 + cs * p.3, y, -cs * p.2 - sn * p.3)
+        let fire = 0.2 + 0.8 * ease(t, p.4 + 0.25, p.4 + 0.6)
+        let flick = 1.0 + 1.5 * bloodshot.pulse.flash(t, p.4 + 0.45, 5.0)
+        s.instance(r.words[p.0], bloodshot.Transform3D.at(at).yaw(a), bloodshot.Material3D { albedo: grey(0.02), roughness: 0.3, emissive_map: r.glow, emission: v(1.9, 0.0, 0.0).mul(fire * flick) })
+    }
+    let up = out(t, 15.7, 17.0)
+    if up > 0.001 {
+        let fire = 0.15 + 0.85 * ease(t, 16.3, 16.9)
+        let gold = 1.0 + 1.3 * bloodshot.pulse.flash(t, 16.75, 4.0)
+        for w in [(3u64, 2.9f32), (4u64, 9.7)] { s.instance(r.words[w.0], bloodshot.Transform3D.at(v(0.0, mix(-9.0, POOL + w.1, up), -48.0)), bloodshot.Material3D { albedo: grey(0.02), roughness: 0.3, emissive_map: r.glow, emission: v(2.2, 0.0, 0.0).mul(fire * gold) }) }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try { bloodshot.run_cli(scene()?) } catch { e => { std.sys.Stdio.eprintln(e.detail); 1u8 } }
+    }
+}
+
+/// The surface of the pool at time t: rings from the head rising, the beats, the burst and the letters.
+fn swell(x: f32, z: f32, t: f32) -> f32 {
+    let far = std.f32.sqrt(x * x + z * z)
+    let h: f32 = 0.0
+    // at, strength, ring speed
+    let blows: [(f32, f32); 10] = [(0.0, 0.7), (0.55, 0.45), (1.2, 0.3), (5.50, 0.30), (6.06, 0.36), (6.55, 0.45), (6.93, 0.55), (7.20, 2.6), (15.35, 2.0), (14.4, 0.7)]
+    for b in blows {
+        let dt = t - b.0
+        if dt <= 0.0 || dt > 5.0 { continue }
+        let d = far - 0.75 - dt * 2.7
+        let env = std.f32.exp(-d * d * 1.1) * std.f32.exp(-dt * 0.8) / std.f32.sqrt(1.0 + far)
+        h = h + b.1 * 0.050 * env * std.f32.cos(d * 7.0)
+    }
+    h = h + 0.0022 * (std.f32.sin(x * 1.7 + t * 1.3) + std.f32.sin(z * 2.1 - t * 1.1) + std.f32.sin((x + z) * 2.9 + t * 1.9) * 0.5)
+    h * std.f32.exp(-far * far / 900.0)
+}
+
+fn water(t: f32) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let rings: u64 = 230
+    let spokes: u64 = 168
+    for i in 0..rings {
+        let k = i.to_f32() / 229.0
+        let rad = if k < 0.75 { k / 0.75 * 13.0 } else { 13.0 * std.f32.exp((k - 0.75) / 0.25 * 3.6) }
+        for j in 0..spokes {
+            let a = j.to_f32() / 168.0 * std.f32.TAU
+            let x = rad * std.f32.cos(a)
+            let z = rad * std.f32.sin(a)
+            let h = swell(x, z, t)
+            let n = v(-(swell(x + 0.02, z, t) - h) / 0.02, 1.0, -(swell(x, z + 0.02, t) - h) / 0.02).unit()
+            m.vertex(v(x, h, z), n, 0.0, 0.0)
+        }
+    }
+    for i in 0..rings - 1 {
+        for j in 0..spokes {
+            let a = i * spokes + j
+            let b = i * spokes + (j + 1) % spokes
+            if i > 0 { m.triangle(a, b, a + spokes) }
+            m.triangle(b, b + spokes, a + spokes)
+        }
+    }
+    m
+}
+
+pub fn scene() -> bloodshot.Scene<Rig> needs { std.sys.Env, std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let dir = bloodshot.pulse.home()
+    let from = bloodshot.pulse.env_u64("TX_FROM", 0)
+    let to = bloodshot.pulse.env_u64("TX_TO", from + 1)
+    let head: Vec<bloodshot.MeshId> = []
+    for i in 0..HEADS { let k = if i < 10 { "0$i" } else { "$i" }; head.push(g.add(bloodshot.pulse.load_mesh("$dir/geo/head_$k.mesh")?)) }
+    let vein: Vec<bloodshot.MeshId> = []
+    for i in 0..BINS { let k = if i < 10 { "0$i" } else { "$i" }; vein.push(g.add(bloodshot.pulse.load_mesh("$dir/geo/vein_$k.mesh")?)) }
+    let tape: Vec<bloodshot.MeshId> = []
+    let sea: Vec<bloodshot.MeshId> = []
+    for f in from..to {
+        sea.push(g.add(water(f.to_f32() / 60.0)))
+        if f < 792 {
+            let k = if f < 97 { 97 } else { f }
+            tape.push(g.add(bloodshot.pulse.load_paper("$dir/sim/tape/$k.mesh")?))
+        }
+    }
+    let shed: Vec<bloodshot.MeshId> = []
+    if to > 14 * 60 { for i in 0..26 { let k = 431 + i * 4; shed.push(g.add(bloodshot.pulse.load_paper("$dir/sim/tape/$k.mesh")?)) } }
+    for f in [("heavy", 16u8), ("tall", 17u8)] {
+        let font = "$dir/fonts/${f.0}.ttf"
+        if !bloodshot.register_font_file(font, f.1) { fail bloodshot.Error { kind: bloodshot.ErrorKind.Host, detail: "cannot read $font" } }
+    }
+    let words: Vec<bloodshot.MeshId> = []
+    let text: [(str, f32); 5] = [("70%", 3.7), ("173µs", 3.3), ("111/112", 2.7), ("TRANSFUSION", 5.6), ("BLOOD", 5.6)]
+    for w in text { words.push(g.add(bloodshot.pulse.letters(w.0, if w.1 > 4.9 { 16u8 } else { 17u8 }, w.1, 0.5, 0.0)?)) }
+    let picture = try { std.sys.Fs.read("$dir/tex/paper.png")? } catch { _ => fail bloodshot.Error { kind: bloodshot.ErrorKind.Host, detail: "no paper" } }
+    let paper = g.encoded_image(picture.view_of())?
+    let ramp = try { std.sys.Fs.read("$dir/tex/glow.png")? } catch { _ => fail bloodshot.Error { kind: bloodshot.ErrorKind.Host, detail: "no glow" } }
+    let glow = g.encoded_image(ramp.view_of())?
+    let rig = Rig {
+        core: g.add(bloodshot.pulse.load_mesh("$dir/geo/core.mesh")?), glow
+        head: move head
+        low: [g.add(bloodshot.pulse.load_mesh("$dir/geo/low_closed.mesh")?), g.add(bloodshot.pulse.load_mesh("$dir/geo/low_open.mesh")?)]
+        vein: move vein
+        veins: g.add(bloodshot.pulse.load_mesh("$dir/geo/vein_all.mesh")?)
+        tape: move tape, shed: move shed, water: move sea, from
+        ball: g.add(bloodshot.Mesh3D.sphere(0.135, 4))
+        panel: g.add(bloodshot.Mesh3D.panel())
+        soft: g.softbox_map(128u32, 0.45)?
+        paper
+        words: move words
+        spp: bloodshot.pulse.env_u64("TX_SPP", 32).to_u32(), hops: bloodshot.pulse.env_u64("TX_B", 5).to_u32()
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Wake")
+    seq.seek(bloodshot.ms(19600))
+    bloodshot.Scene<Rig> { title: "Wake", duration_ns: bloodshot.ms(19600), rig: move rig, geometry: move g, spec: bloodshot.CanvasSpec.hd1080p60(), tl: seq.compile_timeline()?, audio: [] }
+}

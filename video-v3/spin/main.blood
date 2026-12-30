@@ -1,0 +1,530 @@
+/// SPIN: the path-traced centrifuge of the v3 launch film.
+/// TX_SHOT picks the shot: load, spin, rise, proof, logo.
+namespace bloodshot.spin
+
+
+/// Tubes hang from pins on a ring around the rotor and swing out as it spins.
+pub const TUBES: u64 = 8
+pub const R_PIN: f32 = 1.10
+pub const Y_PIN: f32 = -0.04
+pub const TUBE_L: f32 = 0.95
+pub const TUBE_R: f32 = 0.085
+pub const PIN_AT: f32 = 0.80
+priv const WALL: f32 = 0.007
+/// Where the dark settles and where the clear starts, along the tube.
+pub const SETTLE: f32 = 0.56
+pub const TOP: f32 = 0.84
+/// Half a frame at 60 fps: the shutter.
+pub const SHUT: f32 = 0.008333
+/// The rotor smears over a whole frame: the speed reads as streaks.
+pub const SMEAR: f32 = 0.016667
+
+pub const CHIPS_IN: u64 = 14
+pub const FLUNG: u64 = 110
+
+pub struct Rig {
+    shot: u64
+    taps: u32
+    body: bloodshot.MeshId
+    face: bloodshot.MeshId
+    hub: bloodshot.MeshId
+    spindle: bloodshot.MeshId
+    arms: bloodshot.MeshId
+    glass: bloodshot.MeshId
+    murk: bloodshot.MeshId
+    dregs: bloodshot.MeshId
+    clear: bloodshot.MeshId
+    cap: bloodshot.MeshId
+    collar: bloodshot.MeshId
+    pins: bloodshot.MeshId
+    wall: bloodshot.MeshId
+    floor: bloodshot.MeshId
+    led: bloodshot.MeshId
+    beam: bloodshot.MeshId
+    panel: bloodshot.MeshId
+    soft: bloodshot.Map3D
+    junk: Vec<bloodshot.MeshId>
+    keep: Vec<bloodshot.MeshId>
+    junk_map: bloodshot.Map3D
+    keep_map: bloodshot.Map3D
+    ring_glow: bloodshot.Map3D
+    ring_metal: bloodshot.Map3D
+}
+
+// ---------------------------------------------------------------- materials
+
+priv fn chrome(r: f32) -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: v(0.93, 0.92, 0.91), metallic: 1.0, roughness: r, reflection_set: 1u32 }
+}
+
+priv fn glass() -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: grey(1.0), ior: 1.50, transmission: 1.0, roughness: 0.0, transparent_shadows: true }
+}
+
+/// Blood full of noise: deep, a little cloudy.
+priv fn murk(k: f32) -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: grey(1.0), ior: 1.34, transmission: 1.0, roughness: 0.0, sigma_a: v(2.2, 40.0, 46.0), sigma_s: v(2.5, 0.35, 0.35), emission: v(3.2, 0.07, 0.08).mul(0.08 + k), transparent_shadows: true }
+}
+
+/// What is left on top: clean, bright, lit from inside.
+priv fn clean(k: f32) -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: grey(1.0), ior: 1.34, transmission: 1.0, roughness: 0.0, sigma_a: v(0.9, 26.0, 30.0), emission: v(1.4, 0.03, 0.04).mul(k), transparent_shadows: true }
+}
+
+/// The spun-down dregs.
+priv fn dregs() -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: v(0.030, 0.006, 0.006), roughness: 0.42, clearcoat: 0.6, coat_roughness: 0.2, reflection_set: 1u32 }
+}
+
+priv fn cap() -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: v(0.42, 0.006, 0.012), roughness: 0.22, clearcoat: 1.0, coat_roughness: 0.04, reflection_set: 1u32 }
+}
+
+priv fn lit(map: bloodshot.Map3D, k: bloodshot.V3) -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: grey(0.01), roughness: 0.3, emission: k, emissive_map: map }
+}
+
+priv fn face(r: Rig, glow: f32) -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: grey(0.95), albedo_map: r.ring_metal, metallic: 1.0, roughness: 0.17, emission: v(9.0, 0.35, 0.25).mul(glow), emissive_map: r.ring_glow, reflection_set: 1u32 }
+}
+
+priv fn bare() -> bloodshot.Material3D { bloodshot.Material3D { albedo: grey(0.0) } }
+
+// ---------------------------------------------------------------- shapes
+
+priv fn rotor_body() -> bloodshot.Mesh3D {
+    let p = [
+        bloodshot.profile3d(0.0, -0.26), bloodshot.profile3d(0.50, -0.26), bloodshot.profile3d(0.66, -0.235), bloodshot.profile3d(0.82, -0.17),
+        bloodshot.profile3d(0.90, -0.11), bloodshot.profile3d(0.94, -0.06), bloodshot.profile3d(0.955, -0.03), bloodshot.profile3d(0.95, -0.012),
+        bloodshot.profile3d(0.935, -0.003), bloodshot.profile3d(0.30, -0.003), bloodshot.profile3d(0.0, -0.003),
+    ]
+    bloodshot.Mesh3D.lathe(p, 192).creased_normals(40.0)
+}
+
+priv fn hub() -> bloodshot.Mesh3D {
+    let p = [
+        bloodshot.profile3d(0.0, -0.02), bloodshot.profile3d(0.31, -0.02), bloodshot.profile3d(0.31, 0.022), bloodshot.profile3d(0.295, 0.035),
+        bloodshot.profile3d(0.22, 0.042), bloodshot.profile3d(0.20, 0.06), bloodshot.profile3d(0.19, 0.13), bloodshot.profile3d(0.175, 0.15),
+        bloodshot.profile3d(0.10, 0.158), bloodshot.profile3d(0.09, 0.175), bloodshot.profile3d(0.06, 0.18), bloodshot.profile3d(0.0, 0.18),
+    ]
+    bloodshot.Mesh3D.lathe(p, 96).creased_normals(35.0)
+}
+
+/// Glass with a round bottom: outside up, over the lip, inside down.
+priv fn tube_glass() -> bloodshot.Mesh3D {
+    let p: Vec<bloodshot.Profile3D> = []
+    let r = TUBE_R
+    let ri = TUBE_R - WALL
+    for k in 0..13 {
+        let a = -0.5 * std.f32.PI + k.to_f32() / 12.0 * 0.5 * std.f32.PI
+        p.push(bloodshot.profile3d(r * std.f32.cos(a), r + r * std.f32.sin(a)))
+    }
+    p.push(bloodshot.profile3d(r, TUBE_L))
+    p.push(bloodshot.profile3d(r - WALL * 0.5, TUBE_L + 0.004))
+    p.push(bloodshot.profile3d(ri, TUBE_L))
+    for k in 0..13 {
+        let a = -(k.to_f32()) / 12.0 * 0.5 * std.f32.PI
+        p.push(bloodshot.profile3d(ri * std.f32.cos(a), r + ri * std.f32.sin(a)))
+    }
+    bloodshot.Mesh3D.lathe(p, 72)
+}
+
+/// Liquid between two heights along the tube. A zero bottom follows the round glass.
+priv fn liquid(lo: f32, hi: f32) -> bloodshot.Mesh3D {
+    let p: Vec<bloodshot.Profile3D> = []
+    let ri = TUBE_R - WALL - 0.0015
+    if lo <= 0.0 {
+        for k in 0..13 {
+            let a = -0.5 * std.f32.PI + k.to_f32() / 12.0 * 0.5 * std.f32.PI
+            p.push(bloodshot.profile3d(ri * std.f32.cos(a), TUBE_R + ri * std.f32.sin(a)))
+        }
+    } else {
+        p.push(bloodshot.profile3d(0.0, lo))
+        p.push(bloodshot.profile3d(ri * 0.96, lo))
+        p.push(bloodshot.profile3d(ri, lo + 0.004))
+    }
+    p.push(bloodshot.profile3d(ri, hi - 0.006))
+    // A meniscus that climbs the glass.
+    p.push(bloodshot.profile3d(ri * 0.94, hi - 0.001))
+    p.push(bloodshot.profile3d(ri * 0.6, hi - 0.004))
+    p.push(bloodshot.profile3d(0.0, hi - 0.005))
+    bloodshot.Mesh3D.lathe(p, 64)
+}
+
+priv fn tube_cap() -> bloodshot.Mesh3D {
+    let r = TUBE_R + 0.014
+    let p = [
+        bloodshot.profile3d(0.0, TUBE_L - 0.09), bloodshot.profile3d(r - 0.004, TUBE_L - 0.09), bloodshot.profile3d(r, TUBE_L - 0.085),
+        bloodshot.profile3d(r, TUBE_L + 0.03), bloodshot.profile3d(r + 0.008, TUBE_L + 0.035), bloodshot.profile3d(r + 0.008, TUBE_L + 0.06),
+        bloodshot.profile3d(r - 0.006, TUBE_L + 0.072), bloodshot.profile3d(0.03, TUBE_L + 0.074), bloodshot.profile3d(0.0, TUBE_L + 0.074),
+    ]
+    bloodshot.Mesh3D.lathe(p, 64).creased_normals(40.0)
+}
+
+/// The two trunnions a tube swings on, along its local X.
+priv fn tube_pins() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let o = bloodshot.TubeOptions { r0: 0.016, r1: 0.016, segments: 20, cap: true }
+    m.push_tube(v(TUBE_R + 0.02, PIN_AT, 0.0), v(TUBE_R + 0.15, PIN_AT, 0.0), o)
+    m.push_tube(v(-TUBE_R - 0.02, PIN_AT, 0.0), v(-TUBE_R - 0.15, PIN_AT, 0.0), o)
+    m
+}
+
+/// Forks out from the rotor rim to every pair of pins, built at rest.
+priv fn arms() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    for i in 0..TUBES {
+        let a = i.to_f32() * std.f32.TAU / TUBES.to_f32()
+        let r = v(std.f32.cos(a), 0.0, std.f32.sin(a))
+        let t = v(-std.f32.sin(a), 0.0, std.f32.cos(a))
+        let pin = r.mul(R_PIN).add(v(0.0, Y_PIN, 0.0))
+        for s in [-1.0f32, 1.0] {
+            let tip = pin.add(t.mul(s * (TUBE_R + 0.165)))
+            let root = r.mul(0.84).add(t.mul(s * 0.24)).add(v(0.0, -0.07, 0.0))
+            m.push_strut(root, tip, 0.028, 0.036)
+            m.push_tube(tip.add(t.mul(-s * 0.01)), tip.add(t.mul(s * 0.035)), bloodshot.TubeOptions { r0: 0.045, r1: 0.045, segments: 24, cap: true })
+        }
+    }
+    m
+}
+
+// ---------------------------------------------------------------- motion
+
+/// Where tube `i` hangs: swung out by `swing` with the rotor turned by `turn`.
+pub fn tube_pose(i: u64, turn: f32, swing: f32) -> bloodshot.Transform3D {
+    let a = i.to_f32() * std.f32.TAU / TUBES.to_f32() + turn
+    let r = v(std.f32.cos(a), 0.0, std.f32.sin(a))
+    let t = v(-std.f32.sin(a), 0.0, std.f32.cos(a))
+    let down = v(0.0, -std.f32.cos(swing), 0.0).add(r.mul(std.f32.sin(swing)))
+    let y = down.mul(-1.0)
+    let pin = r.mul(R_PIN).add(v(0.0, Y_PIN, 0.0))
+    bloodshot.Transform3D { origin: pin.add(down.mul(PIN_AT)), x: t, y, z: t.cross(y) }
+}
+
+priv fn rotor_pose(turn: f32) -> bloodshot.Transform3D { bloodshot.Transform3D {}.rotated_about(v(0.0, 1.0, 0.0), -turn) }
+
+/// Rotor state over a shot: how far it has turned, how fast, how far the tubes swing.
+@derive(Copy)
+pub struct Motion { turn: f32, speed: f32, swing: f32 }
+
+/// Seen at 60 fps the rotor gains about 30 degrees a frame at full speed.
+priv const TOP_SPEED: f32 = 31.0
+
+/// Spin-up: speed rises with the square of time, then holds.
+priv fn spin_up(t: f32, start: f32, ramp: f32) -> Motion {
+    let s = t - start
+    if s <= 0.0 { return Motion { turn: 0.0, speed: 0.0, swing: 0.0 } }
+    let w = TOP_SPEED
+    let (turn, speed) = if s < ramp { (w * s * s * s / (3.0 * ramp * ramp), w * s * s / (ramp * ramp)) } else { (w * ramp / 3.0 + w * (s - ramp), w) }
+    Motion { turn, speed, swing: 1.48 * ease(speed / w, 0.02, 0.55) }
+}
+
+/// Full speed to a dead stop at `lock`, braking for `brake` seconds, then a mechanical shudder.
+priv fn spin_down(t: f32, lock: f32, brake: f32) -> Motion {
+    let w = TOP_SPEED
+    let at_lock: f32 = 0.0
+    if t >= lock {
+        let shudder = 0.012 * wobble(t, lock, 11.0, 9.0)
+        return Motion { turn: at_lock + shudder, speed: 0.0, swing: 1.48 - 0.30 * ease(t, lock + 0.2, lock + 2.6) + 0.05 * wobble(t, lock, 1.4, 1.6) }
+    }
+    let left = lock - t
+    if left < brake {
+        let speed = w * left / brake
+        return Motion { turn: at_lock - speed * left * 0.5, speed, swing: 1.48 }
+    }
+    Motion { turn: at_lock - w * brake * 0.5 - w * (left - brake), speed: w, swing: 1.48 }
+}
+
+/// A fragment of noise drifting in a tube, in tube space. `settle` pulls it down into the dregs.
+priv fn chip_local(i: u64, k: u64, t: f32, settle: f32) -> bloodshot.Transform3D {
+    let id = i * 97 + k
+    let ang = hash(id, 1) * std.f32.TAU + t * (0.2 + 0.5 * hash(id, 2))
+    let rad = 0.012 + 0.030 * hash(id, 3)
+    let y0 = 0.14 + 0.62 * hash(id, 4) + 0.025 * std.f32.sin(t * (0.9 + hash(id, 5)) + 6.0 * hash(id, 6))
+    let y = mix(y0, 0.10 + 0.40 * hash(id, 4), settle)
+    let p = v(std.f32.cos(ang) * rad, y, std.f32.sin(ang) * rad)
+    let face = hash(id, 7) * std.f32.TAU + t * (0.35 * (hash(id, 8) - 0.5))
+    let tilt = (hash(id, 9) - 0.5) * 0.9 + 0.2 * std.f32.sin(t * 1.3 + 4.0 * hash(id, 10))
+    let k2 = 1.0 - 0.4 * settle
+    bloodshot.Transform3D.at(p).rotated_about(v(0.0, 1.0, 0.0), face).rotated_about(v(1.0, 0.0, 0.0), tilt).scaled(k2, k2, k2)
+}
+
+// ---------------------------------------------------------------- drawing
+
+priv fn lights(mut s: bloodshot.Scene3D, r: Rig, key: f32, rim: f32, cool: f32) {
+    let o = v(0.0, -0.2, 0.0)
+    let up = v(0.0, 1.0, 0.0)
+    let fwd = v(0.0, 0.0, 1.0)
+    silk(mut s, r.panel, r.soft, v(0.0, 4.2, 0.4), o, fwd, 5.0, 3.0, v(3.4, 3.4, 3.6).mul(key))
+    silk(mut s, r.panel, r.soft, v(-3.8, 0.8, -2.6), o, up, 1.4, 4.2, v(18.0, 1.4, 1.1).mul(rim))
+    silk(mut s, r.panel, r.soft, v(3.9, 0.2, -2.2), o, up, 1.2, 4.0, v(15.0, 1.0, 0.9).mul(rim))
+    silk(mut s, r.panel, r.soft, v(2.8, 1.8, 3.8), o, up, 0.7, 3.4, v(1.6, 1.75, 2.1).mul(cool))
+}
+
+/// The chamber: a dark brushed drum with a red light ring at the lip.
+priv fn chamber(mut s: bloodshot.Scene3D, r: Rig, led: f32) {
+    s.instance(r.wall, bloodshot.Transform3D.at(v(0.0, -0.55, 0.0)), bloodshot.Material3D { albedo: grey(0.20), metallic: 1.0, roughness: 0.30, reflection_set: 1u32 })
+    s.instance(r.floor, bloodshot.Transform3D.at(v(0.0, -1.42, 0.0)), bloodshot.Material3D { albedo: grey(0.025), roughness: 0.5 })
+    s.instance(r.led, bloodshot.Transform3D.at(v(0.0, 0.33, 0.0)), bloodshot.Material3D { albedo: grey(0.0), emission: v(2.6, 0.09, 0.06).mul(led) })
+    s.instance(r.led, bloodshot.Transform3D.at(v(0.0, -1.36, 0.0)), bloodshot.Material3D { albedo: grey(0.0), emission: v(0.9, 0.03, 0.02).mul(led) })
+    s.instance(r.spindle, bloodshot.Transform3D.at(v(0.0, -0.84, 0.0)), chrome(0.12))
+}
+
+/// What a tube holds at a moment: 0 noisy, 1 spun clean.
+@derive(Copy)
+priv struct Fill { done: f32, settle: f32, glow: f32, noise: f32, heat: f32 = 0.0 }
+
+priv fn draw_tube(mut s: bloodshot.Scene3D, r: Rig, i: u64, a: bloodshot.Transform3D, b: bloodshot.Transform3D, f: Fill, t: f32) {
+    s.moving_instance_trs(r.glass, a, b, glass())
+    s.moving_instance_trs(r.cap, a, b, cap())
+    s.moving_instance_trs(r.pins, a, b, chrome(0.10))
+    s.moving_instance_trs(r.collar, a, b, chrome(0.08))
+    if f.done < 0.5 {
+        s.moving_instance_trs(r.murk, a, b, murk(f.heat))
+        if f.noise > 0.01 {
+            for k in 0..CHIPS_IN {
+                let m = chip_local(i, k, t, f.settle)
+                let hot = v(2.6, 2.1, 1.7).lerp(v(0.9, 0.25, 0.2), f.settle).mul(f.noise * (0.7 + 0.6 * hash(i * 97 + k, 11)))
+                s.moving_instance_trs(r.junk[(i * 7 + k * 3) % r.junk.len()], a.compose(m), b.compose(m), lit(r.junk_map, hot))
+            }
+        }
+    } else {
+        s.moving_instance_trs(r.dregs, a, b, dregs())
+        s.moving_instance_trs(r.clear, a, b, clean(f.glow))
+    }
+}
+
+priv fn draw_rotor(mut s: bloodshot.Scene3D, r: Rig, m0: Motion, m1: Motion, f: Fill, face_glow: f32, t: f32, skip: u64) {
+    let a = rotor_pose(m0.turn)
+    let b = rotor_pose(m1.turn)
+    s.moving_instance_trs(r.body, a, b, chrome(0.07))
+    s.moving_instance_trs(r.face, a.compose(bloodshot.Transform3D.at(v(0.0, 0.0005, 0.0))), b.compose(bloodshot.Transform3D.at(v(0.0, 0.0005, 0.0))), face(r, face_glow))
+    s.moving_instance_trs(r.hub, a, b, chrome(0.05))
+    s.moving_instance_trs(r.arms, a, b, bloodshot.Material3D { albedo: grey(0.35), metallic: 1.0, roughness: 0.32, reflection_set: 1u32 })
+    for i in 0..TUBES {
+        if i == skip { continue }
+        draw_tube(mut s, r, i, tube_pose(i, m0.turn, m0.swing), tube_pose(i, m1.turn, m1.swing), f, t)
+    }
+}
+
+priv fn lens(eye: bloodshot.V3, aim: bloodshot.V3, focus: f32, focal: f32, stop: f32, roll: f32) -> bloodshot.Camera3D {
+    let c = bloodshot.Camera3D.photograph(eye, aim, focus, 0.024, focal, stop)
+    bloodshot.Camera3D { roll_deg: roll, ..c }
+}
+
+/// Every shot's lens, by time in the shot.
+priv fn camera(shot: u64, t: f32) -> bloodshot.Camera3D {
+    if shot == 0 {
+        // Load: a macro on one tube coming down into its fork.
+        let u = ease(t, 0.0, 2.4)
+        let eye = v(1.62 + 0.10 * u, -0.40 - 0.06 * u, 0.62 - 0.10 * u)
+        let aim = v(1.10, -0.40 + 0.05 * u, 0.0)
+        return lens(eye, aim, eye.sub(v(1.10, -0.40, 0.0)).length(), 0.050, 2.2, -3.0 + 2.0 * u)
+    }
+    if shot == 1 {
+        // Spin: high and wide, then down to the rim as it screams.
+        let u = ease(t, 0.0, 3.2)
+        let shake = 0.012 * ease(t, 0.8, 2.0)
+        let eye = v(2.9, 2.5, 3.2).lerp(v(1.85, 0.55, 2.15), u).add(v(drift(t, 1), drift(t, 2), drift(t, 3)).mul(shake))
+        let aim = v(0.0, -0.25, 0.0).lerp(v(0.15, -0.05, 0.25), u)
+        return lens(eye, aim, eye.sub(aim).length(), mix(0.030, 0.024, u), 5.6, -4.0 + 6.0 * u)
+    }
+    if shot == 2 {
+        // Rise: the tube climbs past the lens into the light.
+        let y = rise_y(t)
+        let eye = v(0.10, y + 0.70, 1.10)
+        let aim = v(0.0, y + 0.62, 0.0)
+        return lens(eye, aim, 1.10, 0.050, 2.4, 1.5 - 1.0 * t)
+    }
+    if shot == 3 {
+        // Proof: three slow looks.
+        if t < 1.8 {
+            let eye = v(1.75 - 0.10 * t, 0.10 + 0.03 * t, 0.55 + 0.25 * t)
+            return lens(eye, v(0.55, -0.02, 0.0), 1.25, 0.040, 2.0, 8.0)
+        }
+        if t < 3.6 {
+            let s = t - 1.8
+            let eye = v(-0.30 + 0.12 * s, 0.70, 0.42)
+            return lens(eye, v(0.0, 0.70, 0.0), 0.50, 0.075, 2.0, -2.0)
+        }
+        let s = t - 3.6
+        let eye = v(0.0, 4.3 - 0.35 * s, 0.9)
+        return lens(eye, v(0.0, 0.0, 0.0), eye.length(), 0.030, 8.0, 12.0 * s)
+    }
+    // Logo: straight down onto the face, easing back.
+    let u = out(t, 0.0, 4.6)
+    let eye = v(0.0, 3.05 + 0.55 * u, 0.28 + 0.10 * u)
+    let aim = v(0.0, 0.0, 0.0)
+    lens(eye, aim, eye.sub(aim).length(), 0.032, 8.0, 0.0)
+}
+
+impl bloodshot.Painter for Rig {
+    fn draw(r: Rig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        v0.stack("s", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let t = bloodshot.secs(sample.t_ns)
+        let trace = bloodshot.Trace3D { spp: 48u32 / r.taps, bounces: 12u32, exposure: 1.0, environment: v(0.0, 0.0, 0.0), coverage_filter: 0.5, firefly_limit: 8.0 }
+        stage.scene3d.begin_shutter(camera(r.shot, t), camera(r.shot, t + SHUT), trace)
+        if r.shot == 0 { load(r, mut stage.scene3d, t) }
+        else if r.shot == 1 { spin(r, mut stage.scene3d, t) }
+        else if r.shot == 2 { rise(r, mut stage.scene3d, t) }
+        else if r.shot == 3 { proof(r, mut stage.scene3d, t) }
+        else { logo(r, mut stage.scene3d, t) }
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { bloom_threshold: 0.9, bloom_intensity: 0.22, bloom_radius_px: 40.0, star_intensity: 0.0, vignette: 0.35 })
+    }
+}
+
+priv fn load(r: Rig, mut s: bloodshot.Scene3D, t: f32) {
+    lights(mut s, r, 0.8, 1.0, 1.0)
+    chamber(mut s, r, 0.6)
+    let still = Motion { turn: 0.0, speed: 0.0, swing: 0.0 }
+    let noisy = Fill { done: 0.0, settle: 0.0, glow: 0.0, noise: 1.0 }
+    draw_rotor(mut s, r, still, still, noisy, 0.0, t, 0)
+    // The hero comes down and drops into its fork with a little swing.
+    let drop = 1.05 * (1.0 - into(t, 0.0, 1.15))
+    let swing = 0.05 * wobble(t, 1.15, 1.6, 2.2)
+    let a = tube_pose(0, 0.0, swing).compose(bloodshot.Transform3D.at(v(0.0, drop / 1.0, 0.0)))
+    let drop1 = 1.05 * (1.0 - into(t + SHUT, 0.0, 1.15))
+    let b = tube_pose(0, 0.0, 0.05 * wobble(t + SHUT, 1.15, 1.6, 2.2)).compose(bloodshot.Transform3D.at(v(0.0, drop1, 0.0)))
+    draw_tube(mut s, r, 0, a, b, noisy, t)
+    // A warm glow far behind the glass, out of focus: the blood shows its colour against it.
+    let back_at = v(0.35, -0.50, -0.80)
+    let behind = bloodshot.Transform3D.look_at(back_at, back_at.sub(v(1.62, -0.45, 0.62).sub(back_at)), v(0.0, 1.0, 0.0)).scaled(0.55, 1.4, 1.0)
+    s.instance(r.panel, behind, bloodshot.Material3D { albedo: grey(0.0), emission: v(4.4, 1.1, 0.75) })
+}
+
+priv fn spin(r: Rig, mut s: bloodshot.Scene3D, t: f32) {
+    let m0 = spin_up(t, 0.15, 1.7)
+    let m1 = spin_up(t + SMEAR, 0.15, 1.7)
+    let k = m0.speed / TOP_SPEED
+    lights(mut s, r, 0.8, 1.0 + 0.6 * k, 1.0)
+    chamber(mut s, r, 0.6 + 1.4 * k)
+    let fill = Fill { done: 0.0, settle: ease(k, 0.3, 1.0), glow: 0.0, noise: 1.0, heat: 1.6 * ease(k, 0.2, 1.0) }
+    draw_rotor(mut s, r, m0, m1, fill, 0.05 + 0.30 * ease(k, 0.4, 1.0), t, 99)
+    fling(r, mut s, t, 0.15, 1.7)
+}
+
+priv fn flung_pose(j: u64, from: bloodshot.V3, vel: bloodshot.V3, size: f32, q: f32) -> bloodshot.Transform3D {
+    let p = from.add(vel.mul(q)).add(v(0.0, -0.8 * q * q, 0.0))
+    let x = vel.unit()
+    let z = x.cross(v(0.0, 1.0, 0.0)).unit().mul(-1.0)
+    let y = z.cross(x)
+    bloodshot.Transform3D { origin: p, x, y, z }.rotated_about(x, (hash(j, 28) - 0.5) * 2.0 + q * 3.0 * (hash(j, 29) - 0.5)).scaled(size, size, size)
+}
+
+/// The noise leaves: burning fragments thrown off the tubes, out past the lens.
+priv fn fling(r: Rig, mut s: bloodshot.Scene3D, t: f32, start: f32, ramp: f32) {
+    for j in 0..FLUNG {
+        let born = 1.05 + 1.95 * hash(j, 21)
+        let age = t - born
+        if age < 0.0 || age > 1.3 { continue }
+        let i = j % TUBES
+        let m = spin_up(born, start, ramp)
+        let from = tube_pose(i, m.turn, m.swing).point(v(0.0, 0.25 + 0.4 * hash(j, 22), 0.0))
+        let a = i.to_f32() * std.f32.TAU / TUBES.to_f32() + m.turn
+        let radial = v(std.f32.cos(a), 0.0, std.f32.sin(a))
+        let tangent = v(-std.f32.sin(a), 0.0, std.f32.cos(a))
+        let speed = 3.0 + 5.0 * hash(j, 23)
+        let vel = tangent.mul(speed).add(radial.mul(1.5 + 2.0 * hash(j, 24))).add(v(0.0, 0.4 + 1.6 * hash(j, 25), 0.0))
+        let heat = flash(age, 0.0, 3.2)
+        let fade = 1.0 - ease(age, 0.6 + 0.4 * hash(j, 26), 1.3)
+        let tone = v(1.6, 0.10, 0.07).lerp(v(3.2, 2.7, 2.3), heat).mul(fade * (0.8 + 0.6 * hash(j, 27)))
+        let size = 3.0 + 6.0 * out(age, 0.0, 1.0)
+        s.moving_instance(r.junk[j % r.junk.len()], flung_pose(j, from, vel, size, age), flung_pose(j, from, vel, size, age + SHUT), lit(r.junk_map, tone))
+    }
+}
+
+priv fn rise_y(q: f32) -> f32 { -0.55 + 0.55 * out(q, 0.0, 1.6) + 0.08 * q }
+
+priv fn lift(q: f32) -> bloodshot.Transform3D { bloodshot.Transform3D.at(v(0.0, rise_y(q), 0.0)).rotated_about(v(0.0, 1.0, 0.0), 0.4 * q) }
+
+priv fn rise(r: Rig, mut s: bloodshot.Scene3D, t: f32) {
+    // One tube alone in a shaft of light.
+    let o = v(0.0, 0.6, 0.0)
+    silk(mut s, r.panel, r.soft, v(0.0, 3.4, 0.3), o, v(0.0, 0.0, 1.0), 1.4, 1.4, v(6.0, 6.0, 6.4))
+    silk(mut s, r.panel, r.soft, v(-1.4, 0.7, -1.6), o, v(0.0, 1.0, 0.0), 0.5, 2.8, v(22.0, 1.5, 1.2))
+    silk(mut s, r.panel, r.soft, v(1.5, 0.6, -1.4), o, v(0.0, 1.0, 0.0), 0.5, 2.8, v(18.0, 1.2, 1.0))
+    silk(mut s, r.panel, r.soft, v(0.9, 0.9, 1.6), o, v(0.0, 1.0, 0.0), 0.3, 2.4, v(1.4, 1.5, 1.8))
+    let a = lift(t)
+    let b = lift(t + SHUT)
+    let glow = 0.5 + 0.9 * ease(t, 0.6, 1.4)
+    draw_tube(mut s, r, 0, a, b, Fill { done: 1.0, settle: 1.0, glow, noise: 0.0 }, t)
+    keepers(r, mut s, a, b, t, glow)
+    s.instance(r.floor, bloodshot.Transform3D.at(v(0.0, -0.9, 0.0)), bloodshot.Material3D { albedo: grey(0.02), roughness: 0.25, clearcoat: 1.0, coat_roughness: 0.05 })
+}
+
+/// The lines that matter float in the clear, crisp and white.
+priv fn keepers(r: Rig, mut s: bloodshot.Scene3D, a: bloodshot.Transform3D, b: bloodshot.Transform3D, t: f32, glow: f32) {
+    for k in 0..r.keep.len() {
+        let y = SETTLE + 0.07 + (2.0 - k.to_f32()) * 0.06 + 0.006 * std.f32.sin(t * 1.1 + k.to_f32() * 2.0)
+        let m = bloodshot.Transform3D.at(v(0.0, y, 0.006 * (k.to_f32() - 1.0))).rotated_about(v(0.0, 1.0, 0.0), -0.4 * t + 0.25 * k.to_f32() - 0.1)
+        s.moving_instance_trs(r.keep[k], a.compose(m), b.compose(m), lit(r.keep_map, v(4.2, 3.9, 3.7).mul(0.4 + 0.6 * glow)))
+    }
+}
+
+priv fn proof(r: Rig, mut s: bloodshot.Scene3D, t: f32) {
+    if t >= 1.8 && t < 3.6 {
+        rise(r, mut s, 2.4 + (t - 1.8) * 0.4)
+        return
+    }
+    let m0 = spin_up(t + 4.0, 0.0, 1.7)
+    let m1 = spin_up(t + 4.0 + SMEAR, 0.0, 1.7)
+    let beat = if t >= 3.6 { flash(t, 3.75, 6.0) + 0.6 * flash(t, 4.05, 7.0) } else { 0.0 }
+    lights(mut s, r, 0.55, 1.3, 0.8)
+    chamber(mut s, r, 1.6 + 3.0 * beat)
+    draw_rotor(mut s, r, m0, m1, Fill { done: 1.0, settle: 1.0, glow: 1.0 + 2.0 * beat, noise: 0.0 }, 0.9 + 1.5 * beat, t, 99)
+}
+
+priv fn logo(r: Rig, mut s: bloodshot.Scene3D, t: f32) {
+    let lock: f32 = 1.2
+    let m0 = spin_down(t, lock, 0.9)
+    let m1 = spin_down(t + SMEAR, lock, 0.9)
+    let beat = flash(t, lock, 5.0) + 0.7 * flash(t, lock + 0.28, 6.0) + flash(t, 2.25, 5.0) + 0.7 * flash(t, 2.53, 6.0) + flash(t, 3.3, 5.0) + 0.7 * flash(t, 3.58, 6.0)
+    let ignite = ease(t, lock - 0.05, lock + 0.35)
+    lights(mut s, r, 0.30, 1.0, 0.9)
+    chamber(mut s, r, 1.0 + 2.5 * beat)
+    draw_rotor(mut s, r, m0, m1, Fill { done: 1.0, settle: 1.0, glow: 0.8 + 1.6 * beat, noise: 0.0 }, 0.8 * (1.0 - ignite) + ignite * (1.1 + 1.4 * beat), t, 99)
+}
+
+// ---------------------------------------------------------------- scene
+
+pub fn scene() -> bloodshot.Scene<Rig> needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let name = std.sys.Env.var("TX_SHOT") ?? "spin"
+    let shot: u64 = match name { "load" => 0, "spin" => 1, "rise" => 2, "proof" => 3, _ => 4 }
+    let ms: u64 = [2400u64, 3200, 2400, 5400, 4600][shot]
+    let junk: Vec<bloodshot.MeshId> = []
+    for i in 0..JUNK_N {
+        let h: f32 = 0.0125
+        let w = h * JUNK_U[i] * 1024.0 / 96.0
+        junk.push(g.add(card(w, h, 0.0, JUNK_U[i], i.to_f32() / JUNK_N.to_f32(), (i + 1).to_f32() / JUNK_N.to_f32())))
+    }
+    let keep: Vec<bloodshot.MeshId> = []
+    for i in 0..KEEP_N {
+        let h: f32 = 0.0118
+        let w = h * KEEP_U[i] * 1024.0 / 96.0
+        keep.push(g.add(card(w, h, 0.0, KEEP_U[i], i.to_f32() / KEEP_N.to_f32(), (i + 1).to_f32() / KEEP_N.to_f32())))
+    }
+    let taps = env_u64("TX_TAPS", 1).to_u32()
+    let rig = Rig {
+        shot, taps
+        body: g.add(rotor_body()), face: g.add(annulus(0.315, 0.935, 512)), hub: g.add(hub())
+        spindle: g.add(bloodshot.Mesh3D.cylinder(0.12, 1.2, 48, false)), arms: g.add(arms())
+        glass: g.add(tube_glass()), murk: g.add(liquid(0.0, TOP)), dregs: g.add(liquid(0.0, SETTLE)), clear: g.add(liquid(SETTLE + 0.006, TOP))
+        cap: g.add(tube_cap()), collar: g.add(bloodshot.Mesh3D.ring(TUBE_R + 0.002, TUBE_R + 0.034, 0.06, 0.008, 64).creased_normals(40.0))
+        pins: g.add(tube_pins()), wall: g.add(bloodshot.Mesh3D.ring(2.0, 2.12, 1.80, 0.02, 160)), floor: g.add(bloodshot.Mesh3D.slab_segs(v(4.6, 0.04, 4.6), 0.0, 0))
+        led: g.add(bloodshot.Mesh3D.ring(1.93, 1.985, 0.022, 0.006, 160)), beam: g.add(bloodshot.Mesh3D.slab_segs(v(1.0, 1.0, 1.0), 0.0, 0))
+        panel: g.add(bloodshot.Mesh3D.panel()), soft: g.softbox_map(128u32, 0.45)?
+        junk: move junk, keep: move keep
+        junk_map: picture(mut g, "junk")?, keep_map: picture(mut g, "keep")?, ring_glow: picture(mut g, "ring_glow")?, ring_metal: picture(mut g, "ring_metal")?
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Take")
+    seq.seek(bloodshot.ms(ms))
+    bloodshot.Scene<Rig> { title: "Spin", duration_ns: bloodshot.ms(ms), rig: move rig, geometry: move g, spec: bloodshot.CanvasSpec { fps: bloodshot.Fps(60u32), shutter_samples: bloodshot.SubSamples(taps.to_u8()), ..bloodshot.CanvasSpec.hd1080p60() }, tl: seq.compile_timeline()?, audio: [] }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try { bloodshot.run_cli(scene()?) } catch { e => { std.sys.Stdio.eprintln(e.detail); 1u8 } }
+    }
+}

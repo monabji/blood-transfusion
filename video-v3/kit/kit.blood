@@ -1,0 +1,108 @@
+/// Shared helpers for the v3 launch film: easing, hashing and small builders.
+namespace bloodshot.spin
+
+pub fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+pub fn grey(k: f32) -> bloodshot.V3 { bloodshot.v3(k, k, k) }
+pub fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+pub fn sat(x: f32) -> f32 { ui.clamp01(x) }
+
+/// 0 to 1 between a and b, eased at both ends.
+pub fn ease(x: f32, a: f32, b: f32) -> f32 {
+    let t = sat((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Fast out, long settle.
+pub fn out(x: f32, a: f32, b: f32) -> f32 {
+    let t = 1.0 - sat((x - a) / (b - a))
+    1.0 - t * t * t * t
+}
+
+/// Slow in, hard stop.
+pub fn into(x: f32, a: f32, b: f32) -> f32 {
+    let t = sat((x - a) / (b - a))
+    t * t * t
+}
+
+/// A damped wobble starting at `at`.
+pub fn wobble(x: f32, at: f32, hz: f32, decay: f32) -> f32 {
+    if x < at { return 0.0 }
+    let t = x - at
+    std.f32.sin(t * hz * std.f32.TAU) * std.f32.exp(-t * decay)
+}
+
+/// A sharp flash at `at` that dies away.
+pub fn flash(x: f32, at: f32, decay: f32) -> f32 {
+    if x < at { return 0.0 }
+    std.f32.exp(-(x - at) * decay)
+}
+
+/// Deterministic noise in 0..1.
+@overflow(wrap)
+pub fn hash(i: u64, k: u64) -> f32 {
+    let x = (i * 0xD6E8_FEB8_6659_FD93) ^ (k * 0xA076_1D64_78BD_642F)
+    x = (x ^ (x >> 32)) * 0xE703_7ED1_A0B4_28DB
+    x = (x ^ (x >> 29)) * 0x8EBC_6AF0_9C88_C6E3
+    x = x ^ (x >> 32)
+    (x >> 40).to_f32() / 16777216.0
+}
+
+/// Smooth noise in -1..1 for a hand-held lens.
+pub fn drift(t: f32, k: u64) -> f32 {
+    let a = std.f32.sin(t * (7.3 + 2.0 * hash(k, 1)) + 6.0 * hash(k, 2))
+    let b = std.f32.sin(t * (17.9 + 5.0 * hash(k, 3)) + 6.0 * hash(k, 4))
+    let c = std.f32.sin(t * (41.0 + 9.0 * hash(k, 5)) + 6.0 * hash(k, 6))
+    0.55 * a + 0.30 * b + 0.15 * c
+}
+
+/// A card in the XY plane facing +Z showing the picture window u0..u1, v0..v1 (v counted from the top).
+pub fn card(w: f32, h: f32, u0: f32, u1: f32, v0: f32, v1: f32) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let n = v(0.0, 0.0, 1.0)
+    m.vertex(v(-w * 0.5, -h * 0.5, 0.0), n, u0, 1.0 - v1)
+    m.vertex(v(w * 0.5, -h * 0.5, 0.0), n, u1, 1.0 - v1)
+    m.vertex(v(w * 0.5, h * 0.5, 0.0), n, u1, 1.0 - v0)
+    m.vertex(v(-w * 0.5, h * 0.5, 0.0), n, u0, 1.0 - v0)
+    m.triangle(0, 1, 2)
+    m.triangle(0, 2, 3)
+    m
+}
+
+/// A flat ring facing +Y. u runs clockwise seen from above, v is 1 at the outer edge.
+pub fn annulus(inner: f32, outer: f32, segments: u64) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let n = v(0.0, 1.0, 0.0)
+    for j in 0..(segments + 1) {
+        let u = j.to_f32() / segments.to_f32()
+        let a = u * std.f32.TAU
+        let c = std.f32.cos(a)
+        let s = std.f32.sin(a)
+        m.vertex(v(c * outer, 0.0, s * outer), n, u, 1.0)
+        m.vertex(v(c * inner, 0.0, s * inner), n, u, 0.0)
+    }
+    for j in 0..segments {
+        let b = j * 2
+        m.triangle(b, b + 1, b + 3)
+        m.triangle(b, b + 3, b + 2)
+    }
+    m
+}
+
+pub fn picture(mut g: bloodshot.Geometry3D, name: str) -> bloodshot.Map3D needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    let dir = std.sys.Env.var("TX_TEX") ?? "../tex"
+    let raw = try { std.sys.Fs.read("$dir/$name.png")? } catch { _ => fail bloodshot.Error { kind: bloodshot.ErrorKind.Host, detail: "no picture $name" } }
+    let map = g.encoded_image(raw.view_of())?
+    bloodshot.Map3D { wrap_u: .Clamp, wrap_v: .Clamp, ..map }
+}
+
+pub fn env_u64(name: str, or: u64) -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(s) { return std.num.parse_u64(s) ?? or }
+    or
+}
+
+/// A soft-edged light card seen in reflections and glass.
+pub fn silk(mut s: bloodshot.Scene3D, panel: bloodshot.MeshId, soft: bloodshot.Map3D, at: bloodshot.V3, to: bloodshot.V3, up: bloodshot.V3, w: f32, h: f32, peak: bloodshot.V3) {
+    let z = to.sub(at).unit()
+    let x = up.cross(z).unit()
+    s.scrim(panel, bloodshot.Transform3D { origin: at, x: x.mul(w), y: z.cross(x).mul(h), z }, soft, peak, 1u32)
+}

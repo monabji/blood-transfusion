@@ -1,0 +1,525 @@
+/// The v3 launch cut: the path-traced reel, the type that spins into place, and the mix.
+/// TX_REEL is the reel at 60 pictures a second, TX_MIX the soundtrack, TX_FONTS the folder of faces.
+namespace bloodshot.cut
+
+priv const W: f32 = 1920.0
+priv const H: f32 = 1080.0
+priv const SERIF: u8 = 16u8
+priv const MONO: u8 = 17u8
+priv const MONOB: u8 = 18u8
+
+priv const BONE: ui.Color = ui.Color.srgb(244u8, 238u8, 232u8, 1.0)
+priv const WHITE: ui.Color = ui.Color.srgb(255u8, 247u8, 238u8, 1.0)
+priv const HOT: ui.Color = ui.Color.srgb(255u8, 86u8, 70u8, 1.0)
+priv const BLOOD: ui.Color = ui.Color.srgb(228u8, 20u8, 34u8, 1.0)
+priv const BLACK: ui.Color = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+
+/// How letters come in: unfold upright, orbit in like the rotor, ignite like a lamp, or slam down whole.
+priv const UNFOLD: u8 = 0u8
+priv const WHIRL: u8 = 1u8
+priv const IGNITE: u8 = 2u8
+priv const SLAM: u8 = 3u8
+/// How they leave: tip away, get flung off the rim, or burn out one by one.
+priv const TIP: u8 = 0u8
+priv const FLING: u8 = 1u8
+priv const BURN: u8 = 2u8
+
+priv fn sat(x: f32) -> f32 { ui.clamp01(x) }
+priv fn ease(x: f32, a: f32, b: f32) -> f32 { bloodshot.spin.ease(x, a, b) }
+priv fn cube(u: f32) -> f32 { 1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u) }
+priv fn hash(i: u64, k: u64) -> f32 { bloodshot.spin.hash(i, k) }
+priv fn at(x: f64) -> f32 { x.to_f32() }
+/// 1 between a and b, with quick shoulders.
+priv fn window(t: f32, a: f32, b: f32) -> f32 { ease(t, a, a + 0.25) * (1.0 - ease(t, b - 0.18, b)) }
+
+/// Colour of a figure struck `s` seconds ago: white-hot, through red, to its own ink.
+priv fn heat(s: f32, ink: ui.Color) -> ui.Color {
+    let hot = bloodshot.mix_color(WHITE, HOT, ease(s, 0.0, 0.22))
+    bloodshot.mix_color(hot, ink, ease(s, 0.12, 0.85))
+}
+
+/// The heart under everything: how hard the light is beating at `t`.
+priv fn pulse(t: f32) -> f32 {
+    let x: f32 = 1.0
+    let b = bloodshot.spin.beats()
+    for k in 0..8 {
+        let s = t - at(b[k])
+        if s >= 0.0 { x += (if k % 2 == 0 { 0.55 } else { 0.30 }) * std.f32.exp(-s * 7.0) }
+    }
+    x
+}
+
+/// The end of the film breathes out to black.
+priv fn fin(t: f32) -> f32 { 1.0 - ease(t, 17.40, 17.96) }
+
+// ---------------------------------------------------------------- the drum
+
+/// Digits shaped once, read off a turning drum.
+struct Drum { marks: Vec<bloodshot.DisplayLine>, pitch: f32, size: f32 }
+
+priv const MARKS: str = "0123456789%.,$"
+
+priv fn drum(size: f32) -> Drum needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    let marks: Vec<bloodshot.DisplayLine> = []
+    let pitch: f32 = 0.0
+    for i in 0..MARKS.len {
+        let one = bloodshot.DisplayLine.shape(MARKS[i..i + 1].clone(), bloodshot.DisplayFace { slot: SERIF, size_pt: size, shape_scale: .Some(1.6) })?
+        if i < 10 { pitch = std.f32.max(pitch, one.width_pt) }
+        marks.push(move one)
+    }
+    Drum { marks: move marks, pitch, size }
+}
+
+priv fn Drum.index(b: u8) -> u64 {
+    for i in 0..MARKS.len { if MARKS.byte(i) == b { return i } }
+    0
+}
+
+priv fn Drum.wide(d: Drum, i: u64) -> f32 { if i < 10 { d.pitch } else { d.marks[i].width_pt * 0.92 } }
+
+priv fn Drum.width(d: Drum, text: str) -> f32 {
+    let w: f32 = 0.0
+    for b in std.bytes.of_str(text) { w += d.wide(Drum.index(b)) }
+    w
+}
+
+/// A figure on a drum that spins down into place, column by column, left to right.
+priv fn Drum.roll(d: Drum, mut st: bloodshot.Stage, text: str, t: f32, a: f32, b: f32, x: f32, y: f32, align: f32, ink: ui.Color, lamp: f32, scale: f32) {
+    if t < a || t > b { return }
+    let away = sat((t - (b - 0.22)) / 0.22)
+    let fade = (1.0 - away) * lamp
+    let grow = scale * (1.0 + 0.06 * away + 0.006 * (t - a))
+    let size = d.size * grow
+    let left = x - d.width(text) * align * grow
+    let j: u64 = 0
+    for c in std.bytes.of_str(text) {
+        let i = Drum.index(c)
+        let w = d.wide(i) * grow
+        let cx = left + w * 0.5
+        left += w
+        let lock = a + 0.28 + j.to_f32() * 0.15
+        j += 1
+        let since = t - lock
+        if i >= 10 {
+            // A mark lands upright from flat as its column locks.
+            if since < 0.0 { continue }
+            let e = cube(sat(since / 0.22))
+            d.marks[i].draw_with(mut st, bloodshot.DisplaySpot { x: cx, y, align: 0.5, ink: heat(since, ink), alpha: fade, scale: grow }) { g, n =>
+                let _ = g
+                let _ = n
+                bloodshot.GlyphPose { alpha: e, pitch_x: (1.0 - e) * 1.4, dy: (1.0 - e) * size * 0.18 }
+            }
+            continue
+        }
+        if since >= 0.0 {
+            // Locked: it knocks once against the stop and cools.
+            let knock = size * 0.045 * std.f32.sin(since * 34.0) * std.f32.exp(-since * 10.0)
+            d.marks[i].draw(mut st, bloodshot.DisplaySpot { x: cx, y: y + knock, align: 0.5, ink: heat(since, ink), alpha: fade, scale: grow })
+            continue
+        }
+        // Still turning: the drum slows into its digit, one face leaving below as the next comes over the top.
+        let rest = -since
+        let pos = i.to_f32() + 30.0 * rest * rest + 7.0 * rest
+        let base = std.f32.floor(pos)
+        let f = pos - base
+        let now = base.to_u64() % 10
+        let next = (now + 1) % 10
+        let spin_ink = bloodshot.mix_color(HOT, WHITE, sat(0.3 - rest))
+        let blur = sat(rest * 3.0)
+        d.marks[now].draw_with(mut st, bloodshot.DisplaySpot { x: cx, y: y - f * size * 0.40, align: 0.5, ink: spin_ink, alpha: fade * (1.0 - 0.45 * blur), scale: grow }) { g, n =>
+            let _ = g
+            let _ = n
+            bloodshot.GlyphPose { alpha: 1.0 - f, pitch_x: f * 1.25, sy: 1.0 + 0.25 * blur }
+        }
+        d.marks[next].draw_with(mut st, bloodshot.DisplaySpot { x: cx, y: y + (1.0 - f) * size * 0.40, align: 0.5, ink: spin_ink, alpha: fade * (1.0 - 0.45 * blur), scale: grow }) { g, n =>
+            let _ = g
+            let _ = n
+            bloodshot.GlyphPose { alpha: f, pitch_x: -(1.0 - f) * 1.25, sy: 1.0 + 0.25 * blur }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the type
+
+struct Cut {
+    reel: bloodshot.VideoPlate
+    big: Drum
+    mid: Drum
+    lines: Vec<bloodshot.DisplayLine>
+}
+
+/// Every line of type in the film. The order is the index.
+priv const L_READS: u64 = 0
+priv const L_PAY: u64 = 1
+priv const L_NAME: u64 = 2
+priv const L_SPINS: u64 = 3
+priv const L_JUNK: u64 = 4
+priv const L_ONLY: u64 = 5
+priv const L_REACH: u64 = 6
+priv const L_SMALLER: u64 = 7
+priv const L_CHEAPER: u64 = 8
+priv const L_BILL: u64 = 9
+priv const L_MICRO: u64 = 10
+priv const L_CLEAN: u64 = 11
+priv const L_BEAT: u64 = 12
+priv const L_SMART: u64 = 13
+priv const L_CORRECT: u64 = 14
+priv const L_CACHE: u64 = 15
+priv const L_TAG: u64 = 16
+priv const L_AGENTS: u64 = 17
+priv const L_REPO: u64 = 18
+
+priv fn copy_deck() -> Vec<(str, u8, f32, f32)> {
+    [
+        ("Your AI agent reads everything.", SERIF, 92.0, -0.005), ("You pay for every word.", SERIF, 92.0, -0.005)
+        ("Blood Transfusion", SERIF, 150.0, -0.01), ("spins out the junk.", SERIF, 150.0, -0.01)
+        ("LOGS     LOCKFILES     BUILD SPAM     REPEATS", MONOB, 25.0, 0.24)
+        ("Only what matters", SERIF, 112.0, -0.01), ("reaches your AI.", SERIF, 112.0, -0.01), ("SMALLER PAYLOAD", MONOB, 27.0, 0.30)
+        ("cheaper.", SERIF, 200.0, -0.01), ("$3.31  →  $1.01   FOR THE SAME CODE REVIEW", MONO, 30.0, 0.10)
+        ("µs", SERIF, 220.0, 0.0), ("TO CLEAN EACH REQUEST", MONOB, 30.0, 0.26), ("5,000× FASTER THAN A HEARTBEAT", MONO, 28.0, 0.16)
+        ("Just as smart.", SERIF, 200.0, -0.01), ("111 OF 112 CORRECT, BOTH TIMES", MONOB, 30.0, 0.20)
+        ("0 PROMPT-CACHE BREAKS ACROSS 37 BREAKPOINTS", MONO, 26.0, 0.12)
+        ("Clean blood for your AI agent.", SERIF, 84.0, -0.005), ("CLAUDE CODE        CODEX        OPENCODE", MONOB, 27.0, 0.30)
+        ("github.com/monabji/blood-transfusion", MONO, 27.0, 0.06)
+    ]
+}
+
+/// Where letter `i` of `n` sits on its line and how it moves at this moment.
+priv fn pose(i: u64, n: u64, own: f32, v: f32, size: f32, span: f32, enter: u8, leave: u8, key: u64) -> bloodshot.GlyphPose {
+    let ox = ((i.to_f32() + 0.5) / n.to_f32() - 0.5) * span
+    let sg: f32 = if ox < 0.0 { -1.0 } else { 1.0 }
+    let dx: f32 = 0.0
+    let dy: f32 = 0.0
+    let rot: f32 = 0.0
+    let pitch: f32 = 0.0
+    let sx: f32 = 1.0
+    let alpha: f32 = 1.0
+    if enter == WHIRL {
+        // Each letter rides an orbit in from far out, turning as it goes, and lands in its slot.
+        let e = cube(sat(own / 0.55))
+        let q = 1.0 - e
+        let th = q * (2.6 + 0.6 * hash(i, key))
+        let rad = ox * (1.0 + 1.2 * q) + sg * size * 1.1 * q
+        dx = std.f32.cos(th) * rad - ox
+        dy = std.f32.sin(th) * rad * 0.34
+        rot = -q * 3.6
+        alpha = sat(e * 2.2)
+    } else if enter == IGNITE {
+        // A lamp that stutters on.
+        alpha = if own < 0.0 { 0.0 } else if own < 0.12 { if std.f32.floor(own * 50.0).to_u64() % 2 == 0 { 1.0 } else { 0.18 } } else { 1.0 }
+    } else if enter == SLAM {
+        alpha = sat(own / 0.03)
+    } else {
+        // Each letter stands up from flat on the page.
+        let e = cube(sat(own / 0.34))
+        pitch = (1.0 - e) * 1.45
+        dy = (1.0 - e) * size * 0.20
+        alpha = e
+    }
+    if v > 0.0 {
+        if leave == FLING {
+            // Thrown off the rim: out, up, spinning, smeared by speed.
+            let w = v * v
+            dx += ox * 2.4 * w + sg * size * 0.9 * w
+            dy -= (ox * 0.28 + size * (0.3 + 0.5 * hash(i, key + 1))) * w
+            rot += sg * 1.9 * v
+            sx = 1.0 + 1.1 * v
+            alpha = alpha * (1.0 - v)
+        } else if leave == TIP {
+            pitch -= v * 1.35
+            dy -= v * size * 0.10
+            alpha = alpha * (1.0 - v)
+        } else {
+            alpha = alpha * sat(1.0 - (v * 1.7 - 0.7 * hash(i, key + 2)))
+        }
+    }
+    bloodshot.GlyphPose { dx, dy, sx, rot_rad: rot, pitch_x: pitch, alpha }
+}
+
+/// One line of type from `a` to `b`. `glow` is zero for the ink itself, or the strength of its light.
+priv fn Cut.line(r: Cut, mut st: bloodshot.Stage, part: u64, k: u64, t: f32, a: f32, b: f32, x: f32, y: f32, align: f32, red: bool, glow: f32, enter: u8, leave: u8) {
+    if t < a || t > b || k % 2 != part { return }
+    let since = t - a
+    let size = r.lines[k].face.size_pt
+    let count = r.lines[k].len()
+    let span = r.lines[k].width_pt
+    let gap: f32 = (if enter == WHIRL { 0.26 } else if enter == SLAM { 0.0 } else { 0.26 }) / count.to_f32()
+    let hold: f32 = if leave == FLING { 0.28 } else { 0.24 }
+    let v = sat((t - (b - hold)) / hold)
+    let scale = if enter == SLAM { 1.0 + 0.26 * std.f32.exp(-since * 14.0) + 0.010 * since } else { 1.0 + 0.008 * since }
+    let lamp = fin(t) * (if glow > 0.0 { glow * pulse(t) * (if red { 1.0 } else { 0.20 }) } else { 1.0 })
+    let key = k * 7 + 3
+    let ink = if red { BLOOD } else { BONE }
+    let top = if red { HOT } else { BONE }
+    r.lines[k].draw_with(mut st, bloodshot.DisplaySpot { x, y, align, ink, top_ink: .Some(top), alpha: lamp, scale }) { i, n =>
+        let own = if enter == IGNITE { since - hash(i, key) * 0.40 } else { since - i.to_f32() * gap }
+        pose(i, n, own, v, size, span, enter, leave, key)
+    }
+    // The heat in each letter as it lands, and again as it is thrown.
+    if since > 1.6 && v == 0.0 { return }
+    let flare = if red { WHITE } else { HOT }
+    let fl = fin(t) * (if glow > 0.0 { glow * 1.4 } else { 1.0 })
+    r.lines[k].draw_with(mut st, bloodshot.DisplaySpot { x, y, align, ink: flare, alpha: fl, scale }) { i, n =>
+        let own = if enter == IGNITE { since - hash(i, key) * 0.40 } else { since - i.to_f32() * gap }
+        let p = pose(i, n, own, v, size, span, enter, leave, key)
+        let burn = std.f32.exp(-std.f32.max(own, 0.0) * (if red { 3.6 } else { 5.0 })) + (if leave == FLING { 0.9 * v } else { 0.0 })
+        bloodshot.GlyphPose { alpha: p.alpha * sat(burn), ..p }
+    }
+}
+
+/// A figure on the big drum. `glow` as for a line.
+priv fn Cut.figure(r: Cut, mut st: bloodshot.Stage, part: u64, big: bool, text: str, t: f32, a: f32, b: f32, x: f32, y: f32, align: f32, glow: f32) {
+    if part != 1 { return }
+    let lamp = fin(t) * (if glow > 0.0 { glow * pulse(t) * 0.55 } else { 1.0 })
+    if big { r.big.roll(mut st, text, t, a, b, x, y, align, BONE, lamp, 1.0) } else { r.mid.roll(mut st, text, t, a, b, x, y, align, BONE, lamp, 1.0) }
+}
+
+priv fn Cut.words(r: Cut, mut st: bloodshot.Stage, t: f32, glow: f32, part: u64) {
+    // I. What it costs you now.
+    r.line(mut st, part, L_READS, t, 0.18, 2.38, 960.0, 888.0, 0.5, false, glow, UNFOLD, BURN)
+    r.line(mut st, part, L_PAY, t, 1.05, 2.38, 960.0, 990.0, 0.5, true, glow, UNFOLD, BURN)
+
+    // II. The spin.
+    r.line(mut st, part, L_NAME, t, 2.55, 4.40, 960.0, 930.0, 0.5, false, glow, WHIRL, FLING)
+    r.line(mut st, part, L_SPINS, t, 4.40, 5.58, 960.0, 930.0, 0.5, true, glow, WHIRL, FLING)
+    r.line(mut st, part, L_JUNK, t, 4.75, 5.58, 960.0, 1010.0, 0.5, false, glow, IGNITE, BURN)
+
+    // III. What is left.
+    r.line(mut st, part, L_ONLY, t, 5.90, 7.96, 960.0, 868.0, 0.5, false, glow, UNFOLD, TIP)
+    r.line(mut st, part, L_REACH, t, 6.20, 7.96, 960.0, 985.0, 0.5, true, glow, UNFOLD, TIP)
+    r.figure(mut st, part, false, "81.7%", t, 6.35, 7.96, 1545.0, 470.0, 0.5, glow)
+    r.line(mut st, part, L_SMALLER, t, 7.05, 7.96, 1545.0, 535.0, 0.5, false, glow, IGNITE, BURN)
+
+    // IV. The proof, one figure to a look.
+    let c = at(bloodshot.spin.CHEAP)
+    r.figure(mut st, part, true, "70%", t, c, c + 1.76, 935.0, 640.0, 1.0, glow)
+    r.line(mut st, part, L_CHEAPER, t, c + 0.62, c + 1.76, 975.0, 640.0, 0.0, true, glow, UNFOLD, FLING)
+    r.line(mut st, part, L_BILL, t, c + 0.95, c + 1.76, 960.0, 760.0, 0.5, false, glow, IGNITE, BURN)
+
+    let q = at(bloodshot.spin.QUICK)
+    r.figure(mut st, part, true, "173", t, q, q + 1.76, 990.0, 640.0, 1.0, glow)
+    r.line(mut st, part, L_MICRO, t, q + 0.70, q + 1.76, 1030.0, 640.0, 0.0, true, glow, UNFOLD, FLING)
+    r.line(mut st, part, L_CLEAN, t, q + 0.55, q + 1.76, 960.0, 752.0, 0.5, false, glow, IGNITE, BURN)
+    r.line(mut st, part, L_BEAT, t, q + 0.95, q + 1.76, 960.0, 806.0, 0.5, true, glow, IGNITE, BURN)
+
+    let s = at(bloodshot.spin.SAFE)
+    r.line(mut st, part, L_SMART, t, s + 0.15, s + 1.78, 960.0, 640.0, 0.5, false, glow, SLAM, FLING)
+    r.line(mut st, part, L_CORRECT, t, s + 0.48, s + 1.78, 960.0, 752.0, 0.5, true, glow, IGNITE, BURN)
+    r.line(mut st, part, L_CACHE, t, s + 0.80, s + 1.78, 960.0, 806.0, 0.5, false, glow, IGNITE, BURN)
+
+    // V. The name, locked.
+    r.line(mut st, part, L_TAG, t, 15.05, 18.0, 960.0, 985.0, 0.5, false, glow, UNFOLD, TIP)
+    r.line(mut st, part, L_AGENTS, t, 15.65, 18.0, 960.0, 104.0, 0.5, true, glow, IGNITE, TIP)
+    r.line(mut st, part, L_REPO, t, 16.70, 18.0, 960.0, 1046.0, 0.5, false, glow, IGNITE, TIP)
+}
+
+// ---------------------------------------------------------------- light
+
+priv fn bar(mut st: bloodshot.Stage, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, ink: ui.Color, a: f32) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let l = std.f32.max(std.f32.sqrt(dx * dx + dy * dy), 0.001)
+    let nx = -dy / l * w * 0.5
+    let ny = dx / l * w * 0.5
+    st.fill_polygon([ui.canvas.Pt { x: x0 + nx, y: y0 + ny }, ui.canvas.Pt { x: x1 + nx, y: y1 + ny }, ui.canvas.Pt { x: x1 - nx, y: y1 - ny }, ui.canvas.Pt { x: x0 - nx, y: y0 - ny }], ink, a)
+}
+
+/// A ring of light running out from a hit.
+priv fn shock(mut st: bloodshot.Stage, t: f32, from: f32, cx: f32, cy: f32, reach: f32, squash: f32, gain: f32) {
+    let s = t - from
+    if s < 0.0 || s > 1.3 || gain <= 0.0 { return }
+    let u = cube(sat(s / 1.3))
+    let rad = 30.0 + reach * u
+    let w = 2.0 + 30.0 * (1.0 - u) * (1.0 - u)
+    let k = gain * (1.0 - sat(s / 1.3)) * (1.0 - sat(s / 1.3))
+    let ink = heat(s * 0.9, BLOOD)
+    let n: u64 = 96
+    for i in 0..n {
+        let a0 = i.to_f32() / n.to_f32() * std.f32.TAU
+        let a1 = (i + 1).to_f32() / n.to_f32() * std.f32.TAU
+        let r0 = rad - w * 0.5
+        let r1 = rad + w * 0.5
+        st.fill_polygon([
+            ui.canvas.Pt { x: cx + std.f32.cos(a0) * r0, y: cy + std.f32.sin(a0) * r0 * squash }
+            ui.canvas.Pt { x: cx + std.f32.cos(a1) * r0, y: cy + std.f32.sin(a1) * r0 * squash }
+            ui.canvas.Pt { x: cx + std.f32.cos(a1) * r1, y: cy + std.f32.sin(a1) * r1 * squash }
+            ui.canvas.Pt { x: cx + std.f32.cos(a0) * r1, y: cy + std.f32.sin(a0) * r1 * squash }
+        ], ink, k)
+    }
+}
+
+/// Sparks thrown off a hit, curling with the spin.
+priv fn burst(mut st: bloodshot.Stage, t: f32, from: f32, cx: f32, cy: f32, n: u64, key: u64, reach: f32, gain: f32) {
+    let s = t - from
+    if s < 0.0 || s > 1.1 || gain <= 0.0 { return }
+    for i in 0..n {
+        let life = 0.40 + 0.65 * hash(i, key + 2)
+        if s > life { continue }
+        let u = s / life
+        let sp = 0.35 + 0.65 * hash(i, key + 1)
+        let ang = hash(i, key) * std.f32.TAU + 0.8 * u
+        let d = reach * sp * (1.0 - (1.0 - u) * (1.0 - u))
+        let tail = std.f32.max(d - (40.0 + 140.0 * sp) * (1.0 - u), 0.0)
+        let x1 = cx + std.f32.cos(ang) * d
+        let y1 = cy + std.f32.sin(ang) * d * 0.9
+        let x0 = cx + std.f32.cos(ang - 0.06) * tail
+        let y0 = cy + std.f32.sin(ang - 0.06) * tail * 0.9
+        bar(mut st, x0, y0, x1, y1, 0.8 + 2.6 * (1.0 - u), heat(u * 0.8, BLOOD), gain * (1.0 - u))
+    }
+}
+
+/// The light that every hit throws, drawn once crisp and again into the glow.
+priv fn hits(mut st: bloodshot.Stage, t: f32, glow: f32) {
+    let g = if glow > 0.0 { glow } else { 0.55 }
+    let rise = at(bloodshot.spin.RISE)
+    let lock = at(bloodshot.spin.LOCK)
+    shock(mut st, t, rise, 960.0, 330.0, 1300.0, 0.30, 0.8 * g)
+    for h in [bloodshot.spin.CHEAP, bloodshot.spin.QUICK, bloodshot.spin.SAFE] { shock(mut st, t, at(h), 960.0, 600.0, 1100.0, 0.42, 0.45 * g) }
+    burst(mut st, t, at(bloodshot.spin.CHEAP) + 0.72, 700.0, 560.0, 54, 11, 520.0, 0.9 * g)
+    shock(mut st, t, lock, 960.0, 545.0, 1500.0, 1.0, 1.0 * g)
+    shock(mut st, t, lock + 0.28, 960.0, 545.0, 1100.0, 1.0, 0.5 * g)
+    burst(mut st, t, lock, 960.0, 545.0, 90, 23, 900.0, 1.0 * g)
+}
+
+/// Dark behind the type so it always reads, laid down soft.
+priv fn shade(mut st: bloodshot.Stage, t: f32) {
+    shade_band(mut st, 730.0, 1120.0, 0.92 * window(t, 0.05, 2.42))
+    shade_band(mut st, 820.0, 1120.0, 0.70 * window(t, 2.45, 5.62))
+    shade_band(mut st, 780.0, 1120.0, 0.72 * window(t, 5.62, 8.0))
+    shade_box(mut st, 1545.0, 470.0, 470.0, 230.0, 0.55 * window(t, 6.25, 8.0))
+    shade_box(mut st, 960.0, 690.0, 1500.0, 440.0, 0.62 * window(t, 8.08, 13.38))
+    shade_band(mut st, -40.0, 170.0, 0.72 * window(t, 15.5, 18.4))
+    shade_band(mut st, 900.0, 1120.0, 0.78 * window(t, 14.95, 18.4))
+}
+
+/// Dark from `y0` to `y1`, darkening over its first 200 points, so it has no edge to see.
+priv fn shade_band(mut st: bloodshot.Stage, y0: f32, y1: f32, a: f32) {
+    if a <= 0.001 { return }
+    let n: u64 = 8
+    let each = 1.0 - std.f32.pow(1.0 - std.f32.min(a, 0.98), 1.0 / n.to_f32())
+    let down: f32 = if y0 < 0.0 { -1.0 } else { 1.0 }
+    for i in 0..n {
+        let edge = if down > 0.0 { y0 + i.to_f32() * 25.0 } else { y1 - i.to_f32() * 25.0 }
+        let lo = if down > 0.0 { edge } else { y0 }
+        let hi = if down > 0.0 { y1 } else { edge }
+        shade_box(mut st, 960.0, (lo + hi) * 0.5, W + 200.0, hi - lo, each)
+    }
+}
+
+priv fn shade_box(mut st: bloodshot.Stage, cx: f32, cy: f32, w: f32, h: f32, a: f32) {
+    if a <= 0.001 { return }
+    st.fill_polygon([ui.canvas.Pt { x: cx - w * 0.5, y: cy - h * 0.5 }, ui.canvas.Pt { x: cx + w * 0.5, y: cy - h * 0.5 }, ui.canvas.Pt { x: cx + w * 0.5, y: cy + h * 0.5 }, ui.canvas.Pt { x: cx - w * 0.5, y: cy + h * 0.5 }], BLACK, a)
+}
+
+/// The white of each cut: a quick wash of light on the big hits.
+priv fn wash(mut st: bloodshot.Stage, t: f32) {
+    let k: f32 = 0.0
+    for h in [(bloodshot.spin.RISE, 0.20f32), (bloodshot.spin.CHEAP, 0.10), (bloodshot.spin.QUICK, 0.08), (bloodshot.spin.SAFE, 0.08), (bloodshot.spin.LOCK, 0.24)] {
+        let s = t - at(h.0)
+        if s >= 0.0 { k += h.1 * std.f32.exp(-s * 13.0) }
+    }
+    if k < 0.004 { return }
+    st.fill_polygon([ui.canvas.Pt { x: -20.0, y: -20.0 }, ui.canvas.Pt { x: W + 20.0, y: -20.0 }, ui.canvas.Pt { x: W + 20.0, y: H + 20.0 }, ui.canvas.Pt { x: -20.0, y: H + 20.0 }], HOT, k)
+}
+
+// ---------------------------------------------------------------- picture
+
+/// The reel, one picture per frame. The lens kicks in on every hit, and the proof sits back under its figures.
+priv fn Cut.plate(r: Cut, mut st: bloodshot.Stage, frame: f64, t: f32) {
+    let fr = std.f64.min(std.f64.max(frame, 0.0), 1079.0)
+    let ns = ((fr * 2.0 + 1.0) * 1.0e9 / 120.0).to_u64()
+    let kick: f32 = 0.0
+    for h in [(bloodshot.spin.RISE, 0.035f32), (bloodshot.spin.CHEAP, 0.03), (bloodshot.spin.QUICK, 0.03), (bloodshot.spin.SAFE, 0.03), (bloodshot.spin.LOCK, 0.045)] {
+        let s = t - at(h.0)
+        if s >= 0.0 { kick += h.1 * std.f32.exp(-s * 6.5) }
+    }
+    let p = at(bloodshot.spin.PROOF)
+    let back = 1.0 - 0.42 * window(t, p + 0.30, at(bloodshot.spin.LOGO) + 0.05)
+    let alpha = ease(t, 0.0, 0.30) * back * fin(t)
+    let push = 1.0 + kick
+    let w = W * push
+    let h = H * push
+    st.video_clipped(r.reel, ns, ui.Rect.new((W - w) * 0.5, (H - h) * 0.5, w, h), ui.Rect.new(0.0, 0.0, W, H), alpha, false)
+}
+
+impl bloodshot.Painter for Cut {
+    fn draw(r: Cut, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        let bg = v0.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0)) })
+        v0.stack("s", ui.Box { style: bg, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        let t = (sample.t_ns.to_f64() / 1.0e9).to_f32()
+        // One picture for the whole shutter, so the reel never doubles.
+        r.plate(mut stage, sample.frame.to_f64(), (sample.frame.to_f64() / 60.0).to_f32())
+        stage.layered_tri_limit = .Some(32768)
+        stage.layer_begin(v0, bloodshot.gpu.LayerTransform { blur_px: 70.0 })
+        shade(mut stage, t)
+        stage.layer_end(v0)
+        // The light of the type: wide, then close, then the ink itself.
+        for k in 0..3 {
+            stage.layer_begin(v0, bloodshot.gpu.LayerTransform { blur_px: [34.0f32, 16.0, 5.0][k], blend: .Add })
+            let g = [0.62f32, 0.40, 0.24][k]
+            r.words(mut stage, t, g, 0)
+            stage.layer_end(v0)
+            stage.layer_begin(v0, bloodshot.gpu.LayerTransform { blur_px: [34.0f32, 16.0, 5.0][k], blend: .Add })
+            r.words(mut stage, t, g, 1)
+            stage.layer_end(v0)
+            stage.layer_begin(v0, bloodshot.gpu.LayerTransform { blur_px: [34.0f32, 16.0, 5.0][k], blend: .Add })
+            hits(mut stage, t, g)
+            stage.layer_end(v0)
+        }
+        stage.layer_begin(v0, bloodshot.gpu.LayerTransform { blend: .Add })
+        wash(mut stage, t)
+        hits(mut stage, t, 0.0)
+        stage.layer_end(v0)
+        for part in 0..2 {
+            stage.layer_begin(v0, bloodshot.gpu.LayerTransform.identity())
+            r.words(mut stage, t, 0.0, part)
+            stage.layer_end(v0)
+        }
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { grain: 0.032, vignette: 0.14, ca_px: 0.7, bloom_threshold: 0.50, bloom_intensity: 0.20, bloom_radius_px: 56.0 })
+    }
+}
+
+priv fn need(name: str) -> str needs { std.sys.Env } fails { bloodshot.Error } {
+    let .Some(s) = std.sys.Env.var(name) else { fail bloodshot.Error { kind: bloodshot.ErrorKind.Host, detail: "set $name" } }
+    s
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try {
+            let dir = need("TX_FONTS")?
+            let faces = [(SERIF, "lcc.ttf"), (MONO, "jbr.ttf"), (MONOB, "jbb.ttf")]
+            let fonts: Vec<bloodshot.FontSpec> = []
+            for f in faces {
+                let path = "$dir/${f.1}"
+                if !bloodshot.register_font_file(path, f.0) { fail bloodshot.Error { kind: bloodshot.ErrorKind.Host, detail: "cannot read $path" } }
+                fonts.push(bloodshot.FontSpec { slot: f.0, spec: path })
+            }
+            let lines: Vec<bloodshot.DisplayLine> = []
+            for d in copy_deck() { lines.push(bloodshot.DisplayLine.shape(d.0, bloodshot.DisplayFace { slot: d.1, size_pt: d.2, tracking_em: d.3, shape_scale: .Some(if d.2 > 100.0 { 2.0 } else { 1.0 }) })?) }
+            let big = drum(340.0)?
+            let mid = drum(170.0)?
+            let path = need("TX_REEL")?
+            let sound = need("TX_MIX")?
+            let source = bloodshot.VideoSource.open(path)?
+            let reel = source.plate()
+            let code = try {
+                let seq = bloodshot.Seq.new()
+                let _ = seq.beat("Load")
+                for c in [bloodshot.spin.SPIN, bloodshot.spin.RISE, bloodshot.spin.PROOF, bloodshot.spin.QUICK, bloodshot.spin.SAFE, bloodshot.spin.LOGO, bloodshot.spin.LOCK] {
+                    seq.seek((c * 1.0e9).to_u64())
+                    let _ = seq.beat("Cut ${(c * 10.0).to_u64()}")
+                }
+                let long = (bloodshot.spin.TOTAL * 1.0e9).to_u64()
+                seq.seek(long)
+                bloodshot.run_cli(bloodshot.Scene<Cut> {
+                    title: "Blood Transfusion", duration_ns: long, tl: seq.compile_timeline()?
+                    spec: bloodshot.CanvasSpec { width_px: bloodshot.EvenPx(3840u32), height_px: bloodshot.EvenPx(2160u32), ..bloodshot.CanvasSpec.hd1080p60() }
+                    rig: Cut { reel, big, mid, lines }, fonts, audio: [bloodshot.AudioClip.single(sound)]
+                })
+            } catch { e => { std.sys.Stdio.eprintln(e.detail); 1u8 } }
+            source.close()
+            code
+        } catch { e => { std.sys.Stdio.eprintln(e.detail); 1u8 } }
+    }
+}

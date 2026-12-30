@@ -1,0 +1,180 @@
+/// The cut: the path-traced take, the light in the lens, the words, the mix.
+/// TX_REEL is the take at 60 pictures a second, TX_MIX the soundtrack, TX_FONTS the folder of faces.
+namespace bloodshot.film4
+
+priv const W: f32 = 960.0
+priv const H: f32 = 540.0
+priv const TEXT: u8 = 16u8
+priv const WIDE: u8 = 17u8
+
+priv const BONE: ui.Color = ui.Color.srgb(250u8, 244u8, 238u8, 1.0)
+priv const HOT: ui.Color = ui.Color.srgb(255u8, 52u8, 40u8, 1.0)
+priv const BLOOD: ui.Color = ui.Color.srgb(236u8, 14u8, 24u8, 1.0)
+priv const BLACK: ui.Color = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+
+priv fn sat(x: f32) -> f32 { ui.clamp01(x) }
+priv fn ease(x: f32, a: f32, b: f32) -> f32 { bloodshot.pulse.ease(x, a, b) }
+priv fn cube(u: f32) -> f32 { 1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u) }
+
+/// One word: what it says, when it is spoken, whether it is red.
+struct Word { text: str, at: f32, red: bool = false }
+
+/// A row of words that share a baseline and leave together.
+struct Row { face: u8, size: f32, track: f32, x: f32, y: f32, align: f32, out: f32, words: Vec<Word> }
+
+priv fn row(face: u8, size: f32, track: f32, x: f32, y: f32, align: f32, out: f32, move words: Vec<Word>) -> Row { Row { face, size, track, x, y, align, out, words: move words } }
+
+priv fn deck() -> Vec<Row> {
+    let mid: f32 = 480.0
+    let sub: f32 = 492.0
+    [
+        // What is being said, as it is said.
+        row(TEXT, 27.0, -0.005, mid, sub, 0.5, 2.50, [Word { text: "This", at: 0.15 }, Word { text: "is", at: 1.03 }, Word { text: "your", at: 1.16 }, Word { text: "AI", at: 1.42 }, Word { text: "agent.", at: 1.80 }])
+        row(TEXT, 27.0, -0.005, mid, sub, 0.5, 3.88, [Word { text: "Buried", at: 2.62 }, Word { text: "in", at: 3.12 }, Word { text: "junk.", at: 3.32, red: true }])
+        row(TEXT, 27.0, -0.005, mid, sub, 0.5, 5.98, [Word { text: "And", at: 3.92 }, Word { text: "you", at: 4.05 }, Word { text: "pay", at: 4.32 }, Word { text: "for", at: 4.58 }, Word { text: "every", at: 4.90, red: true }, Word { text: "word", at: 5.20, red: true }, Word { text: "of", at: 5.46 }, Word { text: "it.", at: 5.62 }])
+        row(TEXT, 27.0, -0.005, mid, sub, 0.5, 8.22, [Word { text: "So", at: 6.15 }, Word { text: "give", at: 6.33 }, Word { text: "it", at: 6.60 }, Word { text: "a", at: 7.05 }, Word { text: "transfusion.", at: 7.23 }])
+        // The figures, explained in the fewest words that will do.
+        row(TEXT, 46.0, -0.01, 612.0, 96.0, 0.5, 10.86, [Word { text: "Cheaper.", at: 9.55 }])
+        row(TEXT, 19.0, 0.0, 612.0, 126.0, 0.5, 10.86, [Word { text: "$3.31", at: 9.75 }, Word { text: "→", at: 9.85 }, Word { text: "$1.01", at: 9.92 }, Word { text: "for the same code reviews, Claude Haiku 5.5", at: 10.02 }])
+        row(TEXT, 40.0, -0.01, 290.0, 172.0, 0.5, 13.0, [Word { text: "To", at: 11.45 }, Word { text: "clean", at: 11.55 }, Word { text: "each", at: 11.75 }, Word { text: "request.", at: 11.90 }])
+        row(TEXT, 30.0, -0.01, 182.0, 316.0, 0.5, 14.62, [Word { text: "Answers", at: 13.10 }, Word { text: "correct.", at: 13.25 }])
+        row(TEXT, 30.0, -0.01, 778.0, 316.0, 0.5, 14.62, [Word { text: "Just", at: 13.55 }, Word { text: "as", at: 13.82, red: true }, Word { text: "smart.", at: 14.02, red: true }])
+        // The end.
+        row(TEXT, 46.0, -0.015, mid, 448.0, 0.5, 30.0, [Word { text: "Wake", at: 17.78 }, Word { text: "your", at: 18.00 }, Word { text: "agent", at: 18.28 }, Word { text: "up.", at: 18.62, red: true }])
+        row(WIDE, 12.0, 0.16, mid, 480.0, 0.5, 30.0, [Word { text: "CLAUDE CODE", at: 17.25 }, Word { text: "     CODEX", at: 17.40 }, Word { text: "     OPENCODE", at: 17.55 }])
+        row(TEXT, 16.0, 0.02, mid, 507.0, 0.5, 30.0, [Word { text: "github.com/monabji/blood-transfusion", at: 17.45 }])
+        row(WIDE, 9.5, 0.26, mid, 34.0, 0.5, 30.0, [Word { text: "WRITTEN IN BLOOD.", at: 17.35 }, Word { text: "  EVERY FRAME RENDERED IN BLOODSHOT.", at: 17.55 }])
+    ]
+}
+
+struct Set { line: bloodshot.DisplayLine, x: f32, at: f32, red: bool }
+struct Laid { y: f32, size: f32, out: f32, words: Vec<Set>, left: f32, wide: f32 }
+
+struct Cut { reel: bloodshot.VideoPlate, rows: Vec<Laid> }
+
+/// Every word shaped once and set along its row.
+priv fn lay(r: Row) -> Laid needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    let words: Vec<Set> = []
+    let gap = r.size * 0.25 + r.size * r.track
+    let x: f32 = 0.0
+    for w in r.words {
+        let line = bloodshot.DisplayLine.shape(w.text, bloodshot.DisplayFace { slot: r.face, size_pt: r.size, tracking_em: r.track, shape_scale: .Some(1.0) })?
+        let wide = line.width_pt
+        words.push(Set { line: move line, x, at: w.at, red: w.red })
+        x += wide + gap
+    }
+    let wide = x - gap
+    let left = r.x - wide * r.align
+    Laid { y: r.y, size: r.size, out: r.out, words: move words, left, wide }
+}
+
+/// A word surfaces: up out of the dark, red hot, then cooling to its own ink.
+priv fn Laid.draw(l: Laid, mut st: bloodshot.Stage, t: f32, glow: f32) {
+    if t > l.out { return }
+    let away = ease(t, l.out - 0.16, l.out)
+    for w in l.words {
+        let s = t - w.at + 0.04
+        if s <= 0.0 { continue }
+        let cool = ease(s, 0.05, 0.50)
+        let ink = if w.red { bloodshot.mix_color(BONE, BLOOD, ease(s, 0.0, 0.25)) } else { bloodshot.mix_color(HOT, BONE, cool) }
+        let top = if w.red { HOT } else { ink }
+        let light = if glow > 0.0 { glow * (if w.red { 1.0 } else { 0.85 * (1.0 - cool) }) } else { 1.0 }
+        if light < 0.01 { continue }
+        let n = w.line.len().to_f32()
+        w.line.draw_with(mut st, bloodshot.DisplaySpot { x: l.left + w.x, y: l.y, align: 0.0, ink, top_ink: .Some(top), alpha: light * (1.0 - away) }) { i, _n =>
+            let e = cube(sat((s - i.to_f32() / n * 0.10) / 0.22))
+            bloodshot.GlyphPose { alpha: e, dy: (1.0 - e) * l.size * 0.45 - away * l.size * 0.12, pitch_x: (1.0 - e) * 0.9 }
+        }
+    }
+}
+
+priv fn rect(mut st: bloodshot.Stage, x0: f32, y0: f32, x1: f32, y1: f32, ink: ui.Color, a: f32) {
+    if a < 0.002 { return }
+    st.fill_polygon([ui.canvas.Pt { x: x0, y: y0 }, ui.canvas.Pt { x: x1, y: y0 }, ui.canvas.Pt { x: x1, y: y1 }, ui.canvas.Pt { x: x0, y: y1 }], ink, a)
+}
+
+/// Dark under the words, so they read over anything. It lives in a blurred layer and has no edge.
+priv fn Cut.shade(r: Cut, mut st: bloodshot.Stage, t: f32) {
+    for i in 0..r.rows.len() {
+        if i > 8 { break }
+        let l = r.rows[i]
+        let k = ease(t, l.words[0].at - 0.10, l.words[0].at + 0.30) * (1.0 - ease(t, l.out - 0.18, l.out))
+        rect(mut st, l.left - 14.0, l.y - l.size * 0.95, l.left + l.wide + 14.0, l.y + l.size * 0.35, BLACK, 0.66 * k)
+    }
+    let e = ease(t, 17.05, 17.75)
+    rect(mut st, -90.0, 408.0, W + 90.0, H + 90.0, BLACK, 0.80 * e)
+    rect(mut st, -90.0, 372.0, W + 90.0, H + 90.0, BLACK, 0.45 * e)
+}
+
+impl bloodshot.Painter for Cut {
+    fn draw(r: Cut, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v0: ui.View<bloodshot.PreviewMsg>) {
+        let bg = v0.style(ui.Style { bg: .Some(BLACK) })
+        v0.stack("s", ui.Box { style: bg, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+        // One picture for the whole shutter, so the take never doubles.
+        let fr = std.f64.min(sample.frame.to_f64(), 1175.0)
+        let t = (fr / 60.0).to_f32()
+        let all = ui.Rect.new(0.0, 0.0, W, H)
+        stage.video_clipped(r.reel, ((fr * 2.0 + 1.0) * 1.0e9 / 120.0).to_u64(), all, all, ease(t, -0.10, 0.35), false)
+        stage.layered_tri_limit = .Some(32768)
+        stage.layer_begin(v0, bloodshot.gpu.LayerTransform { blur_px: 60.0 })
+        r.shade(mut stage, t)
+        stage.layer_end(v0)
+        for k in 0..2 {
+            stage.layer_begin(v0, bloodshot.gpu.LayerTransform { blur_px: [30.0f32, 8.0][k], blend: .Add })
+            for l in r.rows { l.draw(mut stage, t, [0.42f32, 0.28][k]) }
+            stage.layer_end(v0)
+        }
+        stage.layer_begin(v0, bloodshot.gpu.LayerTransform.identity())
+        // The floor of the end card falls to black, over the figures cut by the edge of the frame.
+        for i in 0..36 {
+            let y = 504.0 + i.to_f32()
+            rect(mut stage, -9.0, y, W + 9.0, y + 1.0, BLACK, ease(y, 503.0, 526.0) * ease(t, 17.05, 17.75))
+        }
+        stage.layer_end(v0)
+        // About a pixel of blur: a layer has hard glyph edges, this rounds them off.
+        stage.layer_begin(v0, bloodshot.gpu.LayerTransform { blur_px: 1.4 })
+        for l in r.rows { l.draw(mut stage, t, 0.0) }
+        stage.layer_end(v0)
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { grain: 0.022, vignette: 0.16, ca_px: 0.6, bloom_threshold: 0.62, bloom_intensity: 0.17, bloom_radius_px: 46.0, halation_intensity: 0.10 })
+    }
+}
+
+priv fn need(name: str) -> str needs { std.sys.Env } fails { bloodshot.Error } {
+    let .Some(s) = std.sys.Env.var(name) else { fail bloodshot.Error { kind: bloodshot.ErrorKind.Host, detail: "set $name" } }
+    s
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try {
+            let dir = need("TX_FONTS")?
+            let fonts: Vec<bloodshot.FontSpec> = []
+            for f in [(TEXT, "text.ttf"), (WIDE, "wide.ttf")] {
+                let path = "$dir/${f.1}"
+                if !bloodshot.register_font_file(path, f.0) { fail bloodshot.Error { kind: bloodshot.ErrorKind.Host, detail: "cannot read $path" } }
+                fonts.push(bloodshot.FontSpec { slot: f.0, spec: path })
+            }
+            let rows: Vec<Laid> = []
+            for r in deck() { rows.push(lay(r)?) }
+            let sound = need("TX_MIX")?
+            let source = bloodshot.VideoSource.open(need("TX_REEL")?)?
+            let reel = source.plate()
+            let code = try {
+                let seq = bloodshot.Seq.new()
+                let _ = seq.beat("Rise")
+                for c in [("Wrap", bloodshot.pulse.WRAP), ("Heart", 5.50f64), ("Burst", bloodshot.pulse.BURST), ("Cheaper", bloodshot.pulse.CHEAP), ("Fast", bloodshot.pulse.FAST), ("Smart", bloodshot.pulse.SMART), ("Wave", bloodshot.pulse.WAVE), ("Name", bloodshot.pulse.NAME)] {
+                    seq.seek((c.1 * 1.0e9).to_u64())
+                    let _ = seq.beat(c.0)
+                }
+                let long = (bloodshot.pulse.TOTAL * 1.0e9).to_u64()
+                seq.seek(long)
+                bloodshot.run_cli(bloodshot.Scene<Cut> {
+                    title: "Blood Transfusion", duration_ns: long, tl: seq.compile_timeline()?, spec: bloodshot.CanvasSpec.hd1080p60()
+                    rig: Cut { reel, rows: move rows }, fonts, audio: [bloodshot.AudioClip.single(sound)]
+                })
+            } catch { e => { std.sys.Stdio.eprintln(e.detail); 1u8 } }
+            source.close()
+            code
+        } catch { e => { std.sys.Stdio.eprintln(e.detail); 1u8 } }
+    }
+}

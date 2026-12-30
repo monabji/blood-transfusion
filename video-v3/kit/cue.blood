@@ -1,0 +1,37 @@
+/// The clock of the film, in seconds from the first picture. Shots, score and type all read it.
+namespace bloodshot.spin
+
+pub const LOAD: f64 = 0.0
+pub const SPIN: f64 = 2.4
+pub const RISE: f64 = 5.6
+pub const PROOF: f64 = 8.0
+pub const LOGO: f64 = 13.4
+pub const TOTAL: f64 = 18.0
+
+/// The hero tube drops home in its fork.
+pub const SEAT: f64 = 1.15
+/// The motor takes hold, and the rotor reaches full speed.
+pub const ENGAGE: f64 = 2.55
+pub const FULL: f64 = 4.25
+/// The three looks of the proof, each with its figure.
+pub const CHEAP: f64 = 8.0
+pub const QUICK: f64 = 9.8
+pub const SAFE: f64 = 11.6
+/// The rotor locks and the name lights.
+pub const LOCK: f64 = 14.6
+
+/// Heartbeats that pulse the chamber light: first and second chamber of each beat.
+pub fn beats() -> [f64; 8] { [11.75, 12.05, 14.6, 14.88, 15.65, 15.93, 16.7, 16.98] }
+
+/// How fast the rotor turns at `t`, from 0 (still) to 1 (full speed).
+pub fn rotor(t: f64) -> f64 {
+    if t < ENGAGE { return 0.0 }
+    if t < FULL { let u = (t - ENGAGE) / (FULL - ENGAGE); return u * u }
+    if t < RISE { return 1.0 }
+    if t < CHEAP { return 0.0 }
+    if t < QUICK { return 1.0 }
+    if t < SAFE { return 0.0 }
+    if t < LOGO + 0.3 { return 1.0 }
+    if t < LOCK { return (LOCK - t) / (LOCK - LOGO - 0.3) }
+    0.0
+}

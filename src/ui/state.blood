@@ -98,7 +98,7 @@ pub fn ui_mode_index(name: str) -> u64 { match name { "balanced" => 1, "aggressi
 pub fn ui_mode_about(ix: u64) -> str {
     match ix {
         1 => "Plus long files",
-        2 => "Cuts most, riskier",
+        2 => "Max token savings",
         _ => "Logs, repeats, junk",
     }
 }
