@@ -1,16 +1,16 @@
 class Transfusion < Formula
   desc "Local, sub-millisecond, prompt-cache-aware LLM proxy for AI coding agents"
   homepage "https://monabji.github.io/blood-transfusion/"
-  version "0.1.0"
+  version "0.2.0"
   license "Apache-2.0"
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/monabji/blood-transfusion/releases/download/v0.1.0/transfusion-v0.1.0-linux-aarch64.tar.gz"
-      sha256 "e466bbb0fd6adaf77c5c327150f4866e6325c65498acf1f28972bd3d96a25d7a"
+      url "https://github.com/monabji/blood-transfusion/releases/download/v0.2.0/transfusion-v0.2.0-linux-aarch64.tar.gz"
+      sha256 "2453a38cb2c9e54fcbffb3e28bf253ea7c2094b8ae08f0edb1c126630159f860"
     else
-      url "https://github.com/monabji/blood-transfusion/releases/download/v0.1.0/transfusion-v0.1.0-linux-x86_64.tar.gz"
-      sha256 "d8b61e351169d95ea7040f2dfdf0c14b009fdeab31955f903ea244151b07895f"
+      url "https://github.com/monabji/blood-transfusion/releases/download/v0.2.0/transfusion-v0.2.0-linux-x86_64.tar.gz"
+      sha256 "14a7d0b3cc6d2a7d5f46121fef5bef20c95d49b56ed2ff7c9308ab9be506b1cf"
     end
   end
 
