@@ -766,3 +766,29 @@ test "failure words are found in any case at every offset around the scan width"
     assert failure_offsets("status\":200, \"status\":\"ok\", expected start stats train fact pair statusCode").len() == 0u64
     assert failure_offsets("level\":30, \"level\":\"info\", \"level\":4, level up 50, severity\":10, \"ok\":true, \"success\":true, ok false, token, time, reference, deny, level").len() == 0u64
 }
+
+test "listing tools compact large path lists and pip/uv install progress collapses while keeping errors" {
+    let paths = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 160u64 {
+        paths.push_str("src/components/module_$i/index.ts\n")
+        i += 1u64
+    }
+    let list_raw = paths.into_str_lossy()
+    for tool in ["glob", "Glob", "find_files", "list_dir"] {
+        let out = compact_logs(CompressInput { tool_name: tool.clone(), meta_known: true, content: list_raw.clone() })
+        assert out.changed && out.pass_name == "logs" && out.comp_text.len() * 2u64 < list_raw.len()
+    }
+
+    let pip = std.bytes.Bytes.new()
+    let p: u64 = 0u64
+    while p < 90u64 {
+        pip.push_str("Collecting pkg-$p>=1.0.0\n  Using cached pkg_$p-1.0.0-py3-none-any.whl (24 kB)\nRequirement already satisfied: dep-$p in /venv/lib/site-packages\n")
+        p += 1u64
+    }
+    pip.push_str("ERROR: Could not find a version that satisfies the requirement broken-pkg\n")
+    let pip_raw = pip.into_str_lossy()
+    let pip_out = bash_logs(pip_raw)
+    assert pip_out.changed && pip_out.comp_text.len() * 2u64 < pip_raw.len()
+    assert pip_out.comp_text.contains("ERROR: Could not find a version that satisfies the requirement broken-pkg")
+}

@@ -10,6 +10,7 @@ priv enum ToolRules {
     Balanced,
     BalancedV3,
     BalancedV4,
+    BalancedV5,
     Aggressive,
 }
 
@@ -24,6 +25,11 @@ priv fn tool_top_desc_cap(rules: ToolRules, profile: ToolProfile) -> u64 {
         .Balanced => 160u64,
         .BalancedV3 => 260u64,
         .BalancedV4 => if profile == ToolProfile.Edit { 220u64 } else { 120u64 },
+        .BalancedV5 => match profile {
+            .Edit => 200u64,
+            .Mcp => 80u64,
+            _ => 96u64,
+        },
         .Aggressive => 100u64,
     }
 }
@@ -35,6 +41,11 @@ priv fn tool_prop_desc_cap(rules: ToolRules, profile: ToolProfile) -> u64 {
         .Balanced => 80u64,
         .BalancedV3 => 96u64,
         .BalancedV4 => if profile == ToolProfile.Edit { 80u64 } else { 56u64 },
+        .BalancedV5 => match profile {
+            .Edit => 72u64,
+            .Mcp => 24u64,
+            _ => 44u64,
+        },
         .Aggressive => 50u64,
     }
 }
@@ -295,6 +306,9 @@ priv fn is_droppable_schema_key(k: str, kind: std.json.Kind, rules: ToolRules) -
         return true
     }
     if rules == ToolRules.BalancedV4 && k == "examples" { return true }
+    if rules == ToolRules.BalancedV5 {
+        return k == r#"$schema"# || k == "examples" || (k == "title" && kind is .Str)
+    }
     if rules != ToolRules.Aggressive {
         return false
     }
@@ -331,6 +345,7 @@ priv fn note_unique_key(mut small: [str], mut count: u64, mut large: Option<std.
 priv enum ToolProfile {
     Ordinary,
     Edit,
+    Mcp,
     Custom,
 }
 
@@ -341,9 +356,14 @@ priv fn tool_is_edit(name: str) -> bool {
         || n == "view_file" || n == "write" || n == "write_file" || n == "notebookedit"
 }
 
+priv fn tool_is_mcp(name: str) -> bool {
+    let n = ascii_lower_str(name)
+    n.starts_with("mcp__")
+}
+
 /// Look ahead only at direct fields on a copy of the cursor. Both descriptions and
 /// parameter schemas can precede the name and type. The writer still validates every key.
-priv fn tool_profile(cursor: std.json.Pull) -> ToolProfile fails { std.json.Bad } {
+priv fn tool_profile(cursor: std.json.Pull, detect_mcp: bool) -> ToolProfile fails { std.json.Bad } {
     let scan = cursor
     let profile = ToolProfile.Ordinary
     let named = false
@@ -353,7 +373,12 @@ priv fn tool_profile(cursor: std.json.Pull) -> ToolProfile fails { std.json.Bad 
         let key = std.json.key_str(k)?
         if key == "name" && scan.peek_kind()? is .Str {
             named = true
-            if tool_is_edit(scan.read_str()?) { profile = ToolProfile.Edit }
+            let nm = scan.read_str()?
+            if tool_is_edit(nm) {
+                profile = ToolProfile.Edit
+            } else if detect_mcp && tool_is_mcp(nm) {
+                profile = ToolProfile.Mcp
+            }
         } else if key == "type" && scan.peek_kind()? is .Str {
             typed = true
             if scan.read_str()? == "custom" { return ToolProfile.Custom }
@@ -364,7 +389,24 @@ priv fn tool_profile(cursor: std.json.Pull) -> ToolProfile fails { std.json.Bad 
     profile
 }
 
+/// Strips redundant `"Optional. "` / `"Required. "` prefixes from JSON Schema property descriptions
+/// under `BalancedV5`, since JSON Schema already carries `"required":[...]` alongside `properties`.
+priv fn strip_schema_opt_req_prefix(move raw: str) -> str {
+    let b: [u8] = raw
+    let tr = trim_ascii_slice(b)
+    for pref in ["optional. ", "required. ", "optional: ", "required: "] {
+        if tr.len > pref.len() + 6u64 && match_ci_at(tr, 0u64, pref) {
+            return std.text.from_utf8_lossy(trim_ascii_slice(tr[pref.len()..tr.len]))
+        }
+    }
+    move raw
+}
+
 priv fn tool_description_v4(move raw: str, cap: u64, profile: ToolProfile) -> str {
+    tool_description_v4_inner(move raw, cap, profile, false, false)
+}
+
+priv fn tool_description_v4_inner(move raw: str, cap: u64, profile: ToolProfile, v5: bool, is_top: bool) -> str {
     if profile == ToolProfile.Custom || bytes_contains_ci(raw, b"declare const tools:")
         || bytes_contains_ci(raw, b"```ts") {
         return move raw
@@ -372,8 +414,28 @@ priv fn tool_description_v4(move raw: str, cap: u64, profile: ToolProfile) -> st
     if sys_has_prohibition(raw) {
         if raw.len() <= cap { return compact_description_text(move raw, cap) }
         let req = sys_required_sentences(raw, cap)
-        if req.len() > cap + 60u64 {
-            return compact_description_text(move req, cap + 60u64)
+        // For top-level tool descriptions in v5, preserve a brief opening clause if a buried
+        // prohibition sentence displaced sentence #1 (e.g. "Updates a file... It must be RGB...").
+        if v5 && is_top {
+            let rb: [u8] = raw
+            let first_tr = trim_ascii_slice(rb)
+            let req_b: [u8] = req
+            if first_tr.len >= 12u64 && !bytes_starts_with(req_b, first_tr[0u64..12u64]) {
+                let lead = std.bytes.Bytes.with_capacity(64u64)
+                if sys_push_clause(mut lead, first_tr, 44u64) && lead.len() > 0u64 {
+                    let last_b = lead.view_of()[lead.len() - 1u64]
+                    if last_b != 46u8 && last_b != 33u8 && last_b != 63u8 {
+                        lead.push_str(";")
+                    }
+                    lead.push_byte(32u8)
+                    lead.push_bytes(req_b)
+                    req = lead.into_str_lossy()
+                }
+            }
+        }
+        let slack: u64 = if v5 && profile == ToolProfile.Mcp { 36u64 } else if v5 { 56u64 } else { 60u64 }
+        if req.len() > cap + slack {
+            return compact_description_text(move req, cap + slack)
         }
         return move req
     }
@@ -400,9 +462,10 @@ priv fn write_minified_json_value(
             let seen_keys: [str; 8] = ["", "", "", "", "", "", "", ""]
             let key_count: u64 = 0u64
             let seen_map: Option<std.Map<str, bool>> = .None
-            let profile = if rules == ToolRules.BalancedV4 && (ctx == ToolSchemaCtx.ToolObj
+            let v4_plus = rules == ToolRules.BalancedV4 || rules == ToolRules.BalancedV5
+            let profile = if v4_plus && (ctx == ToolSchemaCtx.ToolObj
                 || ctx == ToolSchemaCtx.ToolFuncObj || ctx == ToolSchemaCtx.FuncDecl) {
-                tool_profile(p)?
+                tool_profile(p, rules == ToolRules.BalancedV5)?
             } else { inherited }
             let first: bool = true
             while true {
@@ -421,25 +484,44 @@ priv fn write_minified_json_value(
                 out.push_byte(58u8) // ':'
                 if ctx == ToolSchemaCtx.SchemaObj && is_droppable_schema_key(key_str, p.peek_kind()?, rules) {
                     // Validate even discarded subtrees. Roll back the separator too,
-                    // except when a v4 annotation contains an actual usage directive.
+                    // except when a v4/v5 annotation contains an actual usage directive.
                     let start = out.len()
                     write_minified_json_value(mut p, mut out, depth + 1u64, ToolSchemaCtx.LiteralSubtree, 0u64, rules, ToolProfile.Ordinary)?
                     let value = out.view_range(start, out.len())
-                    if rules == ToolRules.BalancedV4 && (sys_has_prohibition(value) || bytes_contains(value, b"@")) {
+                    if v4_plus && key_str != r#"$schema"# && (sys_has_prohibition(value) || bytes_contains(value, b"@")) {
                         first = false
                     } else {
                         out.truncate(member_start)
                     }
                     continue
                 }
+                // In v5, drop empty schema descriptions and redundant root schema descriptions
+                // (e.g. "Request message for SearchThreads RPC.") unless they carry a prohibition or @tag.
+                if rules == ToolRules.BalancedV5 && ctx == ToolSchemaCtx.SchemaObj
+                    && key_str == "description" && p.peek_kind()? is .Str
+                {
+                    let desc_s = p.read_str()?
+                    let trimmed_d = trim_ascii_slice(desc_s)
+                    let drop_root = depth == 2u64 && !sys_has_prohibition(trimmed_d) && !bytes_contains(trimmed_d, b"@")
+                    if trimmed_d.len == 0u64 || drop_root {
+                        out.truncate(member_start)
+                        continue
+                    }
+                    first = false
+                    let dcap = if depth <= 2u64 { tool_top_desc_cap(rules, profile) } else { tool_prop_desc_cap(rules, profile) }
+                    let cleaned = if depth > 2u64 { strip_schema_opt_req_prefix(move desc_s) } else { move desc_s }
+                    let min_s = tool_description_v4_inner(move cleaned, dcap, profile, true, false)
+                    std.json.push_str(mut out, min_s)
+                    continue
+                }
                 first = false
                 let child_ctx: ToolSchemaCtx = ToolSchemaCtx.LiteralSubtree
                 let child_desc_cap: u64 = 0u64
                 if ctx == ToolSchemaCtx.LiteralSubtree || (is_literal_subtree_key(key_str)
-                    && !(rules == ToolRules.BalancedV4 && ctx == ToolSchemaCtx.PropertiesMap)) {
+                    && !(v4_plus && ctx == ToolSchemaCtx.PropertiesMap)) {
                     child_ctx = ToolSchemaCtx.LiteralSubtree
                 } else if ctx == ToolSchemaCtx.ToolObj {
-                    if rules == ToolRules.BalancedV4 && key_str == "tools" && p.peek_kind()? is .Array {
+                    if v4_plus && key_str == "tools" && p.peek_kind()? is .Array {
                         child_ctx = ToolSchemaCtx.RootArray
                     } else if key_str == "function" {
                         child_ctx = ToolSchemaCtx.ToolFuncObj
@@ -499,8 +581,8 @@ priv fn write_minified_json_value(
         .Str => {
             let s = p.read_str()?
             if desc_cap > 0u64 {
-                let min_s = if rules == ToolRules.BalancedV4 {
-                    tool_description_v4(move s, desc_cap, inherited)
+                let min_s = if rules == ToolRules.BalancedV4 || rules == ToolRules.BalancedV5 {
+                    tool_description_v4_inner(move s, desc_cap, inherited, rules == ToolRules.BalancedV5, depth <= 3u64)
                 } else if rules == ToolRules.LegacyV1 {
                     compact_description_source("", move s, desc_cap)
                 } else {
@@ -588,9 +670,16 @@ pub fn minify_tools_json_balanced_v3(tools_raw: [u8]) -> Option<Vec<u8>> {
     minify_tools_json_with_rules(tools_raw, ToolRules.BalancedV3)
 }
 
-/// Balanced v4 for newly pinned sessions. Preserves custom API declarations.
+/// Balanced v4 for sessions pinned to `tools_bal_v4`. Preserves custom API declarations.
 pub fn minify_tools_json_balanced_v4(tools_raw: [u8]) -> Option<Vec<u8>> {
     minify_tools_json_with_rules(tools_raw, ToolRules.BalancedV4)
+}
+
+/// Balanced v5 for newly pinned sessions (`tools_bal_v5`). Drops `$schema`, `title`, empty/redundant
+/// root schema descriptions without prohibitions, and tightens MCP tool prose while keeping edit
+/// tools, custom API declarations, and every validation keyword intact.
+pub fn minify_tools_json_balanced_v5(tools_raw: [u8]) -> Option<Vec<u8>> {
+    minify_tools_json_with_rules(tools_raw, ToolRules.BalancedV5)
 }
 
 priv fn minify_tools_json_with_rules(tools_raw: [u8], rules: ToolRules) -> Option<Vec<u8>> {
@@ -717,6 +806,11 @@ pub fn minify_tool_addition_json_balanced_v3(raw_obj: [u8]) -> Option<Vec<u8>> {
 /// Balanced v4 for the same definitions carried by Anthropic tool additions.
 pub fn minify_tool_addition_json_balanced_v4(raw_obj: [u8]) -> Option<Vec<u8>> {
     minify_tool_addition_json_with_rules(raw_obj, ToolRules.BalancedV4)
+}
+
+/// Balanced v5 for inline tool definitions carried by Anthropic tool additions.
+pub fn minify_tool_addition_json_balanced_v5(raw_obj: [u8]) -> Option<Vec<u8>> {
+    minify_tool_addition_json_with_rules(raw_obj, ToolRules.BalancedV5)
 }
 
 priv fn minify_tool_addition_json_with_rules(raw_obj: [u8], rules: ToolRules) -> Option<Vec<u8>> {

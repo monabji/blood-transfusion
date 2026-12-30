@@ -1741,31 +1741,49 @@ test "new sessions keep prohibitions, units, whitespace and tool_addition litera
         let bodies: [str; 2] = [w4b_rules_body(1u64, tools, add), w4b_rules_body(2u64, tools, add)]
         let cases: [(transfusion.compress.CompressionMode, str); 3] = [
             (.Safe, "tools_raw;sys_raw;"),
-            (.Balanced, "tools_bal_v4;sys_bal_v3;"),
-            (.Aggressive, "tools_agg_v2;sys_agg_v3;"),
+            (.Balanced, "tools_bal_v5;sys_bal_v4;"),
+            (.Aggressive, "tools_agg_v2;sys_agg_v4;"),
         ]
         for (mode, pinned) in cases {
             // The legacy compactor really does lose the approval rule here, so the checks below are not vacuous.
             let .Some(lossy) = transfusion.compress.compact_system_text(w4b_rules_prompt("prod"), mode) else { assert false; return }
             assert !lossy.comp_text.contains("without explicit user approval")
-            // The v3 system compactor never drops MCP approval rules or units.
+            // The v3 and v4 system compactors never drop MCP approval rules, numeric units, or unrelated prose whitespace.
             if mode == transfusion.compress.CompressionMode.Balanced || mode == transfusion.compress.CompressionMode.Aggressive {
                 if transfusion.compress.compact_system_text_v3(w4b_rules_prompt("prod"), mode) is .Some(v3_out) {
                     assert v3_out.comp_text.contains("NEVER call deploy_prod without explicit user approval.")
                     assert v3_out.comp_text.contains("5 MiB")
                 }
+                let .Some(v4_out) = transfusion.compress.compact_system_text_v4(w4b_rules_prompt("prod"), mode) else { assert false; return }
+                assert v4_out.comp_text.contains("You are   an agent.\n\n\n\n# Rules\n\n***\n\n\t- Wait  30 s,   not 30 ms.  \n")
+                assert v4_out.comp_text.contains("NEVER call deploy_prod without explicit user approval.")
+                assert v4_out.comp_text.contains("Uploads are capped at 5 MiB   (not 5 MB) per 30 s.")
             }
             let want: [str; 2] = [bodies[0].clone(), bodies[1].clone()]
             if mode == transfusion.compress.CompressionMode.Balanced {
-                let .Some(mt) = transfusion.compress.minify_tools_json_balanced_v4(tools) else { assert false; return }
-                let .Some(ma) = transfusion.compress.minify_tool_addition_json_balanced_v4(add) else { assert false; return }
+                let .Some(mt) = transfusion.compress.minify_tools_json_balanced_v5(tools) else { assert false; return }
+                let .Some(ma) = transfusion.compress.minify_tool_addition_json_balanced_v5(add) else { assert false; return }
+                let .Some(sp1) = transfusion.compress.compact_system_text_v4(w4b_rules_prompt("prod"), mode) else { assert false; return }
+                let .Some(sp2) = transfusion.compress.compact_system_text_v4(w4b_rules_prompt("late"), mode) else { assert false; return }
                 let (mts, mas) = (std.text.from_utf8_lossy(mt.view_of()), std.text.from_utf8_lossy(ma.view_of()))
-                want = [w4b_rules_body(1u64, mts, mas), w4b_rules_body(2u64, mts, mas)]
+                want = [
+                    w4b_rules_body(1u64, mts, mas).replace(w4b_json_str(w4b_rules_prompt("prod")), w4b_json_str(sp1.comp_text)),
+                    w4b_rules_body(2u64, mts, mas)
+                        .replace(w4b_json_str(w4b_rules_prompt("prod")), w4b_json_str(sp1.comp_text))
+                        .replace(w4b_json_str(w4b_rules_prompt("late")), w4b_json_str(sp2.comp_text)),
+                ]
             } else if mode == transfusion.compress.CompressionMode.Aggressive {
                 let .Some(mt) = transfusion.compress.minify_tools_json(tools) else { assert false; return }
                 let .Some(ma) = transfusion.compress.minify_tool_addition_json(add, mode) else { assert false; return }
+                let .Some(sp1) = transfusion.compress.compact_system_text_v4(w4b_rules_prompt("prod"), mode) else { assert false; return }
+                let .Some(sp2) = transfusion.compress.compact_system_text_v4(w4b_rules_prompt("late"), mode) else { assert false; return }
                 let (mts, mas) = (std.text.from_utf8_lossy(mt.view_of()), std.text.from_utf8_lossy(ma.view_of()))
-                want = [w4b_rules_body(1u64, mts, mas), w4b_rules_body(2u64, mts, mas)]
+                want = [
+                    w4b_rules_body(1u64, mts, mas).replace(w4b_json_str(w4b_rules_prompt("prod")), w4b_json_str(sp1.comp_text)),
+                    w4b_rules_body(2u64, mts, mas)
+                        .replace(w4b_json_str(w4b_rules_prompt("prod")), w4b_json_str(sp1.comp_text))
+                        .replace(w4b_json_str(w4b_rules_prompt("late")), w4b_json_str(sp2.comp_text)),
+                ]
             }
             let db = dir.join("${transfusion.compress.compression_mode_name(mode)}.sqlite")?
             for later in [mode, .Safe, .Balanced, .Aggressive] {
@@ -1829,11 +1847,13 @@ test "system, tools and tool_addition prefixes survive 15 turns with two restart
         }
         let all: [str] = bodies.view_of()
         // (first mode, mode after the second restart, tools policy, system policy, pinned by an earlier release)
-        let cases: [(transfusion.compress.CompressionMode, transfusion.compress.CompressionMode, str, str, bool); 9] = [
+        let cases: [(transfusion.compress.CompressionMode, transfusion.compress.CompressionMode, str, str, bool); 11] = [
             (.Passthrough, .Passthrough, "", "", false),
             (.Safe, .Aggressive, "tools_raw", "sys_raw", false),
-            (.Balanced, .Aggressive, "tools_bal_v4", "sys_bal_v3", false),
-            (.Aggressive, .Balanced, "tools_agg_v2", "sys_agg_v3", false),
+            (.Balanced, .Aggressive, "tools_bal_v5", "sys_bal_v4", false),
+            (.Aggressive, .Balanced, "tools_agg_v2", "sys_agg_v4", false),
+            (.Balanced, .Aggressive, "tools_bal_v4", "sys_bal_v3", true),
+            (.Aggressive, .Balanced, "tools_agg_v2", "sys_agg_v3", true),
             (.Balanced, .Aggressive, "tools_bal_v3", "sys_bal_v2", true),
             (.Aggressive, .Balanced, "tools_agg_v2", "sys_agg_v2", true),
             (.Safe, .Aggressive, "tools_raw", "sys_safe_v1", true),
@@ -1853,6 +1873,7 @@ test "system, tools and tool_addition prefixes survive 15 turns with two restart
             assert w4b_pinned(db)? == (if raw { "" } else { "$tools_name;$sys_name;" })
             let tools_on: bool = !raw && tools_name != "tools_raw"
             let sys_on: bool = !raw && sys_name != "sys_raw"
+            let sys_v4: bool = sys_name == "sys_bal_v4" || sys_name == "sys_agg_v4"
             let sys_v3: bool = sys_name == "sys_bal_v3" || sys_name == "sys_agg_v3"
             let sys_v2: bool = sys_name == "sys_bal_v2" || sys_name == "sys_agg_v2"
             let points: Vec<BenchPoint> = []
@@ -1870,7 +1891,7 @@ test "system, tools and tool_addition prefixes survive 15 turns with two restart
                 // Savings are credited once: on the pinning turn or where a block first appears. A session
                 // pinned by an earlier release was already credited for its first turn.
                 let pinning: bool = turn == 1u64 && !legacy
-                // Both v2 and v3 preserve this MCP text verbatim.
+                // v2 and v3 preserve this MCP text verbatim; v1 and v4 compact it.
                 let sys_turn_hit: bool = if sys_v2 || sys_v3 { pinning } else { pinning || turn == 2u64 || turn == 9u64 }
                 assert (x.saved.system > 0u64) == (sys_on && sys_turn_hit)
                 assert (x.saved.tools > 0u64) == (tools_on && (pinning || turn == 2u64 || turn == 7u64))
@@ -1879,7 +1900,9 @@ test "system, tools and tool_addition prefixes survive 15 turns with two restart
                 let core_text = w4b_core_prompt()
                 let mcp_text = w4b_mcp_prompt("alpha")
                 if sys_on {
-                    let core_opt = if sys_v3 {
+                    let core_opt = if sys_v4 {
+                        transfusion.compress.compact_system_text_v4(core_text, mode)
+                    } else if sys_v3 {
                         transfusion.compress.compact_system_text_v3(core_text, mode)
                     } else if sys_v2 {
                         transfusion.compress.compact_system_text_v2(core_text, mode)
@@ -1887,7 +1910,9 @@ test "system, tools and tool_addition prefixes survive 15 turns with two restart
                         transfusion.compress.compact_system_text(core_text, mode)
                     }
                     if core_opt is .Some(core) { core_text = core.comp_text.clone() }
-                    let mcp_opt = if sys_v3 {
+                    let mcp_opt = if sys_v4 {
+                        transfusion.compress.compact_system_text_v4(mcp_text, mode)
+                    } else if sys_v3 {
                         transfusion.compress.compact_system_text_v3(mcp_text, mode)
                     } else if sys_v2 {
                         transfusion.compress.compact_system_text_v2(mcp_text, mode)
@@ -1906,7 +1931,9 @@ test "system, tools and tool_addition prefixes survive 15 turns with two restart
                     let add_raw = w4b_addition("alpha_tool")
                     let add: str = add_raw.clone()
                     if tools_on {
-                        let m_opt = if tools_name == "tools_bal_v4" {
+                        let m_opt = if tools_name == "tools_bal_v5" {
+                            transfusion.compress.minify_tool_addition_json_balanced_v5(add_raw)
+                        } else if tools_name == "tools_bal_v4" {
                             transfusion.compress.minify_tool_addition_json_balanced_v4(add_raw)
                         } else if tools_name == "tools_bal_v3" {
                             transfusion.compress.minify_tool_addition_json_balanced_v3(add_raw)
@@ -3191,14 +3218,14 @@ test "Claude Code user reminder catalog compacts from turn one and survives a re
         defer std.r#test.TempDir.close(move dir)?
         let db = dir.join("skills.sqlite")?
         let catalog = prefix_skills_catalog("deploy")
-        let .Some(min) = transfusion.compress.compact_system_text_v3(catalog, .Balanced) else { assert false; return }
+        let .Some(min) = transfusion.compress.compact_system_text_v4(catalog, .Balanced) else { assert false; return }
         let block = "{\"text\":${w4b_json_str(catalog)},\"type\":\"text\",\"cache_control\":{\"type\":\"ephemeral\"}}"
         let first = "{\"messages\":[{\"role\":\"user\",\"content\":[$block,{\"type\":\"text\",\"text\":\"review\"}]}]}"
         let next = first.replace("]}]}", "]},{\"role\":\"assistant\",\"content\":\"ok\"},{\"role\":\"user\",\"content\":\"again\"}]}")
         let scan = scan_llm_request(.AnthropicMessages, first, "")
         assert scan.system_spans.len() == 1u64 && scan.latest_user_spans.len() == 1u64
         let sent = w4b_lifetime(db, .AnthropicMessages, .Balanced, [first.clone(), next.clone()])
-        assert w4b_pinned(db)? == "sys_bal_v3;"
+        assert w4b_pinned(db)? == "sys_bal_v4;"
         assert !sent[0].fail_open && !sent[1].fail_open
         assert sent[0].text == first.replace(w4b_json_str(catalog), w4b_json_str(min.comp_text))
         assert save_first_extends(sent[0].text, sent[1].text)
@@ -3219,12 +3246,12 @@ test "Codex additional_tools pins tools without a top-level array and preserves 
         defer std.r#test.TempDir.close(move dir)?
         let db = dir.join("codex.sqlite")?
         let tools = prefix_codex_tools("shell")
-        let .Some(min) = transfusion.compress.minify_tools_json_balanced_v4(tools) else { assert false; return }
+        let .Some(min) = transfusion.compress.minify_tools_json_balanced_v5(tools) else { assert false; return }
         let head = "{\"model\":\"gpt-6.3-astra\",\"input\":[${prefix_codex_item(tools)},{\"role\":\"user\",\"content\":\"go\"}"
         let first = "$head]}"
         let next = "$head,{\"role\":\"assistant\",\"content\":\"ok\"},{\"role\":\"user\",\"content\":\"again\"}]}"
         let sent = w4b_lifetime(db, .OpenAiResponses, .Balanced, [first.clone(), next.clone()])
-        assert w4b_pinned(db)? == "tools_bal_v4;sys_bal_v3;"
+        assert w4b_pinned(db)? == "tools_bal_v5;sys_bal_v4;"
         assert !sent[0].fail_open && !sent[1].fail_open
         assert sent[0].text == first.replace(tools, std.text.from_utf8_lossy(min.view_of()))
         assert sent[0].text.contains("declare const tools: { ${"execute(code: string): Promise<Result>;  ".repeat(8u64)} }")
@@ -3285,7 +3312,7 @@ test "shared prompt memos isolate policy and exact bytes while crediting each ne
     assert c.rewritten != a.rewritten
     let st = std.sync.Mutex.into_inner(move mu)
     assert st.snapshots.len() == 4u64
-    for key in ["$SPAN_MIN_MEMO_KEY:sys_bal_v3:${sha256_hex(system)}", "$TOOLS_MIN_MEMO_KEY:tools_bal_v4:${sha256_hex(tools)}"] {
+    for key in ["$SPAN_MIN_MEMO_KEY:sys_bal_v4:${sha256_hex(system)}", "$TOOLS_MIN_MEMO_KEY:tools_bal_v5:${sha256_hex(tools)}"] {
         let .Some(entry) = snapshot_lru_get_latest(mut st.snapshots, make_snapshot_cache_key("", key)) else { assert false; return }
         assert entry.session_id == "" && entry.content.len() > 0u64
     }
@@ -3384,4 +3411,38 @@ test "a new tool addition earns savings even when another session warmed its mem
         assert replay.pass_savings.tools == 0u64 && replay.replayed_stripped_bytes >= expected
     }
     let _ = std.sync.Mutex.into_inner(move mu)
+}
+
+test "Codex built-in initial additional_tools stays verbatim for global cache while v4 user reminders compact" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = dir.join("codex-global.sqlite")?
+        let desc = "Wait for async input from the user cleanly. ".repeat(40u64)
+        let builtin = "[{\"type\":\"namespace\",\"name\":\"functions\",\"description\":\"\",\"tools\":[{\"type\":\"custom\",\"name\":\"exec\",\"description\":\"declare const tools: {}\"},{\"type\":\"function\",\"name\":\"request_user_input_async\",\"description\":\"$desc\"}]}]"
+        let head = "{\"model\":\"gpt-6.3-astra\",\"input\":[${prefix_codex_item(builtin)},{\"role\":\"user\",\"content\":\"fix parser\"}"
+        let t1 = "$head]}"
+        let t2 = "$head,{\"role\":\"assistant\",\"content\":\"ok\"},{\"role\":\"user\",\"content\":\"next\"}]}"
+        let sent = w4b_lifetime(db, .OpenAiResponses, .Balanced, [t1.clone(), t2.clone()])
+        assert !sent[0].fail_open && !sent[1].fail_open
+        // Standard built-in additional_tools <= 32KB stays verbatim across turns to keep OpenAI global cache.
+        assert sent[0].text == t1 && sent[1].text == t2
+        let cold = w4b_lifetime(db, .OpenAiResponses, .Balanced, [t2.clone()])
+        assert cold[0].text == t2
+
+        // Claude Code v4 user reminders (deferred tools & agent types) compact from turn one.
+        let deferred = std.bytes.Bytes.new()
+        deferred.push_str("<system-reminder>\nThe following deferred tools are now available via ToolSearch:\nCronCreate\n")
+        for i in 0..35 { deferred.push_str("mcp__claude_ai_Gmail__action_$i\n") }
+        deferred.push_str("</system-reminder>")
+        let def_str = deferred.into_str_lossy()
+        let req = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${w4b_json_str(def_str)}},{\"type\":\"text\",\"text\":\"hi\"}]}]}"
+        let mu = std.sync.Mutex.new(PrefixCacheState.new(64u64, 4_194_304u64))
+        let res = process_request_prefix_mode(.AnthropicMessages, req, "", "", .Balanced, mu, .None)
+        let _ = std.sync.Mutex.into_inner(move mu)
+        let .Some(out) = res.rewritten else { assert false; return }
+        let out_s = std.text.from_utf8_lossy(out.view_of())
+        assert out_s.contains("CronCreate") && out_s.contains("mcp__claude_ai_Gmail__<name>: action_0, action_1")
+        assert out_s.len() < req.len() - 400u64
+    }
 }

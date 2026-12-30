@@ -83,6 +83,8 @@ pub struct PromptSpan {
     pub is_new: bool,
     // Older policies never touched skills delivered inside a user message.
     priv user_reminder: bool = false,
+    // v4+ also compacts MCP instructions and agent-type catalogs inside user reminders.
+    priv user_reminder_v4: bool = false,
 }
 
 /// Result of a single-pass `std.json.Pull` scan over an LLM request body.
@@ -109,8 +111,6 @@ pub struct ScannedRequest {
     pub last_decoded_span_end: u64 = 0,
     pub last_decoded_bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
     pub fail_open: bool = false,
-    /// One-hour `cache_control` values of the newest messages, to be sent with a five-minute lifetime.
-    priv hour_markers: Vec<(u64, u64)> = [],
 }
 
 /// Everything the conversation scan learns beside `tool_result` targets. Span lists only ever grow, so
@@ -977,13 +977,17 @@ priv fn scan_tool_result_array_content(
     // Only the Codex cat format needs to know the arity before inspecting the first
     // element. For multimodal results walk each object once, skipping source.data in
     // place. An image still counts toward the block index and disables file snapshots.
-    if meta.codex_cat {
+    let codex_two_part = meta.codex_cat || meta.codex_exec
+    if codex_two_part {
         let check = p
-        for _ in 0..2u64 {
-            if check.next_elem_kind()? is .None { return true }
+        let elems = 0u64
+        while elems < 3u64 {
+            if check.next_elem_kind()? is .None { break }
             check.skip_value()?
+            elems += 1u64
         }
-        if check.next_elem_kind()? is .Some(_) { return true }
+        if meta.codex_cat && elems != 2u64 { return true }
+        if meta.codex_exec && elems != 2u64 { codex_two_part = false }
     }
     let user_images = route == .OpenAiChatCompletions && tool_use_id.len() == 0u64
     let source_key = if route == .AnthropicMessages { "source" } else { "image_url" }
@@ -1035,12 +1039,18 @@ priv fn scan_tool_result_array_content(
                         save_previous_decode(mut ctx_meta, targets, mut target_scratch)
                         let ls = skip_json_ws(arr_raw, p.offset())
                         let decoded = p.read_str_bytes(mut target_scratch)?
-                        if meta.codex_cat {
+                        if codex_two_part {
                             if elem_idx == 0u64 {
-                                if decoded.len > 128u64 { return true }
-                                let text = std.text.from_utf8_lossy(decoded)
-                                codex_header = text.starts_with("Script completed\nWall time ") && text.ends_with(" seconds\nOutput:\n")
-                            } else if !codex_header || starts_with_bytes(decoded, b"Warning: truncated output") {
+                                if decoded.len > 128u64 {
+                                    if meta.codex_cat { return true }
+                                    codex_two_part = false
+                                } else {
+                                    let text = std.text.from_utf8_lossy(decoded)
+                                    codex_header = text.starts_with("Script completed")
+                                        && (text == "Script completed" || (text.starts_with("Script completed\nWall time ") && text.ends_with(" seconds\nOutput:\n")))
+                                    if !codex_header && meta.codex_cat { return true }
+                                }
+                            } else if meta.codex_cat && (!codex_header || starts_with_bytes(decoded, b"Warning: truncated output")) {
                                 return true
                             }
                         }
@@ -1066,9 +1076,14 @@ priv fn scan_tool_result_array_content(
                 type_count == 1u64
                 && text_count == 1u64
                 && (el_type == "text" || el_type == "input_text" || el_type == "output_text")
-            if meta.codex_cat {
-                if !is_text_el || el_type != "input_text" { return true }
-                if elem_idx == 0u64 { elem_idx += 1u64; continue }
+            if codex_two_part && codex_header {
+                if !is_text_el || el_type != "input_text" {
+                    if meta.codex_cat { return true }
+                    codex_two_part = false
+                } else if elem_idx == 0u64 {
+                    elem_idx += 1u64
+                    continue
+                }
             }
             if el_type == image_type && image.len() > 0u64 && text_count == 0u64
                 && !meta.has_explicit_range && !meta.has_sensitive_path && !meta.ambiguous_path {
@@ -1102,7 +1117,7 @@ priv fn scan_tool_result_array_content(
         ctx_meta.last_decoded_tidx = Option.Some(first_target)
         ctx_meta.last_decoded_span_start = targets[first_target].span_start
         ctx_meta.last_decoded_span_end = targets[first_target].span_end
-    } else if !meta.codex_cat {
+    } else if !(codex_two_part && codex_header) {
         for idx in first_target..targets.len() { targets[idx].is_multi_part = true }
     }
     true
@@ -1200,6 +1215,7 @@ priv fn scan_anthropic_user_block_pull(
     let c_orig_bytes: u64 = 0u64
     let text_count: u64 = 0u64
     let skill_reminder: bool = false
+    let skill_reminder_v4: bool = false
     let has_non_reminder_text: bool = false
     let text_start: u64 = 0u64
     let text_end: u64 = 0u64
@@ -1261,9 +1277,14 @@ priv fn scan_anthropic_user_block_pull(
                 text_start = ts
                 text_end = te
                 has_non_reminder_text = genuine_text_offset(tbytes) is .Some(_)
-                skill_reminder = !has_non_reminder_text && te >= ts + SYS_SPAN_MIN_RAW_BYTES
-                    && (std.bytes.find(tbytes, 0u64, tbytes.len, b"<available_skills>") < tbytes.len
-                        || std.bytes.find(tbytes, 0u64, tbytes.len, b"The following skills are available") < tbytes.len)
+                if !has_non_reminder_text && te >= ts + SYS_SPAN_MIN_RAW_BYTES {
+                    skill_reminder = std.bytes.find(tbytes, 0u64, tbytes.len, b"<available_skills>") < tbytes.len
+                        || std.bytes.find(tbytes, 0u64, tbytes.len, b"The following skills are available") < tbytes.len
+                    skill_reminder_v4 = !skill_reminder
+                        && (std.bytes.find(tbytes, 0u64, tbytes.len, b"# MCP Server Instructions") < tbytes.len
+                            || std.bytes.find(tbytes, 0u64, tbytes.len, b"Available agent types") < tbytes.len
+                            || std.bytes.find(tbytes, 0u64, tbytes.len, b"The following deferred tools are now available") < tbytes.len)
+                }
             } else {
                 p.skip_value()?
             }
@@ -1333,9 +1354,10 @@ priv fn scan_anthropic_user_block_pull(
     }
     if type_count == 1u64 && (btype == "text" || btype == "input_text") {
         if text_count > 1u64 { return false }
-        if text_count == 1u64 && skill_reminder {
+        if text_count == 1u64 && (skill_reminder || skill_reminder_v4) {
             ctx_meta.msg_system_spans.push(PromptSpan {
-                start: base_off + text_start, end: base_off + text_end, is_new: false, user_reminder: true,
+                start: base_off + text_start, end: base_off + text_end, is_new: false,
+                user_reminder: skill_reminder, user_reminder_v4: skill_reminder_v4,
             })
         }
         if !has_non_reminder_text { return true }
@@ -1736,9 +1758,31 @@ priv fn scan_openai_chat_message(
     true
 }
 
-/// Recognize only a single literal file dump whose stdout is returned verbatim.
+/// Strips leading ASCII whitespace and leading `// ...` pragma lines (e.g. `// @exec: {...}`)
+/// from a Codex `exec` JS script.
+priv fn strip_codex_exec_pragmas(input: str) -> str {
+    let raw: [u8] = input
+    let i: u64 = 0u64
+    while i < raw.len {
+        while i < raw.len && (raw[i] == 32u8 || raw[i] == 9u8 || raw[i] == 10u8 || raw[i] == 13u8) {
+            i += 1u64
+        }
+        if i + 1u64 < raw.len && raw[i] == 47u8 && raw[i + 1u64] == 47u8 {
+            let nl = std.bytes.find_byte(raw, i, raw.len, 10u8)
+            i = if nl < raw.len { nl + 1u64 } else { raw.len }
+        } else {
+            break
+        }
+    }
+    if i == 0u64 { return input.clone() }
+    std.text.from_utf8_lossy(raw[i..raw.len])
+}
+
+/// Recognize only a single literal file dump (`cat`, `cat -n`, `nl -ba`) whose stdout is returned
+/// verbatim, tolerating leading `// @exec:` pragmas and optional `workdir`/`max_output_tokens`/`yield_time_ms`.
 /// Never evaluate JavaScript or infer a filename from a range, pipeline or interpolation.
-priv fn codex_cat_path(input: str) -> str fails { std.NotFound } {
+priv fn codex_cat_path(raw_input: str) -> str fails { std.NotFound } {
+    let input = strip_codex_exec_pragmas(raw_input)
     let raw: [u8] = input
     if raw.len > 2048u64 { return "" }
     let buf = std.bytes.Bytes.new()
@@ -1759,10 +1803,10 @@ priv fn codex_cat_path(input: str) -> str fails { std.NotFound } {
         buf.push_byte(c)
     }
     let compact = std.text.from_utf8_lossy(buf.view_of())
-    let pair = std.text.split_once(compact, "awaittools.exec_command({cmd:\"cat ")?
-    let tail = if pair.before == "text((" { "})).output)" } else {
-        let keyword = if pair.before.starts_with("const") { "const" } else { "let" }
-        let decl = std.text.split_once(pair.before, keyword)?
+    let call_pair = std.text.split_once(compact, "awaittools.exec_command({")?
+    let tail = if call_pair.before == "text((" { "})).output)" } else {
+        let keyword = if call_pair.before.starts_with("const") { "const" } else { "let" }
+        let decl = std.text.split_once(call_pair.before, keyword)?
         let binding = std.text.split_once(decl.after, "=")?
         let id: [u8] = binding.before
         if decl.before.len() != 0u64 || binding.after.len() != 0u64 || id.len == 0u64 || id.len > 32u64 { return "" }
@@ -1771,37 +1815,140 @@ priv fn codex_cat_path(input: str) -> str fails { std.NotFound } {
         }
         "});text(${binding.before}.output)"
     }
-    let file = std.text.split_once(pair.after, "\"")?
-    let path = if file.before.starts_with("-- ") { std.text.split_once(file.before, "-- ")?.after } else { file.before.clone() }
-    if !codex_literal_path(path) { return "" }
-    let rest = file.after.clone()
-    if rest.starts_with(",workdir:\"") {
-        let dir = std.text.split_once(rest, ",workdir:\"")?
-        let end = std.text.split_once(dir.after, "\"")?
-        if !codex_literal_path(end.before) || is_sensitive_file_path(end.before) { return "" }
-        rest = end.after.clone()
+    if !call_pair.after.ends_with(tail) && !call_pair.after.ends_with("$tail;") { return "" }
+    let end_trim = if call_pair.after.ends_with("$tail;") { tail.len() + 1u64 } else { tail.len() }
+    let ab: [u8] = call_pair.after
+    let obj_inner = std.text.from_utf8_lossy(ab[0u64..ab.len - end_trim])
+    // Parse comma-separated fields inside `{...}` in any order: `cmd`/`"cmd"`, `workdir`, `max_output_tokens`, `yield_time_ms`.
+    let path = ""
+    let rest = obj_inner
+    while rest.len() > 0u64 {
+        let f_key = ""
+        if rest.starts_with("cmd:\"") {
+            f_key = "cmd"
+            rest = rest[5..rest.len()].clone()
+        } else if rest.starts_with("\"cmd\":\"") {
+            f_key = "cmd"
+            rest = rest[7..rest.len()].clone()
+        } else if rest.starts_with("workdir:\"") {
+            f_key = "workdir"
+            rest = rest[9..rest.len()].clone()
+        } else if rest.starts_with("\"workdir\":\"") {
+            f_key = "workdir"
+            rest = rest[11..rest.len()].clone()
+        } else if rest.starts_with("max_output_tokens:") || rest.starts_with("yield_time_ms:") {
+            let split_num = std.text.split_once(rest, ":")?
+            let nb: [u8] = split_num.after
+            let d = 0u64
+            while d < nb.len && nb[d] >= 48u8 && nb[d] <= 57u8 { d += 1u64 }
+            if d == 0u64 { return "" }
+            rest = std.text.from_utf8_lossy(nb[d..nb.len])
+            if rest.starts_with(",") { rest = rest[1..rest.len()].clone() }
+            else if rest.len() > 0u64 { return "" }
+            continue
+        } else {
+            return ""
+        }
+        let val_split = std.text.split_once(rest, "\"")?
+        if f_key == "cmd" {
+            if path.len() > 0u64 { return "" }
+            let cmd_s = val_split.before
+            let after_cmd = if cmd_s.starts_with("cat -n -- ") { cmd_s[10..cmd_s.len()].clone() }
+                else if cmd_s.starts_with("cat -n ") { cmd_s[7..cmd_s.len()].clone() }
+                else if cmd_s.starts_with("cat -- ") { cmd_s[7..cmd_s.len()].clone() }
+                else if cmd_s.starts_with("cat ") { cmd_s[4..cmd_s.len()].clone() }
+                else if cmd_s.starts_with("nl -ba -- ") { cmd_s[10..cmd_s.len()].clone() }
+                else if cmd_s.starts_with("nl -ba ") { cmd_s[7..cmd_s.len()].clone() }
+                else { return "" }
+            if !codex_literal_path(after_cmd) { return "" }
+            path = after_cmd
+        } else {
+            if !codex_literal_path(val_split.before) || is_sensitive_file_path(val_split.before) { return "" }
+        }
+        rest = val_split.after.clone()
+        if rest.starts_with(",") { rest = rest[1..rest.len()].clone() }
+        else if rest.len() > 0u64 { return "" }
     }
-    if rest.starts_with(",max_output_tokens:") {
-        let lim = std.text.split_once(rest, ",max_output_tokens:")?
-        let end = std.text.split_once(lim.after, "}")?
-        let digits: [u8] = end.before
-        for ch in digits { if ch < 48u8 || ch > 57u8 { return "" } }
-        rest = "}${end.after}"
-    }
-    if rest != tail && rest != "$tail;" { return "" }
     path
 }
 
 /// Whether any word of a shell command prints file text, which an agent may go on to edit.
+/// True when any shell segment in `cmd` invokes a file-reading/slicing/diffing command
+/// (e.g. `cat`, `head`, `tail`, `sed`, `awk`, `grep`, `rg`, `diff`, `git show`, `git diff`)
+/// in command position — avoiding false positives on filenames like `pytest tests/diff.py`.
 priv fn shows_file_text(cmd: [u8]) -> bool {
-    let word = std.bytes.Bytes.new()
-    for i in 0..cmd.len + 1u64 {
-        let c: u8 = if i < cmd.len { cmd[i] } else { 32u8 }
-        if is_ident_word_byte(c) { word.push_byte(c); continue }
-        for tool in ["cat", "bat", "nl", "less", "more", "head", "tail", "sed", "awk", "grep", "rg", "show", "diff"] {
-            if word.view_of() == std.bytes.of_str(tool).view_of() { return true }
+    let i: u64 = 0u64
+    let at_cmd: bool = true
+    let after_git: bool = false
+    while i < cmd.len {
+        let c = cmd[i]
+        if c == 32u8 || c == 9u8 || c == 13u8 {
+            i += 1u64
+            continue
         }
-        word.clear()
+        if c == 59u8 || c == 124u8 || c == 38u8 || c == 10u8 || c == 40u8 || c == 41u8 {
+            at_cmd = true
+            after_git = false
+            i += 1u64
+            continue
+        }
+        // Quoted token is an argument, not a command separator.
+        if c == 34u8 || c == 39u8 {
+            let q = c
+            i += 1u64
+            while i < cmd.len && cmd[i] != q {
+                if q == 34u8 && cmd[i] == 92u8 && i + 1u64 < cmd.len { i += 2u64; continue }
+                i += 1u64
+            }
+            if i < cmd.len { i += 1u64 }
+            at_cmd = false
+            after_git = false
+            continue
+        }
+        let start = i
+        while i < cmd.len {
+            let ch = cmd[i]
+            if ch == 32u8 || ch == 9u8 || ch == 13u8 || ch == 10u8
+                || ch == 59u8 || ch == 124u8 || ch == 38u8 || ch == 40u8 || ch == 41u8
+            {
+                break
+            }
+            i += 1u64
+        }
+        let tok = cmd[start..i]
+        if at_cmd {
+            // Skip `KEY=VAL` env assignments and simple wrappers so the real command is checked.
+            if std.bytes.find_byte(tok, 0u64, tok.len, 61u8) < tok.len {
+                continue
+            }
+            // Strip any leading path component (e.g. `/usr/bin/cat` -> `cat`).
+            let base = match std.bytes.rfind_byte(tok, 47u8) {
+                .Some(sl) => tok[sl + 1u64..tok.len],
+                .None => tok,
+            }
+            if base == b"env" || base == b"sudo" || base == b"nice" || base == b"time" || base == b"command" {
+                continue
+            }
+            for tool in ["cat", "bat", "nl", "less", "more", "head", "tail", "sed", "awk", "grep", "rg", "diff"] {
+                if base == std.bytes.of_str(tool).view_of() { return true }
+            }
+            after_git = base == b"git"
+            at_cmd = false
+        } else if after_git {
+            // Skip flags like `git -C repo diff`.
+            if tok.len > 0u64 && tok[0] == 45u8 {
+                if tok == b"-C" || tok == b"-c" || tok == b"--git-dir" || tok == b"--work-tree" {
+                    // Skip next argument as well by leaving `after_git = true` and consuming one word.
+                    while i < cmd.len && (cmd[i] == 32u8 || cmd[i] == 9u8) { i += 1u64 }
+                    while i < cmd.len && cmd[i] != 32u8 && cmd[i] != 9u8 && cmd[i] != 59u8 && cmd[i] != 124u8 && cmd[i] != 38u8 && cmd[i] != 10u8 {
+                        i += 1u64
+                    }
+                }
+                continue
+            }
+            if tok == b"show" || tok == b"diff" { return true }
+            after_git = false
+        }
     }
     false
 }
@@ -1810,9 +1957,54 @@ priv fn is_ident_word_byte(c: u8) -> bool {
     (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
 }
 
-/// Whether a Codex `exec` script only runs shell commands whose output may be compacted like any other command's.
-/// Every command must be a string literal that prints no file text, and the script must not cut the output itself.
-priv fn codex_runs_commands(input: str) -> bool {
+/// Finds the `cmd:` or `"cmd":` value inside an `exec_command({ ... })` object literal starting at
+/// `open_brace`, skipping sibling fields (`workdir`, `max_output_tokens`, `yield_time_ms`, etc.) in any order.
+/// Returns `(quote_offset, closing_brace_offset)` or `.None`.
+priv fn find_exec_cmd_value(raw: [u8], open_brace: u64) -> Option<u64> {
+    let i: u64 = open_brace + 1u64
+    let depth: u64 = 1u64
+    let in_q: u8 = 0u8
+    while i < raw.len && depth > 0u64 {
+        let c: u8 = raw[i]
+        if in_q != 0u8 {
+            if c == 92u8 && i + 1u64 < raw.len { i += 2u64; continue }
+            if c == in_q { in_q = 0u8 }
+            i += 1u64
+            continue
+        }
+        if depth == 1u64 {
+            let ks = skip_json_ws(raw, i)
+            if ks < raw.len && (starts_with_bytes(raw[ks..raw.len], b"cmd")
+                || starts_with_bytes(raw[ks..raw.len], b"\"cmd\"")
+                || starts_with_bytes(raw[ks..raw.len], b"'cmd'"))
+            {
+                let after_k: u64 = if raw[ks] == 99u8 { ks + 3u64 } else { ks + 5u64 }
+                let colon = skip_json_ws(raw, after_k)
+                if colon < raw.len && raw[colon] == 58u8 {
+                    let prev_ok: bool = ks == open_brace + 1u64 || {
+                        let p = ks - 1u64
+                        while p > open_brace && (raw[p] == 32u8 || raw[p] == 9u8 || raw[p] == 10u8 || raw[p] == 13u8) { p -= 1u64 }
+                        raw[p] == 123u8 || raw[p] == 44u8
+                    }
+                    if prev_ok {
+                        return .Some(skip_json_ws(raw, colon + 1u64))
+                    }
+                }
+            }
+        }
+        if c == 34u8 || c == 39u8 || c == 96u8 { in_q = c }
+        else if c == 123u8 { depth += 1u64 }
+        else if c == 125u8 { depth -= 1u64 }
+        i += 1u64
+    }
+    .None
+}
+
+/// Whether a Codex `exec` script only runs shell commands whose output may be compacted like any other command's,
+/// OR is a pure non-shell tool/MCP/ALL_TOOLS script whose output is structured data (never source to edit).
+/// Every shell command must be a string literal that prints no file text, and the script must not cut the output itself.
+priv fn codex_runs_commands(raw_input: str) -> bool {
+    let input = strip_codex_exec_pragmas(raw_input)
     for cut in [".slice(", ".split(", ".substring(", ".substr(", ".match("] { if input.contains(cut) { return false } }
     let raw: [u8] = input
     let call: [u8] = b"exec_command("
@@ -1820,14 +2012,11 @@ priv fn codex_runs_commands(input: str) -> bool {
     let at: u64 = 0u64
     while true {
         let hit: u64 = std.bytes.find(raw, at, raw.len, call)
-        if hit == raw.len { return found }
-        let i: u64 = skip_json_ws(raw, hit + call.len)
-        if i >= raw.len || raw[i] != 123u8 { return false } // '{'
-        i = skip_json_ws(raw, i + 1u64)
-        if !starts_with_bytes(raw[i..raw.len], b"cmd") { return false }
-        i = skip_json_ws(raw, i + 3u64)
-        if i >= raw.len || raw[i] != 58u8 { return false } // ':'
-        i = skip_json_ws(raw, i + 1u64)
+        if hit == raw.len { break }
+        let brace: u64 = skip_json_ws(raw, hit + call.len)
+        if brace >= raw.len || raw[brace] != 123u8 { return false } // '{'
+        let .Some(val_pos) = find_exec_cmd_value(raw, brace) else { return false }
+        let i: u64 = val_pos
         if i >= raw.len || (raw[i] != 34u8 && raw[i] != 39u8 && raw[i] != 96u8) { return false }
         let quote: u8 = raw[i]
         let cmd = std.bytes.Bytes.new()
@@ -1847,7 +2036,21 @@ priv fn codex_runs_commands(input: str) -> bool {
         found = true
         at = i + 1u64
     }
-    false
+    found
+}
+
+/// Non-shell Codex `exec` scripts (e.g. `ALL_TOOLS.filter(...)`, `tools.mcp__*`, `tools.web__run(...)`)
+/// that never invoke `exec_command`, `apply_patch`, or `write_stdin` and never slice output:
+/// safe for Pass 1 (Logs) & Pass 3 (Junk: large JSON/CSV/binary/base64/SVG). Never reaches Pass 2/4.
+priv fn codex_safe_data_exec(raw_input: str) -> bool {
+    let input = strip_codex_exec_pragmas(raw_input)
+    if input.contains("exec_command") || input.contains("apply_patch") || input.contains("write_stdin") {
+        return false
+    }
+    for cut in [".slice(", ".split(", ".substring(", ".substr(", ".match("] {
+        if input.contains(cut) { return false }
+    }
+    input.contains("ALL_TOOLS") || input.contains("tools.mcp__") || input.contains("tools.web__")
 }
 
 priv fn codex_literal_path(path: str) -> bool {
@@ -2011,8 +2214,9 @@ priv fn scan_openai_responses_item(
             let is_exec: bool = name == "exec" && input_count == 1u64 && name_count == 1u64 && !has_args
             let path = if is_exec { codex_cat_path(custom_input) ?? "" } else { "" }
             let codex_cat: bool = path.len() > 0u64
-            let codex_exec: bool = is_exec && !codex_cat && codex_runs_commands(custom_input)
-            tool_calls.insert(call_id, ToolCallMeta { name, file_path: path, meta_known: true, codex_cat, codex_exec })
+            let codex_exec: bool = is_exec && !codex_cat && (codex_runs_commands(custom_input) || codex_safe_data_exec(custom_input))
+            let eff_name: str = if codex_cat { "cat" } else { name }
+            tool_calls.insert(call_id, ToolCallMeta { name: eff_name, file_path: path, meta_known: true, codex_cat, codex_exec })
         }
         return true
     }
@@ -2030,7 +2234,7 @@ priv fn scan_openai_responses_item(
     }
     if (custom || item_type == "function_call_output") && call_id_count == 1u64 && call_id.len() > 0u64 && output_count == 1u64 {
         let meta: ToolCallMeta = tool_calls.lookup(call_id)
-        if custom != (meta.codex_cat || meta.codex_exec) || (custom && !o_is_arr) { return true }
+        if custom != (meta.codex_cat || meta.codex_exec) || (custom && meta.codex_cat && !o_is_arr) { return true }
         if o_is_str {
             let abs_start = o_local_start
             let abs_end = o_local_end
@@ -3767,6 +3971,35 @@ priv fn credit_block(mut res: PrefixProcessResult, source: InspectionSource, ori
 
 /// Pure in-memory tools memo. Canonical tools hashes ignore key order and cache metadata,
 /// so both the key and the entry use the digest of the exact wire bytes.
+priv fn raw_has_bytes(hay: [u8], needle: [u8]) -> bool {
+    if needle.len == 0u64 { return true }
+    if hay.len < needle.len { return false }
+    let first = needle[0]
+    let pos: u64 = 0u64
+    let limit: u64 = hay.len - needle.len + 1u64
+    while pos < limit {
+        let hit = std.bytes.find_byte(hay, pos, limit, first)
+        if hit >= limit { return false }
+        if hay[hit..hit + needle.len] == needle { return true }
+        pos = hit + 1u64
+    }
+    false
+}
+
+/// True when `raw` matches Codex's standard built-in initial `additional_tools` payload,
+/// which OpenAI globally caches together with the developer prompt (7,296 tokens at 95% off
+/// even on cold Turn 1). Turn-invariant: depends solely on the bytes of `input[0]`.
+priv fn is_codex_builtin_additional_tools(raw: [u8]) -> bool {
+    let has_exec = raw_has_bytes(raw, b"\"type\":\"custom\"")
+        && raw_has_bytes(raw, b"\"name\":\"exec\"")
+    if !has_exec { return false }
+    raw_has_bytes(raw, b"\"request_user_input_async\"")
+        || raw_has_bytes(raw, b"\"send_message_to_user_async\"")
+        || raw_has_bytes(raw, b"\"clock\"")
+        || raw_has_bytes(raw, b"\"js_repl\"")
+        || raw_has_bytes(raw, b"\"spawn_agent\"")
+}
+
 priv fn lookup_tools_memo(
     key: str,
     raw_hash: str,
@@ -3821,7 +4054,7 @@ priv fn policy_content_hash(part_hash: str) -> str {
 /// Pin new sessions only. Older policy names retain their original transformations.
 priv fn tools_policy_for_mode(_route: RouteKind, mode: transfusion.compress.CompressionMode) -> str {
     match mode {
-        .Balanced => "tools_bal_v4",
+        .Balanced => "tools_bal_v5",
         .Aggressive => "tools_agg_v2",
         .Safe | .Passthrough => "tools_raw",
     }
@@ -3830,25 +4063,24 @@ priv fn tools_policy_for_mode(_route: RouteKind, mode: transfusion.compress.Comp
 /// Raw system policy used as fallback on save failure or for pre-Pass-6 sessions.
 priv const NEW_SESSION_SYS_POLICY: str = "sys_raw"
 
-/// Safe, prohibition-preserving system policy pinned by a new session (`sys_bal_v3` / `sys_agg_v3`).
-/// Never compacts `# MCP Server Instructions` bodies; compacts `<available_skills>`, Markdown skill
-/// catalogs, `# Code Mode` JSDoc essays, large `<example>` blocks, and Markdown whitespace.
+/// Safe, prohibition-preserving system policy pinned by a new session (`sys_bal_v4` / `sys_agg_v4`).
 priv fn sys_policy_for_mode(mode: transfusion.compress.CompressionMode) -> str {
     match mode {
-        .Balanced => "sys_bal_v3",
-        .Aggressive => "sys_agg_v3",
+        .Balanced => "sys_bal_v4",
+        .Aggressive => "sys_agg_v4",
         .Safe | .Passthrough => "sys_raw",
     }
 }
 
 /// Compression mode a pinned policy replays with. Raw and unrecognized names map to `Passthrough`.
-/// `sys_safe_v1`, `sys_bal_v1`, `sys_agg_v1`, `tools_bal_v2` and `tools_minified_v1` are frozen:
-/// persisted sessions replay the exact bytes they already sent.
+/// Older policy names (`sys_safe_v1`, `sys_bal_v1..v3`, `tools_bal_v2..v4`, `tools_minified_v1`)
+/// are frozen so persisted sessions replay the exact bytes they already sent.
 priv fn policy_mode(name: str) -> transfusion.compress.CompressionMode {
     match name {
         "sys_safe_v1" => .Safe,
-        "tools_bal_v2" | "tools_bal_v3" | "tools_bal_v4" | "sys_bal_v1" | "sys_bal_v2" | "sys_bal_v3" => .Balanced,
-        "tools_agg_v2" | "tools_minified_v1" | "sys_agg_v1" | "sys_agg_v2" | "sys_agg_v3" => .Aggressive,
+        "tools_bal_v2" | "tools_bal_v3" | "tools_bal_v4" | "tools_bal_v5"
+        | "sys_bal_v1" | "sys_bal_v2" | "sys_bal_v3" | "sys_bal_v4" => .Balanced,
+        "tools_agg_v2" | "tools_minified_v1" | "sys_agg_v1" | "sys_agg_v2" | "sys_agg_v3" | "sys_agg_v4" => .Aggressive,
         _ => .Passthrough,
     }
 }
@@ -3863,6 +4095,7 @@ priv struct SpanMin {
 
 priv fn minify_pinned_tools(raw: [u8], policy: str) -> Option<Vec<u8>> {
     match policy {
+        "tools_bal_v5" => transfusion.compress.minify_tools_json_balanced_v5(raw),
         "tools_bal_v4" => transfusion.compress.minify_tools_json_balanced_v4(raw),
         "tools_bal_v3" => transfusion.compress.minify_tools_json_balanced_v3(raw),
         "tools_minified_v1" => transfusion.compress.minify_tools_json_legacy_v1(raw),
@@ -3911,6 +4144,7 @@ priv fn resolve_prompt_span(
     let comp: str = ""
     if is_system {
         let sys_out = match policy {
+            "sys_bal_v4" | "sys_agg_v4" => transfusion.compress.compact_system_text_v4(orig, mode),
             "sys_bal_v3" | "sys_agg_v3" => transfusion.compress.compact_system_text_v3(orig, mode),
             "sys_bal_v2" | "sys_agg_v2" => transfusion.compress.compact_system_text_v2(orig, mode),
             _ => transfusion.compress.compact_system_text(orig, mode),
@@ -3919,6 +4153,8 @@ priv fn resolve_prompt_span(
     } else {
         let add_out = if raw[0] == 91u8 {
             minify_pinned_tools(raw, policy)
+        } else if policy == "tools_bal_v5" {
+            transfusion.compress.minify_tool_addition_json_balanced_v5(raw)
         } else if policy == "tools_bal_v4" {
             transfusion.compress.minify_tool_addition_json_balanced_v4(raw)
         } else if policy == "tools_bal_v3" {
@@ -4091,21 +4327,40 @@ priv fn process_request_prefix_fixed_repair(
         return res
     }
     let scan = finish_scan(route, client_session_id, mut state)
-    let choice = LifetimeChoice { short: false }
-    if (marker_policy == .AdaptiveLifetime || marker_policy == .AdaptiveAndInject) && route == RouteKind.AnthropicMessages
-        && mode != transfusion.compress.CompressionMode.Passthrough && scan.fingerprint.valid && !state.top.auto_cache
-    {
-        let ends: Vec<u64> = Vec.with_capacity<u64>(state.marks.len())
-        for m in state.marks.view_of() { ends.push(m.end) }
-        let markers = tail_hour_markers(body, state.items_start, ends.view_of())
-        if markers.len() > 0u64 {
-            choice = cache_mu.with { mut st => st.lifetimes.choose(scan.fingerprint.session_id) }
-            if choice.short { scan.hour_markers = move markers }
-        }
-    }
 
     res = resolve_scanned_request(route, body, mode, preserve_repair_targets, store_policy, cache_mu, store_ch_opt, mut scan, mut settled)
-    res.lapsed_tokens = choice.lapsed_tokens
+
+    // Shorten ALL 1h cache_control TTLs (`"1h"` -> `"5m"`) across tools, system, messages, and
+    // top-level cache_control on the outgoing wire body AFTER all content/tool_addition edits have
+    // been spliced, so minified `tool_addition` blocks never cancel TTL shortening.
+    if (marker_policy == .AdaptiveLifetime || marker_policy == .AdaptiveAndInject)
+        && (route == RouteKind.AnthropicMessages || route == RouteKind.AnthropicCountTokens)
+        && mode != transfusion.compress.CompressionMode.Passthrough
+        && scan.fingerprint.valid
+        && !res.fail_open
+    {
+        let wire: [u8] = match res.rewritten {
+            .Some(nb) => nb.view_of(),
+            .None => body,
+        }
+        let ttl_spans = find_all_hour_ttl_spans(wire)
+        if ttl_spans.len() > 0u64 {
+            let short_ok: bool = if is_readonly_route {
+                cache_mu.with { mut st => st.lifetimes.peek_short(scan.fingerprint.session_id) }
+            } else {
+                let choice = cache_mu.with { mut st => st.lifetimes.choose(scan.fingerprint.session_id) }
+                res.lapsed_tokens = choice.lapsed_tokens
+                choice.short
+            }
+            if short_ok {
+                if apply_short_ttl_spans(wire, ttl_spans.view_of()) is .Some(shortened) {
+                    res.sent_bytes = shortened.len()
+                    res.rewritten = Option.Some(move shortened)
+                    res.short_cache = true
+                }
+            }
+        }
+    }
 
     // Put the advanced (or a new) checkpoint back. Any failure discards it: the next turn starts over.
     let keep: bool = !is_readonly_route && !res.fail_open && scan.fingerprint.valid && !scan.sensitive_prompt
@@ -5061,7 +5316,9 @@ priv fn resolve_scanned_request(
     }
 
     let verified = std.mem.replace(mut settled.prompt_hashes, [])
-    let sys_v3 = policies[POLICY_SYSTEM].name == "sys_bal_v3" || policies[POLICY_SYSTEM].name == "sys_agg_v3"
+    let sys_v3_plus = policies[POLICY_SYSTEM].name == "sys_bal_v3" || policies[POLICY_SYSTEM].name == "sys_agg_v3"
+        || policies[POLICY_SYSTEM].name == "sys_bal_v4" || policies[POLICY_SYSTEM].name == "sys_agg_v4"
+    let sys_v4 = policies[POLICY_SYSTEM].name == "sys_bal_v4" || policies[POLICY_SYSTEM].name == "sys_agg_v4"
     let prompt_edits_count: u64 = 0u64
     let prompt_idx: u64 = n_targets
     for slot in [POLICY_TOOLS, POLICY_SYSTEM] {
@@ -5072,11 +5329,27 @@ priv fn resolve_scanned_request(
             continue
         }
         let spans: [PromptSpan] = if is_system { scan.system_spans.view_of() } else { scan.tool_addition_spans.view_of() }
+        let add_idx: u64 = 0u64
         for sp in spans {
             let raw = body[sp.start..sp.end]
             let additional = !is_system && raw[0] == 91u8
-            // Prior releases passed these two wire shapes through, even with a compacting policy.
-            if ((sp.user_reminder || additional) && !sys_v3) || (additional && policy != "tools_bal_v4" && policy != "tools_agg_v2") {
+            let cur_add_idx = add_idx
+            if additional { add_idx += 1u64 }
+            // Prior releases passed these wire shapes through, even with a compacting policy.
+            if (sp.user_reminder && !sys_v3_plus)
+                || (sp.user_reminder_v4 && !sys_v4)
+                || (additional && (!sys_v3_plus || (policy != "tools_bal_v4" && policy != "tools_bal_v5" && policy != "tools_agg_v2")))
+            {
+                continue
+            }
+            // OpenAI globally caches Codex's standard initial `additional_tools` (~18 KB) + developer
+            // prompt (~18.5 KB) = 7,296 tokens at 95% off even on cold Turn 1. Under `tools_bal_v5`,
+            // preserve that turn-invariant standard built-in initial block verbatim so Codex never loses
+            // its free global cache hit; still minify oversized (>32 KB), custom, or later additions.
+            if route == RouteKind.OpenAiResponses && additional && cur_add_idx == 0u64
+                && raw.len <= 32_768u64 && policy == "tools_bal_v5"
+                && is_codex_builtin_additional_tools(raw)
+            {
                 continue
             }
             prompt_idx += 1u64
@@ -5117,17 +5390,6 @@ priv fn resolve_scanned_request(
         }
     }
 
-    // Shorten every marker or none: one left at an hour behind a shortened one would be rejected upstream.
-    let can_shorten: bool = scan.hour_markers.len() > 0u64
-    for (ms, me) in scan.hour_markers.view_of() {
-        for ed in edits.view_of() { if ed.start < me && ms < ed.end { can_shorten = false } }
-    }
-    if can_shorten {
-        for (ms, me) in scan.hour_markers.view_of() {
-            edits.push(RawSpanEdit { start: ms, end: me, is_raw_json: true, text: "", raw_bytes: std.bytes.of_str(SHORT_MARKER) })
-        }
-    }
-
     // Filter out any edit cleared by a concurrent winner (`win.unchanged == true`).
     let final_edits: Vec<RawSpanEdit> = Vec.with_capacity<RawSpanEdit>(edits.len())
     let final_block_mods: u64 = settled.edits.len()
@@ -5152,7 +5414,6 @@ priv fn resolve_scanned_request(
                 res.sent_bytes = new_body.len()
                 res.blocks_modified = final_block_mods - prompt_edits_count
                 res.rewritten = Option.Some(move new_body)
-                res.short_cache = can_shorten
             },
             .None => {
                 res.new_stripped_bytes = 0u64

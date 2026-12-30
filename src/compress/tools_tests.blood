@@ -573,3 +573,55 @@ test "BalancedV4 normalizes annotated descriptions and validates duplicates afte
     assert std.text.from_utf8_lossy(min) == r####"[{"name":"scan","parameters":{"$comment":"Do not write.","type":"string","description":"@pattern ^foo bar"}}]"####
     assert minify_tools_json_balanced_v4(wide_schema_tools(12u64, ", \"\\u006b0\": {}")) is .None
 }
+
+test "BalancedV5 drops schema noise, strips Optional/Required, tightens MCP, and preserves opening clause" {
+    let long_mcp_desc = "Call this tool to update the metadata of a Google Drive file cleanly across shared workspaces. Additional verbose narrative explaining background sync details. It must be an RGB hex string in the format `#RRGGBB` and is snapped to the nearest color."
+    let raw = r####"[
+        {
+            "name": "mcp__drive__update_file",
+            "description": "LONG_MCP",
+            "input_schema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "title": "UpdateFileRequest",
+                "description": "Request message for UpdateFile RPC.",
+                "type": "object",
+                "required": ["fileId"],
+                "properties": {
+                    "fileId": { "type": "string", "title": "File ID", "description": "Required. The unique identifier of the target file in Google Drive." },
+                    "name": { "type": "string", "description": "Optional. The updated display name for the document." },
+                    "empty": { "type": "string", "description": "   " },
+                    "title": { "type": "string", "description": "Optional. User property literally named title." }
+                }
+            }
+        },
+        {
+            "name": "Edit",
+            "description": "Exact replacement tool. NEVER guess lines.",
+            "input_schema": {
+                "type": "object",
+                "description": "NEVER omit old_string.",
+                "properties": {
+                    "old_string": { "type": "string", "description": "Exact text to replace." }
+                }
+            }
+        }
+    ]"####.replace("LONG_MCP", long_mcp_desc)
+    let .Some(min) = minify_tools_json_balanced_v5(raw) else { assert false; return }
+    assert tools_round_trip(min)
+    let .Some(again) = minify_tools_json_balanced_v5(raw) else { assert false; return }
+    assert min == again
+    let s = std.text.from_utf8_lossy(min)
+    assert !s.contains(r#"$schema"#)
+    assert !s.contains("UpdateFileRequest")
+    assert !s.contains("Request message for UpdateFile RPC")
+    assert !s.contains("\"empty\":{\"type\":\"string\",\"description\"")
+    // User property literally named `title` must stay intact!
+    assert s.contains("\"title\":{\"type\":\"string\"")
+    // Optional./Required. prefixes stripped on property descriptions.
+    assert !s.contains("Required. The") && !s.contains("Optional. The")
+    // Top-level MCP description retains both opening clause and buried prohibition.
+    assert s.contains("Call this tool to update the metadata")
+    assert s.contains("It must be an RGB hex string")
+    // Root schema description with prohibition is kept verbatim.
+    assert s.contains("NEVER omit old_string.")
+}

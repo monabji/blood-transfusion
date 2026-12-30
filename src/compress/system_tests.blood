@@ -366,3 +366,93 @@ test "system v3 trims JSDoc prose without eating inline tags or adjacent declara
     assert o.comp_text.contains("/** inline */ value: string, /** trailing */")
     assert !o.comp_text.contains(prose)
 }
+
+test "system v4 keeps Claude multi-line skills, deferred MCP grouping, MCP rules/units, and prose verbatim" {
+    let skills = sys_cat([
+        "You are   a strict agent.\n\n***\n\nThe following skills are available for use with the Skill tool:\n",
+        "- claude-api: Build apps with the Claude API and Anthropic SDK.\n",
+        "  TRIGGER — when code imports anthropic or calls the Messages API across many verbose scenarios and frameworks.\n",
+        "  SKIP — when the user is only asking a general question unrelated to the SDK or API integrations.\n",
+        sys_repeat("- anthropic-skills:alpha: Use this skill whenever the user wants to inspect, generate, format, and validate complex documents with full audit logging.\n", 20u64),
+        "\nThe following deferred tools are now available via ToolSearch:\n",
+        "CronCreate\n",
+        "WebFetch\n",
+        "McpTaskCheck: Check status of background MCP tasks.\n",
+        "mcp__claude_ai_Gmail__create_draft\n",
+        "mcp__claude_ai_Gmail__send_message\n",
+        "mcp__claude_ai_Gmail__search_messages\n",
+        "mcp__claude_ai_Drive__read_file\n",
+        "mcp__claude_ai_Drive__update_file\n",
+        "\n# MCP Server Instructions\n\n## deploy_srv\nDeploys releases with `deploy_srv`.\n",
+        sys_repeat("Verbose background server prose that repeats guidance.\n", 40u64),
+        "NEVER call deploy_srv without explicit user approval.\n",
+        "Uploads are capped at 5 MiB   (not 5 MB) per 30 s.\n",
+    ])
+    let .Some(o) = compact_system_text_v4(skills, CompressionMode.Balanced) else { assert false; return }
+    let .Some(o2) = compact_system_text_v4(skills, CompressionMode.Balanced) else { assert false; return }
+    assert o == o2
+    // Unrelated top prose keeps whitespace and divider verbatim.
+    assert o.comp_text.contains("You are   a strict agent.\n\n***\n")
+    // Subsequent skills after TRIGGER/SKIP still compact.
+    assert !o.comp_text.contains("full audit logging")
+    // Deferred non-MCP tools remain verbatim; MCP tools group losslessly by prefix.
+    assert o.comp_text.contains("CronCreate\nWebFetch\nMcpTaskCheck: Check status of background MCP tasks.\n")
+    assert o.comp_text.contains("mcp__claude_ai_Gmail__<name>: create_draft, send_message, search_messages")
+    assert o.comp_text.contains("mcp__claude_ai_Drive__<name>: read_file, update_file")
+    // MCP instructions compact filler while preserving prohibitions, numeric units, and tool idents.
+    assert o.comp_text.contains("NEVER call deploy_srv without explicit user approval.")
+    assert o.comp_text.contains("Uploads are capped at 5 MiB   (not 5 MB) per 30 s.")
+    assert o.comp_text.contains("`deploy_srv`")
+    assert !o.comp_text.contains("Verbose background server prose")
+}
+
+test "system v4 compacts Codex skills paths, permissions block, deferred namespaces, and OpenCode JSDoc" {
+    let codex_skills = sys_cat([
+        "<skills_instructions>\n## Skills\n### Available skills\n",
+        "- alpha: (file: r0/alpha/SKILL.md)\n",
+        "- beta: (file: r0/beta/SKILL.md)\n",
+        "- gamma: (file: r0/gamma/SKILL.md)\n",
+        "- delta: (file: r0/delta/SKILL.md)\n",
+        "- epsilon: (file: r0/epsilon/SKILL.md)\n",
+        "- zeta: (file: r0/zeta/SKILL.md)\n",
+        "- eta: (file: r0/eta/SKILL.md)\n",
+        "- theta: (file: r0/theta/SKILL.md)\n",
+        "- iota: (file: r0/iota/SKILL.md)\n",
+        "- kappa: (file: r0/kappa/SKILL.md)\n",
+        "- lambda: (file: r0/lambda/SKILL.md)\n",
+        "- mu: (file: r0/mu/SKILL.md)\n",
+        "- nu: (file: r0/nu/SKILL.md)\n",
+        "- xi: (file: r0/xi/SKILL.md)\n",
+        "- omicron: (file: r0/omicron/SKILL.md)\n",
+        "</skills_instructions>\n<permissions instructions>\n",
+        "Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `workspace-write`.\n",
+        "# Escalation Requests\n## How to request escalation\n",
+        "IMPORTANT: Provide `sandbox_permissions` with `\"require_escalated\"` and `justification`.\n",
+        "If you run a command that is important to solving the user's query, but it fails because of sandboxing or a network error, rerun the command with require_escalated and always include justification.\n",
+        "## When to request escalation\n",
+        "If you run a command that is important to solving the user's query, but it fails because of sandboxing or a network error, rerun the command with require_escalated and always include justification.\n",
+        "### Examples\n",
+        sys_repeat("Example: running npm install outside the sandbox when dependencies are missing.\n", 15u64),
+        "### Banned prefix_rules\nNEVER provide a prefix_rule argument for destructive commands like rm.\n",
+        "The writable roots are `/tmp`, `/work`.\n",
+        "</permissions instructions>\n<tools>\nDeferred tool namespaces:\n",
+        sys_repeat("- mcp__apps__gmail: Use gmail tools whenever the user asks to search, organize, draft, or manage labels and messages across accounts.\n", 8u64),
+        "</tools>\n",
+    ])
+    let .Some(o) = compact_system_text_v4(codex_skills, CompressionMode.Balanced) else { assert false; return }
+    assert o.comp_text.contains("- r0 (r0/<name>/SKILL.md): alpha, beta, gamma, delta")
+    assert o.comp_text.contains("`sandbox_mode` is `workspace-write`")
+    assert o.comp_text.contains("NEVER provide a prefix_rule argument for destructive commands like rm.")
+    assert o.comp_text.contains("The writable roots are `/tmp`, `/work`.")
+    assert !o.comp_text.contains("Example: running npm install")
+    assert !o.comp_text.contains("organize, draft, or manage labels")
+
+    let cm = sys_cat([
+        "# Code Mode\n\n\n- tools.run({\n",
+        sys_repeat("  /**\n   * @minLength 1\n   * @integer\n   */\n  x?: number,\n\n", 18u64),
+        "}): Promise<void>\n",
+    ])
+    let .Some(co) = compact_system_text_v4(cm, CompressionMode.Balanced) else { assert false; return }
+    assert co.comp_text.contains("/** @minLength 1 @integer */")
+    assert !co.comp_text.contains("\n\n")
+}

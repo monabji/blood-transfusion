@@ -113,6 +113,7 @@ pub fn is_test_file_path(path: str) -> bool {
         "_test.py", ".test.js", ".test.ts", ".test.jsx", ".test.tsx",
         ".spec.js", ".spec.ts", ".spec.jsx", ".spec.tsx", "_test.go",
         "_test.rs", "_tests.blood", "_test.c", "_test.cpp", "_test.cc",
+        "_spec.rb", "_test.rb", "test.java", "tests.java", "test.kt", "tests.cs",
     ] {
         if base.len >= suffix.len() && match_ci_at(base, base.len - suffix.len(), suffix) {
             return true

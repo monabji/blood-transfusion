@@ -1,6 +1,6 @@
 {
   "name": "blood-transfusion",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Local, sub-millisecond, prompt-cache-aware LLM proxy for AI coding agents",
   "license": "Apache-2.0",
   "homepage": "https://monabji.github.io/blood-transfusion/",

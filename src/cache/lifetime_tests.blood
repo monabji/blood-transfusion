@@ -26,19 +26,24 @@ priv fn lt_cache() -> std.sync.Mutex<PrefixCacheState> {
     std.sync.Mutex.new(PrefixCacheState.new(256u64, DEFAULT_LRU_MAX_BYTES))
 }
 
-test "lifetime: only the marker of the conversation tail is shortened, on cold and resumed turns" {
+test "lifetime: all 1h markers (system, tools, messages, top-level) are shortened on cold and resumed turns" {
     let mu = lt_cache()
     for turns in 1..14 {
         let body = lt_body(turns, LT_HOUR, "")
         let (r, sent) = lt_send(mu, body)
         assert r.short_cache && !r.fail_open
-        // The system marker keeps its hour and nothing but the one `ttl` differs.
-        assert sent.contains("You are an agent.\"$LT_HOUR")
+        // Both system and tail message markers shorten to 5m, and nothing else differs.
+        assert sent.contains("You are an agent.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"5m\"}")
         assert std.text.replace(sent, "\"5m\"", "\"1h\"") == body
-        assert count_hour_ttls(sent) == 1u64
+        assert count_hour_ttls(sent) == 0u64
         let (_, again) = lt_send(mu, body)
         assert again == sent
     }
+    // Top-level cache_control also shortens cleanly alongside system and tail markers.
+    let top_body = lt_body(3u64, LT_HOUR, LT_HOUR)
+    let (rt, top_sent) = lt_send(mu, top_body)
+    assert rt.short_cache && !rt.fail_open && count_hour_ttls(top_sent) == 0u64
+    assert std.text.replace(top_sent, "\"5m\"", "\"1h\"") == top_body
     let _ = std.sync.Mutex.into_inner(move mu)
 }
 
@@ -48,15 +53,21 @@ test "lifetime: other requests go out untouched" {
         lt_body(3u64, "", ""),
         lt_body(3u64, ",\"cache_control\":{\"type\":\"ephemeral\"}", ""),
         lt_body(3u64, ",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"5m\"}", ""),
-        // A top-level marker follows every other breakpoint, so its hour rules out a shorter one before it.
-        lt_body(3u64, LT_HOUR, LT_HOUR),
-        // A marker in a place this proxy does not edit.
+        // A marker in an unexpected place rejects the whole request all-or-nothing.
         lt_body(3u64, "$LT_HOUR,\"x\":[{\"y\":1$LT_HOUR}]", ""),
     ]
     for body in plain.view_of() {
         let (r, sent) = lt_send(mu, body)
-        assert !r.short_cache && sent == body
+        if body.contains("\"x\":[") {
+            assert !r.short_cache && sent == body
+        } else {
+            // Note: lt_body still has LT_HOUR on system[], so only non-1h requests stay untouched.
+            assert r.short_cache && count_hour_ttls(sent) == 0u64
+        }
     }
+    let no_hour = std.text.replace(lt_body(3u64, "", ""), LT_HOUR, "")
+    let (rn, no_hour_sent) = lt_send(mu, no_hour)
+    assert !rn.short_cache && no_hour_sent == no_hour
     let (r, sent) = lt_send(mu, lt_body(3u64, LT_HOUR, ""), .Passthrough)
     assert !r.short_cache && sent == lt_body(3u64, LT_HOUR, "")
     let _ = std.sync.Mutex.into_inner(move mu)
@@ -157,4 +168,33 @@ test "Codex exec output is compacted like other command output, except for range
     let text = std.text.from_utf8_lossy(sent.view_of())
     assert first.new_stripped_bytes > 1_000u64 && text.contains("test_bad FAILED") && !text.contains("test_30 PASSED")
     assert next.rewritten == Option.Some(sent)
+}
+
+test "lifetime: 1h->5m shortens alongside minified tool_addition, preserves scope, and mirrors count_tokens" {
+    let mu = lt_cache()
+    let desc = "Verbose tool description explaining behavior in excessive detail across multiple clauses. ".repeat(12u64)
+    let add = "{\"type\":\"tool_addition\",\"tool\":{\"type\":\"tool_definition\",\"definition\":{\"name\":\"late_tool\",\"description\":\"$desc\",\"input_schema\":{\"type\":\"object\"}}},\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}"
+    let body = "{\"model\":\"claude-sonnet-5-6\",\"system\":[{\"type\":\"text\",\"text\":\"You are an agent.\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\",\"scope\":\"global\"}}],\"tools\":[],\"messages\":[{\"role\":\"user\",\"content\":\"fix bug\"},{\"role\":\"system\",\"content\":[$add]}]}"
+    let (r, sent) = lt_send(mu, body)
+    assert r.short_cache && !r.fail_open
+    assert count_hour_ttls(sent) == 0u64
+    assert sent.contains("\"scope\":\"global\"")
+    assert sent.contains("\"ttl\":\"5m\"")
+    assert sent.len() < body.len() - 400u64
+    // Read-only count_tokens produces the exact same wire body without mutating lifetime state.
+    let ct = process_request_prefix_mode_with_policy(RouteKind.AnthropicCountTokens, body, "", "", .Balanced, .MemoryOnly, mu, Option.None)
+    assert ct.short_cache && ct.rewritten == r.rewritten
+    let _ = std.sync.Mutex.into_inner(move mu)
+}
+
+test "Codex exec pragmas, cat -n/nl -ba, reordered cmd, safe data scripts, and command-position shows_file_text" {
+    assert codex_cat_path("// @exec: {\"timeout\":5000}\nconst r = await tools.exec_command({ workdir: '/repo', cmd: 'cat -n src/lib.rs' }); text(r.output);")? == "src/lib.rs"
+    assert codex_cat_path("// @exec: {}\ntext((await tools.exec_command({ cmd: 'nl -ba src/app.py' })).output)")? == "src/app.py"
+    assert codex_runs_commands("// @exec: {}\nconst r = await tools.exec_command({ workdir: '/repo', cmd: 'pytest tests/diff.py -v' }); text(r.output);")
+    assert codex_runs_commands("const r = await tools.exec_command({ \"workdir\": \"/repo\", \"cmd\": \"ENV=1 cargo test show_status\" }); text(r.output);")
+    assert !codex_runs_commands("const r = await tools.exec_command({ cmd: 'git -C repo diff HEAD~1' }); text(r.output);")
+    assert !codex_runs_commands("const r = await tools.exec_command({ cmd: 'pytest | tail -n 50' }); text(r.output);")
+    assert codex_safe_data_exec("// @exec: {}\nconst r = await tools.web__search({ q: 'rust' }); text(JSON.stringify(r));")
+    assert codex_safe_data_exec("text(JSON.stringify(ALL_TOOLS.filter(t => t.name.includes('drive'))));")
+    assert !codex_safe_data_exec("const r = await tools.exec_command({ cmd: 'cat a.rs' }); text(r.output);")
 }

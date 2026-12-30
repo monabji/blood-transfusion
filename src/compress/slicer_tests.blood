@@ -1336,6 +1336,7 @@ test "test paths match whole directory names and conventional basenames ignoring
         "a.spec.js", "a.SPEC.TS", "a.spec.jsx", "a.spec.tsx", "a_test.go", "a_test.rs",
         "a_tests.blood", "a_test.c", "a_test.cpp", "a_test.cc", "tests/mod.rs", "Test/utils.py",
         "__TESTS__/util.js", "/work/tests/fixtures/a.ts", r#"C:\repo\TeSt\foo.go"#, r#"lib\__tests__/foo.js"#,
+        "user_spec.rb", "user_test.rb", "OrderTest.java", "OrderTests.java", "ParserTest.kt", "BillingTests.cs",
     ] {
         assert is_test_file_path(path)
     }

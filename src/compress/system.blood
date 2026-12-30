@@ -761,6 +761,7 @@ priv fn sys_compact_codemode_jsdoc(
     at: u64,
     mode: CompressionMode,
     v3: bool,
+    v4: bool,
 ) -> Option<(u64, std.bytes.Bytes)> {
     let first_line: [u8] = bytes[spans[at].start..spans[at].content_end]
     let tr0 = trim_ascii_slice(first_line)
@@ -833,7 +834,9 @@ priv fn sys_compact_codemode_jsdoc(
 
     // Keep wrapped directives and validation arguments together. A prose
     // introduction before the first protected line can still be removed.
-    if v3 {
+    // In v4, flatten multi-line `/**\n * @tag\n */` blocks onto one line while
+    // keeping every `@tag` and prohibition verbatim.
+    if v3 && !v4 {
         let k = at
         while k <= end_idx {
             let part = bytes[spans[k].start..spans[k].content_end]
@@ -869,6 +872,7 @@ priv fn sys_compact_codemode_jsdoc(
         if mid.len > 0u64 {
             let has_at: bool = std.bytes.find_byte(mid, 0u64, mid.len, 64u8) < mid.len
             if has_at || sys_has_prohibition(mid) {
+                if v4 && bytes_contains(mid, b"*/") { return .None }
                 kept_parts.push(std.text.from_utf8_lossy(mid))
             } else if first_prose.len() == 0u64 {
                 let pcap: u64 = if v3 { v3_cap } else if mode == CompressionMode.Aggressive { 52u64 } else { 72u64 }
@@ -883,7 +887,13 @@ priv fn sys_compact_codemode_jsdoc(
         indent_end += 1u64
     }
     let out = std.bytes.Bytes.with_capacity(160u64)
-    out.push_bytes(first_line[0u64..indent_end])
+    if v4 && indent_end >= 4u64 {
+        out.push_bytes(first_line[0u64..2u64])
+    } else if v4 && indent_end == 2u64 {
+        out.push_byte(32u8)
+    } else {
+        out.push_bytes(first_line[0u64..indent_end])
+    }
     out.push_str("/** ")
     let wrote: bool = false
     if kept_parts.len() > 0u64 {
@@ -917,15 +927,26 @@ priv fn sys_compact_codemode_jsdoc(
 /// OpenCode `# Code Mode` JSDoc essays (preserving signatures, `@tags`, and prohibitions), large
 /// `<example>` blocks, and redundant Markdown whitespace outside fenced code blocks.
 pub fn compact_system_text_v2(raw: str, mode: CompressionMode) -> Option<CompressOutcome> {
-    sys_compact_prompt(raw, mode, false)
+    sys_compact_prompt(raw, mode, 2u64)
 }
 
-/// Pass 6 for new sessions. Keep the v2 byte stream available for pinned prefixes.
+/// Pass 6 (v3) for sessions pinned to `sys_bal_v3` / `sys_agg_v3`.
 pub fn compact_system_text_v3(raw: str, mode: CompressionMode) -> Option<CompressOutcome> {
-    sys_compact_prompt(raw, mode, true)
+    sys_compact_prompt(raw, mode, 3u64)
 }
 
-priv fn sys_compact_prompt(raw: str, mode: CompressionMode, v3: bool) -> Option<CompressOutcome> {
+/// Pass 6 (v4) for newly pinned sessions (`sys_bal_v4` / `sys_agg_v4`):
+/// fixes multi-line skill catalog continuity, compacts `# MCP Server Instructions` while keeping
+/// every prohibition/approval/auth sentence verbatim, compacts Codex `<skills_instructions>` uniform
+/// roots, `<tools>` deferred namespaces, `<permissions instructions>` duplicate paragraphs/examples,
+/// Claude `Available agent types`, and flattens OpenCode `# Code Mode` multi-line JSDoc blocks.
+pub fn compact_system_text_v4(raw: str, mode: CompressionMode) -> Option<CompressOutcome> {
+    sys_compact_prompt(raw, mode, 4u64)
+}
+
+priv fn sys_compact_prompt(raw: str, mode: CompressionMode, ver: u64) -> Option<CompressOutcome> {
+    let v3: bool = ver >= 3u64
+    let v4: bool = ver >= 4u64
     let bytes: [u8] = raw
     if mode == CompressionMode.Passthrough || mode == CompressionMode.Safe || bytes.len < SYSTEM_MIN_BYTES {
         return .None
@@ -939,6 +960,7 @@ priv fn sys_compact_prompt(raw: str, mode: CompressionMode, v3: bool) -> Option<
     let in_mcp_instructions: bool = false
     let in_code_mode: bool = false
     let in_md_skills: bool = false
+    let in_deferred_tools: bool = false
     let prev_had_cm_comment: bool = false
     let prev_blank: bool = false
     let desc_cap: u64 = if !v3 { sys_skill_desc_cap(mode) }
@@ -957,8 +979,9 @@ priv fn sys_compact_prompt(raw: str, mode: CompressionMode, v3: bool) -> Option<
             continue
         }
         let tr = trim_ascii_slice(line)
-        let catalog = v3 && sys_catalog_start(tr)
-        if catalog {
+        let deferred_hdr = v4 && bytes_starts_with(tr, b"The following deferred tools are now available")
+        let catalog = (v3 && sys_catalog_start(tr)) || (v4 && sys_catalog_start_v4(tr))
+        if catalog || deferred_hdr {
             in_mcp_instructions = false
             in_code_mode = false
             prev_had_cm_comment = false
@@ -967,15 +990,46 @@ priv fn sys_compact_prompt(raw: str, mode: CompressionMode, v3: bool) -> Option<
             in_mcp_instructions = bytes_contains_ci(line, b"mcp") && bytes_contains_ci(line, b"instruction")
             in_code_mode = bytes_starts_with(line, b"# Code Mode")
             in_md_skills = false
+            in_deferred_tools = false
             prev_had_cm_comment = false
         } else if in_mcp_instructions && sys_is_mcp_boundary(bytes, spans, i) {
             in_mcp_instructions = false
+        } else if v4 && in_mcp_instructions && kind == SysLineKind.H2 {
+            let end: u64 = i + 1u64
+            while end < spans.len() && kinds[end] != SysLineKind.H1 && kinds[end] != SysLineKind.H2
+                && (kinds[end] == SysLineKind.Fenced || (!sys_is_mcp_boundary(bytes, spans, end)
+                    && !sys_catalog_start(trim_ascii_slice(bytes[spans[end].start..spans[end].content_end]))
+                    && !sys_catalog_start_v4(trim_ascii_slice(bytes[spans[end].start..spans[end].content_end])))) {
+                end += 1u64
+            }
+            if sys_compact_mcp_section_v4(bytes, spans, kinds, i, end, mode) is .Some(section) {
+                out.push_bytes(section.view_of())
+                if end < spans.len() {
+                    out.push_str("\n\n")
+                    prev_blank = true
+                } else if bytes[bytes.len - 1u64] == 10u8 {
+                    out.push_byte(10u8)
+                }
+                i = end
+                continue
+            }
         } else if !in_mcp_instructions {
             if tr == b"<available_skills>" {
                 in_code_mode = false
                 in_md_skills = false
                 prev_had_cm_comment = false
                 if sys_compact_available_skills(bytes, spans, kinds, i, desc_cap, v3) is .Some((after, block)) {
+                    out.push_bytes(block.view_of())
+                    prev_blank = false
+                    i = after
+                    continue
+                }
+            }
+            if v4 && tr == b"<permissions instructions>" {
+                in_code_mode = false
+                in_md_skills = false
+                prev_had_cm_comment = false
+                if sys_compact_permissions_block(bytes, spans, kinds, i) is .Some((after, block)) {
                     out.push_bytes(block.view_of())
                     prev_blank = false
                     i = after
@@ -996,7 +1050,7 @@ priv fn sys_compact_prompt(raw: str, mode: CompressionMode, v3: bool) -> Option<
             }
             if in_code_mode {
                 if bytes_starts_with(tr, b"/**") {
-                    if sys_compact_codemode_jsdoc(bytes, spans, kinds, i, mode, v3) is .Some((after, jsdoc)) {
+                    if sys_compact_codemode_jsdoc(bytes, spans, kinds, i, mode, v3, v4) is .Some((after, jsdoc)) {
                         out.push_bytes(jsdoc.view_of())
                         prev_blank = false
                         prev_had_cm_comment = false
@@ -1009,19 +1063,73 @@ priv fn sys_compact_prompt(raw: str, mode: CompressionMode, v3: bool) -> Option<
                     i += 1u64
                     continue
                 }
+                if v4 && tr.len == 0u64 {
+                    i += 1u64
+                    continue
+                }
             }
-            // Track Markdown skill catalogs (Claude Code / Codex).
-            if catalog || bytes_starts_with(tr, b"The following skills are available")
+            // Track Claude Code deferred-tools lists separately so non-MCP tools stay 100% verbatim
+            // while consecutive `mcp__<server>__<tool>` lines group losslessly by server prefix.
+            if deferred_hdr {
+                in_deferred_tools = true
+                in_md_skills = false
+            } else if in_deferred_tools {
+                if kind == SysLineKind.H2 || tr.len == 0u64 || bytes_starts_with(tr, b"</")
+                    || bytes_starts_with(tr, b"The following ") || bytes_starts_with(tr, b"Available ")
+                {
+                    in_deferred_tools = false
+                } else if sys_group_deferred_mcp_tools(bytes, spans, kinds, i) is .Some((after, grouped)) {
+                    out.push_bytes(grouped.view_of())
+                    prev_blank = false
+                    prev_had_cm_comment = false
+                    i = after
+                    continue
+                }
+            }
+            // Track Markdown skill / agent / deferred-namespace catalogs (Claude Code / Codex).
+            if !in_deferred_tools && (catalog || bytes_starts_with(tr, b"The following skills are available")
                 || tr == b"Available skills:"
-                || (kind == SysLineKind.H2 && bytes_contains_ci(tr, b"available skills"))
+                || (kind == SysLineKind.H2 && bytes_contains_ci(tr, b"available skills")))
             {
                 in_md_skills = true
             } else if in_md_skills {
-                if kind == SysLineKind.H2 || bytes_starts_with(tr, b"</") {
+                if kind == SysLineKind.H2 || bytes_starts_with(tr, b"</")
+                    || (v4 && (bytes_starts_with(tr, b"### ") || bytes_starts_with(tr, b"This list is shortened")))
+                {
                     in_md_skills = false
                 } else if tr.len > 0u64 && !bytes_starts_with(tr, b"- ") {
-                    in_md_skills = false
+                    if v4 {
+                        // Multi-line skill continuation (e.g. TRIGGER/SKIP lines on Claude Code):
+                        // keep catalog mode active so subsequent skills still compact.
+                        if bytes_starts_with(tr, b"TRIGGER") || bytes_starts_with(tr, b"SKIP") || sys_has_prohibition(tr) {
+                            let cap_c = if mode == CompressionMode.Aggressive { 56u64 } else { 72u64 }
+                            if tr.len > cap_c + 12u64 {
+                                let cb = std.bytes.Bytes.with_capacity(cap_c + 8u64)
+                                if sys_push_clause(mut cb, tr, cap_c) {
+                                    out.push_bytes(cb.view_of())
+                                    out.push_bytes(bytes[sp.content_end..sp.end])
+                                    prev_blank = false
+                                    i += 1u64
+                                    continue
+                                }
+                            }
+                        } else if !bytes_starts_with(tr, b"A skill ") && !bytes_starts_with(tr, b"The following ") {
+                            i += 1u64
+                            continue
+                        }
+                    } else {
+                        in_md_skills = false
+                    }
                 } else if bytes_starts_with(tr, b"- ") {
+                    if v4 {
+                        if sys_group_uniform_skill_paths(bytes, spans, kinds, i) is .Some((after, grouped)) {
+                            out.push_bytes(grouped.view_of())
+                            prev_blank = false
+                            prev_had_cm_comment = false
+                            i = after
+                            continue
+                        }
+                    }
                     if sys_compact_md_skill_line(line, desc_cap, v3) is .Some(comp_line) {
                         out.push_bytes(comp_line.view_of())
                         out.push_bytes(bytes[sp.content_end..sp.end])
@@ -1035,6 +1143,14 @@ priv fn sys_compact_prompt(raw: str, mode: CompressionMode, v3: bool) -> Option<
         }
 
         if v3 && (in_mcp_instructions || (in_md_skills && bytes_starts_with(tr, b"- "))) {
+            out.push_bytes(bytes[sp.start..sp.end])
+            prev_blank = tr.len == 0u64
+            i += 1u64
+            continue
+        }
+        // Under v4, keep ordinary prose outside `# Code Mode` verbatim so whitespace,
+        // units, tables, and visual dividers in user/system instructions never drift.
+        if v4 && !in_code_mode {
             out.push_bytes(bytes[sp.start..sp.end])
             prev_blank = tr.len == 0u64
             i += 1u64
@@ -1266,4 +1382,383 @@ priv fn sys_example_safe(bytes: [u8], spans: [LineSpan], kinds: [SysLineKind], a
         if k == SysLineKind.Fenced || k == SysLineKind.H1 { return false }
     }
     true
+}
+
+/// Parses a bare deferred MCP tool line `mcp__<server>__<tool>` (no spaces or `:`) into
+/// `(prefix_including_trailing_dunder, tool_name)`.
+priv fn sys_parse_deferred_mcp_tool(tr: [u8]) -> Option<(str, str)> {
+    if !bytes_starts_with(tr, b"mcp__") || tr.len < 10u64 || tr.len > 160u64 {
+        return .None
+    }
+    if std.bytes.find_byte(tr, 0u64, tr.len, 32u8) < tr.len
+        || std.bytes.find_byte(tr, 0u64, tr.len, 58u8) < tr.len
+    {
+        return .None
+    }
+    // Find the last `__` after `mcp__`.
+    let last: u64 = 0u64
+    let pos: u64 = 5u64
+    while pos + 1u64 < tr.len {
+        if tr[pos] == 95u8 && tr[pos + 1u64] == 95u8 {
+            last = pos
+            pos += 2u64
+            continue
+        }
+        pos += 1u64
+    }
+    if last <= 5u64 || last + 2u64 >= tr.len {
+        return .None
+    }
+    .Some((
+        std.text.from_utf8_lossy(tr[0u64..last + 2u64]),
+        std.text.from_utf8_lossy(tr[last + 2u64..tr.len]),
+    ))
+}
+
+/// Losslessly groups 2+ consecutive `mcp__<server>__<tool>` lines sharing the exact same server
+/// prefix into one line: `mcp__<server>__<name>: tool1, tool2, ...`
+priv fn sys_group_deferred_mcp_tools(
+    bytes: [u8],
+    spans: [LineSpan],
+    kinds: [SysLineKind],
+    at: u64,
+) -> Option<(u64, std.bytes.Bytes)> {
+    let tr0 = trim_ascii_slice(bytes[spans[at].start..spans[at].content_end])
+    let .Some((prefix, first_tool)) = sys_parse_deferred_mcp_tool(tr0) else { return .None }
+    let tools: Vec<str> = [first_tool]
+    let j: u64 = at + 1u64
+    while j < spans.len && kinds[j] != SysLineKind.Fenced {
+        let trj = trim_ascii_slice(bytes[spans[j].start..spans[j].content_end])
+        let .Some((pj, tj)) = sys_parse_deferred_mcp_tool(trj) else { break }
+        if pj != prefix { break }
+        tools.push(tj)
+        j += 1u64
+    }
+    if tools.len() < 2u64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(tools.len() * 18u64 + prefix.len() + 16u64)
+    out.push_str(prefix)
+    out.push_str("<name>: ")
+    let k: u64 = 0u64
+    while k < tools.len() {
+        if k > 0u64 { out.push_str(", ") }
+        out.push_str(tools[k])
+        k += 1u64
+    }
+    out.push_bytes(bytes[spans[j - 1u64].content_end..spans[j - 1u64].end])
+    let orig_bytes: u64 = spans[j - 1u64].end - spans[at].start
+    if out.len() >= orig_bytes {
+        return .None
+    }
+    .Some((j, move out))
+}
+
+/// Additional catalog headers recognized by `sys_bal_v4` / `sys_agg_v4`.
+priv fn sys_catalog_start_v4(tr: [u8]) -> bool {
+    bytes_starts_with(tr, b"Deferred tool namespaces:")
+        || bytes_starts_with(tr, b"Available agent types")
+}
+
+/// Parses a uniform Codex path-only skill bullet `- <name>: (file: <root>/<name>/SKILL.md)`
+/// returning `(root, name)` when `<name>` matches identically and `<root>` has no slash/space.
+priv fn sys_parse_uniform_skill_path(tr: [u8]) -> Option<(str, str)> {
+    if !bytes_starts_with(tr, b"- ") || !bytes_ends_with(tr, b"/SKILL.md)") {
+        return .None
+    }
+    let .Some(mid) = find_subbytes(tr, 2u64, b": (file: ") else { return .None }
+    let name: [u8] = tr[2u64..mid]
+    if name.len < 2u64 || name.len > 64u64 || std.bytes.find_byte(name, 0u64, name.len, 32u8) < name.len {
+        return .None
+    }
+    let path_start: u64 = mid + 9u64
+    let path_end: u64 = tr.len - 10u64 // before `/SKILL.md)`
+    if path_end <= path_start { return .None }
+    let slash: u64 = std.bytes.find_byte(tr, path_start, path_end, 47u8)
+    if slash <= path_start || slash + 1u64 >= path_end { return .None }
+    let root: [u8] = tr[path_start..slash]
+    let dir: [u8] = tr[slash + 1u64..path_end]
+    if dir != name || std.bytes.find_byte(root, 0u64, root.len, 32u8) < root.len {
+        return .None
+    }
+    .Some((std.text.from_utf8_lossy(root), std.text.from_utf8_lossy(name)))
+}
+
+/// Groups 3+ consecutive uniform Codex path-only skill bullets sharing one root into a single line:
+/// `- <root> (<root>/<name>/SKILL.md): skill1, skill2, ...`
+priv fn sys_group_uniform_skill_paths(
+    bytes: [u8],
+    spans: [LineSpan],
+    kinds: [SysLineKind],
+    at: u64,
+) -> Option<(u64, std.bytes.Bytes)> {
+    let tr0 = trim_ascii_slice(bytes[spans[at].start..spans[at].content_end])
+    let .Some((root, first_name)) = sys_parse_uniform_skill_path(tr0) else { return .None }
+    let names: Vec<str> = [first_name]
+    let j: u64 = at + 1u64
+    while j < spans.len && kinds[j] != SysLineKind.Fenced {
+        let trj = trim_ascii_slice(bytes[spans[j].start..spans[j].content_end])
+        let .Some((rj, nj)) = sys_parse_uniform_skill_path(trj) else { break }
+        if rj != root { break }
+        names.push(nj)
+        j += 1u64
+    }
+    if names.len() < 3u64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(names.len() * 24u64 + 64u64)
+    out.push_str("- ")
+    out.push_str(root)
+    out.push_str(" (")
+    out.push_str(root)
+    out.push_str("/<name>/SKILL.md): ")
+    let k: u64 = 0u64
+    while k < names.len() {
+        if k > 0u64 { out.push_str(", ") }
+        out.push_str(names[k])
+        k += 1u64
+    }
+    out.push_byte(10u8)
+    let orig_bytes: u64 = spans[j - 1u64].end - spans[at].start
+    if out.len() >= orig_bytes {
+        return .None
+    }
+    .Some((j, move out))
+}
+
+priv fn sys_has_numeric_constraint(line: [u8]) -> bool {
+    let has_digit: bool = for b in line {
+        if b >= 48u8 && b <= 57u8 { break true }
+    } else { false }
+    if !has_digit { return false }
+    bytes_contains_ci(line, b"cap")
+        || bytes_contains_ci(line, b"limit")
+        || bytes_contains_ci(line, b"max")
+        || bytes_contains_ci(line, b"min")
+        || bytes_contains_ci(line, b"quota")
+        || bytes_contains_ci(line, b"timeout")
+        || bytes_contains_ci(line, b"rate")
+        || bytes_contains_ci(line, b"mib")
+        || bytes_contains_ci(line, b"kib")
+        || bytes_contains_ci(line, b"gib")
+        || bytes_contains_ci(line, b" mb")
+        || bytes_contains_ci(line, b" kb")
+        || bytes_contains_ci(line, b" gb")
+        || bytes_contains_ci(line, b" ms")
+        || bytes_contains_ci(line, b" s.")
+        || bytes_contains_ci(line, b" sec")
+        || bytes_contains_ci(line, b"per ")
+}
+
+priv fn sys_has_mcp_directive(line: [u8]) -> bool {
+    sys_has_prohibition(line)
+        || bytes_contains_ci(line, b"oauth")
+        || bytes_contains_ci(line, b"approval")
+        || bytes_contains_ci(line, b"permission")
+        || bytes_contains_ci(line, b"always ")
+        || sys_has_numeric_constraint(line)
+}
+
+/// Prohibition-preserving MCP server subsection compactor for `sys_bal_v4` / `sys_agg_v4`.
+/// Keeps the heading, a concise summary, EVERY prohibition/approval/auth sentence verbatim, and up to
+/// 8 unique backticked tool identifiers. Leaves short or directive-dense subsections untouched.
+priv fn sys_compact_mcp_section_v4(
+    bytes: [u8],
+    spans: [LineSpan],
+    kinds: [SysLineKind],
+    head: u64,
+    end: u64,
+    mode: CompressionMode,
+) -> Option<std.bytes.Bytes> {
+    let orig_bytes: u64 = spans[end - 1u64].end - spans[head].start
+    let body_bytes: u64 = spans[end - 1u64].end - spans[head].end
+    if body_bytes <= 350u64 {
+        return .None
+    }
+    let summary: str = ""
+    let idents: Vec<str> = []
+    let rules: Vec<str> = []
+    let rules_bytes: u64 = 0u64
+    let cap: u64 = if mode == CompressionMode.Aggressive { 80u64 } else { 110u64 }
+    let i: u64 = head + 1u64
+    while i < end {
+        let line: [u8] = bytes[spans[i].start..spans[i].content_end]
+        if kinds[i] == SysLineKind.Fenced {
+            if bytes_starts_with(line, b"# ") || bytes_starts_with(line, b"## ")
+                || sys_is_mcp_boundary(bytes, spans, i) {
+                return .None
+            }
+            i += 1u64
+            continue
+        }
+        let tr = trim_ascii_slice(line)
+        if tr.len > 0u64 {
+            if summary.len() == 0u64 && tr[0] != 35u8 && !is_markdown_hr_line(tr) && !sys_has_mcp_directive(tr) {
+                summary = compact_description_text(std.text.from_utf8_lossy(tr), cap)
+            }
+            if sys_has_mcp_directive(tr) {
+                let kept: str = if sys_has_numeric_constraint(tr) {
+                    std.text.from_utf8_lossy(tr)
+                } else {
+                    let req = sys_required_sentences(tr, 0u64)
+                    if req.len() > 0u64 && req.len() <= tr.len { req } else { std.text.from_utf8_lossy(tr) }
+                }
+                let dup: bool = for r in rules.view_of() {
+                    if r == kept { break true }
+                } else { false }
+                if !dup {
+                    rules_bytes += kept.len() + 2u64
+                    if rules_bytes > 800u64 { return .None }
+                    rules.push(kept)
+                }
+            }
+            sys_collect_idents(tr, mut idents)
+        }
+        i += 1u64
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64 + rules_bytes)
+    out.push_bytes(trim_ascii_slice(bytes[spans[head].start..spans[head].content_end]))
+    out.push_byte(10u8)
+    if summary.len() > 0u64 {
+        out.push_str(summary)
+        out.push_byte(10u8)
+    }
+    for r in rules.view_of() {
+        out.push_str("- ")
+        out.push_str(r)
+        out.push_byte(10u8)
+    }
+    if idents.len() > 0u64 {
+        out.push_str("Tools: ")
+        let t: u64 = 0u64
+        while t < idents.len() {
+            if t > 0u64 { out.push_str(", ") }
+            out.push_byte(96u8)
+            out.push_str(idents[t])
+            out.push_byte(96u8)
+            t += 1u64
+        }
+        out.push_byte(10u8)
+    }
+    out.push_str("[transfusion: compacted ")
+    out.push_u64(body_bytes)
+    out.push_str("B MCP instructions]")
+    // Require at least 25% reduction so directive-heavy sections stay untouched.
+    if out.len() * 4u64 >= orig_bytes * 3u64 {
+        return .None
+    }
+    .Some(move out)
+}
+
+priv fn sys_is_perm_essential(tr: [u8]) -> bool {
+    bytes_contains_ci(tr, b"sandbox_mode")
+        || bytes_contains_ci(tr, b"writable roots")
+        || bytes_contains_ci(tr, b"require_escalated")
+        || bytes_contains_ci(tr, b"sandbox_permissions")
+        || bytes_contains_ci(tr, b"justification")
+        || bytes_contains_ci(tr, b"prefix_rule")
+        || bytes_contains_ci(tr, b"banned")
+        || bytes_contains_ci(tr, b"important:")
+        || bytes_contains_ci(tr, b"destructive")
+        || sys_has_prohibition(tr)
+}
+
+/// Compacts Codex's `<permissions instructions>...</permissions instructions>` block by dropping
+/// duplicate escalation paragraphs and illustrative `Example:`/`### Examples` blocks while preserving
+/// 100% of sandbox mode, writable roots, escalation parameters, banned prefix rules, and prohibitions.
+priv fn sys_compact_permissions_block(
+    bytes: [u8],
+    spans: [LineSpan],
+    kinds: [SysLineKind],
+    at: u64,
+) -> Option<(u64, std.bytes.Bytes)> {
+    let close_idx: u64 = spans.len
+    let scan: u64 = at + 1u64
+    while scan < spans.len {
+        if kinds[scan] != SysLineKind.Fenced {
+            let tr = trim_ascii_slice(bytes[spans[scan].start..spans[scan].content_end])
+            if tr == b"</permissions instructions>" {
+                close_idx = scan
+                break
+            }
+            if tr == b"<permissions instructions>" {
+                return .None
+            }
+        }
+        scan += 1u64
+    }
+    if close_idx >= spans.len {
+        return .None
+    }
+    let orig_bytes: u64 = spans[close_idx].end - spans[at].start
+    if orig_bytes < 1024u64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(orig_bytes / 2u64 + 256u64)
+    out.push_str("<permissions instructions>\n")
+    let seen_lines: Vec<str> = []
+    let in_example: bool = false
+    let i: u64 = at + 1u64
+    while i < close_idx {
+        let line: [u8] = bytes[spans[i].start..spans[i].content_end]
+        let tr = trim_ascii_slice(line)
+        i += 1u64
+        if tr.len == 0u64 {
+            continue
+        }
+        // Always keep writable roots even if it immediately follows `### Examples`.
+        if bytes_contains_ci(tr, b"writable roots") {
+            in_example = false
+            out.push_bytes(tr)
+            out.push_byte(10u8)
+            continue
+        }
+        if bytes_starts_with(tr, b"# ") || bytes_starts_with(tr, b"## ") || bytes_starts_with(tr, b"### ") {
+            if bytes_contains_ci(tr, b"example") {
+                in_example = true
+                continue
+            }
+            in_example = false
+            out.push_bytes(tr)
+            out.push_byte(10u8)
+            continue
+        }
+        if tr == b"Example:" || tr == b"Examples:" || bytes_starts_with(tr, b"Good examples") {
+            in_example = true
+            continue
+        }
+        if in_example {
+            continue
+        }
+        if !sys_is_perm_essential(tr) {
+            continue
+        }
+        // Deduplicate repeated escalation paragraphs (e.g. identical `require_escalated` paragraph
+        // repeated under both How and When to request escalation).
+        let norm_s = ascii_lower_str(std.text.from_utf8_lossy(tr))
+        let dup: bool = for prev in seen_lines.view_of() {
+            if prev == norm_s { break true }
+            // Catch near-identical duplicates sharing a 100-byte core phrase.
+            if norm_s.len() >= 120u64 && prev.len() >= 120u64 {
+                let nb: [u8] = norm_s
+                let pb: [u8] = prev
+                if bytes_contains(pb, nb[20u64..110u64]) || bytes_contains(nb, pb[20u64..110u64]) {
+                    break true
+                }
+            }
+        } else { false }
+        if dup {
+            continue
+        }
+        seen_lines.push(norm_s)
+        out.push_bytes(tr)
+        out.push_byte(10u8)
+    }
+    out.push_str("</permissions instructions>")
+    out.push_bytes(bytes[spans[close_idx].content_end..spans[close_idx].end])
+    if out.len() * 10u64 >= orig_bytes * 8u64 {
+        return .None
+    }
+    .Some((close_idx + 1u64, move out))
 }

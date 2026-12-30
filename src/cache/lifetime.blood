@@ -2,20 +2,20 @@ namespace transfusion
 
 // Cache lifetimes. Claude Code can ask for one-hour cache entries. Writing one costs 2x the input price, against
 // 1.25x for a five-minute entry, and both are refreshed for free whenever they are read. In a working agent loop the
-// next request nearly always comes within seconds, so the longer life of the conversation tail is paid for and
-// never used. The proxy asks for five minutes there instead, until a session shows that it does pause.
+// next request nearly always comes within seconds, so the longer life is paid for and never used. The proxy asks for
+// five minutes across all cache breakpoints (tools, system, messages, and top-level cache_control) until a session
+// shows that it actually pauses beyond five minutes.
 //
-// Only the `ttl` of a `cache_control` marker changes, never prompt content. Breakpoints in `system` and `tools`
-// keep their hour: they are small, other sessions share them, and the API wants longer lifetimes first.
+// Only the `ttl` string literal (`"1h"` -> `"5m"`) inside ephemeral `cache_control` objects changes, never prompt
+// content or sibling fields (such as `scope`). All markers are shortened together or none at all, preserving
+// Anthropic's non-increasing TTL ordering rule.
 
 /// A gap from here on may have outlived a five-minute entry. A little early, since both ends are measured here.
 priv const SHORT_CACHE_MS: i64 = 285_000i64
 priv const LONG_CACHE_MS: i64 = 3_600_000i64
 priv const LIFETIME_MAX_SESSIONS: u64 = 256
-/// Newest messages searched for breakpoints. An older one left at an hour is still valid ahead of a shorter one.
-priv const LIFETIME_TAIL_MESSAGES: u64 = 8
-priv const HOUR_TTL: [u8] = b"\"ttl\":\"1h\""
-priv const SHORT_MARKER: str = "{\"type\":\"ephemeral\",\"ttl\":\"5m\"}"
+priv const HOUR_TTL_LIT: [u8] = b"\"1h\""
+priv const SHORT_TTL_LIT: [u8] = b"\"5m\""
 
 priv struct SessionLifetime {
     session_id: str,
@@ -57,6 +57,14 @@ pub fn LifetimeTable.choose(mut t: LifetimeTable, session_id: str) -> LifetimeCh
     LifetimeChoice { short: false, lapsed_tokens: if t.rows[i].short { t.rows[i].cached_tokens } else { 0u64 } }
 }
 
+/// Read-only mirror of `choose` for `/v1/messages/count_tokens`.
+pub fn LifetimeTable.peek_short(t: LifetimeTable, session_id: str) -> bool {
+    let .Some(i) = lifetime_row(t, session_id) else { return true }
+    let gap = t.now_ms - t.rows[i].last_ms
+    if gap < SHORT_CACHE_MS || gap >= LONG_CACHE_MS { return !t.rows[i].paused }
+    false
+}
+
 /// Previous `(last_ms, cached_tokens)` recorded for `session_id`, if any.
 pub fn LifetimeTable.peek_prev(t: LifetimeTable, session_id: str) -> Option<(i64, u64)> {
     let .Some(i) = lifetime_row(t, session_id) else { return .None }
@@ -83,90 +91,226 @@ pub fn LifetimeTable.note(mut t: LifetimeTable, session_id: str, started_ms: i64
     t.rows[oldest] = row
 }
 
-/// Consumes a `cache_control` value at `p` and records its span when it is an ephemeral one-hour marker with
-/// nothing else in it. `base` is the offset of the text `p` parses.
-priv fn read_hour_marker(mut p: std.json.Pull, base: u64, raw: [u8], mut spans: Vec<(u64, u64)>) fails { std.json.Bad } {
-    let start = skip_json_ws(raw, p.offset())
-    p.skip_value()?
-    let marker = raw[start..p.offset()]
-    if marker == b"{\"type\":\"ephemeral\",\"ttl\":\"1h\"}" || marker == b"{\"ttl\":\"1h\",\"type\":\"ephemeral\"}" {
-        spans.push((base + start, base + p.offset()))
+/// Inspects one `cache_control` object at `p`, recording the exact byte span of its `"1h"` literal
+/// when `type == "ephemeral"` and `ttl == "1h"`. Returns `false` on malformed/ambiguous `cache_control`
+/// objects (duplicate keys, unexpected `ttl` shape) so callers fail safe all-or-nothing.
+priv fn read_hour_ttl_in_cache_control(
+    mut p: std.json.Pull,
+    raw: [u8],
+    mut spans: Vec<(u64, u64)>,
+) -> bool fails { std.json.Bad } {
+    if !(p.peek_kind()? is .Object) {
+        p.skip_value()?
+        return true
     }
-}
-
-/// Records the one-hour markers of one message and of its content blocks.
-priv fn message_hour_markers(base: u64, raw: [u8], mut spans: Vec<(u64, u64)>) fails { std.json.Bad } {
-    let p = std.json.Pull.with_surrogates(raw, std.json.Surrogates.Reject)
-    if !(p.peek_kind()? is .Object) { return }
     p.enter_object()?
+    let type_count: u64 = 0u64
+    let ttl_count: u64 = 0u64
+    let is_ephemeral: bool = false
+    let is_hour: bool = false
+    let ttl_start: u64 = 0u64
+    let ttl_end: u64 = 0u64
     while true {
         let .Some(k) = p.next_field_key()? else { break }
-        if std.json.key_eq(k, "cache_control") {
-            read_hour_marker(mut p, base, raw, mut spans)?
-        } else if std.json.key_eq(k, "content") && p.peek_kind()? is .Array {
-            p.enter_array()?
-            while true {
-                let .Some(kind) = p.next_elem_kind()? else { break }
-                if !(kind is .Object) { p.skip_value()?; continue }
-                p.enter_object()?
-                while true {
-                    let .Some(field) = p.next_field_key()? else { break }
-                    if std.json.key_eq(field, "cache_control") { read_hour_marker(mut p, base, raw, mut spans)? }
-                    else { p.skip_value()? }
+        if std.json.key_eq(k, "type") {
+            type_count += 1u64
+            if p.peek_kind()? is .Str {
+                is_ephemeral = std.json.key_eq(p.read_str_raw()?, "ephemeral")
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(k, "ttl") {
+            ttl_count += 1u64
+            if p.peek_kind()? is .Str {
+                let s = skip_json_ws(raw, p.offset())
+                let v = p.read_str_raw()?
+                let e = p.offset()
+                if std.json.key_eq(v, "1h") {
+                    is_hour = true
+                    ttl_start = s
+                    ttl_end = e
                 }
+            } else {
+                p.skip_value()?
             }
         } else {
             p.skip_value()?
         }
     }
+    if type_count > 1u64 || ttl_count > 1u64 {
+        return false
+    }
+    if is_hour {
+        if !is_ephemeral || ttl_end <= ttl_start || raw[ttl_start..ttl_end] != HOUR_TTL_LIT {
+            return false
+        }
+        spans.push((ttl_start, ttl_end))
+    }
+    true
+}
+
+/// Returns true if an arbitrary JSON subtree contains an object member keyed `"cache_control"`
+/// (checking JSON keys only, never string literal content).
+priv fn subtree_has_cache_control_key(mut p: std.json.Pull, raw: [u8]) -> bool fails { std.json.Bad } {
+    let start = p.offset()
+    match p.peek_kind()? {
+        .Object => {
+            p.enter_object()?
+            while true {
+                let .Some(k) = p.next_field_key()? else { break }
+                if std.json.key_eq(k, "cache_control") {
+                    p.skip_value()?
+                    return true
+                }
+                if subtree_has_cache_control_key(mut p, raw)? { return true }
+            }
+        },
+        .Array => {
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                if subtree_has_cache_control_key(mut p, raw)? { return true }
+            }
+        },
+        _ => {
+            let _ = start
+            p.skip_value()?
+        },
+    }
+    false
+}
+
+priv fn skip_or_check_unexpected_cc(mut p: std.json.Pull, raw: [u8]) -> bool fails { std.json.Bad } {
+    let kind = p.peek_kind()?
+    if !(kind is .Object) && !(kind is .Array) {
+        p.skip_value()?
+        return true
+    }
+    let start = skip_json_ws(raw, p.offset())
+    p.skip_value()?
+    let slice = raw[start..p.offset()]
+    if std.bytes.find(slice, 0u64, slice.len, b"cache_control") >= slice.len
+        && std.bytes.find(slice, 0u64, slice.len, b"\\u") >= slice.len
+    {
+        return true
+    }
+    let sub = std.json.Pull.with_surrogates(slice, std.json.Surrogates.Reject)
+    !subtree_has_cache_control_key(mut sub, slice)?
+}
+
+priv fn scan_cache_array_hours(mut p: std.json.Pull, raw: [u8], mut spans: Vec<(u64, u64)>) -> bool fails { std.json.Bad } {
+    if !(p.peek_kind()? is .Array) {
+        return skip_or_check_unexpected_cc(mut p, raw)?
+    }
+    p.enter_array()?
+    while true {
+        let .Some(kind) = p.next_elem_kind()? else { break }
+        if !(kind is .Object) {
+            if !skip_or_check_unexpected_cc(mut p, raw)? { return false }
+            continue
+        }
+        p.enter_object()?
+        while true {
+            let .Some(k) = p.next_field_key()? else { break }
+            if std.json.key_eq(k, "cache_control") {
+                if !read_hour_ttl_in_cache_control(mut p, raw, mut spans)? { return false }
+            } else {
+                if !skip_or_check_unexpected_cc(mut p, raw)? { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn scan_messages_hours(mut p: std.json.Pull, raw: [u8], mut spans: Vec<(u64, u64)>) -> bool fails { std.json.Bad } {
+    if !(p.peek_kind()? is .Array) {
+        return skip_or_check_unexpected_cc(mut p, raw)?
+    }
+    p.enter_array()?
+    while true {
+        let .Some(kind) = p.next_elem_kind()? else { break }
+        if !(kind is .Object) {
+            if !skip_or_check_unexpected_cc(mut p, raw)? { return false }
+            continue
+        }
+        p.enter_object()?
+        while true {
+            let .Some(k) = p.next_field_key()? else { break }
+            if std.json.key_eq(k, "cache_control") {
+                if !read_hour_ttl_in_cache_control(mut p, raw, mut spans)? { return false }
+            } else if std.json.key_eq(k, "content") && p.peek_kind()? is .Array {
+                if !scan_cache_array_hours(mut p, raw, mut spans)? { return false }
+            } else {
+                if !skip_or_check_unexpected_cc(mut p, raw)? { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Fast pre-check: true only when `raw` could possibly contain a `"1h"` TTL literal.
+priv fn has_hour_ttl_hint(raw: [u8]) -> bool {
+    std.bytes.find(raw, 0u64, raw.len, HOUR_TTL_LIT) < raw.len
+        || std.bytes.find(raw, 0u64, raw.len, b"\\u") < raw.len
+}
+
+/// Finds EVERY `"1h"` TTL string literal span inside ephemeral `cache_control` objects across
+/// top-level `cache_control`, `tools[]`, `system[]`, and `messages[]` (including content blocks and
+/// `tool_addition`s). Returns empty on any unexpected nested `cache_control` or parse error so
+/// markers are shortened all-or-nothing.
+priv fn find_all_hour_ttl_spans(raw: [u8]) -> Vec<(u64, u64)> {
+    if !has_hour_ttl_hint(raw) {
+        return []
+    }
+    let spans: Vec<(u64, u64)> = []
+    let ok: bool = try {
+        let p = std.json.Pull.with_surrogates(raw, std.json.Surrogates.Reject)
+        if !(p.peek_kind()? is .Object) { return [] }
+        p.enter_object()?
+        while true {
+            let .Some(k) = p.next_field_key()? else { break }
+            if std.json.key_eq(k, "cache_control") {
+                if !read_hour_ttl_in_cache_control(mut p, raw, mut spans)? { return [] }
+            } else if std.json.key_eq(k, "tools") || std.json.key_eq(k, "system") {
+                if !scan_cache_array_hours(mut p, raw, mut spans)? { return [] }
+            } else if std.json.key_eq(k, "messages") {
+                if !scan_messages_hours(mut p, raw, mut spans)? { return [] }
+            } else {
+                if !skip_or_check_unexpected_cc(mut p, raw)? { return [] }
+            }
+        }
+        p.at_end()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok { return [] }
+    spans
+}
+
+/// Replaces every validated `"1h"` span in `raw` with `"5m"` (exact same byte length).
+priv fn apply_short_ttl_spans(raw: [u8], spans: [(u64, u64)]) -> Option<Vec<u8>> {
+    if spans.len == 0u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let pos: u64 = 0u64
+    for (s, e) in spans {
+        if s < pos || e > raw.len || e - s != 4u64 || raw[s..e] != HOUR_TTL_LIT {
+            return .None
+        }
+        out.push_bytes(raw[pos..s])
+        out.push_bytes(SHORT_TTL_LIT)
+        pos = e
+    }
+    out.push_bytes(raw[pos..raw.len])
+    .Some(out.into_vec())
 }
 
 priv fn count_hour_ttls(raw: [u8]) -> u64 {
     let n: u64 = 0u64
     let at: u64 = 0u64
     while at < raw.len {
-        let hit: u64 = std.bytes.find(raw, at, raw.len, HOUR_TTL)
+        let hit: u64 = std.bytes.find(raw, at, raw.len, HOUR_TTL_LIT)
         if hit == raw.len { break }
         n += 1u64
-        at = hit + HOUR_TTL.len
+        at = hit + HOUR_TTL_LIT.len
     }
     n
-}
-
-/// Spans of the one-hour `cache_control` values in the newest messages. `ends` holds the end offset of every
-/// message. Empty unless every one-hour marker there was understood, because the API rejects a request whose
-/// longer lifetimes follow shorter ones.
-priv fn tail_hour_markers(body: [u8], items_start: u64, ends: [u64]) -> Vec<(u64, u64)> {
-    let spans: Vec<(u64, u64)> = []
-    let n: u64 = ends.len
-    if n == 0u64 { return spans }
-    let first: u64 = n.saturating_sub(LIFETIME_TAIL_MESSAGES)
-    let from: u64 = if first == 0u64 { items_start + 1u64 } else { ends[first - 1u64] }
-    if from >= ends[n - 1u64] || ends[n - 1u64] > body.len { return spans }
-    let expected = count_hour_ttls(body[from..ends[n - 1u64]])
-    if expected == 0u64 { return spans }
-    let ok: bool = try {
-        let at: u64 = from
-        for i in first..n {
-            // The first mark can cover several messages, so read whole messages until it is reached.
-            while at < ends[i] {
-                let start = skip_json_ws(body, at)
-                if start < ends[i] && body[start] == 44u8 { start = skip_json_ws(body, start + 1u64) }
-                if start >= ends[i] { break }
-                let rest = body[start..ends[i]]
-                let p = std.json.Pull.with_surrogates(rest, std.json.Surrogates.Reject)
-                p.skip_value()?
-                let len = p.offset()
-                if len == 0u64 { return [] }
-                message_hour_markers(start, rest[0..len], mut spans)?
-                at = start + len
-            }
-            at = ends[i]
-        }
-        true
-    } catch {
-        std.json.Bad { .. } => false
-    }
-    if !ok || spans.len() != expected { return [] }
-    spans
 }

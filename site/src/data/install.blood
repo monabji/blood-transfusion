@@ -3,7 +3,7 @@
 /// SCRIPT and SOURCE match the README.
 namespace site.data
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 pub const REPO: str = "https://github.com/monabji/blood-transfusion"
 pub const SITE: str = "https://monabji.github.io/blood-transfusion/"
 pub const SCRIPT: str = "curl -fsSL https://raw.githubusercontent.com/monabji/blood-transfusion/main/install.sh | sh"

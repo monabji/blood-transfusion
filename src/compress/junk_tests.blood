@@ -425,3 +425,46 @@ test "junk never mistakes multilingual text or prose about ELF for a binary" {
     }
     assert !guard_junk_blob(shell_out(filled(6000u64, "Check the \\x7fELF magic, then U+FFFD (\u{FFFD}) handling in the reader code path here.\n"))).changed
 }
+
+test "junk compacts Codex-headed large JSON and guttered or Codex-headed CSV while keeping header" {
+    let hdr = "Script completed\nWall time 0.2 seconds\nOutput:\n"
+    let jb = std.bytes.Bytes.new()
+    jb.push_str(hdr)
+    jb.push_str("{\"items\":[")
+    let i: u64 = 0u64
+    while i < 160u64 {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_str("{\"id\":$i,\"name\":\"record_$i\",\"status\":\"active\",\"payload\":\"0123456789abcdef\"}")
+        i += 1u64
+    }
+    jb.push_str("]}")
+    let j_out = guard_junk_blob(shell_out(jb.into_str_lossy()))
+    assert j_out.changed && j_out.pass_name == "junk"
+    assert j_out.comp_text.starts_with(hdr)
+    assert j_out.comp_text.contains("JSON object compacted")
+
+    let cb = std.bytes.Bytes.new()
+    cb.push_str(hdr)
+    cb.push_str("id,name,region,amount,status\n")
+    let r: u64 = 0u64
+    while r < 220u64 {
+        cb.push_str("$r,customer_$r,us-east-1,1234.56,settled\n")
+        r += 1u64
+    }
+    let c_out = guard_junk_blob(shell_out(cb.into_str_lossy()))
+    assert c_out.changed && c_out.pass_name == "junk"
+    assert c_out.comp_text.starts_with(hdr)
+    assert c_out.comp_text.contains("CSV")
+
+    // Guttered CSV from Read tool (line numbers like `     1→a,b,c`) also compacts cleanly.
+    let gb = std.bytes.Bytes.new()
+    gb.push_str("     1\u{2192}id,name,region,amount,status\n")
+    let gr: u64 = 2u64
+    while gr <= 220u64 {
+        gb.push_str("   $gr\u{2192}$gr,customer_$gr,us-east-1,1234.56,settled\n")
+        gr += 1u64
+    }
+    let g_inp = CompressInput { tool_name: "Read", file_path: "data/report.csv", meta_known: true, content: gb.into_str_lossy() }
+    let g_out = guard_junk_blob(g_inp)
+    assert g_out.changed && g_out.pass_name == "junk" && g_out.comp_text.contains("CSV")
+}

@@ -786,19 +786,21 @@ priv fn extract_unguttered_bytes(bytes: [u8]) -> Option<Vec<u8>> {
 }
 
 priv fn compact_large_json(bytes: [u8]) -> Option<str> {
-    if bytes.len < 8192u64 {
+    let hdr_len: u64 = codex_exec_header_len(bytes)
+    let body: [u8] = bytes[hdr_len..bytes.len]
+    if body.len < 8192u64 {
         return .None
     }
-    let raw_trimmed = trim_ascii_slice(bytes)
+    let raw_trimmed = trim_ascii_slice(body)
     if raw_trimmed.len == 0u64 {
         return .None
     }
     let unguttered_vec: Vec<u8> = if raw_trimmed[0] != 123u8 && raw_trimmed[0] != 91u8 {
-        extract_unguttered_bytes(bytes) ?? []
+        extract_unguttered_bytes(body) ?? []
     } else {
         []
     }
-    let src: [u8] = if unguttered_vec.len() > 0u64 { unguttered_vec.view_of() } else { bytes }
+    let src: [u8] = if unguttered_vec.len() > 0u64 { unguttered_vec.view_of() } else { body }
     let trimmed = trim_ascii_slice(src)
     if trimmed.len < 8192u64 || (trimmed[0] != 123u8 && trimmed[0] != 91u8) {
         return .None
@@ -806,7 +808,10 @@ priv fn compact_large_json(bytes: [u8]) -> Option<str> {
     try {
         let p = std.json.Pull.new(trimmed)
         let rk = p.peek_kind()?
-        let out = std.bytes.Bytes.with_capacity(2048u64)
+        let out = std.bytes.Bytes.with_capacity(2048u64 + hdr_len)
+        if hdr_len > 0u64 {
+            out.push_bytes(bytes[0u64..hdr_len])
+        }
         if rk is .Array {
             p.enter_array()?
             let total: u64 = 0u64
@@ -939,15 +944,22 @@ priv fn count_delim_outside_quotes(line: [u8], delim: u8) -> u64 {
 }
 
 priv fn compact_large_csv(bytes: [u8], line_count: u64) -> Option<str> {
-    if bytes.len < 8192u64 || line_count < 80u64 {
+    let hdr_len: u64 = codex_exec_header_len(bytes)
+    let body: [u8] = bytes[hdr_len..bytes.len]
+    if body.len < 8192u64 || line_count < 80u64 {
+        return .None
+    }
+    let unguttered_vec: Vec<u8> = extract_unguttered_bytes(body) ?? []
+    let src: [u8] = if unguttered_vec.len() > 0u64 { unguttered_vec.view_of() } else { body }
+    if src.len < 8192u64 {
         return .None
     }
     // Reject brace-heavy source code that happens to have commas.
     let braces: u64 = 0u64
     let bi: u64 = 0u64
-    let sample_b: u64 = if bytes.len < 4096u64 { bytes.len } else { 4096u64 }
+    let sample_b: u64 = if src.len < 4096u64 { src.len } else { 4096u64 }
     while bi < sample_b {
-        if bytes[bi] == 123u8 || bytes[bi] == 125u8 {
+        if src[bi] == 123u8 || src[bi] == 125u8 {
             braces += 1u64
         }
         bi += 1u64
@@ -956,13 +968,13 @@ priv fn compact_large_csv(bytes: [u8], line_count: u64) -> Option<str> {
         return .None
     }
 
-    let first_nl: u64 = std.bytes.find_byte(bytes, 0u64, bytes.len, 10u8)
-    let hdr_end: u64 = if first_nl > 0u64 && first_nl <= bytes.len && bytes[first_nl - 1u64] == 13u8 {
+    let first_nl: u64 = std.bytes.find_byte(src, 0u64, src.len, 10u8)
+    let hdr_end: u64 = if first_nl > 0u64 && first_nl <= src.len && src[first_nl - 1u64] == 13u8 {
         first_nl - 1u64
     } else {
         first_nl
     }
-    let hdr = trim_ascii_slice(bytes[0..hdr_end])
+    let hdr = trim_ascii_slice(src[0..hdr_end])
     let comma_cols: u64 = count_delim_outside_quotes(hdr, 44u8) // ','
     let tab_cols: u64 = count_delim_outside_quotes(hdr, 9u8) // '\t'
     let delim: u8 = if tab_cols >= 3u64 && tab_cols > comma_cols {
@@ -975,12 +987,15 @@ priv fn compact_large_csv(bytes: [u8], line_count: u64) -> Option<str> {
     let expected_cols: u64 = if delim == 9u8 { tab_cols } else { comma_cols }
     let label: str = if delim == 9u8 { "TSV" } else { "CSV" }
 
-    let spans = split_line_spans(bytes)
+    let spans = split_line_spans(src)
+    if spans.len() < 80u64 {
+        return .None
+    }
     let checked: u64 = 0u64
     let matched: u64 = 0u64
     let ri: u64 = 1u64
     while ri < spans.len() && checked < 10u64 {
-        let tr = trim_ascii_slice(bytes[spans[ri].start..spans[ri].content_end])
+        let tr = trim_ascii_slice(src[spans[ri].start..spans[ri].content_end])
         if tr.len > 0u64 {
             checked += 1u64
             if count_delim_outside_quotes(tr, delim) == expected_cols {
@@ -994,7 +1009,10 @@ priv fn compact_large_csv(bytes: [u8], line_count: u64) -> Option<str> {
     }
 
     let data_rows: u64 = spans.len() - 1u64
-    let out = std.bytes.Bytes.with_capacity(2048u64)
+    let out = std.bytes.Bytes.with_capacity(2048u64 + hdr_len)
+    if hdr_len > 0u64 {
+        out.push_bytes(bytes[0u64..hdr_len])
+    }
     out.push_str("[transfusion: large ")
     out.push_str(label)
     out.push_str(" compacted (")
@@ -1004,12 +1022,12 @@ priv fn compact_large_csv(bytes: [u8], line_count: u64) -> Option<str> {
     out.push_str(" cols, ")
     out.push_u64(bytes.len)
     out.push_str(" bytes)]\n")
-    out.push_bytes(bytes[spans[0].start..spans[0].content_end])
+    out.push_bytes(src[spans[0].start..spans[0].content_end])
     out.push_str("\n")
     let head_n: u64 = if spans.len() < 6u64 { spans.len() } else { 6u64 }
     let hi: u64 = 1u64
     while hi < head_n {
-        out.push_bytes(bytes[spans[hi].start..spans[hi].content_end])
+        out.push_bytes(src[spans[hi].start..spans[hi].content_end])
         out.push_str("\n")
         hi += 1u64
     }
@@ -1022,7 +1040,7 @@ priv fn compact_large_csv(bytes: [u8], line_count: u64) -> Option<str> {
     let tail_s: u64 = if spans.len() > 3u64 { spans.len() - 3u64 } else { head_n }
     let ti: u64 = tail_s
     while ti < spans.len() {
-        out.push_bytes(bytes[spans[ti].start..spans[ti].content_end])
+        out.push_bytes(src[spans[ti].start..spans[ti].content_end])
         out.push_str("\n")
         ti += 1u64
     }

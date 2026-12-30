@@ -304,7 +304,7 @@ priv fn is_go_signal(tr: [u8]) -> bool {
     }
 }
 
-/// Prefix-anchored JS build/lint signals (`modules transformed` is matched separately anywhere).
+/// Prefix-anchored JS/Python/package build & install signals (`modules transformed` is matched separately).
 priv fn is_js_signal(tr: [u8]) -> bool {
     match tr[0] {
         110u8 => bytes_starts_with(tr, b"npm notice")
@@ -315,6 +315,10 @@ priv fn is_js_signal(tr: [u8]) -> bool {
         97u8 => (bytes_starts_with(tr, b"added ") && bytes_contains(tr, b"packages"))
             || (bytes_starts_with(tr, b"asset ") && bytes_contains(tr, b"[emitted]")),
         100u8 => bytes_starts_with(tr, b"dist/") && bytes_contains(tr, b"kB"),
+        67u8 => bytes_starts_with(tr, b"Collecting "),
+        85u8 => bytes_starts_with(tr, b"Using cached "),
+        82u8 => bytes_starts_with(tr, b"Requirement already satisfied:"),
+        80u8 => bytes_starts_with(tr, b"Progress: resolved "),
         226u8 => bytes_starts_with(tr, b"\xE2\x9C\x96 "), // "✖ "
         _ => false,
     }
@@ -610,6 +614,7 @@ priv fn should_collapse_passing_or_progress(
         .JsBuildLint => {
             if bytes_starts_with(trimmed, b"error TS")
                 || bytes_starts_with(trimmed, b"ERROR in")
+                || bytes_starts_with(trimmed, b"ERROR:")
                 || bytes_starts_with(trimmed, b"\xE2\x9C\x96 ") // "✖ "
             {
                 return false
@@ -622,6 +627,12 @@ priv fn should_collapse_passing_or_progress(
                 || (bytes_starts_with(trimmed, b"\xE2\x9C\x93 ") && bytes_contains(trimmed, b"modules transformed"))
                 || bytes_starts_with(trimmed, b"transforming (")
                 || bytes_starts_with(trimmed, b"rendering chunks")
+                || bytes_starts_with(trimmed, b"Collecting ")
+                || bytes_starts_with(trimmed, b"Using cached ")
+                || bytes_starts_with(trimmed, b"Requirement already satisfied:")
+                || bytes_starts_with(trimmed, b"Progress: resolved ")
+                || (bytes_starts_with(trimmed, b"Downloading ")
+                    && (bytes_contains(trimmed, b".whl") || bytes_contains(trimmed, b".tar.gz") || bytes_contains(trimmed, b" kB)") || bytes_contains(trimmed, b" MB)")))
         },
         .Git => {
             if in_git_diff
@@ -1334,6 +1345,12 @@ priv fn finish_log_text(header: [u8], orig: [u8], compacted: [u8], had_ansi_or_c
     })
 }
 
+/// Pure path-listing tools eligible ONLY for `compact_listing` (never test/warning/dup rules).
+priv fn is_listing_tool_name(tool_name: str) -> bool {
+    let low_tool = ascii_lower_str(tool_name)
+    low_tool == "glob" || low_tool == "find_files" || low_tool == "list_dir"
+}
+
 /// Tools whose output is a file or a search result, never a log.
 priv fn is_read_or_search_tool(tool_name: str) -> bool {
     let low_tool = ascii_lower_str(tool_name)
@@ -1636,6 +1653,15 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
         return .None
     }
     if inp.meta_known && is_read_or_search_tool(inp.tool_name) {
+        if is_listing_tool_name(inp.tool_name) {
+            let raw_b: [u8] = inp.content
+            let lspans = split_line_spans(raw_b)
+            if lspans.len() > 0u64 && !detect_gutter(raw_b, lspans.view_of()).has_gutter {
+                if compact_listing(raw_b, lspans.view_of()) is .Some(listing) {
+                    return finish_log_text(b"", raw_b, listing.view_of(), false)
+                }
+            }
+        }
         return .None
     }
 
