@@ -9,6 +9,14 @@ priv const PAGES: str = r##"
 .where dt{font:500 1.25rem/1.2 var(--serif)}
 .where dd{margin:0;overflow-wrap:anywhere}
 
+/* Trust */
+.part.path{padding:0 0 1rem}
+.part>h2+p{margin:-.4rem 0 1.4rem}
+.part .cmd+.cmd{margin-top:.8rem}
+.trust .split>div{min-width:0}
+.trust .gloss code{overflow-wrap:anywhere}
+.trust .split .cmd code{white-space:normal;overflow-wrap:anywhere}
+
 /* Questions */
 .questions{--page:var(--art);--soft:#ffe3e0;--rule:rgba(255,235,232,.38);--pop:var(--bone)}
 .x-ask{display:block;padding:0 var(--edge)}

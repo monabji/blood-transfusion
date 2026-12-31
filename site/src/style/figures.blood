@@ -117,6 +117,24 @@ html:not(.alive) .choices{opacity:.35;pointer-events:none}
 .bypass .first{text-anchor:start}
 .bypass .last{text-anchor:end}
 
+/* The path of a message. The red ground is your computer, and its edge is where the message leaves. */
+.route svg{display:block;width:100%;height:auto}
+.route .tall{display:none}
+.route path{fill:none}
+.route .yours{fill:#200106}
+.route .edge{stroke:var(--bright);stroke-width:2}
+.route .junk{stroke:#6b5152;stroke-width:4}
+.route .blood{stroke:#b3091a;stroke-width:5}
+.route .pulse{stroke:#ff3546;stroke-width:5;stroke-dasharray:120 680;filter:drop-shadow(0 0 6px rgba(255,40,60,.8));animation:pulse 5s linear infinite}
+.route .pulse:nth-of-type(3n){animation-delay:-1.7s}
+@keyframes pulse{from{stroke-dashoffset:800}to{stroke-dashoffset:0}}
+.route .keep{stroke:#b3091a;stroke-width:3}
+.route .box{fill:#0b0002;stroke:rgba(255,51,68,.55);stroke-width:1.5}
+.route text{fill:var(--bone);font:500 27px var(--serif)}
+.route .zone{fill:var(--ash);font:400 21px var(--sans)}
+.route .mid{text-anchor:middle}
+@media(max-width:700px){.route .wide{display:none}.route .tall{display:block}.route text{font-size:23px}.route .zone{font-size:17px}.route .tall .junk,.route .tall .blood,.route .tall .pulse{stroke-width:3.5}}
+
 /* Four real things an agent reads, drawn as bars. The red ones are what the AI gets. */
 .scans{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:2.4rem clamp(1.2rem,2vw,2.2rem)}
 .scans svg{display:block;width:100%;height:clamp(20rem,52vh,34rem);background:#0b0002;padding:1rem;border-radius:2px}

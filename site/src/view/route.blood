@@ -1,0 +1,23 @@
+namespace site.view
+
+/// The path of one message, and the line where it leaves your computer. Wide for a desk, tall for a phone.
+pub fn route() -> str {
+    let out = "<div class=\"route\" role=\"img\" aria-label=\"Your agent sends a message to Transfusion on your computer. Transfusion takes the junk out, keeps its history in one file in your home folder, and sends the rest to the AI company you use.\">"
+    out.push("<svg class=\"wide\" viewBox=\"0 0 1600 400\" aria-hidden=\"true\"><rect class=\"yours\" width=\"1130\" height=\"400\"/><path class=\"edge\" d=\"M1130 0V400\"/>")
+    for y in [112u64, 124, 148, 160, 184, 196, 220, 232] { out.push("<path class=\"junk\" d=\"M0 ${y}H560\"/>") }
+    for (y, to) in [(136u64, 164u64), (172, 172), (208, 180)] {
+        let d = "M0 ${y}H400C480 $y 500 $to 580 ${to}H1600"
+        out.push("<path class=\"blood\" d=\"$d\"/><path class=\"pulse\" d=\"$d\"/>")
+    }
+    out.push("<path class=\"keep\" d=\"M670 220V270C670 305 685 320 710 320H730\"/><rect class=\"box\" x=\"540\" y=\"96\" width=\"260\" height=\"152\"/><rect class=\"box\" x=\"730\" y=\"286\" width=\"360\" height=\"68\"/>")
+    out.push("<text class=\"zone\" x=\"64\" y=\"58\">Your computer</text><text class=\"zone\" x=\"1170\" y=\"58\">The internet</text><text x=\"64\" y=\"286\">What your agent sends</text><text class=\"mid\" x=\"670\" y=\"182\">Transfusion</text><text class=\"mid\" x=\"910\" y=\"329\">One file in your home folder</text><text x=\"1170\" y=\"226\">The AI company you use</text></svg>\n")
+    out.push("<svg class=\"tall\" viewBox=\"0 0 390 610\" aria-hidden=\"true\"><rect class=\"yours\" width=\"390\" height=\"470\"/><path class=\"edge\" d=\"M0 470H390\"/>")
+    for x in [54u64, 64, 84, 94, 114, 124] { out.push("<path class=\"junk\" d=\"M$x 88V200\"/>") }
+    for (x, to) in [(74u64, 96u64), (104, 104), (134, 112)] {
+        let d = "M$x 88V130C$x 165 $to 165 $to 200V610"
+        out.push("<path class=\"blood\" d=\"$d\"/><path class=\"pulse\" d=\"$d\"/>")
+    }
+    out.push("<path class=\"keep\" d=\"M184 280V318C184 340 194 350 212 350H226\"/><rect class=\"box\" x=\"24\" y=\"196\" width=\"210\" height=\"92\"/><rect class=\"box\" x=\"196\" y=\"318\" width=\"176\" height=\"76\"/>")
+    out.push("<text class=\"zone\" x=\"24\" y=\"40\">Your computer</text><text class=\"zone\" x=\"150\" y=\"508\">The internet</text><text x=\"154\" y=\"124\">What your</text><text x=\"154\" y=\"150\">agent sends</text><text class=\"mid\" x=\"129\" y=\"250\">Transfusion</text><text class=\"mid\" x=\"284\" y=\"350\">One file in</text><text class=\"mid\" x=\"284\" y=\"376\">your home folder</text><text x=\"150\" y=\"556\">The AI company</text><text x=\"150\" y=\"582\">you use</text></svg></div>\n")
+    out
+}

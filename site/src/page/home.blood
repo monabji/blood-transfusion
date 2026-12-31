@@ -2,7 +2,7 @@ namespace site.page
 
 priv const STAR: str = "M12 1.8l3.1 6.5 7.1.9-5.2 4.9 1.3 7.1L12 17.7l-6.3 3.5L7 14.1 1.8 9.2l7.1-.9z"
 
-/// One picture that shows the whole idea, the three steps to use it, then the film next to the proof.
+/// One picture that shows the whole idea, what it does with your data, the steps to use it, then the film next to the proof.
 pub fn home() -> Page {
     let ways = exhibit("install", "few=1", "${hidden("by", "script")}${hidden("few", "1")}")
     let how = href(.Home, .How)
@@ -13,6 +13,7 @@ pub fn home() -> Page {
 <p class="before">What your agent sends</p><p class="after">What the AI reads, with Transfusion</p></div>
 <div class="pitch"><p>Every time you message an AI agent, it sends your whole conversation again, junk included, and you pay for every word. Blood Transfusion is a small free app that takes the junk out first.</p>"##
     main.push("<a class=\"go\" href=\"#use\">How to use it</a><a class=\"go star\" href=\"${site.data.REPO}\" data-star><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"$STAR\"/><path class=\"fill\" d=\"$STAR\"/></svg>Star on GitHub</a><p class=\"under\">Works with Claude Code, Codex, OpenCode and Gemini.</p></div><button class=\"still\" type=\"button\" data-still>Pause</button></section>\n")
+    main.push(promises())
     main.push("<section class=\"use\" id=\"use\"><div class=\"how-to\"><h2>How to use it</h2>\n<ol><li><h3>Install it</h3>$ways</li>\n")
     main.push("<li><h3>Type <code>transfusion</code> in the terminal</h3></li>\n<li><h3>Use the TUI</h3></li></ol></div>\n")
     main.push("<img src=\"media/app.webp\" width=\"1320\" height=\"792\" loading=\"lazy\" alt=\"The Transfusion app in a terminal, with its on switch, filter modes, connected agents and money saved\"></section>\n")

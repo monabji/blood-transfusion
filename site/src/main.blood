@@ -31,6 +31,7 @@ priv fn write_site() needs { std.sys.Fs } fails { std.sys.IoError } {
     write_page(site.page.home())?
     write_page(site.page.how())?
     write_page(site.page.hood())?
+    write_page(site.page.trust())?
     write_page(site.page.questions())?
     write_page(site.page.benchmarks())?
     write_page(site.page.install())?

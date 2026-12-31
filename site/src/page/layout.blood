@@ -2,9 +2,9 @@
 namespace site.page
 
 @derive(Copy, Eq)
-pub enum Tab { Home, How, Hood, Questions, Benchmarks, Install, NotFound }
+pub enum Tab { Home, How, Hood, Trust, Questions, Benchmarks, Install, NotFound }
 
-priv const TABS: [Tab; 6] = [.Home, .How, .Hood, .Questions, .Benchmarks, .Install]
+priv const TABS: [Tab; 7] = [.Home, .How, .Hood, .Trust, .Questions, .Benchmarks, .Install]
 
 /// Folder of the page below the site root. Home has none.
 pub fn Tab.slug(t: Tab) -> str {
@@ -12,6 +12,7 @@ pub fn Tab.slug(t: Tab) -> str {
         .Home => "",
         .How => "how",
         .Hood => "under-the-hood",
+        .Trust => "trust",
         .Questions => "questions",
         .Benchmarks => "benchmarks",
         .Install => "install",
@@ -24,6 +25,7 @@ fn Tab.label(t: Tab) -> str {
         .Home => "Home",
         .How => "How it works",
         .Hood => "Under the hood",
+        .Trust => "Trust",
         .Questions => "Questions",
         .Benchmarks => "Benchmarks",
         .Install => "Install",
@@ -132,6 +134,7 @@ pub fn document(p: Page) -> str {
     let home_url = href(p.tab, .Home)
     let get = href(p.tab, .Install)
     let ask = href(p.tab, .Questions)
+    let trust = href(p.tab, .Trust)
     let out = "<!doctype html>\n<html lang=\"en\" data-base=\"$up\">\n<head>\n<meta charset=\"utf-8\">\n"
     out.push("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>$title</title>\n")
     out.push("<meta name=\"description\" content=\"$about\">\n<meta name=\"theme-color\" content=\"#000000\">\n")
@@ -153,7 +156,7 @@ pub fn document(p: Page) -> str {
     out.push("<nav id=\"sheet\" popover aria-label=\"Main\"><button type=\"button\" popovertarget=\"sheet\" popovertargetaction=\"hide\">Close</button>$menu</nav>\n")
     out.push("<main id=\"main\">\n${p.main}\n</main>\n")
     out.push("<footer class=\"foot\"><p>Blood Transfusion is free and open source under Apache 2.0. The program and this website are both written in <a href=\"https://blood-lang.org\">Blood</a>.</p>")
-    out.push("<p><a href=\"$repo\">Source on GitHub</a><a href=\"$get\">Install</a><a href=\"$ask\">Questions</a></p></footer>\n")
+    out.push("<p><a href=\"$repo\">Source on GitHub</a><a href=\"$get\">Install</a><a href=\"$trust\">Trust &amp; Privacy</a><a href=\"$ask\">Questions</a></p></footer>\n")
     out.push("</body>\n</html>\n")
     out
 }
