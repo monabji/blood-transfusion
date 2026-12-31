@@ -22,9 +22,9 @@ curl -fsSL https://raw.githubusercontent.com/monabji/blood-transfusion/main/inst
 ```
 
 - **Node.js 18+** · `npx --yes github:monabji/blood-transfusion`
-- **Windows** · Run the curl command inside WSL.
-- **Homebrew on Linux** · `brew install monabji/tap/transfusion`
-- **macOS** · The installer falls back to a [source build](#build-from-source) with Blood v0.0.24 and Git.
+- **macOS Apple Silicon and Linux** · The installer downloads the matching prebuilt release and verifies its SHA-256 checksum.
+- **Windows** · Run the curl command inside WSL, or use `npx --yes github:monabji/blood-transfusion` from PowerShell with Node.js 18+ and WSL installed.
+- **Homebrew** · `brew install monabji/tap/transfusion` (Linux now; macOS formula ships with the next release)
 
 ## Try it
 
@@ -34,7 +34,7 @@ transfusion run -- claude   # Proxy one Claude Code session
 transfusion                 # Open the terminal app
 ```
 
-The first two commands leave your agent settings alone. In the terminal app you can connect agents, switch filtering on or off, watch requests, and see what you saved.
+The first two commands leave your agent settings alone. In the terminal app you can connect agents, switch filtering on or off, watch requests, and see what you saved. The on/off switch uses systemd on Linux and launchd on macOS.
 
 To remove the default install, run `transfusion off && rm -f ~/.local/bin/transfusion`. [Local data](SECURITY.md#local-data) stays on disk.
 
