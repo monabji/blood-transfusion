@@ -4,12 +4,12 @@ namespace site.view
 priv fn install(s: site.core.State) -> str {
     let by = s.get("by", "script")
     let (text, note) = match by {
-        "node" => (site.data.NODE, "Runs with Node.js 18+ on Linux, macOS (builds from source), and Windows through WSL."),
-        "brew" => (site.data.BREW, "Installs via Homebrew on Linux from monabji/tap."),
+        "node" => (site.data.NODE, "Runs with Node.js 18+ on Linux and macOS. On Windows it installs inside WSL."),
+        "brew" => (site.data.BREW, "Installs from monabji/tap on Linux now, and on Apple Silicon Macs with the next release."),
         "wsl" => (site.data.WSL, "Run this in PowerShell or Command Prompt on Windows. It installs Blood Transfusion inside your default WSL Linux environment."),
-        "source" => (site.data.SOURCE, "Builds it on your own machine (also used on macOS). You need Blood v0.0.24."),
+        "source" => (site.data.SOURCE, "Build it yourself with Blood v0.0.24. Most people can use the prebuilt release."),
         "agent" => (site.data.ASK_AGENT, "Paste this into Claude Code, Codex, OpenCode or Gemini and let it do the work."),
-        _ => (site.data.SCRIPT, "Prebuilt for Linux (x86_64 and ARM64) with SHA-256 verification. Falls back to source build on macOS."),
+        _ => (site.data.SCRIPT, "Downloads the prebuilt release for Linux or Apple Silicon Mac and verifies its SHA-256 checksum."),
     }
     let ways: Vec<(str, str)> = [("script", "curl"), ("node", "Node"), ("brew", "Homebrew"), ("wsl", "Windows (WSL)")]
     // Home shows the four commands. The Install page adds the other two ways.

@@ -33,7 +33,7 @@ pub const FAQ: [Qa; 25] = [
     },
     Qa {
         id: "platforms", group: 0, ask: "Will it run on my computer?"
-        answer: "<p>Prebuilt binaries are available for Linux (x86_64 and ARM64), and on Windows through WSL. The installer verifies the SHA-256 checksum before installing.</p><p>On macOS, the installer falls back to building from source with Blood v0.0.24 and Git while native macOS release binaries are finalized.</p>"
+        answer: "<p>The release workflow builds prebuilt binaries for Linux (x86_64 and ARM64) and Apple Silicon Macs. The installer verifies the SHA-256 checksum before installing. Windows users can install inside WSL.</p><p>The switch uses systemd on Linux and launchd on macOS, so you can type <code>transfusion</code> and turn it on without changing how you start your agent.</p>"
     },
     Qa {
         id: "off", group: 0, ask: "How do I turn it off?"
