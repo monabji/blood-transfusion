@@ -16,6 +16,7 @@ FROM_SOURCE=0
 
 TMP_DIR=""
 STAGE_BIN=""
+ROLLBACK_BIN=""
 
 cleanup() {
     if [ -n "$STAGE_BIN" ] && [ -e "$STAGE_BIN" ]; then
@@ -98,6 +99,9 @@ detect_os() {
     case "$raw_os" in
         Linux)  printf 'linux' ;;
         Darwin) printf 'darwin' ;;
+        MINGW*|MSYS*|CYGWIN*)
+            die "native Windows binaries are not available yet. Run in PowerShell instead: wsl -e sh -c \"curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sh\""
+            ;;
         *)      die "unsupported OS: ${raw_os} (supported: linux, darwin)" ;;
     esac
 }
@@ -294,7 +298,29 @@ main() {
         die "staged binary failed verification (${STAGE_BIN} --version); existing install untouched"
     fi
 
-    mv -f "$STAGE_BIN" "${INSTALL_DIR}/transfusion"
+    TARGET_BIN="${INSTALL_DIR}/transfusion"
+    ROLLBACK_BIN="${INSTALL_DIR}/.transfusion.rollback.$$"
+    HAD_OLD=0
+    if [ -e "$TARGET_BIN" ]; then
+        cp -p "$TARGET_BIN" "$ROLLBACK_BIN" || die "could not save the current binary before updating"
+        HAD_OLD=1
+    fi
+    if ! mv -f "$STAGE_BIN" "$TARGET_BIN"; then
+        [ "$HAD_OLD" -eq 0 ] || rm -f "$ROLLBACK_BIN"
+        die "could not replace ${TARGET_BIN}; existing install left untouched"
+    fi
+    if ! installed_ver="$("$TARGET_BIN" --version 2>&1)" || [ -z "$installed_ver" ]; then
+        if [ "$HAD_OLD" -eq 1 ]; then
+            if ! mv -f "$ROLLBACK_BIN" "$TARGET_BIN"; then
+                die "new binary failed verification and rollback failed; restore ${ROLLBACK_BIN} to ${TARGET_BIN}"
+            fi
+        else
+            rm -f "$TARGET_BIN"
+        fi
+        die "installed binary failed verification; previous install restored"
+    fi
+    [ "$HAD_OLD" -eq 0 ] || rm -f "$ROLLBACK_BIN"
+    ROLLBACK_BIN=""
     STAGE_BIN=""
 
     log "installed ${installed_ver} to ${INSTALL_DIR}/transfusion"
