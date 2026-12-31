@@ -67,7 +67,7 @@ pub enum CliAction {
     SwitchOff(bool),
     SwitchMode(str),
     SwitchStatus,
-    /// The background proxy, started by systemd with its state directory.
+    /// The background proxy, started by systemd or launchd with its state directory.
     Service(str),
     Run(RunArgs),
     Inspect(InspectArgs),

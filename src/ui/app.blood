@@ -79,7 +79,7 @@ priv fn ui_read_switch(mut s: UiState, home: str) needs { std.sys.Env, std.sys.F
 }
 
 priv fn ui_turn(mut s: UiState, home: str, on: bool) needs {
-    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.os.Libc,
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc,
 } {
     let c = switch_load(home)
     if on { switch_use_db(home, mut c) }
@@ -210,7 +210,7 @@ priv fn ui_check_update(mut s: UiState) needs { std.sys.Process } {
 }
 
 priv fn ui_run_update(mut s: UiState, home: str) needs {
-    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.os.Libc,
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc,
 } {
     s.now_ns = std.perf.now_ns()
     if s.demo {
@@ -223,15 +223,15 @@ priv fn ui_run_update(mut s: UiState, home: str) needs {
         .Some(me) => ui_is_homebrew_path(me),
         .None => false,
     }
+    let target_dir = ui_install_target_dir()
     let cmd = if is_brew {
         let c = std.sys.command("brew")
-        c.args = ["upgrade", "transfusion"]
+        c.args = ["upgrade", "monabji/tap/transfusion"]
         c.timeout_ns = 120_000_000_000
         c
     } else {
-        let dir = ui_install_target_dir()
         let c = std.sys.command("sh")
-        c.args = ["-c", "curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/monabji/blood-transfusion/main/install.sh | sh -s -- --dir \"$1\"", "--", dir]
+        c.args = ["-c", "curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/monabji/blood-transfusion/main/install.sh | sh -s -- --dir \"$1\"", "--", target_dir.clone()]
         c.timeout_ns = 120_000_000_000
         c
     }
@@ -250,11 +250,21 @@ priv fn ui_run_update(mut s: UiState, home: str) needs {
         return
     }
     s.update_status = .Updated
-    // If the background service is running, re-run switch_on so the installed copy updates too.
+    // Restart the background service using the newly installed binary, not this process's old inode.
     if s.on {
-        let conf = switch_load(home)
-        let _ = switch_on(home, mut conf)
+        let restart_bin = if is_brew { "transfusion" } else { std.path.join(target_dir, "transfusion") }
+        let restart = std.sys.command(restart_bin)
+        restart.args = ["on"]
+        restart.timeout_ns = 20_000_000_000
+        let restart_ok = try {
+            std.sys.Process.run_status(restart)?.status == (std.sys.Exit.Code { code: 0u8 })
+        } catch { std.sys.IoError { .. } => false }
         ui_read_switch(mut s, home)
+        if !restart_ok {
+            s.update_note = "Updated binary, but couldn't restart the service. Run transfusion on."
+            s.warn("Updated; run transfusion on to restart the service.")
+            return
+        }
     }
     s.update_note = "Updated cleanly! Reopen transfusion to use the new version."
     s.say("Blood Transfusion updated. Reopen to use the new version.")

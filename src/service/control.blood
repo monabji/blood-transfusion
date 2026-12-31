@@ -1,8 +1,7 @@
 namespace transfusion
 
-// The on/off switch. On runs the proxy as a systemd user service and points each agent's own config
-// file at it. Off restores those files and leaves the running proxy up, because agent sessions that
-// are already open keep talking to it until they close.
+// The on/off switch. On runs the proxy as a systemd user service on Linux or a launchd user agent
+// on macOS, and points each agent's own config file at it.
 
 /// What the switch remembers, stored as `control` in the state directory. The running service
 /// re-reads this file, which is how a mode change reaches it without a restart.
@@ -305,13 +304,122 @@ priv fn link_apply(ix: u64, port: u16, on: bool, all: bool = false) -> bool need
 // Service
 // ---------------------------------------------------------------------------
 
-/// Unit name. A custom state directory gets its own, so two setups never control each other.
-pub fn service_id(home: str, default_home: str) -> str {
-    if home == default_home { "transfusion" } else { "transfusion-${sha256_hex(home)[0..8]}" }
+/// Normalizes a state or unit path, resolving existing symlinks (or an existing parent directory).
+priv fn canonical_home(path: str) -> str needs { std.sys.Fs } {
+    let clean = std.path.normalize(path)
+    let direct: Option<str> = try { Option.Some(std.sys.Fs.resolve(clean)?) } catch { std.sys.IoError { .. } => Option.None }
+    if direct is .Some(resolved) {
+        return std.path.normalize(resolved)
+    }
+    let flavor = std.path.host_flavor()
+    if std.path.parent_view_in(flavor, clean) is .Some(parent) {
+        if std.path.file_name_view_in(flavor, clean) is .Some(name) {
+            let parent_s = parent.to_owned()
+            let rp_opt: Option<str> = try { Option.Some(std.sys.Fs.resolve(parent_s)?) } catch { std.sys.IoError { .. } => Option.None }
+            if rp_opt is .Some(rp) {
+                return std.path.normalize(std.path.join(rp, name.to_owned()))
+            }
+        }
+    }
+    clean
 }
 
-priv fn service_name(home: str) -> str needs { std.sys.Env } {
-    service_id(home, "${std.sys.Env.var_non_empty("HOME") ?? "."}/.transfusion")
+/// Extracts `HOME=...` from `systemctl --user show-environment` output.
+pub fn parse_env_home(env_text: str) -> Option<str> {
+    for line in env_text.lines() {
+        if !line.starts_with("HOME=") || line.len() <= 5 { continue }
+        let raw = line[5..line.len()].trim()
+        if raw.len() >= 2 && ((raw.starts_with("'") && raw.ends_with("'")) || (raw.starts_with("\"") && raw.ends_with("\""))) {
+            let inner = raw[1..raw.len() - 1].clone()
+            if inner.len() > 0 { return .Some(inner) }
+        } else if raw.len() > 0 {
+            return .Some(raw.clone())
+        }
+    }
+    .None
+}
+
+/// Extracts the path from `dscl . -read /Users/<name> NFSHomeDirectory` output.
+pub fn parse_dscl_home(text: str) -> Option<str> {
+    for line in text.lines() {
+        if !line.starts_with("NFSHomeDirectory:") { continue }
+        let rest = line[17..line.len()].trim()
+        if rest.starts_with("/") { return .Some(rest.clone()) }
+    }
+    .None
+}
+
+/// Runs `systemctl --user <args>` and returns stdout when it exits 0.
+priv fn systemctl_output(args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("systemctl")
+    cmd.args = ["--user"]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = 10_000_000_000
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.status == (std.sys.Exit.Code { code: 0u8 }) { .Some(out.stdout) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The real user home owned by the host service manager (`systemd --user` on Linux, `launchd` on macOS),
+/// so overriding `HOME` in a test or subshell never collides with the user's live background service.
+priv fn service_manager_home() -> str needs { std.sys.Env, std.sys.Process } {
+    if std.os.macos() {
+        let id_cmd = std.sys.command("id")
+        id_cmd.args = ["-un"]
+        id_cmd.timeout_ns = 2_000_000_000
+        let user_opt: Option<str> = try {
+            let out = std.sys.Process.run_status(id_cmd)?
+            if out.status == (std.sys.Exit.Code { code: 0u8 }) {
+                let u = out.stdout.trim()
+                if u.len() > 0 { Option.Some(u.clone()) } else { Option.None }
+            } else { Option.None }
+        } catch { std.sys.IoError { .. } => Option.None }
+        if user_opt is .Some(user) {
+            let dscl = std.sys.command("dscl")
+            dscl.args = [".", "-read", "/Users/$user", "NFSHomeDirectory"]
+            dscl.timeout_ns = 2_000_000_000
+            let found: Option<str> = try {
+                let out = std.sys.Process.run_status(dscl)?
+                if out.status == (std.sys.Exit.Code { code: 0u8 }) { parse_dscl_home(out.stdout) } else { Option.None }
+            } catch { std.sys.IoError { .. } => Option.None }
+            if found is .Some(h) { return h }
+        }
+    } else if systemctl_output(["show-environment"]) is .Some(env_text) {
+        if parse_env_home(env_text) is .Some(h) { return h }
+    }
+    std.sys.Env.var_non_empty("HOME") ?? "."
+}
+
+priv fn service_default_home() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    canonical_home(std.path.join(service_manager_home(), ".transfusion"))
+}
+
+/// Unit name. A custom state directory gets its own, so two setups never control each other.
+pub fn service_id(home: str, default_home: str) -> str {
+    let h = std.path.normalize(home)
+    let d = std.path.normalize(default_home)
+    if h == d { "transfusion" } else { "transfusion-${sha256_hex(h)[0..8]}" }
+}
+
+priv fn service_name(home: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    service_id(canonical_home(home), service_default_home())
+}
+
+priv fn systemd_unit_fragment(id: str) -> str needs { std.sys.Process } {
+    (systemctl_output(["show", "-p", "FragmentPath", "--value", "$id.service"]) ?? "").trim().clone()
+}
+
+/// True only when the loaded systemd unit file (or symlink) belongs to `unit_path`.
+pub fn systemd_unit_matches(fragment: str, unit_path: str) -> bool needs { std.sys.Fs } {
+    if fragment.len() == 0 { return false }
+    let want = canonical_home(unit_path)
+    if canonical_home(fragment) == want { return true }
+    let target_opt: Option<str> = try { Option.Some(std.sys.Fs.read_link(fragment)?) } catch { std.sys.IoError { .. } => Option.None }
+    if target_opt is .Some(target) {
+        return target.len() > 0 && canonical_home(target) == want
+    }
+    false
 }
 
 /// Quotes one word of an `ExecStart` line.
@@ -332,12 +440,66 @@ pub fn unit_text(program: str, home: str) -> str {
     "[Unit]\nDescription=Blood Transfusion proxy\nStartLimitIntervalSec=0\n\n[Service]\nExecStart=${unit_quote(program)} service ${unit_quote(home)}\nRestart=always\nRestartSec=1\nTimeoutStopSec=5\n\n[Install]\nWantedBy=default.target\n"
 }
 
+priv fn plist_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
+}
+
+pub fn launch_agent_text(program: str, home: str, label: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>${plist_escape(label)}</string>\n<key>ProgramArguments</key><array><string>${plist_escape(program)}</string><string>service</string><string>${plist_escape(home)}</string></array>\n<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n<key>StandardOutPath</key><string>${plist_escape(std.path.join(home, "service.log"))}</string>\n<key>StandardErrorPath</key><string>${plist_escape(std.path.join(home, "service.log"))}</string>\n</dict></plist>\n"
+}
+
 priv fn systemctl(args: [str]) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("systemctl")
     cmd.args = ["--user"]
     for a in args { cmd.args.push(a.clone()) }
     cmd.timeout_ns = 10_000_000_000
     try { std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code { code: 0u8 } } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn launchctl(args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("launchctl")
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.timeout_ns = 10_000_000_000
+    try { std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code { code: 0u8 } } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn launch_domain() -> str needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("id")
+    cmd.args = ["-u"]
+    cmd.timeout_ns = 2_000_000_000
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.status == (std.sys.Exit.Code { code: 0u8 }) { "gui/${out.stdout.trim()}" } else { "" }
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("transfusion: couldn't read the macOS login session id")
+            ""
+        }
+    }
+}
+
+pub fn launch_label(home: str, default_home: str) -> str {
+    let h = std.path.normalize(home)
+    let d = std.path.normalize(default_home)
+    if h == d { "com.monabji.transfusion" } else { "com.monabji.transfusion.${sha256_hex(h)[0..8]}" }
+}
+
+priv fn launch_service_label(home: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    launch_label(canonical_home(home), service_default_home())
+}
+
+/// Path to the user's launchd plist for `label`.
+priv fn launch_plist_path(label: str) -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(std.sys.Env.var_non_empty("HOME") ?? ".", "Library/LaunchAgents"), "$label.plist")
+}
+
+/// True when `plist` exists and references `home` as its service directory.
+pub fn launch_plist_matches(plist: str, home: str) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(plist) ?? ""
+    if text.len() == 0 { return false }
+    let want_raw = "<string>${plist_escape(home)}</string>"
+    let want_canon = "<string>${plist_escape(canonical_home(home))}</string>"
+    text.contains(want_raw) || text.contains(want_canon)
 }
 
 /// Reply of the proxy's own status page.
@@ -361,7 +523,7 @@ pub fn proxy_status(port: u16) -> Option<ProxyStatus> needs { std.sys.Net, std.s
         let events: Vec<std.sys.PollEvent> = []
         while rx.len() < 8192 {
             events.clear()
-            if std.sys.Poll.wait(mut poller, mut events, Option.Some(500_000_000))? == 0 { break }
+            if std.sys.Poll.wait(mut poller, mut events, Option.Some(1_000_000_000))? == 0 { break }
             if std.sys.Net.recv(fd, mut rx)? == 0 { break }
         }
         let text = std.text.from_utf8_lossy(rx.view_of())
@@ -399,9 +561,10 @@ priv fn install_program(home: str) -> Option<(str, bool)> needs { std.sys.Fs, st
 
 /// Turns filtering on. Agents are pointed at the proxy only after it has answered.
 pub fn switch_on(home: str, mut c: SwitchConf) -> Result<(), str> needs {
-    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.os.Libc,
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc,
 } {
-    if !systemctl(["show-environment"]) {
+    if std.os.macos() && launch_domain().len() == 0 { return .Err("Couldn't find this macOS login session. Open a Terminal window in your signed-in desktop session and try again.") }
+    if !std.os.macos() && !systemctl(["show-environment"]) {
         return .Err("The switch needs systemd, which isn't running for this user. Use transfusion run -- claude instead.")
     }
     let id = service_name(home)
@@ -416,15 +579,43 @@ pub fn switch_on(home: str, mut c: SwitchConf) -> Result<(), str> needs {
     }
     let .Some(installed) = install_program(home) else { return .Err("Couldn't copy the program into $home.") }
     let (program, changed) = installed
-    let unit = std.path.join(home, "$id.service")
-    let text = unit_text(program, home)
-    let stale = changed || (std.sys.Fs.read_text(unit) ?? "") != text
     if !switch_save(home, c) { return .Err("Couldn't write to $home.") }
-    let wrote = try { std.sys.Fs.write_atomic(unit, text)?; true } catch { std.sys.IoError { .. } => false }
-    if !wrote || !systemctl(["enable", unit]) { return .Err("systemd didn't accept the service. Try systemctl --user status $id.") }
-    if !systemctl([if stale || !ours { "restart" } else { "start" }, id.clone()]) {
-        let _ = systemctl(["disable", id.clone()])
-        return .Err("The proxy service didn't start. Try journalctl --user -u $id.")
+    let stale = false
+    if std.os.macos() {
+        let label = launch_service_label(home)
+        let domain = launch_domain()
+        let plist = launch_plist_path(label)
+        let agents = std.path.join(std.sys.Env.var_non_empty("HOME") ?? ".", "Library/LaunchAgents")
+        if (std.sys.Fs.exists(plist) ?? false) && !launch_plist_matches(plist, home) {
+            return .Err("launchd agent $label belongs to another setup ($plist), so nothing was changed.")
+        }
+        let text = launch_agent_text(program, home, label)
+        stale = changed || (std.sys.Fs.read_text(plist) ?? "") != text
+        let wrote = try { std.sys.Fs.make_dir_all(agents)?; std.sys.Fs.write_atomic(plist, text)?; true } catch { std.sys.IoError { .. } => false }
+        if !wrote { return .Err("Couldn't write the launchd agent to $plist.") }
+        let _ = launchctl(["enable", "$domain/$label"])
+        if !ours || stale {
+            let _ = launchctl(["bootout", "$domain/$label"])
+            if !launchctl(["bootstrap", domain, plist]) {
+                return .Err("launchd didn't start the proxy. Check $home/service.log and try transfusion on again.")
+            }
+        }
+    } else {
+        let unit = std.path.join(home, "$id.service")
+        let existing_frag = systemd_unit_fragment(id)
+        if existing_frag.len() > 0 && !systemd_unit_matches(existing_frag, unit) {
+            return .Err("systemd unit $id.service belongs to another setup ($existing_frag), so nothing was changed.")
+        }
+        let text = unit_text(program, home)
+        stale = changed || (std.sys.Fs.read_text(unit) ?? "") != text
+        let wrote = try { std.sys.Fs.write_atomic(unit, text)?; true } catch { std.sys.IoError { .. } => false }
+        if !wrote || !systemctl(["enable", unit.clone()]) { return .Err("systemd didn't accept the service. Try systemctl --user status $id.") }
+        if !systemctl([if stale || !ours { "restart" } else { "start" }, id.clone()]) {
+            if systemd_unit_matches(systemd_unit_fragment(id), unit) {
+                let _ = systemctl(["disable", id.clone()])
+            }
+            return .Err("The proxy service didn't start. Try journalctl --user -u $id.")
+        }
     }
     let up = false
     let start = std.perf.now_ns()
@@ -433,7 +624,19 @@ pub fn switch_on(home: str, mut c: SwitchConf) -> Result<(), str> needs {
         if !up { std.sys.Clock.sleep(std.time.millis(30)) }
     }
     if !up {
-        let _ = systemctl(["disable", "--now", id])
+        if std.os.macos() {
+            let domain = launch_domain()
+            let label = launch_service_label(home)
+            let plist = launch_plist_path(label)
+            if launch_plist_matches(plist, home) {
+                let _ = launchctl(["bootout", "$domain/$label"])
+            }
+        } else {
+            let unit = std.path.join(home, "$id.service")
+            if systemd_unit_matches(systemd_unit_fragment(id), unit) {
+                let _ = systemctl(["disable", "--now", id])
+            }
+        }
         return .Err("The proxy didn't answer on port ${c.port}, so nothing was changed.")
     }
     c.on = true
@@ -452,7 +655,7 @@ pub fn switch_on(home: str, mut c: SwitchConf) -> Result<(), str> needs {
 /// Turns filtering off. New sessions go straight to the provider. The proxy stays up for sessions
 /// that are already open unless `stop` is set, and no longer starts at login.
 pub fn switch_off(home: str, mut c: SwitchConf, stop: bool) -> Result<(), str> needs {
-    std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc,
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc,
 } {
     let stuck = ""
     for i in 0..LINK_AGENTS { if !link_apply(i, c.port, false) { stuck = link_file(i) } }
@@ -460,13 +663,26 @@ pub fn switch_off(home: str, mut c: SwitchConf, stop: bool) -> Result<(), str> n
     if stuck.len() > 0 { return .Err("Couldn't edit $stuck. Remove the 127.0.0.1:${c.port} address there by hand.") }
     c.on = false
     let id = service_name(home)
-    let _ = systemctl(["disable", id.clone()])
-    if stop {
-        // Separate from disabling, which fails when an earlier "off" already removed the unit.
-        let _ = systemctl(["stop", id])
+    if std.os.macos() {
+        let domain = launch_domain()
+        let label = launch_service_label(home)
+        let plist = launch_plist_path(label)
+        if domain.len() > 0 && launch_plist_matches(plist, home) {
+            if stop { let _ = launchctl(["bootout", "$domain/$label"]) }
+            else { let _ = launchctl(["disable", "$domain/$label"]) }
+        }
     } else {
-        // Disabling also unlinks the unit, and systemd won't restart a crashed service it can't find.
-        let _ = systemctl(["link", std.path.join(home, "$id.service")])
+        let unit = std.path.join(home, "$id.service")
+        if systemd_unit_matches(systemd_unit_fragment(id), unit) {
+            let _ = systemctl(["disable", id.clone()])
+            if stop {
+                // Separate from disabling, which fails when an earlier "off" already removed the unit.
+                let _ = systemctl(["stop", id])
+            } else if std.sys.Fs.exists(unit) ?? false {
+                // Disabling also unlinks the unit, and systemd won't restart a crashed service it can't find.
+                let _ = systemctl(["link", unit])
+            }
+        }
     }
     if !switch_save(home, c) { return .Err("Couldn't write to $home.") }
     .Ok(())

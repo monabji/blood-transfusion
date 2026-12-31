@@ -533,7 +533,7 @@ with PORT, MODE, DB, RECORD (1 or true), UPSTREAM, ANTHROPIC_UPSTREAM or OPENAI_
 Run passes every argument after CMD directly to the child and returns its exit code.
 
 The switch
-  On starts the proxy as a systemd user service (Linux) and adds its address to
+  On starts the proxy as a user service (systemd on Linux, launchd on macOS) and adds its address to
   ~/.claude/settings.json, ~/.codex/config.toml and opencode.json. Off takes it out again. An agent
   that already has its own address is left alone. An open Claude Code session can pick up the
   address while it runs, which refills its prompt cache once.

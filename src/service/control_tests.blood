@@ -240,3 +240,55 @@ test "OpenCode provider keys in the environment map to their provider" {
         } }
     }
 }
+
+test "service home parsers and unit ids isolate custom setups" {
+    assert parse_env_home("PATH=/usr/bin\nHOME=/home/alice\nSHELL=/bin/sh\n") == Option.Some("/home/alice")
+    assert parse_env_home("HOME='/home/a b'\n") == Option.Some("/home/a b")
+    assert parse_env_home("HOME=\"/home/c d\"\n") == Option.Some("/home/c d")
+    assert parse_env_home("HOME=\nPATH=/bin\n") is .None
+    assert parse_dscl_home("NFSHomeDirectory: /Users/alice\n") == Option.Some("/Users/alice")
+    assert parse_dscl_home("NFSHomeDirectory: relative\n") is .None
+
+    assert service_id("/home/alice/.transfusion/", "/home/alice/.transfusion") == "transfusion"
+    assert service_id("/tmp/scratch/.transfusion", "/home/alice/.transfusion").starts_with("transfusion-")
+    assert launch_label("/Users/alice/.transfusion/", "/Users/alice/.transfusion") == "com.monabji.transfusion"
+    assert launch_label("/tmp/scratch/.transfusion", "/Users/alice/.transfusion").starts_with("com.monabji.transfusion.")
+}
+
+test "systemd and launchd ownership checks reject foreign service units" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("transfusion-own-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let real_home = dir.join("real")?
+        let scratch_home = dir.join("scratch")?
+        let systemd_dir = dir.join("systemd")?
+        for d in [real_home.clone(), scratch_home.clone(), systemd_dir.clone()] {
+            std.sys.Fs.make_dir_all(d)?
+        }
+        let real_unit = std.path.join(real_home, "transfusion.service")
+        let scratch_unit = std.path.join(scratch_home, "transfusion.service")
+        std.sys.Fs.write_atomic(real_unit, "[Unit]\nDescription=real\n")?
+        std.sys.Fs.write_atomic(scratch_unit, "[Unit]\nDescription=scratch\n")?
+
+        let link_path = std.path.join(systemd_dir, "transfusion.service")
+        let ln_cmd = std.sys.command("ln")
+        ln_cmd.args = ["-s", real_unit.clone(), link_path.clone()]
+        assert std.sys.Process.run_status(ln_cmd)?.status == (std.sys.Exit.Code { code: 0u8 })
+
+        assert !systemd_unit_matches("", real_unit)
+        assert systemd_unit_matches(real_unit, real_unit)
+        assert systemd_unit_matches(link_path, real_unit)
+        assert !systemd_unit_matches(link_path, scratch_unit)
+        assert !systemd_unit_matches(real_unit, scratch_unit)
+
+        let plist = dir.join("com.monabji.transfusion.plist")?
+        std.sys.Fs.write_atomic(plist, launch_agent_text("/usr/local/bin/transfusion", real_home, "com.monabji.transfusion"))?
+        assert launch_plist_matches(plist, real_home)
+        assert !launch_plist_matches(plist, scratch_home)
+        assert !launch_plist_matches(dir.join("missing.plist")?, real_home)
+
+        let special = launch_agent_text("/opt/a&b/transfusion", "/Users/a'b/<x>", "com.monabji.transfusion")
+        assert special.contains("/opt/a&amp;b/transfusion")
+        assert special.contains("/Users/a&apos;b/&lt;x&gt;")
+    }
+}
