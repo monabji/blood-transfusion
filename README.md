@@ -13,7 +13,7 @@ Every time you message a coding agent, it resends the whole conversation to the 
 
 Blood Transfusion runs on your computer and strips that clutter before the message leaves. It keeps your prompt cache working, so you keep the discount on repeated text.
 
-It is a free, 11 MB native program written in [Blood](https://github.com/anomalyco/blood). It works with Claude Code, Codex, OpenCode, and Gemini.
+It is a free native program ([9.3 MB on Linux x86_64](docs/release-size.md)) written in [Blood](https://github.com/anomalyco/blood). It works with Claude Code, Codex, OpenCode, and Gemini.
 
 ## Install
 
@@ -91,7 +91,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 git clone https://github.com/monabji/blood-transfusion.git
 cd blood-transfusion
 blood pkg fetch
-blood build --release -o ./transfusion
+blood build --release --opt=s -o ./transfusion
 ```
 
 ## License

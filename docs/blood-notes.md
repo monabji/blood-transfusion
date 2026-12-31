@@ -13,7 +13,7 @@ Verified during **Phase 0** of Blood Transfusion on Linux `x86_64` with **Blood 
   - `blood lint` — soundness, style, and dead/unwired-export lints
   - `blood test [--show-output]` — run unit tests
   - `blood run [-- ARGS...]` — build & run default entry (`transfusion.main`)
-  - `blood build --release -o ./transfusion` — optimized native executable (**1.8 MB** including HTTP/1.1+2, TLS 1.3, `bsqlite`, SQL, JSON)
+  - `blood build --release --opt=s -o ./transfusion` — [size-optimized release](release-size.md)
   - `blood map 'pkg.*' --sig` / `blood show <sym>` — inspect stdlib and fetched dependency signatures directly from the store
   - `blood guide <topic>` — offline guides (`overview`, `std`, `packages`, `effects`, `bytes`, `concurrency`, `testing`, `style`, `traps`)
 

@@ -241,7 +241,7 @@ build_from_source() {
         printf '[transfusion] Blood %s is required to build from source.\n' "$BLOOD_VERSION" >&2
         printf 'Install Blood %s and build Blood Transfusion with:\n' "$BLOOD_VERSION" >&2
         printf '  curl -fsSL https://blood-lang.org/install.sh | sh && export PATH="$HOME/.blood/bin:$PATH"\n' >&2
-        printf '  git clone --depth 1 %s.git && cd blood-transfusion && blood build --release -o "%s/transfusion"\n' "$REPO_URL" "$INSTALL_DIR" >&2
+        printf '  git clone --depth 1 %s.git && cd blood-transfusion && blood pkg fetch && blood build --release --opt=s -o "%s/transfusion"\n' "$REPO_URL" "$INSTALL_DIR" >&2
         exit 1
     fi
 
@@ -262,7 +262,7 @@ build_from_source() {
     (
         cd "$src_dir"
         "$blood_bin" pkg fetch
-        "$blood_bin" build --release -o "$out_bin"
+        "$blood_bin" build --release --opt=s -o "$out_bin"
     )
     chmod 755 "$out_bin"
 }

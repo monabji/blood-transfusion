@@ -81,9 +81,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          blood build --release -o ./transfusion
+          blood build --release --opt=s -o ./transfusion
           chmod +x ./transfusion
           ./transfusion --version
+          blood build --release -o "$RUNNER_TEMP/transfusion-baseline"
+          python3 scripts/check-release-size.py "$RUNNER_TEMP/transfusion-baseline" ./transfusion bench/fixtures/sample_corpus.jsonl
+
+      - name: Report release binary latency
+        # Shared runner load can skew sub-millisecond measurements.
+        continue-on-error: true
+        run: ./transfusion bench-spike
 
       - name: Package release tarball
         shell: bash
@@ -91,7 +98,7 @@ jobs:
           ASSET: ${{ steps.meta.outputs.asset }}
         run: |
           set -euo pipefail
-          COPYFILE_DISABLE=1 tar -czf "${ASSET}" ./transfusion
+          COPYFILE_DISABLE=1 tar -cf - ./transfusion | gzip -9 > "${ASSET}"
           ls -lh "${ASSET}"
 
       - name: Upload release tarball artifact

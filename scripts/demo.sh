@@ -122,7 +122,7 @@ run_step() {
 
 if [ ! -x "$BINARY" ]; then
     printf '%serror:%s binary not found or not executable: %s\n' "$C_RED" "$C_RESET" "$BINARY" >&2
-    printf 'Build it first with:\n  blood build --release -o ./transfusion\n' >&2
+    printf 'Build it first with:\n  blood build --release --opt=s -o ./transfusion\n' >&2
     exit 1
 fi
 

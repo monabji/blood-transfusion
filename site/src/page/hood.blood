@@ -21,7 +21,7 @@ pub fn hood() -> Page {
     main.push("<section class=\"part split\"><div id=\"cache\"><h2>Why old text never changes</h2><p>AI companies remember the start of your conversation and charge very little for it. If one letter changes, everything after it goes back to full price. Transfusion never edits what it has already sent.</p>${site.view.prefix()}</div>")
     main.push("<div id=\"faults\"><h2>Why it can't block you</h2><p>The original message is kept until the clean one is ready. If a filter fails or the disk is full, the original goes out as if Transfusion wasn't there.</p>${site.view.bypass()}</div></section>\n")
     main.push(r##"<section class="part" id="map"><h2>Where everything lives</h2><dl class="where">
-<div><dt>The program</dt><dd>One 11 MB file, <code>~/.local/bin/transfusion</code></dd></div>
+<div><dt>The program</dt><dd>One file (about 9.3 MB on Linux x86_64), <code>~/.local/bin/transfusion</code></dd></div>
 <div><dt>Its address</dt><dd><code>127.0.0.1:7777</code>, which only your computer can reach</dd></div>
 <div><dt>Its memory</dt><dd><code>~/.transfusion/transfusion.sqlite</code></dd></div>
 <div><dt>Your keys</dt><dd>Passed along with the message and never written down</dd></div>

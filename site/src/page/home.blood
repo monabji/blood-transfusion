@@ -19,7 +19,7 @@ pub fn home() -> Page {
     main.push(r##"<section class="proof"><div class="film" role="group" aria-label="Launch film"><video class="tease" src="media/title.mp4" poster="media/title-end.webp" data-end="media/title-end.webp" muted playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
 <video class="full" src="media/film.mp4" preload="none" playsinline controls aria-label="The Blood Transfusion launch film"></video><button type="button" data-film>Play the film</button></div>
 <div class="words"><h2>Same answers. 70% less.</h2><p>Claude Haiku did the same code reviews twice and got 111 of 112 questions right both times. On its own it cost $3.31. With Transfusion it cost $1.01.</p>
-<ul><li>SubQ Savant 1.5 (OpenRouter) fixed all nine bugs in both runs and cost 62.4% less with Transfusion.</li><li>Takes up 11 MB, less than five seconds of 4K phone video.</li><li>Starts on less memory than one empty browser tab.</li><li>Cleans 350 messages in the blink of an eye.</li><li>Runs on your computer, with no account to make.</li></ul>"##)
+<ul><li>SubQ Savant 1.5 (OpenRouter) fixed all nine bugs in both runs and cost 62.4% less with Transfusion.</li><li>Takes up about 9.3 MB on Linux x86_64.</li><li>Starts on less memory than one empty browser tab.</li><li>Cleans 350 messages in the blink of an eye.</li><li>Runs on your computer, with no account to make.</li></ul>"##)
     main.push("<p class=\"more\"><a href=\"$how\">How it works</a><a href=\"${ask}#break\">Will it break my agent?</a><a href=\"${ask}#companies\">Why don't AI companies do this?</a><a href=\"$bench\">See every test</a></p></div></section>")
     Page {
         tab: .Home
