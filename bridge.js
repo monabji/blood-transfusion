@@ -1,6 +1,16 @@
 (() => {
-const html = document.documentElement, base = html.dataset.base;
+const html = document.documentElement, base = html.dataset.base, analytics = html.dataset.analytics || "";
 const $$ = (q, r = document) => [...r.querySelectorAll(q)];
+const dnt = navigator.doNotTrack === "1" || window.doNotTrack === "1";
+const track = (e, m = "", l = "") => {
+  if (!analytics || dnt) return;
+  try {
+    const body = JSON.stringify({ e, p: location.pathname, r: document.referrer || "", m, l });
+    if (navigator.sendBeacon) navigator.sendBeacon(analytics, new Blob([body], { type: "text/plain" }));
+    else fetch(analytics, { method: "POST", body, keepalive: true, mode: "cors", credentials: "omit", headers: { "Content-Type": "text/plain" } }).catch(() => {});
+  } catch {}
+};
+track("pageview");
 
 /* Calling into Blood */
 const enc = new TextEncoder(), dec = new TextDecoder();
@@ -72,7 +82,11 @@ const exhibit = (el) => {
   form.addEventListener("input", ask);
   el.addEventListener("click", (e) => {
     const hit = e.target.closest("[data-set]");
-    if (hit) set(hit.dataset.set);
+    if (hit) {
+      const ds = hit.dataset.set || "";
+      if (ds.startsWith("by=")) track("install_tab", ds.slice(3));
+      set(ds);
+    }
   });
 };
 
@@ -80,12 +94,21 @@ const exhibit = (el) => {
 document.addEventListener("click", async (e) => {
   const c = e.target.closest("[data-copy]"), f = e.target.closest("[data-film]");
   if (c) {
+    const box = c.closest("[data-copybox]");
     const label = c.textContent;
-    try { await navigator.clipboard.writeText(c.closest("[data-copybox]").querySelector("code").textContent); c.textContent = "Copied"; }
-    catch { c.textContent = "Selected"; getSelection().selectAllChildren(c.closest("[data-copybox]").querySelector("code")); }
+    track(box.dataset.track || "copy_cmd", box.dataset.method || "", (box.querySelector("code")?.textContent || "").trim().slice(0, 32));
+    try { await navigator.clipboard.writeText(box.querySelector("code").textContent); c.textContent = "Copied"; }
+    catch { c.textContent = "Selected"; getSelection().selectAllChildren(box.querySelector("code")); }
     setTimeout(() => { c.textContent = label; }, 1600);
   }
-  if (f) { const box = f.parentElement, v = box.querySelector(".full"); box.classList.add("on"); box.querySelector(".tease").pause(); v.play(); v.focus({ preventScroll: true }); }
+  if (f) { track("film_play"); const box = f.parentElement, v = box.querySelector(".full"); box.classList.add("on"); box.querySelector(".tease").pause(); v.play(); v.focus({ preventScroll: true }); }
+  const dl = e.target.closest("[data-download]");
+  if (dl) track("download_click", dl.dataset.method || "");
+  const a = e.target.closest("a[href]");
+  if (a && !a.hasAttribute("data-star")) {
+    if (a.matches("a.go[href='#use']")) track("cta_use");
+    else if (a.href.startsWith("https://github.com/monabji/blood-transfusion")) track("github_click", "", a.textContent.trim().slice(0, 32));
+  }
 });
 
 /* The picture on Home loops. It rests when it is out of sight, paused, or motion is unwelcome */
@@ -114,6 +137,7 @@ $$("[data-star]").forEach((a) => {
   a.addEventListener("pointerenter", near, { once: true });
   a.addEventListener("focus", near, { once: true });
   a.addEventListener("click", (e) => {
+    track("star_click");
     if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     e.preventDefault();
     load().then((m) => m.bleed(a, open)).catch(open);

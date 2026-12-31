@@ -92,6 +92,20 @@ button{cursor:pointer}
 .still:hover{color:var(--bone)}
 html:not(.js) .still{display:none}
 
+/* Trust and privacy: where a message goes, then eight answers */
+.pledge{padding:clamp(3rem,5vw,6rem) var(--edge) clamp(1rem,2vw,2rem)}
+.pledge header{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:1rem clamp(2rem,4vw,5rem);align-items:end}
+.pledge h2{font-size:clamp(2.6rem,4.3vw,6.6rem);line-height:.92}
+.pledge header p{font-size:clamp(1.05rem,1.2vw,1.8rem);line-height:1.42}
+.pledge .route{margin:clamp(1.6rem,2.6vw,3.4rem) calc(var(--edge)*-1) 0}
+.pledge ul{list-style:none;margin:clamp(1.8rem,2.6vw,3.4rem) 0 0;padding:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0 clamp(1.4rem,2.2vw,3rem)}
+.pledge li{border-top:1px solid var(--rule);padding:clamp(1rem,1.2vw,1.7rem) 0 clamp(1.4rem,1.8vw,2.5rem)}
+.pledge h3{font-size:clamp(1.45rem,1.6vw,2.5rem);line-height:1.1}
+.pledge h3 a{text-decoration-color:var(--art)}
+.pledge h3 a:hover{color:var(--bright);text-decoration-color:currentColor}
+.pledge li p{margin-top:.6rem;color:var(--soft);font-size:clamp(1rem,.95vw,1.45rem);line-height:1.45}
+.pledge li code{color:var(--bone);overflow-wrap:break-word}
+
 /* How to use it: the steps, and the app they lead to */
 .use{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.45fr);gap:clamp(2rem,4vw,5rem);align-items:center;padding:clamp(3rem,6vw,7rem) var(--edge)}
 .use h2{font-size:clamp(2.6rem,4.3vw,6.6rem);line-height:.92}
@@ -151,8 +165,11 @@ html:not(.js) .still{display:none}
   .use .cmd button{min-width:0;padding:0 .8rem}
 }
 @media(max-width:1000px){
+  .pledge header{grid-template-columns:minmax(0,1fr)}
+  .pledge ul{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
   .use{grid-template-columns:minmax(0,1fr)}
 }
+@media(max-width:560px){.pledge ul{grid-template-columns:minmax(0,1fr)}}
 
 :root{--liquid:linear-gradient(90deg,#4a040c,#c5102a 26%,#e2283f 38%,#b3091a 62%,#43030a);--flow:linear-gradient(#e2283f,#b3091a 45%,#5c0610);--haze:linear-gradient(#c9c1be,#8f8784 45%,#4b4543)}
 
@@ -269,6 +286,24 @@ html:not(.alive) .choices{opacity:.35;pointer-events:none}
 .bypass .first{text-anchor:start}
 .bypass .last{text-anchor:end}
 
+/* The path of a message. The red ground is your computer, and its edge is where the message leaves. */
+.route svg{display:block;width:100%;height:auto}
+.route .tall{display:none}
+.route path{fill:none}
+.route .yours{fill:#200106}
+.route .edge{stroke:var(--bright);stroke-width:2}
+.route .junk{stroke:#6b5152;stroke-width:4}
+.route .blood{stroke:#b3091a;stroke-width:5}
+.route .pulse{stroke:#ff3546;stroke-width:5;stroke-dasharray:120 680;filter:drop-shadow(0 0 6px rgba(255,40,60,.8));animation:pulse 5s linear infinite}
+.route .pulse:nth-of-type(3n){animation-delay:-1.7s}
+@keyframes pulse{from{stroke-dashoffset:800}to{stroke-dashoffset:0}}
+.route .keep{stroke:#b3091a;stroke-width:3}
+.route .box{fill:#0b0002;stroke:rgba(255,51,68,.55);stroke-width:1.5}
+.route text{fill:var(--bone);font:500 27px var(--serif)}
+.route .zone{fill:var(--ash);font:400 21px var(--sans)}
+.route .mid{text-anchor:middle}
+@media(max-width:700px){.route .wide{display:none}.route .tall{display:block}.route text{font-size:23px}.route .zone{font-size:17px}.route .tall .junk,.route .tall .blood,.route .tall .pulse{stroke-width:3.5}}
+
 /* Four real things an agent reads, drawn as bars. The red ones are what the AI gets. */
 .scans{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:2.4rem clamp(1.2rem,2vw,2.2rem)}
 .scans svg{display:block;width:100%;height:clamp(20rem,52vh,34rem);background:#0b0002;padding:1rem;border-radius:2px}
@@ -313,6 +348,14 @@ html:not(.alive) .choices{opacity:.35;pointer-events:none}
 .where div{display:grid;grid-template-columns:8rem minmax(0,1fr);gap:1rem;align-items:baseline;padding:.75rem 0;border-top:1px solid var(--rule)}
 .where dt{font:500 1.25rem/1.2 var(--serif)}
 .where dd{margin:0;overflow-wrap:anywhere}
+
+/* Trust */
+.part.path{padding:0 0 1rem}
+.part>h2+p{margin:-.4rem 0 1.4rem}
+.part .cmd+.cmd{margin-top:.8rem}
+.trust .split>div{min-width:0}
+.trust .gloss code{overflow-wrap:anywhere}
+.trust .split .cmd code{white-space:normal;overflow-wrap:anywhere}
 
 /* Questions */
 .questions{--page:var(--art);--soft:#ffe3e0;--rule:rgba(255,235,232,.38);--pop:var(--bone)}

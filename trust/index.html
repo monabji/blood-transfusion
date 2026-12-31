@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en" data-base="../" data-analytics="https://blood-transfusion-analytics.doodleanna007.workers.dev/e">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trust and privacy in Blood Transfusion</title>
+<meta name="description" content="What Blood Transfusion sees, what it stores on your computer, and how to run it without storage, inspect its edits, remove it and check its releases.">
+<meta name="theme-color" content="#000000">
+<meta property="og:title" content="Trust and privacy in Blood Transfusion">
+<meta property="og:description" content="What Blood Transfusion sees, what it stores on your computer, and how to run it without storage, inspect its edits, remove it and check its releases.">
+<meta property="og:image" content="https://monabji.github.io/blood-transfusion/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="https://monabji.github.io/blood-transfusion/trust/">
+<meta name="robots" content="index, follow">
+<meta property="og:url" content="https://monabji.github.io/blood-transfusion/trust/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Blood Transfusion">
+<meta property="og:image:alt" content="Blood Transfusion — Stop paying AI to read junk.">
+<meta name="twitter:title" content="Trust and privacy in Blood Transfusion">
+<meta name="twitter:description" content="What Blood Transfusion sees, what it stores on your computer, and how to run it without storage, inspect its edits, remove it and check its releases.">
+<meta name="twitter:image" content="https://monabji.github.io/blood-transfusion/og.png">
+<meta name="twitter:image:alt" content="Blood Transfusion — Stop paying AI to read junk.">
+<link rel="icon" href="../icon.svg" type="image/svg+xml">
+<link rel="preload" href="../fonts/caslon-condensed.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="../fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="../site.css">
+<script>document.documentElement.classList.add("js")</script>
+<script src="../bridge.js" defer></script>
+</head>
+<body class="trust">
+<a class="skip" href="#main">Skip to the page</a>
+<header class="top"><a class="mark" href="../">Blood Transfusion</a><nav class="tabs" aria-label="Main"><a href="../">Home</a><a href="../how/">How it works</a><a href="../under-the-hood/">Under the hood</a><a href="../trust/" aria-current="page">Trust</a><a href="../questions/">Questions</a><a href="../benchmarks/">Benchmarks</a><a href="../install/">Install</a><a href="https://github.com/monabji/blood-transfusion" target="_blank" rel="noopener noreferrer">GitHub</a></nav><button class="menu" type="button" popovertarget="sheet">Menu</button></header>
+<nav id="sheet" popover aria-label="Main"><button type="button" popovertarget="sheet" popovertargetaction="hide">Close</button><a href="../">Home</a><a href="../how/">How it works</a><a href="../under-the-hood/">Under the hood</a><a href="../trust/" aria-current="page">Trust</a><a href="../questions/">Questions</a><a href="../benchmarks/">Benchmarks</a><a href="../install/">Install</a><a href="https://github.com/monabji/blood-transfusion" target="_blank" rel="noopener noreferrer">GitHub</a></nav>
+<main id="main">
+<header class="lead"><h1>Trust &amp; Privacy</h1><p>Transfusion reads everything your agent sends, so you should know what it does with it. Here is what it sees, what it keeps and how to check.</p></header>
+<section class="part path"><div class="route" role="img" aria-label="Your agent sends a message to Transfusion on your computer. Transfusion takes the junk out, keeps its history in one file in your home folder, and sends the rest to the AI company you use."><svg class="wide" viewBox="0 0 1600 400" aria-hidden="true"><rect class="yours" width="1130" height="400"/><path class="edge" d="M1130 0V400"/><path class="junk" d="M0 112H560"/><path class="junk" d="M0 124H560"/><path class="junk" d="M0 148H560"/><path class="junk" d="M0 160H560"/><path class="junk" d="M0 184H560"/><path class="junk" d="M0 196H560"/><path class="junk" d="M0 220H560"/><path class="junk" d="M0 232H560"/><path class="blood" d="M0 136H400C480 136 500 164 580 164H1600"/><path class="pulse" d="M0 136H400C480 136 500 164 580 164H1600"/><path class="blood" d="M0 172H400C480 172 500 172 580 172H1600"/><path class="pulse" d="M0 172H400C480 172 500 172 580 172H1600"/><path class="blood" d="M0 208H400C480 208 500 180 580 180H1600"/><path class="pulse" d="M0 208H400C480 208 500 180 580 180H1600"/><path class="keep" d="M670 220V270C670 305 685 320 710 320H730"/><rect class="box" x="540" y="96" width="260" height="152"/><rect class="box" x="730" y="286" width="360" height="68"/><text class="zone" x="64" y="58">Your computer</text><text class="zone" x="1170" y="58">The internet</text><text x="64" y="286">What your agent sends</text><text class="mid" x="670" y="182">Transfusion</text><text class="mid" x="910" y="329">One file in your home folder</text><text x="1170" y="226">The AI company you use</text></svg>
+<svg class="tall" viewBox="0 0 390 610" aria-hidden="true"><rect class="yours" width="390" height="470"/><path class="edge" d="M0 470H390"/><path class="junk" d="M54 88V200"/><path class="junk" d="M64 88V200"/><path class="junk" d="M84 88V200"/><path class="junk" d="M94 88V200"/><path class="junk" d="M114 88V200"/><path class="junk" d="M124 88V200"/><path class="blood" d="M74 88V130C74 165 96 165 96 200V610"/><path class="pulse" d="M74 88V130C74 165 96 165 96 200V610"/><path class="blood" d="M104 88V130C104 165 104 165 104 200V610"/><path class="pulse" d="M104 88V130C104 165 104 165 104 200V610"/><path class="blood" d="M134 88V130C134 165 112 165 112 200V610"/><path class="pulse" d="M134 88V130C134 165 112 165 112 200V610"/><path class="keep" d="M184 280V318C184 340 194 350 212 350H226"/><rect class="box" x="24" y="196" width="210" height="92"/><rect class="box" x="196" y="318" width="176" height="76"/><text class="zone" x="24" y="40">Your computer</text><text class="zone" x="150" y="508">The internet</text><text x="154" y="124">What your</text><text x="154" y="150">agent sends</text><text class="mid" x="129" y="250">Transfusion</text><text class="mid" x="284" y="350">One file in</text><text class="mid" x="284" y="376">your home folder</text><text x="150" y="556">The AI company</text><text x="150" y="582">you use</text></svg></div>
+</section>
+<section class="part" id="sees"><h2>What the proxy sees</h2><dl class="where">
+<div><dt>Your messages</dt><dd>The whole conversation, including your words, the agent's instructions, its tools, the files it opened and what its commands printed</dd></div>
+<div><dt>Your key</dt><dd>The API key or login your agent uses. Transfusion passes it to the AI company and never logs or saves it</dd></div>
+<div><dt>The reply</dt><dd>Every word the AI sends back, as it arrives. Transfusion reads the usage numbers in it to work out your bill</dd></div>
+<div><dt>Where it goes</dt><dd>To the AI company your agent already uses, over HTTPS</dd></div>
+<div><dt>Who can connect</dt><dd>Programs on your own computer. It listens on <code>127.0.0.1</code>, which other computers can't reach</dd></div>
+<div><dt>Updates</dt><dd>When you open the update screen, the app asks GitHub for the newest version number</dd></div>
+<div><dt>This website</dt><dd>The website counts anonymous pageviews and button clicks (such as copying an install command) so we know what is useful. It sets no cookies, stores no IP addresses, ignores Do Not Track browsers, and never touches the app you install</dd></div>
+</dl></section>
+<section class="part" id="stores"><h2>What it stores on your computer</h2><p>All of it is in <code>~/.transfusion</code>, and the history is one database there called <code>transfusion.sqlite</code>.</p><dl class="where">
+<div><dt>Usage</dt><dd>The time, model, token counts, cost, status and project folder name of each request</dd></div>
+<div><dt>Edits</dt><dd>The text before and after each of the last 500 edits, up to 64 KB a side</dd></div>
+<div><dt>Cleaned text</dt><dd>The clean version of each tool result, so the next message can send the same bytes again</dd></div>
+<div><dt>Files</dt><dd>Copies of files your agent read, so Transfusion can spot a repeat</dd></div>
+<div><dt>Price jumps</dt><dd>The last 500 times a conversation went back to full price, with the words that caused it</dd></div>
+<div><dt>Settings</dt><dd>Your on or off choice, your mode, a copy of the program and backups from <code>transfusion tune</code></dd></div>
+</dl><p class="gloss">If a tool prints a password or you paste one into a message, that text can end up in this database too. Cleaned text and file copies stay until you delete it. Recording whole requests is off unless you start Transfusion with <code>--record</code>.</p></section>
+<section class="part split"><div id="no-storage"><h2>Run it without storage</h2><p>Add <code>--no-db</code>. Transfusion then keeps its history in memory, and the history is gone when you close the session. Put your own agent's name in place of claude.</p><div class="cmd" data-copybox><code>transfusion run --no-db -- claude</code><button type="button" data-copy>Copy</button></div></div>
+<div id="inspect"><h2>See every edit</h2><p>The first command shows your last request with the original text next to the clean text. The second shows it line by line, with nothing folded away.</p><div class="cmd" data-copybox><code>transfusion inspect last</code><button type="button" data-copy>Copy</button></div><div class="cmd" data-copybox><code>transfusion inspect last --unified --full</code><button type="button" data-copy>Copy</button></div><p class="gloss">You can also open the app and pick any request from its list. Text that looks like a password is left out of this history.</p></div></section>
+<section class="part split"><div id="uninstall"><h2>Remove all of it</h2><p>Close your agents first. This puts their settings back, stops Transfusion, and deletes the program and everything it stored.</p><div class="cmd" data-copybox><code>transfusion tune --undo &amp;&amp; transfusion off --now &amp;&amp; rm -rf ~/.local/bin/transfusion ~/.transfusion</code><button type="button" data-copy>Copy</button></div><p class="gloss">If you installed with Homebrew, run <code>brew uninstall transfusion</code> as well. On a Mac, also delete <code>~/Library/LaunchAgents/com.monabji.transfusion.plist</code>.</p></div>
+<div id="builds"><h2>Check the download</h2><p>Every release lists a SHA-256 checksum for each file, and the installer stops if yours doesn't match. After version 0.2.0, GitHub also builds each Linux download twice and stops the release if the two differ. It then signs every download, and this command checks the signature.</p><div class="cmd" data-copybox><code>gh attestation verify transfusion-*.tar.gz --repo monabji/blood-transfusion</code><button type="button" data-copy>Copy</button></div><p class="gloss">The <a href="https://github.com/monabji/blood-transfusion/blob/main/.github/workflows/release.yml">release recipe</a> is public. To build your own copy, use the <a href="../install/">From source</a> command.</p></div></section>
+<section class="part split"><div id="tests"><h2>Run the tests</h2><p>There are 570 tests, stored next to the <a href="https://github.com/monabji/blood-transfusion/tree/main/src/compress">filters</a> they check. They cover errors staying in full, line numbers staying correct and broken requests going through unchanged. The release build stops if one of them fails.</p><div class="cmd" data-copybox><code>git clone https://github.com/monabji/blood-transfusion &amp;&amp; cd blood-transfusion &amp;&amp; blood pkg fetch &amp;&amp; blood test</code><button type="button" data-copy>Copy</button></div><p class="gloss">We also wrote the safe mode filters again in Python and Node. All three turned the same 20 sample requests into identical bytes. You can <a href="https://github.com/monabji/blood-transfusion/blob/main/bench/verify_parity.py">read that check</a> or see <a href="../benchmarks/">the benchmarks</a>.</p></div>
+<div id="review"><h2>Outside security review</h2><p>Nobody outside the project has reviewed its security yet. We want that review and will arrange one when it is feasible. The full report will go on this page, including anything it finds.</p><p>Until then, you can <a href="https://github.com/monabji/blood-transfusion/tree/main/src">read all of the source</a> and the <a href="https://github.com/monabji/blood-transfusion/blob/main/SECURITY.md">security policy</a>.</p></div></section>
+<nav class="next" aria-label="Next"><a href="../questions/#privacy">Who can see my conversations?</a><a href="https://github.com/monabji/blood-transfusion">Read the source</a></nav>
+</main>
+<footer class="foot"><p>Blood Transfusion is free and open source under Apache 2.0. The program and this website are both written in <a href="https://blood-lang.org">Blood</a>.</p><p><a href="https://github.com/monabji/blood-transfusion">Source on GitHub</a><a href="../install/">Install</a><a href="../trust/">Trust &amp; Privacy</a><a href="../questions/">Questions</a></p></footer>
+</body>
+</html>
