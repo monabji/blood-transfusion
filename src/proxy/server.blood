@@ -1,6 +1,8 @@
 namespace transfusion
 
-priv const WORKER_COUNT: u64 = 16
+priv const WORKER_COUNT: u64 = 64
+priv const UPSTREAM_MAX_IDLE_PER_HOST: u64 = 16
+priv const FD_QUEUE_CAP: u64 = 256
 priv const TELEMETRY_QUEUE_CAP: u64 = 1024
 priv const READ_POLL_SLICE_NS: u64 = 100_000_000u64 // 100 ms cancellation slice
 priv const IDLE_KEEPALIVE_TIMEOUT_NS: u64 = 60_000_000_000u64 // 60 s idle socket timeout
@@ -14,7 +16,7 @@ priv fn upstream_reactor_config(cfg: ProxyConfig) -> http.ClientReactorConfig {
     http.ClientReactorConfig {
         allow_http: cfg.allow_http,
         allow_private_ips: cfg.allow_private_ips,
-        max_idle_per_host: WORKER_COUNT,
+        max_idle_per_host: UPSTREAM_MAX_IDLE_PER_HOST,
         max_idle_total: 64,
         idle_pool_timeout_ms: UPSTREAM_IDLE_TTL_MS,
         max_conns_per_host: 0,
@@ -94,6 +96,12 @@ priv enum ReadReqResult {
     },
 }
 
+priv fn read_u64_atomic(counter: std.sync.Atomic<u64>) -> u64 { counter.load(.Acquire) }
+
+priv fn has_queued_conns(queued: Option<view std.sync.Atomic<u64>>) -> bool {
+    if queued is .Some(q) { read_u64_atomic(q) > 0u64 } else { false }
+}
+
 priv fn recv_cancellable(
     fd: std.os.Fd,
     mut poller: std.sys.Poller,
@@ -101,10 +109,11 @@ priv fn recv_cancellable(
     stop_flag: std.sync.Atomic<bool>,
     idle_cap_ns: u64,
     mut into: std.bytes.Bytes,
+    yield_when_queued: Option<view std.sync.Atomic<u64>> = Option.None,
 ) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
     let waited_ns: u64 = 0u64
     while true {
-        if stop_flag.load(.Acquire) {
+        if stop_flag.load(.Acquire) || has_queued_conns(yield_when_queued) {
             return .None
         }
         events.clear()
@@ -124,6 +133,9 @@ priv fn recv_cancellable(
             }
             return .Some(n)
         }
+        if has_queued_conns(yield_when_queued) {
+            return .None
+        }
         waited_ns += READ_POLL_SLICE_NS
         if idle_cap_ns > 0u64 && waited_ns >= idle_cap_ns {
             return .None
@@ -141,6 +153,7 @@ priv fn read_one_request_poll(
     mut events: Vec<std.sys.PollEvent>,
     stop_flag: std.sync.Atomic<bool>,
     mut rx: std.bytes.Bytes,
+    yield_when_queued: Option<view std.sync.Atomic<u64>> = Option.None,
 ) -> ReadReqResult needs { std.sys.Net, std.sys.Poll } {
     let scan_pos: u64 = 0
     let head_end: u64 = 0
@@ -156,7 +169,8 @@ priv fn read_one_request_poll(
             return .Error { status: 431, msg: "request headers too large" }
         }
         let idle_cap: u64 = if rx.len() == 0u64 { IDLE_KEEPALIVE_TIMEOUT_NS } else { 15_000_000_000u64 }
-        let .Some(n) = recv_cancellable(fd, mut poller, mut events, stop_flag, idle_cap, mut rx) else {
+        let yield_opt: Option<view std.sync.Atomic<u64>> = if rx.len() == 0u64 { yield_when_queued } else { Option.None }
+        let .Some(n) = recv_cancellable(fd, mut poller, mut events, stop_flag, idle_cap, mut rx, yield_opt) else {
             return .Eof
         }
         if n == 0 {
@@ -555,6 +569,7 @@ pub fn handle_client_connection(
     store_ch: std.sync.Channel<StoreCommand>,
     live_metrics_opt: Option<view std.sync.Mutex<LiveMetricsState>>,
     hud_dirty_opt: Option<view std.sync.Atomic<u64>>,
+    queued_fds_opt: Option<view std.sync.Atomic<u64>> = Option.None,
 ) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     defer std.sys.Net.close_quiet(move client_fd)
     let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
@@ -587,11 +602,14 @@ pub fn handle_client_connection(
         DEFAULT_RECORD_RESP_MAX_BYTES
     }
 
+    let served_count: u64 = 0u64
     while true {
         if stop_flag.load(.Acquire) {
             return
         }
-        let req_res = read_one_request_poll(client_fd, mut poller, mut poll_events, stop_flag, mut rx)
+        // Only yield idle keep-alive sockets after at least one request, so queued clients never starve behind idle pools.
+        let yield_opt: Option<view std.sync.Atomic<u64>> = if served_count > 0u64 { queued_fds_opt } else { Option.None }
+        let req_res = read_one_request_poll(client_fd, mut poller, mut poll_events, stop_flag, mut rx, yield_opt)
         match move req_res {
             .Eof => return,
             .Error { status, msg } => {
@@ -599,6 +617,7 @@ pub fn handle_client_connection(
                 return
             },
             .Ready { head, head_bytes, body } => {
+                served_count += 1u64
                 let t_start: u64 = std.perf.now_ns()
                 let ts_ms: i64 = std.time.wall_ns() / 1_000_000i64
                 let seq: u64 = req_seq.fetch_add(1u64, .Relaxed) + 1u64
@@ -896,7 +915,7 @@ pub fn handle_client_connection(
                     FramingMode.Chunked
                 }
 
-                if stop_flag.load(.Acquire) {
+                if stop_flag.load(.Acquire) || has_queued_conns(queued_fds_opt) {
                     keep_alive = false
                 }
                 head_out.clear()
@@ -1441,7 +1460,8 @@ priv fn serve_connections(
     let boot_nonce: u64 = std.time.wall_ns().to_u64() ^ std.perf.now_ns()
     let req_seq: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
     let store_healthy: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(!cfg.no_db && cfg.db_path.len() > 0)
-    let fd_ch: std.sync.Channel<i32> = std.sync.Channel.new<i32>(64)
+    let fd_ch: std.sync.Channel<i32> = std.sync.Channel.new<i32>(FD_QUEUE_CAP)
+    let queued_fds = std.sync.Atomic.new<u64>(0u64)
     let store_ch: std.sync.Channel<StoreCommand> = std.sync.Channel.new<StoreCommand>(TELEMETRY_QUEUE_CAP)
 
     let cache_state = PrefixCacheState.new(cfg.cache_max_entries, cfg.cache_max_bytes)
@@ -1528,6 +1548,7 @@ priv fn serve_connections(
                         std.sync.ChannelClosed {} => Option.None
                     }
                     let .Some(raw_fd) = fd_opt else { break }
+                    let _ = queued_fds.fetch_sub(1u64, .AcqRel)
                     let client_fd = std.os.from_raw(raw_fd)
                     handle_client_connection(
                         resolved,
@@ -1543,6 +1564,7 @@ priv fn serve_connections(
                         store_ch,
                         live,
                         dirty,
+                        Option.Some(queued_fds),
                     )
                 }
             }
@@ -1627,8 +1649,10 @@ priv fn serve_connections(
                         match move acc_res {
                             .Ok(client_fd) => {
                                 let raw_fd: i32 = std.os.into_raw(move client_fd)
+                                let _ = queued_fds.fetch_add(1u64, .Release)
                                 let sent = fd_ch.try_send(raw_fd)
                                 if sent is .Err(_) {
+                                    let _ = queued_fds.fetch_sub(1u64, .AcqRel)
                                     std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
                                 }
                             },

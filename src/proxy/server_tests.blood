@@ -1585,3 +1585,69 @@ test "model loopback Sonnet 5.6 keeps the first screenshot and replays the dupli
         assert std.bytes.find(bytes.view_of(), 0u64, bytes.len(), b"AbCd1234AbCd1234") == bytes.len()
     }
 }
+
+test "idle keep-alive sockets yield to queued clients without starving status or requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live } {
+        let mock_stop = std.sync.Atomic.new<bool>(false)
+        let mock_port_a = std.sync.Atomic.new<u64>(0u64)
+        let proxy_stop = std.sync.Atomic.new<bool>(false)
+        let proxy_port_a = std.sync.Atomic.new<u64>(0u64)
+        let p_cfg = ProxyConfig {
+            port: 0u16,
+            no_db: true,
+            allow_http: true,
+            allow_private_ips: true,
+            quiet: true,
+            watch_signals: false,
+            service_id: "transfusion-ka-test",
+        }
+        let status_ok = false
+        let elapsed_ms = 999_999u64
+        scope {
+            let mock_task = fork {
+                let _ = try { run_mock_upstream(mock_stop, mock_port_a)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            let mp = wait_for_port(mock_port_a)
+            p_cfg.force_upstream = Option.Some("http://127.0.0.1:$mp")
+            let proxy_task = fork {
+                let _ = try { run_proxy_server_controlled(p_cfg, proxy_stop, proxy_port_a)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            let pp = wait_for_port(proxy_port_a)
+
+            // Hold WORKER_COUNT idle keep-alive sockets open after 1 request each, filling every worker slot.
+            let held: Vec<i32> = []
+            let i = 0u64
+            while i < WORKER_COUNT {
+                let raw: i32 = try {
+                    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(pp), Option.None)?
+                    let ok_req: bool = try {
+                        std.sys.Net.send(fd, "GET /v1/custom/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")?
+                        let tmp = std.bytes.Bytes.with_capacity(512)
+                        let _ = std.sys.Net.recv(fd, mut tmp)?
+                        true
+                    } catch { std.sys.IoError { .. } => false }
+                    if ok_req { std.os.into_raw(move fd) } else { std.sys.Net.close_quiet(move fd); -1 }
+                } catch { std.sys.IoError { .. } => -1 }
+                if raw >= 0 { held.push(raw) }
+                i += 1u64
+            }
+            assert held.len() == WORKER_COUNT
+
+            // An extra connection must be served promptly (<= 2s), not stall for IDLE_KEEPALIVE_TIMEOUT_NS (60s).
+            let t0 = std.perf.now_ns()
+            if proxy_status(pp) is .Some(st) {
+                status_ok = st.service == "transfusion-ka-test"
+            }
+            elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+
+            for raw_fd in held.view_of() {
+                std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+            }
+            proxy_stop.store(true, .Release)
+            mock_stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move proxy_task)
+            let _ = std.tasks.Task.join_ok(move mock_task)
+        }
+        assert status_ok && elapsed_ms < 2000u64
+    }
+}
