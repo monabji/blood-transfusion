@@ -54,14 +54,14 @@ To remove the default install, run `transfusion off && rm -f ~/.local/bin/transf
 | --- | --- | ---: | ---: | ---: | ---: |
 | Claude Haiku 5.5 | 14-turn code reviews | $3.31 | $1.01 | **69.7%** | 111/112 |
 | SubQ Savant 1.5 (OpenRouter) | 9 live bug fixes | $0.06 | $0.02 | **62.4%** | 9/9 |
+| Claude Sonnet 5.6 | 20 live bug fixes | $4.14 | $1.91 | **53.8%** | 20/20 |
 | Claude Sonnet 5.6 | Bug fixes, lean tools | $1.10 | $0.58 | **47.3%** | 6/8 |
 | Claude Haiku 5.5 | Bug fixes, lean tools | $0.07 | $0.04 | **39.2%** | 6/8 |
 | DeepSeek v4.1 Flash | 50 live bug fixes | $0.26 | $0.16 | **38.2%** | 50/50 |
 | Gemini Helium | 12 live bug fixes | $1.31 | $0.90 | **30.8%** | 11/12 |
 | GPT-6 Luna | 14-turn code reviews | $0.10 | $0.07 | **26.8%** | 54/56, up from 49/56 |
-| Muse Ember 1.1 | 50 live bug fixes | $0.16 | $0.13 | **16.7%** | 49/50 |
+| Muse Ember 1.1 Free | 11 live bug fixes | Free | Free | **21.3%** tok · 16.0% TTFT | 11/11 |
 | Claude Opus 5.6 | 12 live bug fixes | $4.25 | $3.91 | **8.0%** | 11/12 |
-| Claude Sonnet 5.6 | 50 live bug fixes | $8.91 | $8.46 | **5.0%** | 47/50 |
 
 Cleaning a large 200 KB message takes about 0.3 milliseconds the first time and 0.004 milliseconds on repeat turns.
 
