@@ -6,6 +6,7 @@ https://github.com/user-attachments/assets/d5a0cd22-d4d7-4c19-8b4f-f8a081b5e6dd
 [![Release](https://img.shields.io/github/v/release/monabji/blood-transfusion?style=flat-square&color=86d8a4)](https://github.com/monabji/blood-transfusion/releases)
 [![Written in Blood](https://img.shields.io/badge/written%20in-Blood%20v0.0.24-bd1a30?style=flat-square)](https://github.com/anomalyco/blood)
 [![Tests](https://img.shields.io/badge/tests-588%20passing-86d8a4?style=flat-square)](BENCHMARKS.md)
+[![Listed on blood.so](https://blood.so/badges/monabji--blood-transfusion.svg)](https://blood.so/project/monabji--blood-transfusion/?utm_source=github&utm_medium=badge)
 
 **[Visit the website](https://monabji.github.io/blood-transfusion/)**
 
