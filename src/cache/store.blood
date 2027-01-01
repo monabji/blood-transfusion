@@ -878,6 +878,16 @@ pub fn warm_load_prefix_cache(
     }
 }
 
+/// The user's home directory: `$HOME` when set, else `$USERPROFILE` on Windows (where Blood
+/// does not synthesize HOME from it), else ".".
+pub fn home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("HOME") is .Some(h) { return h }
+    if std.os.windows() {
+        if std.sys.Env.var_non_empty("USERPROFILE") is .Some(p) { return p }
+    }
+    "."
+}
+
 /// Resolves the default SQLite path: `TRANSFUSION_DB`, then `$HOME/.transfusion/transfusion.sqlite`,
 /// else `./transfusion.sqlite`.
 pub fn default_db_path() -> str needs { std.sys.Env } {
@@ -887,10 +897,9 @@ pub fn default_db_path() -> str needs { std.sys.Env } {
         }
     }
     if std.sys.Env.var_non_empty("TRANSFUSION_HOME") is .Some(dir) { return std.path.join(dir, "transfusion.sqlite") }
-    if std.sys.Env.var("HOME") is .Some(home) {
-        if home.len() > 0 {
-            return "$home/.transfusion/transfusion.sqlite"
-        }
+    let home = home_dir()
+    if home != "." {
+        return "$home/.transfusion/transfusion.sqlite"
     }
     "./transfusion.sqlite"
 }

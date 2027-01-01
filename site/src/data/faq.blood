@@ -25,7 +25,7 @@ pub const FAQ: [Qa; 25] = [
     },
     Qa {
         id: "agents", group: 0, ask: "Which agents does it work with?"
-        answer: "<p>Claude Code, Codex, OpenCode and Gemini. If you use more than one, a single install covers all of them.</p><p>It works with models from Anthropic, OpenAI, Google, DeepSeek, OpenRouter and OpenCode.</p>"
+        answer: "<p>Claude Code, Codex, OpenCode, Oh My Pi and Gemini. If you use more than one, a single install covers all of them.</p><p>It works with models from Anthropic, OpenAI, Google, DeepSeek, OpenRouter and OpenCode.</p>"
     },
     Qa {
         id: "change", group: 0, ask: "Do I have to change how I work?"
@@ -33,7 +33,7 @@ pub const FAQ: [Qa; 25] = [
     },
     Qa {
         id: "platforms", group: 0, ask: "Will it run on my computer?"
-        answer: "<p>The release workflow builds prebuilt binaries for Linux (x86_64 and ARM64) and Apple Silicon Macs. The installer verifies the SHA-256 checksum before installing. Windows users can install inside WSL.</p><p>The switch uses systemd on Linux and launchd on macOS, so you can type <code>transfusion</code> and turn it on without changing how you start your agent.</p>"
+        answer: "<p>The release workflow builds prebuilt binaries for Linux (x86_64 and ARM64), Apple Silicon Macs, and Windows (x86_64). The installer verifies the SHA-256 checksum before installing. On Windows it runs natively in PowerShell, no WSL needed.</p><p>The switch uses systemd on Linux, launchd on macOS, and the Task Scheduler on Windows, so you can type <code>transfusion</code> and turn it on without changing how you start your agent.</p>"
     },
     Qa {
         id: "off", group: 0, ask: "How do I turn it off?"

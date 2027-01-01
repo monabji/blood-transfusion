@@ -243,7 +243,7 @@ test "UI update button renders, clicks open the update dialog, and semver compar
 
 test "UI names all covered agents in order" {
     let s = UiState.new(0)
-    assert s.links.len() == 4 && s.skipped.len() == 4 && s.agents().len() == 0
+    assert s.links.len() == 5 && s.skipped.len() == 5 && s.agents().len() == 0
     s.links[0] = .On
     assert s.covered() == "Claude Code"
     s.links[1] = .On
@@ -252,6 +252,8 @@ test "UI names all covered agents in order" {
     assert s.covered() == "Claude Code, Codex and OpenCode"
     s.links[3] = .On
     assert s.covered() == "Claude Code, Codex, OpenCode and Antigravity"
+    s.links[4] = .On
+    assert s.covered() == "Claude Code, Codex, OpenCode, Antigravity and Oh My Pi"
 }
 
 test "UI palette explains Antigravity without editing account settings" {

@@ -33,6 +33,9 @@ jobs:
           - target: darwin-aarch64
             os: macos-14
             optional: false
+          - target: windows-x86_64
+            os: windows-2022
+            optional: true
     env:
       BLOOD_VERSION: "v0.0.24"
       # Optional macOS Developer ID signing & notarization (configure all 6 together):
@@ -67,12 +70,31 @@ jobs:
           echo "asset=transfusion-${TAG}-${MATRIX_TARGET}.tar.gz" >> "$GITHUB_OUTPUT"
 
       - name: Install Blood toolchain (${{ env.BLOOD_VERSION }})
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${BLOOD_VERSION}"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
+      - name: Install Blood toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = $env:BLOOD_VERSION -replace '^v', ''
+          $zip = "$env:RUNNER_TEMP\blood-$ver-windows-x86_64.zip"
+          curl.exe -fsSL -o $zip "https://github.com/anomalyco/blood/releases/download/$env:BLOOD_VERSION/blood-$ver-windows-x86_64.zip"
+          curl.exe -fsSL -o "$env:RUNNER_TEMP\blood-SHA256SUMS.txt" "https://github.com/anomalyco/blood/releases/download/$env:BLOOD_VERSION/SHA256SUMS.txt"
+          $expected = $null
+          foreach ($line in Get-Content "$env:RUNNER_TEMP\blood-SHA256SUMS.txt") {
+            $parts = $line.Trim() -split '\s+'
+            if ($parts.Count -ge 2 -and $parts[1].TrimStart('*') -eq "blood-$ver-windows-x86_64.zip") { $expected = $parts[0] }
+          }
+          $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if (-not $expected -or $actual -ne $expected.ToLower()) { throw "SHA-256 verification failed for blood-$ver-windows-x86_64.zip (expected $expected, got $actual)" }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\blood"
+          echo "$env:RUNNER_TEMP\blood\bin" >> $env:GITHUB_PATH
+          & "$env:RUNNER_TEMP\blood\bin\blood.exe" --version
 
       - name: Fetch locked Blood packages
         shell: bash
@@ -80,21 +102,38 @@ jobs:
           set -euo pipefail
           blood pkg fetch
 
-      - name: Check, lint, and test (release)
+      - name: Check and lint (release)
         shell: bash
         run: |
           set -euo pipefail
-          blood check && blood lint && blood test --release
+          blood check && blood lint
+
+      # The suite still assumes POSIX (permission bits, service managers); Windows runs
+      # check/lint/build/smoke here until those tests are ported.
+      - name: Test (release)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood test --release
 
       - name: Build release binary
         shell: bash
         run: |
           set -euo pipefail
-          blood build --release --opt=s -o ./transfusion
-          chmod +x ./transfusion
-          ./transfusion --version
-          blood build --release -o "$RUNNER_TEMP/transfusion-baseline"
-          python3 scripts/check-release-size.py "$RUNNER_TEMP/transfusion-baseline" ./transfusion bench/fixtures/sample_corpus.jsonl
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            BIN=./transfusion.exe
+            BASELINE="$RUNNER_TEMP/transfusion-baseline.exe"
+          else
+            BIN=./transfusion
+            BASELINE="$RUNNER_TEMP/transfusion-baseline"
+          fi
+          blood build --release --opt=s -o "$BIN"
+          if [ "$RUNNER_OS" != "Windows" ]; then chmod +x "$BIN"; fi
+          "$BIN" --version
+          blood build --release -o "$BASELINE"
+          PY="$(command -v python3 || command -v python)"
+          "$PY" scripts/check-release-size.py "$BASELINE" "$BIN" bench/fixtures/sample_corpus.jsonl
 
       - name: Rebuild from a second checkout and compare
         if: ${{ runner.os == 'Linux' }}
@@ -108,7 +147,9 @@ jobs:
       - name: Report release binary latency
         # Shared runner load can skew sub-millisecond measurements.
         continue-on-error: true
-        run: ./transfusion bench-spike
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then ./transfusion.exe bench-spike; else ./transfusion bench-spike; fi
 
       - name: Sign and notarize macOS binary
         if: ${{ matrix.target == 'darwin-aarch64' }}
@@ -161,7 +202,8 @@ jobs:
           ASSET: ${{ steps.meta.outputs.asset }}
         run: |
           set -euo pipefail
-          COPYFILE_DISABLE=1 tar -cf - ./transfusion | gzip -9 > "${ASSET}"
+          if [ "$RUNNER_OS" = "Windows" ]; then BIN=./transfusion.exe; else BIN=./transfusion; fi
+          COPYFILE_DISABLE=1 tar -cf - "$BIN" | gzip -9 > "${ASSET}"
           ls -lh "${ASSET}"
 
       - name: Upload release tarball artifact

@@ -50,7 +50,7 @@ pub fn switch_mode_known(name: str) -> bool { name == "safe" || name == "balance
 
 pub fn state_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("TRANSFUSION_HOME") is .Some(p) { return p }
-    "${std.sys.Env.var_non_empty("HOME") ?? "."}/.transfusion"
+    "${home_dir()}/.transfusion"
 }
 
 priv fn switch_control_path(home: str) -> str { std.path.join(home, "control") }
@@ -86,30 +86,31 @@ pub enum LinkState {
     Unreadable,
 }
 
-pub const LINK_AGENTS: u64 = 4
+pub const LINK_AGENTS: u64 = 5
 
-pub fn link_id(ix: u64) -> str { match ix { 0 => "claude", 1 => "codex", 2 => "opencode", 3 => "antigravity", _ => "" } }
+pub fn link_id(ix: u64) -> str { match ix { 0 => "claude", 1 => "codex", 2 => "opencode", 3 => "antigravity", 4 => "omp", _ => "" } }
 
-pub fn link_name(ix: u64) -> str { match ix { 0 => "Claude Code", 1 => "Codex", 2 => "OpenCode", 3 => "Antigravity", _ => "" } }
+pub fn link_name(ix: u64) -> str { match ix { 0 => "Claude Code", 1 => "Codex", 2 => "OpenCode", 3 => "Antigravity", 4 => "Oh My Pi", _ => "" } }
 
 priv fn link_dir(ix: u64) -> str needs { std.sys.Env } {
-    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    let home = home_dir()
     match ix {
         0 => std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? "$home/.claude",
         1 => std.sys.Env.var_non_empty("CODEX_HOME") ?? "$home/.codex",
         2 => "${std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"}/opencode",
         3 => std.sys.Env.var_non_empty("ANTIGRAVITY_CLI_HOME") ?? "${std.sys.Env.var_non_empty("GEMINI_HOME") ?? "$home/.gemini"}/antigravity-cli",
+        4 => std.sys.Env.var_non_empty("PI_CODING_AGENT_DIR") ?? "$home/.omp/agent",
         _ => "",
     }
 }
 
 pub fn link_file(ix: u64) -> str needs { std.sys.Env } {
-    std.path.join(link_dir(ix), match ix { 0 => "settings.json", 1 => "config.toml", 2 => "opencode.json", 3 => "settings.json", _ => "" })
+    std.path.join(link_dir(ix), match ix { 0 => "settings.json", 1 => "config.toml", 2 => "opencode.json", 3 => "settings.json", 4 => "models.yml", _ => "" })
 }
 
 priv fn link_url(ix: u64, port: u16) -> str {
     match ix {
-        0 => "http://127.0.0.1:$port",
+        0 | 4 => "http://127.0.0.1:$port",
         1 | 2 => "http://127.0.0.1:$port/v1",
         3 => "http://127.0.0.1:$port/up/google",
         _ => "",
@@ -157,6 +158,328 @@ priv fn opencode_key(provider: str) -> [str; 4] { ["provider", provider.clone(),
 
 /// Our address in the form `json_get` returns it.
 priv fn opencode_link_raw(provider: str, port: u16) -> str { "\"${opencode_link_url(provider, port)}\"" }
+/// Oh My Pi providers the switch points at the proxy. Anthropic, OpenAI and Google mirror the
+/// env vars `run` sets; DeepSeek and OpenRouter join when a key exists or the provider is set up.
+priv const OMP_PROVIDERS: [str; 5] = ["anthropic", "openai", "google", "deepseek", "openrouter"]
+
+/// The API a provider override is scoped to, so built-in models take the proxy address too.
+priv fn omp_api(provider: str) -> str {
+    match provider {
+        "anthropic" => "anthropic-messages",
+        "openai" => "openai-responses",
+        "google" => "google-generative-ai",
+        _ => "openai-completions",
+    }
+}
+
+/// Our address for one Oh My Pi provider. `/up/<provider>` tells the proxy which upstream to use.
+priv fn omp_link_url(provider: str, port: u16) -> str {
+    match provider {
+        "anthropic" => "http://127.0.0.1:$port",
+        "openai" => "http://127.0.0.1:$port/v1",
+        "google" => "http://127.0.0.1:$port/up/google/v1beta",
+        _ => "http://127.0.0.1:$port/up/$provider/v1",
+    }
+}
+
+/// Providers with an API key in the environment. Login-based providers are linked regardless.
+priv fn omp_found() -> Vec<str> needs { std.sys.Env } {
+    let found: Vec<str> = []
+    let vars: [(str, str); 7] = [
+        ("anthropic", "ANTHROPIC_API_KEY"), ("openai", "OPENAI_API_KEY"),
+        ("google", "GEMINI_API_KEY"), ("google", "GOOGLE_API_KEY"), ("google", "GOOGLE_GENERATIVE_AI_API_KEY"),
+        ("deepseek", "DEEPSEEK_API_KEY"), ("openrouter", "OPENROUTER_API_KEY"),
+    ]
+    for pair in vars {
+        let (provider, name) = pair
+        if std.sys.Env.var_non_empty(name) is .Some(_) { found.push(provider.clone()) }
+    }
+    found
+}
+
+priv fn yaml_indent(line: str) -> u64 {
+    let n = 0u64
+    while n < line.len() && line.byte(n) == 32u8 { n += 1 }
+    n
+}
+
+/// The value of a `key: value` line, trimmed and unquoted. "" when the line has no colon.
+priv fn yaml_value(line: str) -> str {
+    let pair = std.text.split_once(line.trim(), ":") ?? std.text.Pair { before: line.clone(), after: "" }
+    let v = pair.after.trim()
+    if v.len() >= 2 && (v.starts_with("\"") && v.ends_with("\"") || v.starts_with("'") && v.ends_with("'")) {
+        v[1..v.len() - 1].clone()
+    } else { v.clone() }
+}
+
+priv fn yaml_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    for line in text.lines() { lines.push(line.clone()) }
+    lines
+}
+
+priv fn yaml_join(lines: [str]) -> str {
+    let out = std.text.Builder.new()
+    for line in lines { out.push_str(line); out.push_str("\n") }
+    out.finish()
+}
+
+priv fn yaml_splice(lines: [str], at: u64, remove: u64, add: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < at && i < lines.len { out.push(lines[i].clone()); i += 1 }
+    for line in add { out.push(line.clone()) }
+    let j = at + remove
+    while j < lines.len { out.push(lines[j].clone()); j += 1 }
+    out
+}
+
+@derive(Copy)
+pub struct YamlRange {
+    pub at: u64 = 0,
+    pub found: bool = false,
+}
+
+/// Index of the top-level `providers:` line. Flow style (`providers: {...}`) counts too.
+priv fn yaml_providers_at(lines: [str]) -> YamlRange {
+    let out = YamlRange {}
+    let i = 0u64
+    while i < lines.len {
+        let line = lines[i]
+        if yaml_indent(line) == 0 && line.trim().starts_with("providers:") {
+            out.found = true
+            out.at = i
+            return out
+        }
+        i += 1
+    }
+    out
+}
+
+@derive(Copy)
+pub struct OmpBlock {
+    pub header: u64 = 0,
+    pub end: u64 = 0,
+    pub found: bool = false,
+}
+
+/// Line range of the `providers.<provider>` block: its header, and the first line after it.
+priv fn omp_block(lines: [str], provider: str) -> OmpBlock {
+    let out = OmpBlock {}
+    let p = yaml_providers_at(lines)
+    if !p.found { return out }
+    let j = p.at + 1
+    while j < lines.len {
+        let line = lines[j]
+        let ind = yaml_indent(line)
+        if ind == 0 && line.trim().len() > 0 { break }
+        if ind == 2 && line.trim() == "$provider:" {
+            out.found = true
+            out.header = j
+            let k = j + 1
+            while k < lines.len {
+                let inner = lines[k]
+                if inner.trim().len() > 0 && yaml_indent(inner) < 4 { break }
+                k += 1
+            }
+            out.end = k
+            return out
+        }
+        j += 1
+    }
+    out
+}
+
+/// True when the `providers:` section already has a `<provider>:` header at any indent.
+/// Such a block is left alone rather than duplicated by `omp_add_provider`.
+priv fn omp_section_has_header(lines: [str], provider: str) -> bool {
+    let p = yaml_providers_at(lines)
+    if !p.found { return false }
+    let end = omp_section_end(lines)
+    let j = p.at + 1
+    while j < end {
+        if lines[j].trim() == "$provider:" { return true }
+        j += 1
+    }
+    false
+}
+
+priv fn omp_block_value(lines: [str], provider: str, key: str) -> Option<str> {
+    let block = omp_block(lines, provider)
+    if !block.found { return .None }
+    let j = block.header + 1
+    while j < block.end {
+        let line = lines[j]
+        if yaml_indent(line) == 4 && line.trim().starts_with("$key:") { return .Some(yaml_value(line)) }
+        j += 1
+    }
+    .None
+}
+
+/// One provider key's value in `models.yml` text, for example `baseUrl`.
+priv fn omp_yaml_value(text: str, provider: str, key: str) -> Option<str> {
+    omp_block_value(yaml_lines(text).view_of(), provider, key)
+}
+
+/// True when `providers:` uses flow style, which the line editor below cannot edit safely.
+priv fn omp_flow_providers(lines: [str]) -> bool {
+    let p = yaml_providers_at(lines)
+    if !p.found { return false }
+    yaml_value(lines[p.at]).starts_with("{")
+}
+
+/// How `models.yml` relates to our proxy: linked when any provider points at it, custom
+/// when one points elsewhere and none points at us, off when no provider sets an address.
+priv fn omp_state_of(text: str, port: u16) -> LinkState {
+    let lines = yaml_lines(text)
+    if omp_flow_providers(lines.view_of()) {
+        if text.contains(omp_link_url("anthropic", port)) { return LinkState.On }
+        let p = yaml_providers_at(lines.view_of())
+        return if yaml_value(lines[p.at]) == "{}" { LinkState.Off } else { LinkState.Unreadable }
+    }
+    let ours = false
+    let custom = false
+    for p in OMP_PROVIDERS {
+        match omp_block_value(lines.view_of(), p, "baseUrl") {
+            .Some(v) => {
+                if v == omp_link_url(p, port) { ours = true } else { custom = true }
+            },
+            .None => (),
+        }
+    }
+    if ours { LinkState.On } else if custom { LinkState.Custom } else { LinkState.Off }
+}
+
+/// The providers to link, in `OMP_PROVIDERS` order: the core three, those in `found`, and
+/// those already set up in the file.
+priv fn omp_select(text: str, all: bool, found: Vec<str>) -> Vec<str> {
+    let lines = yaml_lines(text)
+    let out: Vec<str> = []
+    for p in OMP_PROVIDERS {
+        let core = p == "anthropic" || p == "openai" || p == "google"
+        if all || core || found.contains(p) || omp_block(lines.view_of(), p).found { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Sets `key: value` at indent 4 in a provider block that exists. Other lines stay untouched.
+priv fn omp_set_key(lines: [str], provider: str, key: str, value: str) -> Vec<str> {
+    let block = omp_block(lines, provider)
+    if !block.found { return yaml_splice(lines, 0, 0, []) }
+    let want = "    $key: $value"
+    let j = block.header + 1
+    while j < block.end {
+        let line = lines[j]
+        if yaml_indent(line) == 4 && line.trim().starts_with("$key:") {
+            return yaml_splice(lines, j, 1, [want])
+        }
+        j += 1
+    }
+    yaml_splice(lines, block.header + 1, 0, [want])
+}
+
+/// Removes `key: value` from a provider block when the value is exactly ours.
+priv fn omp_unset_key(lines: [str], provider: str, key: str, value: str) -> Vec<str> {
+    let block = omp_block(lines, provider)
+    if !block.found { return yaml_splice(lines, 0, 0, []) }
+    let j = block.header + 1
+    while j < block.end {
+        let line = lines[j]
+        if yaml_indent(line) == 4 && line.trim().starts_with("$key:") && yaml_value(line) == value {
+            return yaml_splice(lines, j, 1, [])
+        }
+        j += 1
+    }
+    yaml_splice(lines, 0, 0, [])
+}
+
+/// Removes a provider header left with no keys of its own.
+priv fn omp_drop_empty(lines: [str], provider: str) -> Vec<str> {
+    let block = omp_block(lines, provider)
+    if !block.found { return yaml_splice(lines, 0, 0, []) }
+    let j = block.header + 1
+    while j < block.end {
+        if lines[j].trim().len() > 0 { return yaml_splice(lines, 0, 0, []) }
+        j += 1
+    }
+    yaml_splice(lines, block.header, block.end - block.header, [])
+}
+
+/// First line after the `providers:` section (the next top-level key, or end of file).
+priv fn omp_section_end(lines: [str]) -> u64 {
+    let p = yaml_providers_at(lines)
+    if !p.found { return lines.len }
+    let j = p.at + 1
+    while j < lines.len {
+        let line = lines[j]
+        if yaml_indent(line) == 0 && line.trim().len() > 0 { return j }
+        j += 1
+    }
+    lines.len
+}
+
+/// Appends a provider block carrying our API scope and address, creating `providers:` if needed.
+priv fn omp_add_provider(lines: [str], provider: str, port: u16) -> Vec<str> {
+    let block = ["  $provider:", "    api: ${omp_api(provider)}", "    baseUrl: ${omp_link_url(provider, port)}"]
+    if !yaml_providers_at(lines).found {
+        return yaml_splice(lines, lines.len, 0, ["providers:", block[0].clone(), block[1].clone(), block[2].clone()])
+    }
+    yaml_splice(lines, omp_section_end(lines), 0, block)
+}
+
+/// Collapses a `providers:` section with nothing left in it to `providers: {}`.
+priv fn omp_collapse_empty(lines: [str]) -> Vec<str> {
+    let p = yaml_providers_at(lines)
+    if !p.found { return yaml_splice(lines, 0, 0, []) }
+    let end = omp_section_end(lines)
+    let j = p.at + 1
+    while j < end {
+        let line = lines[j]
+        if line.trim().len() > 0 && yaml_indent(line) < 4 { return yaml_splice(lines, 0, 0, []) }
+        j += 1
+    }
+    yaml_splice(lines, p.at, end - p.at, ["providers: {}"])
+}
+
+/// The `models.yml` text with our provider addresses added or removed, or `None` when the
+/// file's shape (flow style) can't be edited safely. A provider with its own address stays.
+priv fn omp_edit(text: str, port: u16, on: bool, all: bool, found: Vec<str>) -> Option<str> {
+    let out = yaml_lines(text)
+    if omp_flow_providers(out.view_of()) { return .None }
+    if on {
+        for p in omp_select(text, all, found) {
+            let url = omp_link_url(p, port)
+            let current = omp_block_value(out.view_of(), p, "baseUrl")
+            let custom = if current is .Some(v) { v != url } else { false }
+            if !custom {
+                if !omp_block(out.view_of(), p).found {
+                    if !omp_section_has_header(out.view_of(), p) {
+                        out = omp_add_provider(out.view_of(), p, port)
+                    }
+                } else {
+                    if omp_block_value(out.view_of(), p, "api") is .None {
+                        out = omp_set_key(out.view_of(), p, "api", omp_api(p))
+                    }
+                    out = omp_set_key(out.view_of(), p, "baseUrl", url)
+                }
+            }
+        }
+    } else {
+        for p in OMP_PROVIDERS {
+            let url = omp_link_url(p, port)
+            // Our `api` line only comes out with our address; a custom provider keeps both.
+            if omp_block_value(out.view_of(), p, "baseUrl") is .Some(v) {
+                if v == url {
+                    out = omp_unset_key(out.view_of(), p, "baseUrl", url)
+                    out = omp_unset_key(out.view_of(), p, "api", omp_api(p))
+                }
+            }
+            out = omp_drop_empty(out.view_of(), p)
+        }
+        out = omp_collapse_empty(out.view_of())
+    }
+    .Some(yaml_join(out.view_of()))
+}
 
 /// Provider names in OpenCode's `auth.json`. Their values hold credentials and are skipped, never kept.
 priv fn opencode_auth_ids(auth: str) -> Vec<str> {
@@ -211,7 +534,7 @@ priv fn opencode_select(text: str, port: u16, all: bool, found: Vec<str>) -> Vec
 
 /// Providers with a stored login or an API key in the environment.
 priv fn opencode_found() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
-    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    let home = home_dir()
     let dir = "${std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "$home/.local/share"}/opencode"
     let found = opencode_auth_ids(std.sys.Fs.read_text("$dir/auth.json") ?? "")
     for id in opencode_credential_ids("$dir/opencode.db").view_of() { found.push(id.clone()) }
@@ -251,6 +574,7 @@ pub fn link_state_of(ix: u64, text: str, port: u16) -> LinkState {
         }
     }
     if text.trim().len() == 0 { return .Off }
+    if ix == 4 { return omp_state_of(text, port) }
     if !json_is_object(text) { return .Unreadable }
     if ix == 0 {
         return match json_get(text, ["env", "ANTHROPIC_BASE_URL"]) {
@@ -271,6 +595,7 @@ pub fn link_state_of(ix: u64, text: str, port: u16) -> LinkState {
 /// every provider, and `found` names those with a login or key outside this file.
 priv fn link_edit(ix: u64, text: str, port: u16, on: bool, all: bool = false, found: Vec<str> = []) -> Option<str> {
     if ix == 3 { return .Some(text.clone()) }
+    if ix == 4 { return omp_edit(text, port, on, all, found) }
     let url = link_url(ix, port)
     if ix == 1 {
         if !on { return .Some(toml_unset(text, "openai_base_url", url)) }
@@ -333,14 +658,14 @@ priv fn link_apply(ix: u64, port: u16, on: bool, all: bool = false) -> bool need
     if ix == 3 { return true }
     if ix >= LINK_AGENTS { return false }
     let now = link_state(ix, port)
-    // OpenCode has one address per provider. A custom one stays and doesn't stop the others from being edited.
-    if now == .Missing || (now == .Custom && ix != 2) { return !on }
+    // OpenCode and Oh My Pi have one address per provider. A custom one stays and doesn't stop the others from being edited.
+    if now == .Missing || (now == .Custom && ix != 2 && ix != 4) { return !on }
     let path = link_file(ix)
     let .Some(text) = link_read(path) else { return false }
-    // A linked OpenCode may still need providers added or removed.
-    if on && now == .On && ix != 2 { return true }
+    // A linked OpenCode or Oh My Pi may still need providers added or removed.
+    if on && now == .On && ix != 2 && ix != 4 { return true }
     if !on && now == .Off && !text.contains("http://127.0.0.1:$port") { return true }
-    let found: Vec<str> = if on && ix == 2 && !all { opencode_found() } else { [] }
+    let found: Vec<str> = if on && ix == 2 && !all { opencode_found() } else if on && ix == 4 && !all { omp_found() } else { [] }
     let .Some(next) = link_edit(ix, text, port, on, all, found) else { return false }
     if next == text { return true }
     // Edit the file a dotfiles symlink points to, not the link.
@@ -440,7 +765,7 @@ priv fn service_manager_home() -> str needs { std.sys.Env, std.sys.Process } {
     } else if systemctl_output(["show-environment"]) is .Some(env_text) {
         if parse_env_home(env_text) is .Some(h) { return h }
     }
-    std.sys.Env.var_non_empty("HOME") ?? "."
+    home_dir()
 }
 
 priv fn service_default_home() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -514,6 +839,34 @@ priv fn launchctl(args: [str]) -> bool needs { std.sys.Process } {
     cmd.timeout_ns = 10_000_000_000
     try { std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code { code: 0u8 } } catch { std.sys.IoError { .. } => false }
 }
+priv fn schtasks(args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("schtasks")
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.timeout_ns = 15_000_000_000
+    try { std.sys.Process.run_status(cmd)?.status == std.sys.Exit.Code { code: 0u8 } } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn windows_task_query(task: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("schtasks")
+    cmd.args = ["/Query", "/TN", task.clone(), "/V", "/FO", "LIST"]
+    cmd.timeout_ns = 10_000_000_000
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.status == (std.sys.Exit.Code { code: 0u8 }) { .Some(out.stdout) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The command the scheduled task runs: the installed proxy itself, so ending the task
+/// (`off --now`) stops the proxy instead of leaving it orphaned behind a shell.
+pub fn windows_task_command(program: str, home: str) -> str {
+    "\"$program\" service \"$home\""
+}
+
+/// True when scheduled task `task` runs this setup's service (its command names `home`).
+pub fn windows_task_matches(task: str, home: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let text = windows_task_query(task) ?? ""
+    text.contains(home) || text.contains(canonical_home(home))
+}
 
 priv fn launch_domain() -> str needs { std.sys.Process, std.sys.Stdio } {
     let cmd = std.sys.command("id")
@@ -542,7 +895,7 @@ priv fn launch_service_label(home: str) -> str needs { std.sys.Env, std.sys.Fs, 
 
 /// Path to the user's launchd plist for `label`.
 priv fn launch_plist_path(label: str) -> str needs { std.sys.Env } {
-    std.path.join(std.path.join(std.sys.Env.var_non_empty("HOME") ?? ".", "Library/LaunchAgents"), "$label.plist")
+    std.path.join(std.path.join(home_dir(), "Library/LaunchAgents"), "$label.plist")
 }
 
 /// True when `plist` exists and references `home` as its service directory.
@@ -596,7 +949,7 @@ priv fn port_is_free(port: u16) -> bool needs { std.sys.Net } {
 /// the service. Returns the copy's path and whether it changed.
 priv fn install_program(home: str) -> Option<(str, bool)> needs { std.sys.Fs, std.sys.Process } {
     let dir = std.path.join(home, "bin")
-    let to = std.path.join(dir, "transfusion")
+    let to = std.path.join(dir, if std.os.windows() { "transfusion.exe" } else { "transfusion" })
     try {
         let me = std.sys.Process.self_path()?
         if me == to { return .Some((to, false)) }
@@ -616,7 +969,7 @@ pub fn switch_on(home: str, mut c: SwitchConf) -> Result<(), str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc,
 } {
     if std.os.macos() && launch_domain().len() == 0 { return .Err("Couldn't find this macOS login session. Open a Terminal window in your signed-in desktop session and try again.") }
-    if !std.os.macos() && !systemctl(["show-environment"]) {
+    if !std.os.macos() && !std.os.windows() && !systemctl(["show-environment"]) {
         return .Err("The switch needs systemd, which isn't running for this user. Use transfusion run -- claude instead.")
     }
     let id = service_name(home)
@@ -629,6 +982,15 @@ pub fn switch_on(home: str, mut c: SwitchConf) -> Result<(), str> needs {
         while port < 65_000 && !port_is_free(port.to_u16()) { port += 1 }
         c.port = port.to_u16()
     }
+    let stopped = false
+    if std.os.windows() && ours && windows_task_matches(id, home) {
+        // The running proxy locks its own exe, so replacing it (an upgrade) fails while it
+        // runs. End the task first; the Windows branch below starts the new binary.
+        let _ = schtasks(["/End", "/TN", id.clone()])
+        stopped = true
+        let waited = 0u64
+        while waited < 40 && !port_is_free(c.port) { std.sys.Clock.sleep(std.time.millis(50)); waited += 1 }
+    }
     let .Some(installed) = install_program(home) else { return .Err("Couldn't copy the program into $home.") }
     let (program, changed) = installed
     if !switch_save(home, c) { return .Err("Couldn't write to $home.") }
@@ -637,7 +999,7 @@ pub fn switch_on(home: str, mut c: SwitchConf) -> Result<(), str> needs {
         let label = launch_service_label(home)
         let domain = launch_domain()
         let plist = launch_plist_path(label)
-        let agents = std.path.join(std.sys.Env.var_non_empty("HOME") ?? ".", "Library/LaunchAgents")
+        let agents = std.path.join(home_dir(), "Library/LaunchAgents")
         if (std.sys.Fs.exists(plist) ?? false) && !launch_plist_matches(plist, home) {
             return .Err("launchd agent $label belongs to another setup ($plist), so nothing was changed.")
         }
@@ -651,6 +1013,18 @@ pub fn switch_on(home: str, mut c: SwitchConf) -> Result<(), str> needs {
             if !launchctl(["bootstrap", domain, plist]) {
                 return .Err("launchd didn't start the proxy. Check $home/service.log and try transfusion on again.")
             }
+        }
+    } else if std.os.windows() {
+        if windows_task_query(id) is .Some(_) && !windows_task_matches(id, home) {
+            return .Err("scheduled task $id belongs to another setup, so nothing was changed.")
+        }
+        let text = windows_task_command(program, home)
+        stale = changed || !windows_task_matches(id, home)
+        if !schtasks(["/Create", "/TN", id.clone(), "/TR", text, "/SC", "ONLOGON", "/RL", "LIMITED", "/F"]) {
+            return .Err("Windows didn't accept the scheduled task. Check `schtasks /Query /TN $id` and try transfusion on again.")
+        }
+        if !ours || stale || stopped {
+            let _ = schtasks(["/Run", "/TN", id.clone()])
         }
     } else {
         let unit = std.path.join(home, "$id.service")
@@ -683,6 +1057,11 @@ pub fn switch_on(home: str, mut c: SwitchConf) -> Result<(), str> needs {
             if launch_plist_matches(plist, home) {
                 let _ = launchctl(["bootout", "$domain/$label"])
             }
+        } else if std.os.windows() {
+            if windows_task_matches(id, home) {
+                let _ = schtasks(["/End", "/TN", id.clone()])
+                let _ = schtasks(["/Delete", "/TN", id.clone(), "/F"])
+            }
         } else {
             let unit = std.path.join(home, "$id.service")
             if systemd_unit_matches(systemd_unit_fragment(id), unit) {
@@ -697,7 +1076,7 @@ pub fn switch_on(home: str, mut c: SwitchConf) -> Result<(), str> needs {
     for i in 0..LINK_AGENTS {
         if i == 3 || c.skip.contains(link_id(i)) { continue }
         let st = link_state(i, c.port)
-        if st == .Missing || (st == .Custom && i != 2) { continue }
+        if st == .Missing || (st == .Custom && i != 2 && i != 4) { continue }
         if st == .Unreadable || !link_apply(i, c.port, true, c.all_providers) { failed = link_file(i) }
     }
     if failed.len() > 0 { return .Err("On, but $failed couldn't be edited safely and was left alone.") }
@@ -727,6 +1106,11 @@ pub fn switch_off(home: str, mut c: SwitchConf, stop: bool) -> Result<(), str> n
         if domain.len() > 0 && launch_plist_matches(plist, home) {
             if stop { let _ = launchctl(["bootout", "$domain/$label"]) }
             else { let _ = launchctl(["disable", "$domain/$label"]) }
+        }
+    } else if std.os.windows() {
+        if windows_task_matches(id, home) {
+            if stop { let _ = schtasks(["/End", "/TN", id.clone()]) }
+            let _ = schtasks(["/Change", "/TN", id.clone(), "/Disable"])
         }
     } else {
         let unit = std.path.join(home, "$id.service")

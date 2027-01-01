@@ -151,11 +151,11 @@ priv fn ui_detect_update_method() -> str needs { std.sys.Process } {
 
 priv fn ui_install_target_dir() -> str needs { std.sys.Process, std.sys.Env } {
     if ui_self_path() is .Some(me) {
-        let dir = (std.text.rsplit_once(me, "/") ?? std.text.Pair { before: "", after: "" }).before
+        let dir = (std.text.rsplit_once(me, "/") ?? std.text.rsplit_once(me, "\\") ?? std.text.Pair { before: "", after: "" }).before
         if dir.len() > 0 { return dir.clone() }
     }
-    let home = std.sys.Env.var_non_empty("HOME") ?? ""
-    if home.len() > 0 { std.path.join(home, ".local/bin") } else { "." }
+    let home = home_dir()
+    if home != "." { std.path.join(home, ".local/bin") } else { "." }
 }
 
 priv fn ui_last_error_line(out: std.sys.Output) -> str {

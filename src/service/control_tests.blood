@@ -294,7 +294,7 @@ test "systemd and launchd ownership checks reject foreign service units" {
 }
 
 test "Antigravity detects direct Gemini routing without ever editing settings" {
-    assert LINK_AGENTS == 4 && link_id(3) == "antigravity" && link_name(3) == "Antigravity"
+    assert LINK_AGENTS == 5 && link_id(3) == "antigravity" && link_name(3) == "Antigravity"
     let api = "{\"modelProvider\":\"gemini\", \"other\":true}\n"
     assert link_state_of(3, api, 7777) == .SessionOnly
     assert link_state_of(3, "{}", 7777) == .Account
@@ -313,4 +313,43 @@ test "Antigravity detects direct Gemini routing without ever editing settings" {
             assert link_edit(3, original, 7777, on) == Option.Some(original.clone())
         }
     }
+}
+test "Oh My Pi links its providers in models.yml and back out again" {
+    assert link_id(4) == "omp" && link_name(4) == "Oh My Pi"
+    assert link_state_of(4, "", 7777) == .Off
+    assert link_state_of(4, "providers: {}\n", 7777) == .Off
+    // Linking an empty file creates the core providers scoped to their APIs.
+    let .Some(linked) = link_edit(4, "", 7777, true) else { assert false; return }
+    assert link_state_of(4, linked, 7777) == .On
+    assert omp_yaml_value(linked, "anthropic", "baseUrl") == Option.Some("http://127.0.0.1:7777")
+    assert omp_yaml_value(linked, "anthropic", "api") == Option.Some("anthropic-messages")
+    assert omp_yaml_value(linked, "openai", "baseUrl") == Option.Some("http://127.0.0.1:7777/v1")
+    assert omp_yaml_value(linked, "google", "baseUrl") == Option.Some("http://127.0.0.1:7777/up/google/v1beta")
+    assert omp_yaml_value(linked, "deepseek", "baseUrl") == Option.None
+    // Linking again changes nothing, and turning off leaves an empty providers map.
+    assert link_edit(4, linked, 7777, true) == Option.Some(linked.clone())
+    assert link_edit(4, linked, 7777, false) == Option.Some("providers: {}\n")
+    assert link_edit(4, "", 7777, false) == Option.Some("")
+    // A provider with its own address keeps it; the rest still link.
+    let custom = "providers:\n  anthropic:\n    api: anthropic-messages\n    baseUrl: https://corp.example\n  mine:\n    baseUrl: https://mine.example/v1\n"
+    let .Some(mixed) = link_edit(4, custom, 7777, true) else { assert false; return }
+    assert omp_yaml_value(mixed, "anthropic", "baseUrl") == Option.Some("https://corp.example")
+    assert omp_yaml_value(mixed, "mine", "baseUrl") == Option.Some("https://mine.example/v1")
+    assert omp_yaml_value(mixed, "openai", "baseUrl") == Option.Some("http://127.0.0.1:7777/v1")
+    assert link_state_of(4, mixed, 7777) == .On
+    // Off takes only our lines back out; the custom provider, address and api line stay.
+    let .Some(off) = link_edit(4, mixed, 7777, false) else { assert false; return }
+    assert omp_yaml_value(off, "openai", "baseUrl") == Option.None
+    assert omp_yaml_value(off, "anthropic", "baseUrl") == Option.Some("https://corp.example")
+    assert omp_yaml_value(off, "anthropic", "api") == Option.Some("anthropic-messages")
+    assert omp_yaml_value(off, "mine", "baseUrl") == Option.Some("https://mine.example/v1")
+    assert link_state_of(4, off, 7777) == .Custom
+    // Flow style can't be edited safely.
+    assert link_edit(4, "providers: {anthropic: {baseUrl: https://x}}\n", 7777, true) == Option.None
+    assert link_state_of(4, "providers: {anthropic: {baseUrl: https://x}}\n", 7777) == .Unreadable
+}
+
+test "Windows scheduled task runs the installed service directly" {
+    let cmd = windows_task_command("/home/u/.transfusion/bin/transfusion.exe", "/home/u/.transfusion")
+    assert cmd == "\"/home/u/.transfusion/bin/transfusion.exe\" service \"/home/u/.transfusion\""
 }

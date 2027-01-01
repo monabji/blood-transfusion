@@ -100,7 +100,7 @@ detect_os() {
         Linux)  printf 'linux' ;;
         Darwin) printf 'darwin' ;;
         MINGW*|MSYS*|CYGWIN*)
-            die "native Windows binaries are not available yet. Run in PowerShell instead: wsl -e sh -c \"curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sh\""
+            die "On native Windows (no WSL needed) use PowerShell: irm https://raw.githubusercontent.com/${REPO}/main/install.ps1 | iex - or npx --yes github:${REPO}"
             ;;
         *)      die "unsupported OS: ${raw_os} (supported: linux, darwin)" ;;
     esac
