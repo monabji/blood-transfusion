@@ -2122,7 +2122,7 @@ pub fn render_lean_json(rep: LeanReport) -> str {
 
 /// Fills in the default location of every directory the caller left empty.
 pub fn lean_dirs(args: LeanArgs) -> LeanDirs needs { std.sys.Env } {
-    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    let home = home_dir()
     let pick: [str; 5] = [args.claude_dir.clone(), args.codex_dir.clone(), args.agents_skills_dir.clone(), args.opencode_config_dir.clone(), args.opencode_data_dir.clone()]
     LeanDirs {
         gemini_dir: if args.gemini_dir.len() > 0 { args.gemini_dir.clone() } else { std.sys.Env.var_non_empty("GEMINI_HOME") ?? "$home/.gemini" },

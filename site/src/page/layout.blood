@@ -81,7 +81,7 @@ priv fn software(description: str) -> str {
   \"name\": \"Blood Transfusion\",
   \"description\": $about,
   \"url\": \"${site.data.SITE}\",
-  \"operatingSystem\": \"Linux, macOS, Windows (WSL)\",
+  \"operatingSystem\": \"Linux, macOS, Windows\",
   \"applicationCategory\": \"DeveloperApplication\",
   \"offers\": {\"@type\": \"Offer\", \"price\": 0, \"priceCurrency\": \"USD\"},
   \"license\": \"https://spdx.org/licenses/Apache-2.0.html\",

@@ -347,6 +347,19 @@ test "Short cache applies only to the wrapped conversation and only on explicit 
     assert build_child_env(vars.view_of(), 4321, b.cfg)[0] == "CLAUDE_CODE_PROMPT_CACHE_TTL=1h"
 }
 
+test "Oh My Pi runs through the proxy with the shared base-url env" {
+    let .Ok(.Run(a)) = parse_cli_args(["run", "--", "omp", "--model", "anthropic/claude-sonnet-4-5"]) else { assert false; return }
+    assert a.cmd == ["omp", "--model", "anthropic/claude-sonnet-4-5"]
+    let vars: Vec<(str, str)> = [("ANTHROPIC_BASE_URL", "https://corp.example"), ("OPENAI_BASE_URL", "https://corp.example/v1"), ("KEEP_ME", "1")]
+    let env = build_child_env(vars.view_of(), 4321, a.cfg)
+    assert env.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:4321")
+    assert env.contains("OPENAI_BASE_URL=http://127.0.0.1:4321")
+    assert env.contains("KEEP_ME=1") && !env.contains("ANTHROPIC_BASE_URL=https://corp.example")
+    // Lean windows are a Claude/Codex feature; omp keeps its own argv untouched.
+    let .Ok(.Run(b)) = parse_cli_args(["run", "--lean", "--", "omp"]) else { assert false; return }
+    assert b.cmd == ["omp"]
+}
+
 test "proxy commands reject the unavailable repair-preservation flag" {
     let .Err(serve) = parse_cli_args(["--preserve-repair-targets", "--mode=balanced"]) else { assert false; return }
     let .Err(run) = parse_cli_args(["run", "--preserve-repair-targets", "--", "claude"]) else { assert false; return }

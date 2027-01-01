@@ -4,14 +4,14 @@ pub fn install() -> Page {
     let ask = href(.Install, .Questions)
     let ways = exhibit("install", "", hidden("by", "script"))
     let app = command("transfusion")
-    let main = "<header class=\"lead\"><h1>Install</h1><div><p>Two steps. Free, and it runs on macOS, Linux, and Windows through WSL.</p></div></header>\n"
+    let main = "<header class=\"lead\"><h1>Install</h1><div><p>Two steps. Free, and it runs on macOS, Linux, and Windows.</p></div></header>\n"
     main.push("<ol class=\"setup\"><li><h2>Install it</h2><div>$ways</div></li>\n")
-    main.push("<li><h2>Open the app</h2><div>$app<p>Run transfusion in your terminal (or wsl transfusion on Windows). The app turns filtering on or off, connects your agents, lets you switch modes, and shows what you saved.</p></div></li></ol>\n")
+    main.push("<li><h2>Open the app</h2><div>$app<p>Run transfusion in your terminal. The app turns filtering on or off, connects your agents, lets you switch modes, and shows what you saved.</p></div></li></ol>\n")
     main.push(next([(ask, "Questions before you start?")]))
     Page {
         tab: .Install
         title: "Install Blood Transfusion"
-        about: "Install Blood Transfusion with curl, Node, Homebrew, or WSL on Windows. Open the app and keep using your agent as you always have."
+        about: "Install Blood Transfusion with curl, Node, Homebrew, or PowerShell on Windows. Open the app and keep using your agent as you always have."
         main
     }
 }

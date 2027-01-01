@@ -362,7 +362,7 @@ test "tune: Max uses the original global window for Sonnet" {
 }
 
 test "tune only recognizes the three original backup names" {
-    assert LINK_AGENTS == 4 && TUNE_AGENTS.len == 3
+    assert LINK_AGENTS == 5 && TUNE_AGENTS.len == 3
     assert tune_backup_agent("opencode.json") == Option.Some(2u64)
     assert tune_backup_agent("antigravity.json") is .None
     assert tune_manifest_parse("antigravity.json\tedited\txyz\t/tmp/settings.json\n").len() == 0

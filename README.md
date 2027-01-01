@@ -14,7 +14,7 @@ Every time you message a coding agent, it resends the whole conversation to the 
 
 Blood Transfusion runs on your computer and strips that clutter before the message leaves. It keeps your prompt cache working, so you keep the discount on repeated text.
 
-It is a free native program ([9.3 MB on Linux x86_64](docs/release-size.md)) written in [Blood](https://github.com/anomalyco/blood). It works with Claude Code, Codex, OpenCode, Antigravity (`agy`), and Gemini.
+It is a free native program ([9.3 MB on Linux x86_64](docs/release-size.md)) written in [Blood](https://github.com/anomalyco/blood). It works with Claude Code, Codex, OpenCode, Oh My Pi (`omp`), Antigravity (`agy`), and Gemini.
 
 ## Install
 
@@ -24,7 +24,7 @@ curl -fsSL https://raw.githubusercontent.com/monabji/blood-transfusion/main/inst
 
 - **Node.js 18+** · `npx --yes github:monabji/blood-transfusion`
 - **macOS Apple Silicon and Linux** · The installer downloads the matching prebuilt release and verifies its SHA-256 checksum.
-- **Windows** · Run the curl command inside WSL, or use `npx --yes github:monabji/blood-transfusion` from PowerShell with Node.js 18+ and WSL installed.
+- **Windows, no WSL needed** · In PowerShell: `irm https://raw.githubusercontent.com/monabji/blood-transfusion/main/install.ps1 | iex`. Or with Node.js 18+: `npx --yes github:monabji/blood-transfusion` uses WSL when it's working; otherwise it downloads the native Windows build, building from source with Blood when no prebuilt exists yet.
 - **Homebrew** · `brew install monabji/tap/transfusion` (Linux now; macOS formula ships with the next release)
 
 ## Try it
@@ -32,6 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/monabji/blood-transfusion/main/inst
 ```sh
 transfusion audit             # Check past usage offline (incl. Antigravity metadata)
 transfusion run -- claude     # Proxy one Claude Code session
+transfusion run -- omp        # Proxy one Oh My Pi session
 transfusion run -- agy -p ... # Proxy one Antigravity session (Gemini API mode)
 transfusion                   # Open the terminal app (switch, modes, TTFT & stats)
 ```

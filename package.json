@@ -14,6 +14,7 @@
   "files": [
     "scripts/npm/transfusion.js",
     "install.sh",
+    "install.ps1",
     "LICENSE",
     "README.md"
   ],

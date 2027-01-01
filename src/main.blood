@@ -467,7 +467,7 @@ priv fn bench_phase3_e2e(iters: u64, raw: [u8], head_end: u64, body_len: u64) ->
 priv fn usage_text() -> str {
     r#"Usage
   transfusion                        Open the app: switch, modes and stats
-  transfusion on [PROXY_OPTIONS]     Filter Claude Code, Codex and OpenCode from now on
+  transfusion on [PROXY_OPTIONS]     Filter Claude Code, Codex, OpenCode and Oh My Pi from now on
   transfusion on --all-providers     Link all seven OpenCode providers, including unconfigured ones
   transfusion off [--now]            Send new sessions straight to the provider (--now stops the proxy too)
   transfusion mode safe|balanced|aggressive
