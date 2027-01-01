@@ -1,24 +1,5 @@
 namespace site.page
 
-/// The eight promises as they appear on home. Each one opens its full answer.
-fn promises() -> str {
-    let to = href(.Home, .Trust)
-    let all = [
-        ("sees", "What it sees", "The whole message your agent sends, your key or login, and the reply that comes back."),
-        ("stores", "What it stores", "Your usage, the text it cleaned and copies of files your agent read. It never saves your key."),
-        ("no-storage", "Run it without storage", "Add <code>--no-db</code> to a session and Transfusion keeps no history on disk."),
-        ("inspect", "See every edit", "Type <code>transfusion inspect last</code> to read your text before and after."),
-        ("uninstall", "Remove all of it", "One command puts your agent's settings back, then deletes the program and its history."),
-        ("builds", "Check the download", "Every release has checksums. After version 0.2.0, GitHub also signs each download."),
-        ("tests", "Run the tests", "All 570 tests are public. The release build stops if one of them fails."),
-        ("review", "Outside security review", "It hasn't happened yet. When it does, we will publish the full report."),
-    ]
-    let out = "<section class=\"pledge\" id=\"trust\"><header><h2>Trust &amp; Privacy</h2><p>Transfusion runs on your computer and has no server of its own. Your messages go to the AI company you already use.</p></header>\n${site.view.route()}<ul>"
-    for (id, name, words) in all { out.push("<li><h3><a href=\"$to#$id\">$name</a></h3><p>$words</p></li>\n") }
-    out.push("</ul></section>\n")
-    out
-}
-
 pub fn trust() -> Page {
     let repo = site.data.REPO
     let ask = href(.Trust, .Questions)

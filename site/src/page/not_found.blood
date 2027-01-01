@@ -6,7 +6,7 @@ pub fn not_found() -> Page {
     main.push(next([(canonical(.Home), "Home"), (canonical(.Install), "Install"), (canonical(.Benchmarks), "Benchmarks"), (site.data.REPO, "GitHub")]))
     Page {
         tab: .NotFound
-        title: "Page not found · Blood Transfusion"
+        title: "Page not found in Blood Transfusion"
         about
         main
     }

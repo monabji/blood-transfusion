@@ -35,20 +35,6 @@ priv const HOME: str = r##"
 .still:hover{color:var(--bone)}
 html:not(.js) .still{display:none}
 
-/* Trust and privacy: where a message goes, then eight answers */
-.pledge{padding:clamp(3rem,5vw,6rem) var(--edge) clamp(1rem,2vw,2rem)}
-.pledge header{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:1rem clamp(2rem,4vw,5rem);align-items:end}
-.pledge h2{font-size:clamp(2.6rem,4.3vw,6.6rem);line-height:.92}
-.pledge header p{font-size:clamp(1.05rem,1.2vw,1.8rem);line-height:1.42}
-.pledge .route{margin:clamp(1.6rem,2.6vw,3.4rem) calc(var(--edge)*-1) 0}
-.pledge ul{list-style:none;margin:clamp(1.8rem,2.6vw,3.4rem) 0 0;padding:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0 clamp(1.4rem,2.2vw,3rem)}
-.pledge li{border-top:1px solid var(--rule);padding:clamp(1rem,1.2vw,1.7rem) 0 clamp(1.4rem,1.8vw,2.5rem)}
-.pledge h3{font-size:clamp(1.45rem,1.6vw,2.5rem);line-height:1.1}
-.pledge h3 a{text-decoration-color:var(--art)}
-.pledge h3 a:hover{color:var(--bright);text-decoration-color:currentColor}
-.pledge li p{margin-top:.6rem;color:var(--soft);font-size:clamp(1rem,.95vw,1.45rem);line-height:1.45}
-.pledge li code{color:var(--bone);overflow-wrap:break-word}
-
 /* How to use it: the steps, and the app they lead to */
 .use{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.45fr);gap:clamp(2rem,4vw,5rem);align-items:center;padding:clamp(3rem,6vw,7rem) var(--edge)}
 .use h2{font-size:clamp(2.6rem,4.3vw,6.6rem);line-height:.92}
@@ -108,9 +94,6 @@ html:not(.js) .still{display:none}
   .use .cmd button{min-width:0;padding:0 .8rem}
 }
 @media(max-width:1000px){
-  .pledge header{grid-template-columns:minmax(0,1fr)}
-  .pledge ul{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
   .use{grid-template-columns:minmax(0,1fr)}
 }
-@media(max-width:560px){.pledge ul{grid-template-columns:minmax(0,1fr)}}
 "##
