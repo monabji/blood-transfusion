@@ -1579,6 +1579,14 @@ priv fn serve_connections(
         let last_seen = 0u64
         let last_control = start
         let last_ping_check = start
+        // Wait for SQLite schema setup and WAL warm-up before advertising the listening port, so the
+        // first request never races the ~70 ms warm-up commit against the 50 ms store wait budget.
+        if !cfg.no_db && cfg.db_path.len() > 0 {
+            let probe: Vec<BlockLookupKey> = [
+                BlockLookupKey { session_id: "sess_ready_probe", tool_use_id: "tu_ready_probe", content_hash: "none" },
+            ]
+            let _ = lookup_blocks_read_through(store_ch, move probe, 5_000_000_000u64)
+        }
         bound_port_out.store(bound_port.to_u64(), .Release)
         let running: bool = true
         while running {

@@ -99,6 +99,8 @@ test "local 200KB payload parse, route classify, meta extract, and prep stays un
 
 priv fn mock_handle_conn(move fd: std.os.Fd, client_closed: std.sync.Atomic<bool>, capture: Option<view std.sync.Mutex<Vec<str>>>) needs { std.sys.Net, std.sys.Clock } {
     defer std.sys.Net.close_quiet(move fd)
+    // macOS/BSD inherit O_NONBLOCK from the listening socket; restore blocking mode for `read_one_request`.
+    let _ = try { std.sys.Net.set_nonblocking(fd, false)?; true } catch { std.sys.IoError { .. } => false }
     let rx = std.bytes.Bytes.with_capacity(8192)
     let req_res = read_one_request(fd, mut rx)
     let .Ready { head, head_bytes, body } = move req_res else { return }
