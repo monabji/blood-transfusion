@@ -31,7 +31,7 @@ jobs:
             os: ubuntu-24.04-arm
             optional: false
           - target: darwin-aarch64
-            os: macos-14
+            os: macos-15
             optional: false
     env:
       BLOOD_VERSION: "v0.0.24"
