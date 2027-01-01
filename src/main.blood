@@ -1,6 +1,6 @@
 namespace transfusion
 
-pub const TRANSFUSION_VERSION: str = "0.2.0"
+pub const TRANSFUSION_VERSION: str = "0.3.0"
 
 pub fn version_banner() -> str {
     "transfusion $TRANSFUSION_VERSION (blood)\n"
@@ -791,5 +791,5 @@ pub fn main() -> u8 {
 }
 
 test "version banner" {
-    assert version_banner() == "transfusion 0.2.0 (blood)\n"
+    assert version_banner() == "transfusion 0.3.0 (blood)\n"
 }

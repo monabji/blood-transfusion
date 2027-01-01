@@ -1,6 +1,6 @@
 Package {
     name: "transfusion"
-    version: "0.2.0"
+    version: "0.3.0"
     toolchain: "0.0.24"
     src: "src"
     entry: "transfusion.main"
