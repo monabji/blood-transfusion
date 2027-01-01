@@ -944,6 +944,39 @@ pub fn compact_system_text_v4(raw: str, mode: CompressionMode) -> Option<Compres
     sys_compact_prompt(raw, mode, 4u64)
 }
 
+pub fn compact_system_text_v5(raw: str, mode: CompressionMode) -> Option<CompressOutcome> {
+    sys_compact_prompt(raw, mode, 5u64)
+}
+
+priv fn protected_prose(line: [u8]) -> bool {
+    sys_has_prohibition(line) || bytes_contains(line, b"@") || bytes_contains_ci(line, b"always ")
+        || bytes_contains_ci(line, b"required") || bytes_contains_ci(line, b"exact ")
+        || bytes_contains_ci(line, b"indexed") || bytes_contains_ci(line, b"zero-based")
+        || bytes_contains_ci(line, b"not allowed")
+}
+
+priv fn lazy_tool_name(line: [u8]) -> [u8] {
+    let name = if bytes_starts_with(line, b"- ") { trim_ascii_slice(line[2u64..line.len]) } else { line }
+    for c in name {
+        if !(c >= 65u8 && c <= 90u8) && !(c >= 97u8 && c <= 122u8)
+            && !(c >= 48u8 && c <= 57u8) && c != 95u8 && c != 45u8 && c != 46u8 {
+            return line[0u64..0u64]
+        }
+    }
+    name
+}
+
+priv fn catalog_clause_start(line: [u8], skills: bool) -> Option<u64> {
+    if skills {
+        if !bytes_contains(line, b" (") { return .None }
+        if find_subbytes(line, 0u64, b"): ") is .Some(pos) { return .Some(pos + 3u64) }
+    } else {
+        if find_subbytes(line, 0u64, b": ") is .Some(pos) { return .Some(pos + 2u64) }
+        if find_subbytes(line, 2u64, b" - ") is .Some(pos) { return .Some(pos + 3u64) }
+    }
+    .None
+}
+
 priv fn sys_compact_prompt(raw: str, mode: CompressionMode, ver: u64) -> Option<CompressOutcome> {
     let v3: bool = ver >= 3u64
     let v4: bool = ver >= 4u64
@@ -966,11 +999,67 @@ priv fn sys_compact_prompt(raw: str, mode: CompressionMode, ver: u64) -> Option<
     let desc_cap: u64 = if !v3 { sys_skill_desc_cap(mode) }
         else if mode == CompressionMode.Aggressive { 40u64 } else { 52u64 }
 
+    let section: str = ""
+    let v5 = ver >= 5u64
     let i: u64 = 0u64
     while i < spans.len() {
         let sp = spans[i]
         let line: [u8] = bytes[sp.start..sp.content_end]
         let kind = kinds[i]
+        if v5 {
+            let tag = trim_ascii_slice(line)
+            if section == "" && kind != SysLineKind.Fenced && (tag == b"<skills>" || tag == b"<slash_commands>"
+                || tag == b"<mcp_servers>" || tag == b"<artifacts>" || tag == b"<identity>" || tag == b"<guidelines>"
+                || tag == b"<user_rules>" || tag == b"<cli_overrides>" || tag == b"<user_information>") {
+                section = std.text.from_utf8_lossy(tag[1u64..tag.len - 1u64])
+                in_code_mode = false
+                in_md_skills = false
+            }
+            if section != "" {
+                if bytes_starts_with(tag, b"</") && tag.len == section.len() + 3u64
+                    && match_exact_at(tag, 2u64, section) && tag[tag.len - 1u64] == 62u8 {
+                    section = ""
+                } else if section == "mcp_servers" && tag == b"Lazy:" {
+                    let j = i + 1u64
+                    out.push_bytes(line)
+                    while j < spans.len() {
+                        let name = lazy_tool_name(trim_ascii_slice(bytes[spans[j].start..spans[j].content_end]))
+                        if name.len == 0u64 { break }
+                        if j == i + 1u64 { out.push_str(" ") } else { out.push_str(", ") }
+                        out.push_bytes(name)
+                        j += 1u64
+                    }
+                    out.push_bytes(bytes[spans[j - 1u64].content_end..spans[j - 1u64].end])
+                    i = j
+                    continue
+                } else if section == "artifacts" && i > 0u64 && (tag == b"```mermaid" || tag == b"```carousel")
+                    && bytes_contains_ci(bytes[spans[i - 1u64].start..sp.start], b"example") {
+                    let j = i + 1u64
+                    while j < spans.len() && trim_ascii_slice(bytes[spans[j].start..spans[j].content_end]) != b"```"
+                        && !bytes_contains(bytes[spans[j].start..spans[j].content_end], b"</") { j += 1u64 }
+                    if j < spans.len() && trim_ascii_slice(bytes[spans[j].start..spans[j].content_end]) == b"```"
+                        && !protected_prose(bytes[spans[i - 1u64].start..spans[j].end]) {
+                        out.push_bytes(bytes[sp.start..sp.end])
+                        out.push_str("...\n")
+                        out.push_bytes(bytes[spans[j].start..spans[j].end])
+                        i = j + 1u64
+                        continue
+                    }
+                } else if kind != SysLineKind.Fenced && ((section == "skills" && bytes_starts_with(tag, b"- "))
+                    || (section == "slash_commands" && bytes_starts_with(tag, b"- /"))) {
+                    if catalog_clause_start(line, section == "skills") is .Some(pos) {
+                        out.push_bytes(line[0u64..pos])
+                        if !sys_push_clause(mut out, line[pos..line.len], desc_cap) { out.push_bytes(line[pos..line.len]) }
+                        out.push_bytes(bytes[sp.content_end..sp.end])
+                        i += 1u64
+                        continue
+                    }
+                }
+                out.push_bytes(bytes[sp.start..sp.end])
+                i += 1u64
+                continue
+            }
+        }
         if kind == SysLineKind.Fenced {
             out.push_bytes(bytes[sp.start..sp.end])
             prev_blank = false

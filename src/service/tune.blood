@@ -282,8 +282,10 @@ priv struct TuneFile {
     after: str,
 }
 
+priv const TUNE_AGENTS: [u64; 3] = [0, 1, 2]
+
 priv fn tune_backup_name(agent: u64) -> str {
-    match agent { 0 => "claude_settings.json", 1 => "codex_config.toml", _ => "opencode.json" }
+    match agent { 0 => "claude_settings.json", 1 => "codex_config.toml", 2 => "opencode.json", _ => "" }
 }
 
 priv fn tune_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
@@ -410,7 +412,7 @@ priv fn tune_opencode(mut f: TuneFile, profile: TuneProfile, mut plan: TunePlan)
 priv fn tune_plan_files(opts: TuneOptions, unused_mcps: [str], mut plan: TunePlan) -> Vec<TuneFile> needs { std.sys.Fs } {
     let out: Vec<TuneFile> = []
     let paths: [str; 3] = [opts.claude_settings_path.clone(), opts.codex_config_path.clone(), opts.opencode_config_path.clone()]
-    for i in 0..LINK_AGENTS {
+    for i in TUNE_AGENTS {
         let .Some(f) = tune_open(i, paths[i], mut plan.warnings) else { continue }
         match i {
             0 => tune_claude(mut f, opts.profile, mut plan),
@@ -418,7 +420,8 @@ priv fn tune_plan_files(opts: TuneOptions, unused_mcps: [str], mut plan: TunePla
                 let none: Vec<str> = []
                 tune_codex(mut f, opts.profile, if opts.disable_unused_mcps { unused_mcps } else { none.view_of() }, mut plan)
             },
-            _ => tune_opencode(mut f, opts.profile, mut plan),
+            2 => tune_opencode(mut f, opts.profile, mut plan),
+            _ => continue,
         }
         if f.after != f.before { out.push(f) }
     }
@@ -454,6 +457,11 @@ priv fn tune_manifest_text(entries: [TuneEntry]) -> str {
     b.finish()
 }
 
+priv fn tune_backup_agent(name: str) -> Option<u64> {
+    for i in TUNE_AGENTS { if name == tune_backup_name(i) { return .Some(i) } }
+    .None
+}
+
 priv fn tune_manifest_parse(text: str) -> Vec<TuneEntry> {
     let out: Vec<TuneEntry> = []
     let none = std.text.Pair { before: "", after: "" }
@@ -462,9 +470,7 @@ priv fn tune_manifest_parse(text: str) -> Vec<TuneEntry> {
         let state = std.text.split_once(name.after, "\t") ?? none
         let hash = std.text.split_once(state.after, "\t") ?? none
         // Only names tune writes itself, so a damaged manifest can't point outside the backup.
-        let known = false
-        for i in 0..LINK_AGENTS { if name.before == tune_backup_name(i) { known = true } }
-        if !known || hash.after.len() == 0 { continue }
+        if tune_backup_agent(name.before) is .None || hash.after.len() == 0 { continue }
         out.push(TuneEntry { name: name.before, created: state.before == "created", after_hash: hash.before, path: hash.after })
     }
     out
@@ -540,8 +546,7 @@ priv fn tune_revert(agent: u64, now: str, tuned: str, original: str) -> str {
 
 /// Puts one file back. Returns whether its backup is no longer needed.
 priv fn tune_undo_file(e: TuneEntry, dir: str, mut plan: TunePlan) -> bool needs { std.sys.Fs } {
-    let agent = 0u64
-    for i in 0..LINK_AGENTS { if tune_backup_name(i) == e.name { agent = i } }
+    let .Some(agent) = tune_backup_agent(e.name) else { return false }
     let who = link_name(agent)
     let backup = std.path.join(dir, e.name)
     if !tune_exists(backup) { plan.warnings.push("$who: the backup is missing, so its config was left alone."); return false }

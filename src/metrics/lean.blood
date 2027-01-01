@@ -42,6 +42,7 @@ pub struct LeanOptions {
 pub struct LeanArgs {
     pub claude_dir: str = "",
     pub codex_dir: str = "",
+    pub gemini_dir: str = "",
     pub agents_skills_dir: str = "",
     pub opencode_config_dir: str = "",
     pub opencode_data_dir: str = "",
@@ -168,6 +169,7 @@ pub struct LeanReport {
     pub claude: LeanAgentSummary,
     pub codex: LeanAgentSummary,
     pub opencode: LeanAgentSummary = LeanAgentSummary { agent: "OpenCode" },
+    pub antigravity: LeanAgentSummary = LeanAgentSummary { agent: "Antigravity" },
 }
 
 // ---------------------------------------------------------------------------
@@ -1750,10 +1752,69 @@ priv fn scan_skill_dir(dir: str, mut items: Vec<ItemAcc>, mut idx_map: std.Map<s
     }
 }
 
+/// Only server names leave the parser. Never decode command arguments or environment entries.
+priv fn antigravity_mcp_names(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    try {
+        let p = std.json.Pull.with_surrogates(text, .Reject)
+        p.enter_object()?
+        while true {
+            let .Some(key) = p.next_field_key()? else { break }
+            if std.text.from_utf8_lossy(key) != "mcpServers" { p.skip_value()?; continue }
+            p.enter_object()?
+            while true {
+                let .Some(k) = p.next_field_key()? else { break }
+                let name = std.text.from_utf8_lossy(k)
+                if p.peek_kind()? is .Object && !transfusion.compress.contains_credential_pattern(name) {
+                    names.push(sanitize_single_line(name))
+                }
+                p.skip_value()?
+            }
+        }
+        if p.at_end() { names } else { [] }
+    } catch { std.json.Bad { .. } => [] }
+}
+
+priv fn antigravity_session_count(path: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT COUNT(*) FROM conversation_summaries")?
+    ro_val_i64(rows, 0, 0)
+}
+
+priv const ANTIGRAVITY_NOTE: str = "Antigravity reports metadata only. See transfusion stats for proxy usage."
+
+priv fn scan_antigravity(gemini_dir: str) -> LeanAgentSummary needs { std.sys.Fs } {
+    let s = LeanAgentSummary { agent: "Antigravity" }
+    if gemini_dir.len() == 0 { return s }
+    let config = std.path.join(gemini_dir, "config")
+    let text = read_bounded_text_opt(std.path.join(config, "mcp_config.json"), 1_048_576u64) ?? ""
+    for name in antigravity_mcp_names(text).view_of() {
+        s.mcps.push(LeanItem { name: name.clone(), kind: "mcp", status: "configured" })
+    }
+    let skills: Vec<ItemAcc> = []
+    let index = std.Map.new<str, u64>()
+    scan_skill_dir(std.path.join(config, "skills"), mut skills, mut index)
+    s.skills_total = skills.len()
+    let failed = false
+    for dir in ["antigravity-cli", "antigravity"] {
+        let path = std.path.join(gemini_dir, "$dir/conversation_summaries.db")
+        if !(std.sys.Fs.exists(path) ?? true) { continue }
+        let count = antigravity_session_count(path) ?? -1i64
+        if count < 0 { failed = true } else { s.sessions = s.sessions.saturating_add(count.to_u64()) }
+    }
+    if s.sessions > 0 || s.mcps.len() > 0 || s.skills_total > 0 {
+        s.note = ANTIGRAVITY_NOTE.clone()
+    }
+    if failed { s.note = "Antigravity summary unreadable. Metadata only, counts may be incomplete." }
+    s
+}
+
 /// Where each agent keeps its records. An empty path leaves that agent out.
 pub struct LeanDirs {
     pub claude: str = "",
     pub codex: str = "",
+    pub gemini_dir: str = "",
     pub agents_skills: str = "",
     pub opencode_config: str = "",
     pub opencode_data: str = "",
@@ -1801,6 +1862,7 @@ pub fn scan_lean_report(dirs: LeanDirs) -> LeanReport needs { std.sys.Fs } {
         claude: finalize_claude_summary(c_acc),
         codex: finalize_codex_summary(x_acc),
         opencode: scan_opencode(dirs.opencode_config, dirs.opencode_data),
+        antigravity: scan_antigravity(dirs.gemini_dir),
     }
 }
 
@@ -1830,6 +1892,12 @@ priv fn push_agent_text(mut b: std.text.Builder, s: LeanAgentSummary) {
     if s.note.len() > 0u64 { b.push_str("  ${sanitize_single_line(s.note)}\n") }
     if s.sessions == 0u64 && s.mcps.len() == 0u64 && s.skills_total == 0u64 {
         b.push_str("  No recorded sessions or configs found.\n\n")
+        return
+    }
+    if s.agent == "Antigravity" && s.requests == 0 {
+        b.push_str("  ${s.sessions} sessions · ${s.skills_total} installed skills · ${s.mcps.len()} configured MCP servers\n")
+        for m in s.mcps.view_of() { b.push_str("    ${sanitize_single_line(m.name)}\n") }
+        b.push_str("  Spend, cache hits and tool usage unavailable.\n\n")
         return
     }
     if s.sessions > 0u64 {
@@ -1909,6 +1977,7 @@ pub fn render_lean_text(rep: LeanReport) -> str {
     push_agent_text(mut b, rep.claude)
     push_agent_text(mut b, rep.codex)
     push_agent_text(mut b, rep.opencode)
+    push_agent_text(mut b, rep.antigravity)
     b.push_str("How to turn off items you do not need:\n")
     b.push_str("  Claude MCPs:   claude mcp remove <name>  (or edit ~/.claude.json)\n")
     b.push_str("  Claude skills: remove unused folders from ~/.claude/skills/\n")
@@ -1955,6 +2024,19 @@ priv fn push_agent_json(mut out: std.bytes.Bytes, s: LeanAgentSummary) {
     out.push_u64(s.sessions)
     out.push_str(",\"requests\":")
     out.push_u64(s.requests)
+    if s.agent == "Antigravity" && s.requests == 0 {
+        out.push_str(",\"metadata_only\":true,\"total_usd\":null,\"cache_hit_pct\":null,\"skills_used\":null,\"skills_total\":")
+        out.push_u64(s.skills_total)
+        out.push_str(",\"mcps\":[")
+        for i in 0..s.mcps.len() {
+            if i > 0 { out.push_byte(44u8) }
+            out.push_str("{\"kind\":\"mcp\",\"status\":\"configured\",\"name\":")
+            std.json.push_str(mut out, s.mcps[i].name)
+            out.push_str("}")
+        }
+        out.push_str("]}")
+        return
+    }
     out.push_str(",\"total_usd\":")
     out.push_str(format_f64_fixed(s.total_usd, 4u64))
     out.push_str(",\"usd_per_1k_startup_tokens\":")
@@ -2032,6 +2114,8 @@ pub fn render_lean_json(rep: LeanReport) -> str {
     push_agent_json(mut out, rep.codex)
     out.push_str(",\"opencode\":")
     push_agent_json(mut out, rep.opencode)
+    out.push_str(",\"antigravity\":")
+    push_agent_json(mut out, rep.antigravity)
     out.push_str("}\n")
     std.text.from_utf8_lossy(out.view_of())
 }
@@ -2041,6 +2125,7 @@ pub fn lean_dirs(args: LeanArgs) -> LeanDirs needs { std.sys.Env } {
     let home = std.sys.Env.var_non_empty("HOME") ?? "."
     let pick: [str; 5] = [args.claude_dir.clone(), args.codex_dir.clone(), args.agents_skills_dir.clone(), args.opencode_config_dir.clone(), args.opencode_data_dir.clone()]
     LeanDirs {
+        gemini_dir: if args.gemini_dir.len() > 0 { args.gemini_dir.clone() } else { std.sys.Env.var_non_empty("GEMINI_HOME") ?? "$home/.gemini" },
         claude: if pick[0].len() > 0u64 { pick[0].clone() } else { std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? "$home/.claude" },
         codex: if pick[1].len() > 0u64 { pick[1].clone() } else { std.sys.Env.var_non_empty("CODEX_HOME") ?? "$home/.codex" },
         agents_skills: if pick[2].len() > 0u64 { pick[2].clone() } else { "$home/.agents/skills" },
@@ -2055,7 +2140,7 @@ pub fn run_lean_command(args: LeanArgs) -> u8 needs { std.sys.Env, std.sys.Fs, s
 }
 
 // ---------------------------------------------------------------------------
-// `transfusion audit`: all three agents in one report
+// `transfusion audit`: all agents in one report
 // ---------------------------------------------------------------------------
 
 /// What fixes a leak.
@@ -2194,9 +2279,10 @@ pub fn build_audit_report(lean: LeanReport, claude_settings_text: str, codex_con
     let claude = audit_agent(lean.claude)
     let codex = audit_agent(lean.codex)
     let open = audit_agent(lean.opencode)
+    let agy = audit_agent(lean.antigravity)
     let linked = (json_get(claude_settings_text, ["env", "ANTHROPIC_BASE_URL"]) ?? "").starts_with("\"http://127.0.0.1:")
 
-    for agent in [claude.clone(), codex.clone(), open.clone()] {
+    for agent in [claude.clone(), codex.clone(), open.clone(), agy.clone()] {
         if agent.cache_busts > 0 {
             // Inspect diagnoses the loss. Do not count it as an automatic saving.
             r.leak(agent, "Silent cache busts", "${agent.cache_busts} sudden cache hit drops within five minutes",
@@ -2245,7 +2331,7 @@ pub fn build_audit_report(lean: LeanReport, claude_settings_text: str, codex_con
         .None => json_get(claude_settings_text, ["autoCompactWindow"]),
     }
     for kind in [LeanModelKind.Sonnet, .Astra, .DeepSeekFlash, .DeepSeekFlashFree, .MuseEmber, .Gemini] {
-        for s in [lean.claude.models.clone(), lean.codex.models.clone(), lean.opencode.models.clone()] {
+        for s in [lean.claude.models.clone(), lean.codex.models.clone(), lean.opencode.models.clone(), lean.antigravity.models.clone()] {
             for m in s.view_of() {
                 if m.kind != kind || m.requests == 0u64 { continue }
                 let shown = m.clone()
@@ -2256,11 +2342,11 @@ pub fn build_audit_report(lean: LeanReport, claude_settings_text: str, codex_con
         }
     }
 
-    for s in [lean.claude.note.clone(), lean.codex.note.clone(), lean.opencode.note.clone()] { if s.len() > 0u64 { r.notes.push(s.clone()) } }
+    for s in [lean.claude.note.clone(), lean.codex.note.clone(), lean.opencode.note.clone(), lean.antigravity.note.clone()] { if s.len() > 0u64 { r.notes.push(s.clone()) } }
     r.leaks.sort_by { a, b => b.est_usd.cmp(a.est_usd) }
     let proxy = false
     let tune = false
-    for a in [claude, codex, open] {
+    for a in [claude, codex, open, agy] {
         // Each fix saves a share of what the earlier ones left.
         let left = a.usd
         for l in r.leaks.view_of() {
@@ -2278,6 +2364,12 @@ pub fn build_audit_report(lean: LeanReport, claude_settings_text: str, codex_con
         else if tune { "transfusion tune --apply" }
         else { "" }
     r
+}
+
+priv fn audit_only_metadata(r: AuditReport) -> bool {
+    if r.total_requests > 0 { return false }
+    for a in r.agents.view_of() { if a.sessions > 0 { return true } }
+    false
 }
 
 priv const AUDIT_WIDTH: u64 = 78u64
@@ -2365,12 +2457,17 @@ pub fn render_audit_text(r: AuditReport, color: bool) -> str {
     b.push_str("$dim${pad_cell("Agent", 16u64)}${audit_right("Sessions", 10u64)}${audit_right("Requests", 14u64)}${audit_right("Cache hit", 16u64)}${audit_right("Spend", 22u64)}$off\n")
     let unpriced: u64 = 0u64
     for a in r.agents.view_of() {
+        if a.agent == "Antigravity" && a.requests == 0 && a.sessions > 0 {
+            b.push_str("${pad_cell(a.agent, 16u64)}${audit_right("${a.sessions}", 10u64)}    metadata only\n")
+            continue
+        }
         unpriced += a.unpriced_requests
         let hit = if a.requests > 0u64 { "${show_tenths(a.hit_tenths)}%" } else { "-" }
         let usd = if a.requests > 0u64 { audit_usd(a.usd) } else { "-" }
         b.push_str("${pad_cell(a.agent, 16u64)}${audit_right("${a.sessions}", 10u64)}${audit_right("${a.requests}", 14u64)}${audit_right(hit, 16u64)}${audit_right(usd, 22u64)}\n")
     }
-    b.push_str("$bold${pad_cell("Total", 16u64)}${audit_right("${r.total_requests}", 24u64)}${audit_right(audit_usd(r.total_usd), 38u64)}$off\n")
+    let total = if audit_only_metadata(r) { "unavailable" } else { audit_usd(r.total_usd) }
+    b.push_str("$bold${pad_cell("Total", 16u64)}${audit_right("${r.total_requests}", 24u64)}${audit_right(total, 38u64)}$off\n")
 
     for note in r.notes.view_of() { b.push_str("! ${truncate_visible(sanitize_single_line(note), AUDIT_WIDTH - 2u64)}\n") }
 
@@ -2462,9 +2559,9 @@ priv fn push_lean_model_json(mut out: std.bytes.Bytes, m: LeanModel) {
 pub fn render_audit_json(r: AuditReport) -> str {
     let out = std.bytes.Bytes.with_capacity(2048)
     out.push_str("{\"total_usd\":")
-    out.push_str(format_f64_fixed(r.total_usd, 4u64))
+    out.push_str(if audit_only_metadata(r) { "null" } else { format_f64_fixed(r.total_usd, 4u64) })
     out.push_str(",\"after_usd\":")
-    out.push_str(format_f64_fixed(r.after_usd, 4u64))
+    out.push_str(if audit_only_metadata(r) { "null" } else { format_f64_fixed(r.after_usd, 4u64) })
     out.push_str(",\"total_requests\":")
     out.push_u64(r.total_requests)
     out.push_str(",\"next_command\":")
@@ -2479,6 +2576,10 @@ pub fn render_audit_json(r: AuditReport) -> str {
         out.push_u64(a.sessions)
         out.push_str(",\"requests\":")
         out.push_u64(a.requests)
+        if a.agent == "Antigravity" && a.requests == 0 {
+            out.push_str(",\"metadata_only\":true,\"cache_hit_pct\":null,\"usd\":null}")
+            continue
+        }
         out.push_str(",\"unpriced_requests\":")
         out.push_u64(a.unpriced_requests)
         out.push_str(",\"cache_busts\":")

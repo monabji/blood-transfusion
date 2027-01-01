@@ -85,6 +85,7 @@ pub struct PromptSpan {
     priv user_reminder: bool = false,
     // v4+ also compacts MCP instructions and agent-type catalogs inside user reminders.
     priv user_reminder_v4: bool = false,
+    priv codex_initial: bool = false,
 }
 
 /// Result of a single-pass `std.json.Pull` scan over an LLM request body.
@@ -307,15 +308,7 @@ priv fn make_array_block_key(tool_use_id: str, elem_idx: u64, ranged: bool) -> s
 
 /// Strict whitelist of known file-read tools eligible to populate `file_snapshots`.
 pub fn is_file_read_tool(tool_name: str) -> bool {
-    let lower = ascii_to_lower(tool_name)
-    lower == "read"
-        || lower == "read_file"
-        || lower == "view_file"
-        || lower == "readfile"
-        || lower == "viewfile"
-        || lower == "file_read"
-        || lower == "open_file"
-        || lower == "cat"
+    transfusion.compress.verified_file_read(tool_name)
 }
 
 priv fn is_ascii_whitespace_only(s: str) -> bool {
@@ -808,8 +801,44 @@ priv fn is_non_reminder_user_raw(raw: [u8], mut scratch: std.bytes.Bytes) -> boo
     raw.len > 0u64
 }
 
+priv fn literal_read_path(command: str) -> str {
+    for prefix in ["cat -n -- ", "cat -n ", "cat -- ", "cat ", "nl -ba -- ", "nl -ba "] {
+        if command.starts_with(prefix) {
+            let path = command[prefix.len()..command.len()]
+            if codex_literal_path(path) { return path.clone() }
+        }
+    }
+    ""
+}
+
+priv fn shell_arguments(mut p: std.json.Pull, commands: bool, mut meta: ToolCallMeta) -> str fails { std.json.Bad } {
+    if p.peek_kind()? is .Str { return p.read_str()? }
+    if !(p.peek_kind()? is .Array) { p.skip_value()?; return "" }
+    p.enter_array()?
+    let args: Vec<str> = []
+    while true {
+        let .Some(kind) = p.next_elem_kind()? else { break }
+        if !(kind is .Str) { meta.ambiguous_path = true; p.skip_value()?; continue }
+        let arg = p.read_str()?
+        if commands && is_shell_range_command(arg) { meta.has_explicit_range = true }
+        args.push(move arg)
+    }
+    if args.len() == 1u64 { return args[0].clone() }
+    if commands { meta.ambiguous_path = true; return "" }
+    if args.len() == 3u64 && (args[0] == "sh" || args[0] == "bash" || args[0] == "/bin/sh"
+        || args[0] == "/bin/bash" || args[0] == "zsh" || args[0] == "/bin/zsh")
+        && (args[1] == "-c" || args[1] == "-lc") { return args[2].clone() }
+    let joined = std.bytes.Bytes.new()
+    for arg in args.view_of() {
+        if joined.len() > 0u64 { joined.push_byte(32u8) }
+        joined.push_str(arg)
+    }
+    joined.into_str_lossy()
+}
+
 priv fn parse_tool_input_meta(raw_input: [u8], mut meta: ToolCallMeta) fails { std.json.Bad } {
     let scratch = std.bytes.Bytes.with_capacity(128)
+    let command_seen = false
     let p = std.json.Pull.with_surrogates(raw_input, std.json.Surrogates.Reject)
     if !(p.peek_kind()? is .Object) {
         return
@@ -820,6 +849,12 @@ priv fn parse_tool_input_meta(raw_input: [u8], mut meta: ToolCallMeta) fails { s
         let .Some(fk) = fk_opt else { break }
         if std.json.key_eq(fk, "file_path")
             || std.json.key_eq(fk, "path")
+            || std.json.key_eq(fk, "AbsolutePath")
+            || std.json.key_eq(fk, "TargetFile")
+            || std.json.key_eq(fk, "FilePath")
+            || std.json.key_eq(fk, "Path")
+            || std.json.key_eq(fk, "absolutePath")
+            || std.json.key_eq(fk, "targetFile")
             || std.json.key_eq(fk, "filePath")
             || std.json.key_eq(fk, "filepath")
             || std.json.key_eq(fk, "target_file")
@@ -843,16 +878,26 @@ priv fn parse_tool_input_meta(raw_input: [u8], mut meta: ToolCallMeta) fails { s
             } else {
                 p.skip_value()?
             }
-        } else if std.json.key_eq(fk, "command") || std.json.key_eq(fk, "cmd") {
-            if p.peek_kind()? is .Str {
-                let cmd_bytes = p.read_str_bytes(mut scratch)?
-                if is_shell_range_command(cmd_bytes) {
-                    meta.has_explicit_range = true
-                }
-            } else {
-                p.skip_value()?
+        } else if std.json.key_eq(fk, "command") || std.json.key_eq(fk, "cmd")
+            || std.json.key_eq(fk, "commands") || std.json.key_eq(fk, "CommandLine")
+            || std.json.key_eq(fk, "commandLine") || std.json.key_eq(fk, "command_line") {
+            if command_seen { meta.ambiguous_path = true }
+            command_seen = true
+            let cmd = shell_arguments(mut p, std.json.key_eq(fk, "commands"), mut meta)?
+            if is_shell_range_command(cmd) { meta.has_explicit_range = true }
+            if meta.name == "exec_command" || meta.name == "shell" || meta.name == "shell_command"
+                || meta.name == "local_shell" || meta.name == "run_command" {
+                let path = literal_read_path(cmd)
+                if path.len() > 0u64 {
+                    if meta.file_path.len() > 0u64 && meta.file_path != path { meta.ambiguous_path = true }
+                    meta.file_path = path
+                    meta.name = "cat"
+                    if is_sensitive_file_path(meta.file_path) { meta.has_sensitive_path = true }
+                } else if shows_file_text(cmd) { meta.ambiguous_path = true }
             }
         } else if std.json.key_eq(fk, "offset")
+            || std.json.key_eq(fk, "Offset") || std.json.key_eq(fk, "Limit")
+            || std.json.key_eq(fk, "StartLineOneIndexed") || std.json.key_eq(fk, "EndLineOneIndexedInclusive")
             || std.json.key_eq(fk, "limit")
             || std.json.key_eq(fk, "start_line")
             || std.json.key_eq(fk, "end_line")
@@ -986,7 +1031,8 @@ priv fn scan_tool_result_array_content(
             check.skip_value()?
             elems += 1u64
         }
-        if meta.codex_cat && elems != 2u64 { return true }
+        if meta.codex_cat && elems == 1u64 { codex_two_part = false }
+        else if meta.codex_cat && elems != 2u64 { return true }
         if meta.codex_exec && elems != 2u64 { codex_two_part = false }
     }
     let user_images = route == .OpenAiChatCompletions && tool_use_id.len() == 0u64
@@ -1012,6 +1058,7 @@ priv fn scan_tool_result_array_content(
             let text_count: u64 = 0u64
             let t_start: u64 = 0u64
             let t_end: u64 = 0u64
+    let partial_read = false
             let t_hash: str = ""
             let t_orig_bytes: u64 = 0u64
 
@@ -1054,7 +1101,8 @@ priv fn scan_tool_result_array_content(
                                 return true
                             }
                         }
-                        let hash = sha256_hex(decoded)
+                        partial_read = transfusion.compress.partial_read_header(decoded)
+                let hash = sha256_hex(decoded)
                         let orig_b = decoded.len
                         let le = p.offset()
                         t_start = arr_base + ls
@@ -1096,7 +1144,7 @@ priv fn scan_tool_result_array_content(
                     tool_name: meta.name.clone(),
                     file_path: meta.file_path.clone(),
                     meta_known: meta.meta_known,
-                    has_explicit_range: meta.has_explicit_range,
+                    has_explicit_range: meta.has_explicit_range || partial_read,
                     has_sensitive_path: meta.has_sensitive_path,
                     ambiguous_path: meta.ambiguous_path,
                     is_error,
@@ -1218,6 +1266,7 @@ priv fn scan_anthropic_user_block_pull(
     let skill_reminder_v4: bool = false
     let has_non_reminder_text: bool = false
     let text_start: u64 = 0u64
+    let partial_read = false
     let text_end: u64 = 0u64
 
     while true {
@@ -1250,6 +1299,7 @@ priv fn scan_anthropic_user_block_pull(
                 save_previous_decode(mut ctx_meta, targets, mut target_scratch)
                 let ls = skip_json_ws(buf, p.offset())
                 let decoded = p.read_str_bytes(mut target_scratch)?
+                partial_read = transfusion.compress.partial_read_header(decoded)
                 let hash = sha256_hex(decoded)
                 let orig_b = decoded.len
                 let le = p.offset()
@@ -1317,7 +1367,7 @@ priv fn scan_anthropic_user_block_pull(
                     tool_name: meta.name,
                     file_path: meta.file_path,
                     meta_known: meta.meta_known,
-                    has_explicit_range: meta.has_explicit_range,
+                    has_explicit_range: meta.has_explicit_range || partial_read,
                     has_sensitive_path: meta.has_sensitive_path,
                     ambiguous_path: meta.ambiguous_path,
                     is_error,
@@ -1624,8 +1674,6 @@ priv fn scan_openai_chat_message(
     let c_local_end: u64 = 0u64
     let c_is_str: bool = false
     let c_is_arr: bool = false
-    let c_hash: str = ""
-    let c_orig_bytes: u64 = 0u64
     let tc_start: u64 = 0u64
     let tc_end: u64 = 0u64
 
@@ -1654,19 +1702,8 @@ priv fn scan_openai_chat_message(
         } else if std.json.key_eq(k, "content") {
             content_count += 1u64
             let ck = p.peek_kind()?
-            if content_count == 1u64 && (ck is .Str) {
-                save_previous_decode(mut ctx_meta, targets, mut target_scratch)
-                let ls = skip_json_ws(body, p.offset())
-                let decoded = p.read_str_bytes(mut target_scratch)?
-                let hash = sha256_hex(decoded)
-                let orig_b = decoded.len
-                let le = p.offset()
-                c_is_str = true
-                c_local_start = ls
-                c_local_end = le
-                c_hash = hash
-                c_orig_bytes = orig_b
-            } else {
+            c_is_str = content_count == 1u64 && (ck is .Str)
+            {
                 c_is_arr = content_count == 1u64 && (ck is .Array)
                 let ls = skip_json_ws(body, p.offset())
                 p.skip_value()?
@@ -1717,13 +1754,16 @@ priv fn scan_openai_chat_message(
             let abs_start = c_local_start
             let abs_end = c_local_end
             if is_valid_quoted_span(body, abs_start, abs_end) {
+                save_previous_decode(mut ctx_meta, targets, mut target_scratch)
+                let content = std.json.Pull.with_surrogates(body[abs_start..abs_end], .Reject)
+                let decoded = content.read_str_bytes(mut target_scratch)?
                 targets.push(ToolResultTarget {
                     tool_use_id: tool_call_id.clone(),
                     block_key: make_scalar_block_key(tool_call_id, meta.has_explicit_range),
                     tool_name: meta.name,
                     file_path: meta.file_path,
                     meta_known: meta.meta_known,
-                    has_explicit_range: meta.has_explicit_range,
+                    has_explicit_range: meta.has_explicit_range || transfusion.compress.partial_read_header(decoded),
                     has_sensitive_path: meta.has_sensitive_path,
                     ambiguous_path: meta.ambiguous_path,
                     is_error: false,
@@ -1731,8 +1771,8 @@ priv fn scan_openai_chat_message(
                     turn_index,
                     span_start: abs_start,
                     span_end: abs_end,
-                    content_hash: c_hash,
-                    orig_bytes: c_orig_bytes,
+                    content_hash: sha256_hex(decoded),
+                    orig_bytes: decoded.len,
                 })
                 ctx_meta.last_decoded_tidx = Option.Some(targets.len() - 1u64)
                 ctx_meta.last_decoded_span_start = abs_start
@@ -1852,16 +1892,8 @@ priv fn codex_cat_path(raw_input: str) -> str fails { std.NotFound } {
         let val_split = std.text.split_once(rest, "\"")?
         if f_key == "cmd" {
             if path.len() > 0u64 { return "" }
-            let cmd_s = val_split.before
-            let after_cmd = if cmd_s.starts_with("cat -n -- ") { cmd_s[10..cmd_s.len()].clone() }
-                else if cmd_s.starts_with("cat -n ") { cmd_s[7..cmd_s.len()].clone() }
-                else if cmd_s.starts_with("cat -- ") { cmd_s[7..cmd_s.len()].clone() }
-                else if cmd_s.starts_with("cat ") { cmd_s[4..cmd_s.len()].clone() }
-                else if cmd_s.starts_with("nl -ba -- ") { cmd_s[10..cmd_s.len()].clone() }
-                else if cmd_s.starts_with("nl -ba ") { cmd_s[7..cmd_s.len()].clone() }
-                else { return "" }
-            if !codex_literal_path(after_cmd) { return "" }
-            path = after_cmd
+            path = literal_read_path(val_split.before)
+            if path.len() == 0u64 { return "" }
         } else {
             if !codex_literal_path(val_split.before) || is_sensitive_file_path(val_split.before) { return "" }
         }
@@ -2093,6 +2125,9 @@ priv fn scan_openai_responses_item(
     let content_count: u64 = 0u64
     let args_bytes_buf = std.bytes.Bytes.new()
     let has_args: bool = false
+    let action_start = 0u64
+    let action_end = 0u64
+    let failed = false
     let a_local_start: u64 = 0u64
     let a_local_end: u64 = 0u64
     let c_local_start: u64 = 0u64
@@ -2102,6 +2137,7 @@ priv fn scan_openai_responses_item(
     let o_is_str: bool = false
     let o_is_arr: bool = false
     let o_hash: str = ""
+    let partial_read = false
     let o_orig_bytes: u64 = 0u64
 
     while true {
@@ -2138,7 +2174,16 @@ priv fn scan_openai_responses_item(
             } else {
                 p.skip_value()?
             }
+        } else if std.json.key_eq(k, "action") {
+            if action_start != 0u64 { return false }
+            action_start = skip_json_ws(body, p.offset())
+            p.skip_value()?
+            action_end = p.offset()
+        } else if std.json.key_eq(k, "status") && p.peek_kind()? is .Str {
+            let status = p.read_str()?
+            failed = status == "failed" || status == "incomplete" || status == "cancelled"
         } else if std.json.key_eq(k, "arguments") {
+            if has_args { return false }
             if p.peek_kind()? is .Str {
                 let ls = skip_json_ws(body, p.offset())
                 let ab = p.read_str_bytes(mut fp_scratch)?
@@ -2174,6 +2219,7 @@ priv fn scan_openai_responses_item(
                 save_previous_decode(mut ctx_meta, targets, mut target_scratch)
                 let ls = skip_json_ws(body, p.offset())
                 let decoded = p.read_str_bytes(mut target_scratch)?
+                partial_read = transfusion.compress.partial_read_header(decoded)
                 let hash = sha256_hex(decoded)
                 let orig_b = decoded.len
                 let le = p.offset()
@@ -2200,7 +2246,17 @@ priv fn scan_openai_responses_item(
         return false
     }
     let custom = item_type == "custom_tool_call_output"
-    let turn_index: u64 = group.next(item_type == "function_call_output" || custom)
+    let shell_output = item_type == "shell_call_output" || item_type == "local_shell_call_output"
+    let turn_index: u64 = group.next(item_type == "function_call_output" || custom || shell_output)
+    if item_type == "shell_call" || item_type == "local_shell_call" {
+        ctx_meta.last_assistant_end = p.offset()
+        if call_id.len() == 0u64 || action_start == 0u64 { return true }
+        let meta = ToolCallMeta { name: if item_type == "shell_call" { "shell" } else { "local_shell" }, meta_known: true }
+        parse_tool_input_meta(body[action_start..action_end], mut meta)?
+        push_span(mut ctx_meta.tool_arg_spans, action_start, action_end)
+        tool_calls.insert(call_id, move meta)
+        return true
+    }
     if item_type == "additional_tools" {
         if tools_count > 1u64 { return false }
         if tools_count == 1u64 && tools_end > tools_start {
@@ -2232,9 +2288,14 @@ priv fn scan_openai_responses_item(
         tool_calls.insert(call_id, move meta)
         return true
     }
-    if (custom || item_type == "function_call_output") && call_id_count == 1u64 && call_id.len() > 0u64 && output_count == 1u64 {
+    if (custom || shell_output || item_type == "function_call_output") && call_id_count == 1u64 && call_id.len() > 0u64 && output_count == 1u64 {
         let meta: ToolCallMeta = tool_calls.lookup(call_id)
-        if custom != (meta.codex_cat || meta.codex_exec) || (custom && meta.codex_cat && !o_is_arr) { return true }
+        if custom != (meta.codex_cat || meta.codex_exec) || meta.name == "apply_patch" { return true }
+        if shell_output && !meta.meta_known { return true }
+        if shell_output && o_is_arr {
+            return scan_shell_outputs(body, o_local_start, o_local_end, call_id, meta, turn_index, failed,
+                mut target_scratch, mut targets, mut ctx_meta)?
+        }
         if o_is_str {
             let abs_start = o_local_start
             let abs_end = o_local_end
@@ -2245,10 +2306,10 @@ priv fn scan_openai_responses_item(
                     tool_name: meta.name,
                     file_path: meta.file_path,
                     meta_known: meta.meta_known,
-                    has_explicit_range: meta.has_explicit_range,
+                    has_explicit_range: meta.has_explicit_range || partial_read,
                     has_sensitive_path: meta.has_sensitive_path,
                     ambiguous_path: meta.ambiguous_path,
-                    is_error: false,
+                    is_error: failed,
                     is_multi_part: false,
                     turn_index,
                     span_start: abs_start,
@@ -2267,7 +2328,7 @@ priv fn scan_openai_responses_item(
                 body[o_local_start..o_local_end],
                 call_id,
                 meta,
-                false,
+                failed,
                 turn_index,
                 mut target_scratch,
                 mut targets,
@@ -2279,7 +2340,20 @@ priv fn scan_openai_responses_item(
         return true
     }
     if (role == "system" || role == "developer") && c_local_end > c_local_start && c_local_end <= body.len {
+        let first = ctx_meta.msg_system_spans.len()
         record_system_spans(c_local_start, body[c_local_start..c_local_end], mut ctx_meta.msg_system_spans)?
+        if role == "developer" && !acc.has_user() && ctx_meta.last_assistant_end == 0u64
+            && c_local_end - c_local_start <= 32_768u64 {
+            let raw = body[c_local_start..c_local_end]
+            if raw_has_bytes(raw, b"You are Codex") || raw_has_bytes(raw, b"<permissions instructions>")
+                || raw_has_bytes(raw, b"Codex CLI") {
+                let k = first
+                while k < ctx_meta.msg_system_spans.len() {
+                    ctx_meta.msg_system_spans[k].codex_initial = true
+                    k += 1u64
+                }
+            }
+        }
     }
     if role == "user" && content_count == 1u64 && c_local_end > c_local_start && c_local_end <= body.len {
         if is_non_reminder_user_raw(body[c_local_start..c_local_end], mut fp_scratch) {
@@ -2333,6 +2407,7 @@ priv fn scan_google_interactions_item(
     let r_is_str: bool = false
     let r_is_arr: bool = false
     let r_hash: str = ""
+    let partial_read = false
     let r_orig_bytes: u64 = 0u64
 
     while true {
@@ -2383,6 +2458,7 @@ priv fn scan_google_interactions_item(
                 save_previous_decode(mut ctx_meta, targets, mut target_scratch)
                 let ls = skip_json_ws(body, p.offset())
                 let decoded = p.read_str_bytes(mut target_scratch)?
+                partial_read = transfusion.compress.partial_read_header(decoded)
                 let hash = sha256_hex(decoded)
                 let orig_b = decoded.len
                 let le = p.offset()
@@ -2442,7 +2518,7 @@ priv fn scan_google_interactions_item(
                     tool_name: meta.name,
                     file_path: meta.file_path,
                     meta_known: meta.meta_known,
-                    has_explicit_range: meta.has_explicit_range,
+                    has_explicit_range: meta.has_explicit_range || partial_read,
                     has_sensitive_path: meta.has_sensitive_path,
                     ambiguous_path: meta.ambiguous_path,
                     is_error,
@@ -2489,6 +2565,68 @@ priv fn scan_google_interactions_item(
 
 /// Match explicit ids independently of the positional fallback. The call log
 /// and response counter are rewound together at each checkpoint boundary.
+priv fn scan_shell_outputs(
+    body: [u8], start: u64, end: u64, id: str, meta: ToolCallMeta, turn: u64, failed: bool,
+    mut scratch: std.bytes.Bytes, mut targets: Vec<ToolResultTarget>, mut ctx: ScanContextMeta,
+) -> bool fails { std.json.Bad } {
+    let raw = body[start..end]
+    let p = std.json.Pull.with_surrogates(raw, .Reject)
+    p.enter_array()?
+    let first = targets.len()
+    let idx = 0u64
+    while true {
+        let .Some(kind) = p.next_elem_kind()? else { break }
+        if !(kind is .Object) { return false }
+        let fields = std.Map.new<str, bool>()
+        let error = failed
+        let at = 0u64
+        let stop = 0u64
+        p.enter_object()?
+        while true {
+            let .Some(k) = p.next_field_key()? else { break }
+            let key = std.json.key_str(k)?
+            if fields.contains_str(key) { return false }
+            fields.insert(key.clone(), true)
+            if key == "stderr" {
+                if p.read_str()?.len() != 0u64 { error = true }
+            } else if key == "stdout" && p.peek_kind()? is .Str {
+                at = start + skip_json_ws(raw, p.offset())
+                p.skip_value()?
+                stop = start + p.offset()
+            } else if key == "outcome" {
+                let from = skip_json_ws(raw, p.offset())
+                p.skip_value()?
+                let outcome = std.json.Cursor.new(raw[from..p.offset()])
+                if outcome.opt_str("type")? != Option.Some("exit") || outcome.opt_u64("exit_code")? != Option.Some(0u64) {
+                    error = true
+                }
+            } else { p.skip_value()? }
+        }
+        if at > 0u64 {
+            save_previous_decode(mut ctx, targets, mut scratch)
+            let text = std.json.Pull.with_surrogates(body[at..stop], .Reject)
+            let decoded = text.read_str_bytes(mut scratch)?
+            targets.push(ToolResultTarget {
+                tool_use_id: id.clone(), block_key: make_array_block_key(id, idx, meta.has_explicit_range),
+                tool_name: meta.name.clone(), file_path: meta.file_path.clone(), meta_known: meta.meta_known,
+                has_explicit_range: meta.has_explicit_range || transfusion.compress.partial_read_header(decoded),
+                has_sensitive_path: meta.has_sensitive_path, ambiguous_path: meta.ambiguous_path, is_error: error,
+                is_multi_part: false, turn_index: turn, span_start: at, span_end: stop,
+                content_hash: sha256_hex(decoded), orig_bytes: decoded.len,
+            })
+            ctx.last_decoded_tidx = Option.Some(targets.len() - 1u64)
+            ctx.last_decoded_span_start = at
+            ctx.last_decoded_span_end = stop
+            if error { push_span(mut ctx.error_spans, at, stop) }
+        }
+        idx += 1u64
+    }
+    if idx > 1u64 {
+        for ti in first..targets.len() { targets[ti].is_multi_part = true }
+    }
+    true
+}
+
 priv fn scan_gemini_function(
     body: [u8], mut p: std.json.Pull, mut st: ScanState, call: bool, turn: u64, part: u64, base: u64,
 ) -> bool fails { std.json.Bad } {
@@ -2539,19 +2677,32 @@ priv fn scan_gemini_function(
     output.enter_object()?
     let fields = std.Map.new<str, bool>()
     let found = false
+    let error = false
+    let first = st.targets.len()
     while true {
         let .Some(k) = output.next_field_key()? else { break }
         let field = std.json.key_str(k)?
         if fields.contains_str(field) { return false }
-        fields.insert(field, true)
-        if !(std.json.key_eq(k, "output") || std.json.key_eq(k, "result")
+        fields.insert(field.clone(), true)
+        if field == "error" { error = true }
+        if field == "stderr" && output.peek_kind()? is .Str {
+            if output.read_str()?.len() > 0u64 { error = true }
+            continue
+        }
+        if field == "exit_code" || field == "exitCode" {
+            let at = skip_json_ws(raw, output.offset())
+            output.skip_value()?
+            if raw[at..output.offset()] != b"0" { error = true }
+            continue
+        }
+        if !(std.json.key_eq(k, "stdout") || std.json.key_eq(k, "output") || std.json.key_eq(k, "result")
             || std.json.key_eq(k, "content") || std.json.key_eq(k, "text")) {
             output.skip_value()?
             continue
         }
+        if !(output.peek_kind()? is .Str) { output.skip_value()?; continue }
         if found { return false }
         found = true
-        if !(output.peek_kind()? is .Str) { output.skip_value()?; continue }
         save_previous_decode(mut st.ctx, st.targets, mut st.target_scratch)
         let start = base + data + skip_json_ws(raw, output.offset())
         let decoded = output.read_str_bytes(mut st.target_scratch)?
@@ -2560,7 +2711,7 @@ priv fn scan_gemini_function(
         st.targets.push(ToolResultTarget {
             tool_use_id: label.clone(), block_key: "gfr:$label:$turn:$part:$tag",
             tool_name: name.clone(), file_path: meta.file_path.clone(), meta_known: meta.meta_known,
-            has_explicit_range: meta.has_explicit_range, has_sensitive_path: meta.has_sensitive_path,
+            has_explicit_range: meta.has_explicit_range || transfusion.compress.partial_read_header(decoded), has_sensitive_path: meta.has_sensitive_path,
             ambiguous_path: meta.ambiguous_path, is_error: false, is_multi_part: false,
             turn_index: turn, span_start: start, span_end: base + data + output.offset(),
             content_hash: sha256_hex(decoded), orig_bytes: decoded.len,
@@ -2568,6 +2719,10 @@ priv fn scan_gemini_function(
         st.ctx.last_decoded_tidx = Option.Some(st.targets.len() - 1u64)
         st.ctx.last_decoded_span_start = start
         st.ctx.last_decoded_span_end = base + data + output.offset()
+    }
+    if error && st.targets.len() > first {
+        st.targets[first].is_error = true
+        push_span(mut st.ctx.error_spans, st.targets[first].span_start, st.targets[first].span_end)
     }
     true
 }
@@ -3928,7 +4083,7 @@ priv fn credit_block(mut res: PrefixProcessResult, source: InspectionSource, ori
     if saved == 0u64 { return }
     let delta = match pass {
         "logs" => PassSavingsBytes { logs: saved },
-        "dedup_unchanged" | "dedup_diff" => PassSavingsBytes { dedup: saved },
+        "dedup_unchanged" | "dedup_diff" | "dedup_identical" => PassSavingsBytes { dedup: saved },
         "junk" => PassSavingsBytes { junk: saved },
         "slicer" => PassSavingsBytes { slicer: saved },
         "tools" => PassSavingsBytes { tools: saved },
@@ -3989,7 +4144,7 @@ priv fn raw_has_bytes(hay: [u8], needle: [u8]) -> bool {
 /// True when `raw` matches Codex's standard built-in initial `additional_tools` payload,
 /// which OpenAI globally caches together with the developer prompt (7,296 tokens at 95% off
 /// even on cold Turn 1). Turn-invariant: depends solely on the bytes of `input[0]`.
-priv fn is_codex_builtin_additional_tools(raw: [u8]) -> bool {
+priv fn is_codex_builtin_additional_tools_legacy(raw: [u8]) -> bool {
     let has_exec = raw_has_bytes(raw, b"\"type\":\"custom\"")
         && raw_has_bytes(raw, b"\"name\":\"exec\"")
     if !has_exec { return false }
@@ -3998,6 +4153,26 @@ priv fn is_codex_builtin_additional_tools(raw: [u8]) -> bool {
         || raw_has_bytes(raw, b"\"clock\"")
         || raw_has_bytes(raw, b"\"js_repl\"")
         || raw_has_bytes(raw, b"\"spawn_agent\"")
+}
+
+priv fn json_field_matches(raw: [u8], key: [u8], value: [u8]) -> bool {
+    let i = 0u64
+    while i < raw.len {
+        let .Some(pos) = transfusion.compress.find_subbytes(raw, i, key) else { break }
+        i = pos + key.len
+        while i < raw.len && raw[i] <= 32u8 { i += 1u64 }
+        if i >= raw.len || raw[i] != 58u8 { continue }
+        i += 1u64
+        while i < raw.len && raw[i] <= 32u8 { i += 1u64 }
+        if raw.len - i >= value.len && raw[i..i + value.len] == value { return true }
+    }
+    false
+}
+
+priv fn is_codex_builtin_additional_tools(raw: [u8]) -> bool {
+    json_field_matches(raw, b"\"type\"", b"\"custom\"") && json_field_matches(raw, b"\"name\"", b"\"exec\"")
+        && (raw_has_bytes(raw, b"\"request_user_input_async\"") || raw_has_bytes(raw, b"\"send_message_to_user_async\"")
+            || raw_has_bytes(raw, b"\"clock\"") || raw_has_bytes(raw, b"\"js_repl\"") || raw_has_bytes(raw, b"\"spawn_agent\""))
 }
 
 priv fn lookup_tools_memo(
@@ -4054,7 +4229,7 @@ priv fn policy_content_hash(part_hash: str) -> str {
 /// Pin new sessions only. Older policy names retain their original transformations.
 priv fn tools_policy_for_mode(_route: RouteKind, mode: transfusion.compress.CompressionMode) -> str {
     match mode {
-        .Balanced => "tools_bal_v5",
+        .Balanced => "tools_bal_v6",
         .Aggressive => "tools_agg_v2",
         .Safe | .Passthrough => "tools_raw",
     }
@@ -4063,11 +4238,11 @@ priv fn tools_policy_for_mode(_route: RouteKind, mode: transfusion.compress.Comp
 /// Raw system policy used as fallback on save failure or for pre-Pass-6 sessions.
 priv const NEW_SESSION_SYS_POLICY: str = "sys_raw"
 
-/// Safe, prohibition-preserving system policy pinned by a new session (`sys_bal_v4` / `sys_agg_v4`).
+/// Safe, prohibition-preserving system policy pinned by a new session (`sys_bal_v5` / `sys_agg_v5`).
 priv fn sys_policy_for_mode(mode: transfusion.compress.CompressionMode) -> str {
     match mode {
-        .Balanced => "sys_bal_v4",
-        .Aggressive => "sys_agg_v4",
+        .Balanced => "sys_bal_v5",
+        .Aggressive => "sys_agg_v5",
         .Safe | .Passthrough => "sys_raw",
     }
 }
@@ -4079,8 +4254,8 @@ priv fn policy_mode(name: str) -> transfusion.compress.CompressionMode {
     match name {
         "sys_safe_v1" => .Safe,
         "tools_bal_v2" | "tools_bal_v3" | "tools_bal_v4" | "tools_bal_v5"
-        | "sys_bal_v1" | "sys_bal_v2" | "sys_bal_v3" | "sys_bal_v4" => .Balanced,
-        "tools_agg_v2" | "tools_minified_v1" | "sys_agg_v1" | "sys_agg_v2" | "sys_agg_v3" | "sys_agg_v4" => .Aggressive,
+        | "sys_bal_v1" | "sys_bal_v2" | "sys_bal_v3" | "sys_bal_v4" | "sys_bal_v5" | "tools_bal_v6" => .Balanced,
+        "tools_agg_v2" | "tools_minified_v1" | "sys_agg_v1" | "sys_agg_v2" | "sys_agg_v3" | "sys_agg_v4" | "sys_agg_v5" => .Aggressive,
         _ => .Passthrough,
     }
 }
@@ -4095,6 +4270,7 @@ priv struct SpanMin {
 
 priv fn minify_pinned_tools(raw: [u8], policy: str) -> Option<Vec<u8>> {
     match policy {
+        "tools_bal_v6" => transfusion.compress.minify_tools_json_balanced_v6(raw),
         "tools_bal_v5" => transfusion.compress.minify_tools_json_balanced_v5(raw),
         "tools_bal_v4" => transfusion.compress.minify_tools_json_balanced_v4(raw),
         "tools_bal_v3" => transfusion.compress.minify_tools_json_balanced_v3(raw),
@@ -4144,6 +4320,7 @@ priv fn resolve_prompt_span(
     let comp: str = ""
     if is_system {
         let sys_out = match policy {
+            "sys_bal_v5" | "sys_agg_v5" => transfusion.compress.compact_system_text_v5(orig, mode),
             "sys_bal_v4" | "sys_agg_v4" => transfusion.compress.compact_system_text_v4(orig, mode),
             "sys_bal_v3" | "sys_agg_v3" => transfusion.compress.compact_system_text_v3(orig, mode),
             "sys_bal_v2" | "sys_agg_v2" => transfusion.compress.compact_system_text_v2(orig, mode),
@@ -4153,6 +4330,8 @@ priv fn resolve_prompt_span(
     } else {
         let add_out = if raw[0] == 91u8 {
             minify_pinned_tools(raw, policy)
+        } else if policy == "tools_bal_v6" {
+            transfusion.compress.minify_tool_addition_json_balanced_v6(raw)
         } else if policy == "tools_bal_v5" {
             transfusion.compress.minify_tool_addition_json_balanced_v5(raw)
         } else if policy == "tools_bal_v4" {
@@ -4227,9 +4406,10 @@ pub fn process_request_prefix_mode_with_policy(
     cache_mu: view std.sync.Mutex<PrefixCacheState>,
     store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
     marker_policy: CacheMarkerPolicy = .AdaptiveLifetime,
+    target_model: str = "",
 ) -> PrefixProcessResult {
     let res = process_request_prefix_fixed_repair(
-        route, body, content_encoding, client_session_id, mode, store_policy, cache_mu, store_ch_opt, false, marker_policy,
+        route, body, content_encoding, client_session_id, mode, store_policy, cache_mu, store_ch_opt, false, marker_policy, target_model,
     )
     // The live proxy alone requests wire metadata. Offline compression, count_tokens and
     // checkpoint literals continue to describe prompt content without synthetic markers.
@@ -4267,6 +4447,7 @@ priv fn process_request_prefix_fixed_repair(
     store_ch_opt: Option<view std.sync.Channel<StoreCommand>>,
     preserve_repair_targets: bool,
     marker_policy: CacheMarkerPolicy = .AdaptiveLifetime,
+    target_model: str = "",
 ) -> PrefixProcessResult {
     let res = PrefixProcessResult {
         orig_bytes: body.len,
@@ -4328,6 +4509,7 @@ priv fn process_request_prefix_fixed_repair(
     }
     let scan = finish_scan(route, client_session_id, mut state)
 
+    if route == .GoogleGemini && target_model.len() > 0u64 { scan.model = target_model.clone() }
     res = resolve_scanned_request(route, body, mode, preserve_repair_targets, store_policy, cache_mu, store_ch_opt, mut scan, mut settled)
 
     // Shorten ALL 1h cache_control TTLs (`"1h"` -> `"5m"`) across tools, system, messages, and
@@ -4409,6 +4591,19 @@ priv fn process_request_prefix_fixed_repair(
 /// `settled` names the leading targets an earlier turn already resolved. They are replayed as long as
 /// everything they relied on still holds, otherwise all targets are resolved from scratch. On success
 /// `settled` is extended with the targets this request resolved.
+priv fn identical_candidate(t: ToolResultTarget) -> bool {
+    if !t.meta_known || t.orig_bytes < 1_024u64 || t.is_image || t.is_error || t.is_multi_part
+        || t.has_explicit_range || t.has_sensitive_path || t.ambiguous_path || t.tool_name == "apply_patch"
+        || t.tool_name.len() == 0u64 || t.tool_name.len() > 128u64 || is_file_read_tool(t.tool_name)
+        || is_sensitive_file_path(t.file_path) { return false }
+    let name: [u8] = t.tool_name
+    for c in name {
+        if !(c >= 65u8 && c <= 90u8) && !(c >= 97u8 && c <= 122u8)
+            && !(c >= 48u8 && c <= 57u8) && c != 95u8 && c != 45u8 && c != 46u8 { return false }
+    }
+    true
+}
+
 priv fn resolve_scanned_request(
     route: RouteKind,
     body: [u8],
@@ -4513,6 +4708,22 @@ priv fn resolve_scanned_request(
     let cand_base_by_path: std.Map<str, u64> = std.Map.new<str, u64>()
     let transcript_bases: std.Map<str, u64> = std.Map.new<str, u64>()
 
+    // Bind pointers to an earlier result in this exact branch. A cache or SQLite hit
+    // alone cannot establish that the user still supplied the original result.
+    let identical = std.Map.new<str, u64>()
+    let earlier = Vec.with_capacity<u64>(n_targets)
+    let whole = Vec.with_capacity<bool>(n_targets)
+    for idx in 0..n_targets {
+        let t = scan.targets[idx]
+        let previous = NO_TARGET
+        if identical_candidate(t) {
+            let key = "${t.tool_name}:${t.content_hash}"
+            if identical.get_cloned_str(key) is .Some(at) { previous = at }
+            else { identical.insert(key, idx) }
+        }
+        earlier.push(previous)
+        whole.push(idx < n_settled && settled.items[idx].kind == SettledKind.Cached && settled.items[idx].stripped == 0u64)
+    }
     let pi: u64 = 0u64
     // Settled targets keep their slot but are skipped by every step below, exactly like bypassed ones.
     while pi < n_settled {
@@ -4526,7 +4737,7 @@ priv fn resolve_scanned_request(
     while pi < n_targets {
         let t = scan.targets[pi]
         let is_sens: bool = t.has_sensitive_path || is_sensitive_file_path(t.file_path)
-        let is_byp: bool = t.has_explicit_range || t.ambiguous_path || is_sens
+        let is_byp: bool = t.is_error || t.has_explicit_range || t.ambiguous_path || is_sens || t.tool_name == "apply_patch"
         bypassed.push(is_byp)
 
         let elig: bool =
@@ -4540,6 +4751,11 @@ priv fn resolve_scanned_request(
         snap_elig_static.push(elig)
 
         let eff_key: str = t.block_key.clone()
+        if earlier[pi] != NO_TARGET {
+            let base_target = scan.targets[earlier[pi]]
+            let binding = sha256_hex("${t.tool_name}:${base_target.turn_index}:${base_target.block_key}")
+            eff_key = "${t.block_key}:identical:${binding}"
+        }
         let p_opt: Option<u64> = Option.None
         let base: u64 = NO_TARGET
         if elig {
@@ -4707,7 +4923,7 @@ priv fn resolve_scanned_request(
         }
     }
 
-    let text_miss = false
+    let read_miss = false
     let has_any_confirmed_miss: bool = false
     let has_any_hit: bool = n_settled > 0u64
     let hc: u64 = 0u64
@@ -4715,7 +4931,11 @@ priv fn resolve_scanned_request(
         if !bypassed[hc] {
             if (cached_entries[hc] is .None) && (db_resolved[hc] is .None) {
                 has_any_confirmed_miss = true
-                if !scan.targets[hc].is_image { text_miss = true }
+                let miss = scan.targets[hc]
+                if miss.meta_known && !miss.is_error && !miss.is_multi_part && is_file_read_tool(miss.tool_name)
+                    && (mode == .Aggressive || miss.orig_bytes > transfusion.compress.ANCHORED_MIN_SLICE_SAVINGS) {
+                    read_miss = true
+                }
             } else { has_any_hit = true }
         }
         hc += 1u64
@@ -4783,7 +5003,7 @@ priv fn resolve_scanned_request(
 
     // Lazily materialize query context only for misses in Balanced and Aggressive modes.
     let need_ctx: bool =
-        text_miss
+        read_miss
         && (mode == transfusion.compress.CompressionMode.Balanced
             || mode == transfusion.compress.CompressionMode.Aggressive)
     let comp_ctx: transfusion.compress.CompressContext = if need_ctx {
@@ -4840,6 +5060,7 @@ priv fn resolve_scanned_request(
             continue
         }
         let t = scan.targets[i]
+        let can_point = earlier[i] != NO_TARGET && whole[earlier[i]]
         let duplicate = t.is_image && images.contains_str(t.content_hash)
         if t.is_image && !duplicate { images.insert(t.content_hash.clone(), true) }
         let resolved_opt: Option<BlockCacheEntry> = match cached_entries[i].clone() {
@@ -4850,6 +5071,8 @@ priv fn resolve_scanned_request(
         match move resolved_opt {
             .Some(hit) => {
                 res.cache_hits += 1u64
+                if hit.pass_name == "dedup_identical" && !can_point { i += 1u64; continue }
+                whole[i] = hit.unchanged
                 if snap_elig_static[i]
                     && hit.pass_name != "slicer"
                     && hit.pass_name != "junk"
@@ -4961,8 +5184,8 @@ priv fn resolve_scanned_request(
                 }
                 let decoded_ok: bool = orig_opt is .Some(_)
                 if !decoded_ok {
-                    i += 1u64
-                    continue
+                    res.fail_open = true
+                    return res
                 }
                 let orig_text: str = orig_opt ?? ""
                 let orig_len: u64 = orig_text.len()
@@ -4982,7 +5205,11 @@ priv fn resolve_scanned_request(
                             if live_pidx == bound_pidx {
                                 let pt = scan.targets[live_pidx]
                                 if pt.turn_index < t.turn_index {
-                                    if decode_json_string_span_strict(body, pt.span_start, pt.span_end) is .Some(prev_text) {
+                                    if pt.content_hash == t.content_hash {
+                                        snap_ref_opt = Option.Some(transfusion.compress.FileSnapshotRef {
+                                            content_hash: pt.content_hash.clone(), turn_seen: pt.turn_index.to_i64(), content: "",
+                                        })
+                                    } else if decode_json_string_span_strict(body, pt.span_start, pt.span_end) is .Some(prev_text) {
                                         // Same body, span and surrogate policy as `scan_llm_request`, which already
                                         // hashed exactly these decoded bytes into `pt.content_hash`.
                                         if prev_text.len() == pt.orig_bytes {
@@ -5014,6 +5241,13 @@ priv fn resolve_scanned_request(
                 let sent_whole: bool = session_known && t.span_end <= scan.last_assistant_end
                 let out = if sent_whole {
                     transfusion.compress.unchanged_outcome(comp_inp.content)
+                } else if can_point {
+                    let turn = scan.targets[earlier[i]].turn_index
+                    let h8 = short_hash8_str(t.content_hash)
+                    transfusion.compress.CompressOutcome {
+                        changed: true, pass_name: "dedup_identical", pass_ver: transfusion.compress.PIPELINE_PASS_VER,
+                        comp_text: "[transfusion: identical ${t.tool_name} output from turn ${turn} (${orig_len}B, sha256:${h8}) — refer to earlier output]",
+                    }
                 } else {
                     transfusion.compress.run_compression_pipeline(mode, comp_inp, snap_ref_opt, comp_ctx)
                 }
@@ -5057,6 +5291,7 @@ priv fn resolve_scanned_request(
                     || is_ascii_whitespace_only(out.comp_text)
                     || comp_len >= orig_len
                     || comp_len > MAX_PERSIST_BLOCK_BYTES
+                whole[i] = unchanged
                 let stored_comp_text: str = if unchanged { "" } else { move out.comp_text }
                 let comp_bytes_val: u64 = if unchanged { orig_len } else { comp_len }
 
@@ -5224,6 +5459,12 @@ priv fn resolve_scanned_request(
             } else {
                 let t = scan.targets[sb.target_idx]
                 if lost {
+                    whole[sb.target_idx] = win.unchanged
+                    if (win.pass_name == "dedup_identical" && (earlier[sb.target_idx] == NO_TARGET || !whole[earlier[sb.target_idx]]))
+                        || (sb.entry.unchanged && !win.unchanged && identical_candidate(t)) {
+                        res.fail_open = true
+                        return res
+                    }
                     if t.is_image && !win.unchanged && win.comp_text != sb.entry.comp_text {
                         // A concurrent stub is only safe if we independently staged that exact reference.
                         if sb.edit_idx is .Some(eidx) { edits[eidx].text = "" }
@@ -5277,6 +5518,8 @@ priv fn resolve_scanned_request(
         let memo_text: str = memo_opt ?? ""
         let min_opt: Option<Vec<u8>> = if memo_text.len() > 0u64 {
             Option.Some(std.bytes.of_str(memo_text))
+        } else if memo_known {
+            Option.None
         } else {
             minify_pinned_tools(raw, policies[POLICY_TOOLS].name)
         }
@@ -5310,15 +5553,23 @@ priv fn resolve_scanned_request(
                 text: "",
                 raw_bytes: move min_tools,
             })
-        } else if transfusion.compress.contains_credential_pattern(raw) {
-            scan.sensitive_prompt = true
+        } else if !memo_known {
+            if transfusion.compress.contains_credential_pattern(raw) {
+                scan.sensitive_prompt = true
+            } else if !is_readonly_route {
+                let entry = FileSnapshotEntry {
+                    session_id: "", file_path: TOOLS_MIN_MEMO_KEY, content_hash: raw_hash, turn_seen: 0, content: "",
+                }
+                let _ = cache_mu.with { mut st => st.snapshots.put_latest(memo_key, move entry) }
+            }
         }
     }
 
     let verified = std.mem.replace(mut settled.prompt_hashes, [])
-    let sys_v3_plus = policies[POLICY_SYSTEM].name == "sys_bal_v3" || policies[POLICY_SYSTEM].name == "sys_agg_v3"
+    let sys_v5 = policies[POLICY_SYSTEM].name == "sys_bal_v5" || policies[POLICY_SYSTEM].name == "sys_agg_v5"
+    let sys_v3_plus = sys_v5 || policies[POLICY_SYSTEM].name == "sys_bal_v3" || policies[POLICY_SYSTEM].name == "sys_agg_v3"
         || policies[POLICY_SYSTEM].name == "sys_bal_v4" || policies[POLICY_SYSTEM].name == "sys_agg_v4"
-    let sys_v4 = policies[POLICY_SYSTEM].name == "sys_bal_v4" || policies[POLICY_SYSTEM].name == "sys_agg_v4"
+    let sys_v4 = sys_v5 || policies[POLICY_SYSTEM].name == "sys_bal_v4" || policies[POLICY_SYSTEM].name == "sys_agg_v4"
     let prompt_edits_count: u64 = 0u64
     let prompt_idx: u64 = n_targets
     for slot in [POLICY_TOOLS, POLICY_SYSTEM] {
@@ -5338,7 +5589,7 @@ priv fn resolve_scanned_request(
             // Prior releases passed these wire shapes through, even with a compacting policy.
             if (sp.user_reminder && !sys_v3_plus)
                 || (sp.user_reminder_v4 && !sys_v4)
-                || (additional && (!sys_v3_plus || (policy != "tools_bal_v4" && policy != "tools_bal_v5" && policy != "tools_agg_v2")))
+                || (additional && (!sys_v3_plus || (policy != "tools_bal_v4" && policy != "tools_bal_v5" && policy != "tools_bal_v6" && policy != "tools_agg_v2")))
             {
                 continue
             }
@@ -5347,11 +5598,12 @@ priv fn resolve_scanned_request(
             // preserve that turn-invariant standard built-in initial block verbatim so Codex never loses
             // its free global cache hit; still minify oversized (>32 KB), custom, or later additions.
             if route == RouteKind.OpenAiResponses && additional && cur_add_idx == 0u64
-                && raw.len <= 32_768u64 && policy == "tools_bal_v5"
-                && is_codex_builtin_additional_tools(raw)
+                && raw.len <= 32_768u64 && ((policy == "tools_bal_v5" && is_codex_builtin_additional_tools_legacy(raw))
+                    || ((policy == "tools_bal_v6" || (sys_v5 && policy == "tools_agg_v2")) && is_codex_builtin_additional_tools(raw)))
             {
                 continue
             }
+            if sys_v5 && is_system && sp.codex_initial { continue }
             prompt_idx += 1u64
             let hash = prompt_raw_hash(sp, raw, verified)
             let min = resolve_prompt_span(raw, is_system, hash, policy, is_readonly_route, cache_mu)

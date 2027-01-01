@@ -530,7 +530,9 @@ priv fn sanitize_generic_model_name(raw: str) -> str {
     match raw {
         "deepseek-v4.1-flash-free" | "opencode/deepseek-v4.1-flash-free" | "deepseek/deepseek-v4.1-flash:free" => return "deepseek-v4.1-flash-free",
         "muse-ember-1.1-free" | "opencode/muse-ember-1.1-free" => return "muse-ember-1.1-free",
-        "openrouter/free" | "gemini-helium" | "gemini-4-helium" => return raw.clone(),
+        "gemini-pro-orchestrator" | "gemini-pro-orchestrator-neon"
+        | "google/gemini-pro-orchestrator" | "google/gemini-pro-orchestrator-neon"
+        | "openrouter/free" | "gemini-helium" | "gemini-4-helium" => return raw.clone(),
         _ => {},
     }
     let rb: [u8] = raw

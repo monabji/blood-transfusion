@@ -24,6 +24,7 @@ priv fn autopsy_agent_label(agent: str) -> str {
         "Claude Code" => "Claude Code",
         "Codex" => "Codex",
         "OpenCode" => "OpenCode",
+        "Antigravity" => "Antigravity",
         _ => "Other agent",
     }
 }
@@ -125,6 +126,7 @@ priv fn autopsy_hero(mut out: std.bytes.Bytes, r: AuditReport) {
     let kinds = autopsy_leaks(r.leaks.view_of()).len()
     let (badge, fill, ink) = if leaked > 0.0 { ("~${autopsy_usd(leaked)} LEAKED", "#f0283f", "#fff4f2") }
         else if kinds > 0u64 { ("$kinds UNPRICED ${if kinds == 1u64 { "LEAK" } else { "LEAKS" }}", SVG_VENOUS, "#fff4f2") }
+        else if audit_only_metadata(r) { ("METADATA ONLY", SVG_LINE, SVG_INK) }
         else if r.total_requests == 0u64 { ("NO LOGS FOUND", SVG_LINE, SVG_INK) }
         else { ("0 LEAKS DETECTED", SVG_MINT, "#0f1f16") }
     let badge_w = svg_tag_width(badge, 24u64)
@@ -134,7 +136,7 @@ priv fn autopsy_hero(mut out: std.bytes.Bytes, r: AuditReport) {
         svg_tag(mut out, SVG_COL_END - svg_tag_width(share, 15u64), 194u64, 15u64, share, "#341017", SVG_ROSE)
     }
 
-    let value = autopsy_usd(total)
+    let value = if audit_only_metadata(r) { "—" } else { autopsy_usd(total) }
     let size = svg_fit_size(value, SVG_COL_W - badge_w - 28u64, 104u64)
     svg_text(mut out, SVG_COL_X, 114u64, SvgFont { size: 15, weight: 700, fill: SVG_MUTED, track: 20 }, "TOTAL AUDITED SPEND")
     // Smaller amounts stay centred on the same line.
@@ -143,9 +145,9 @@ priv fn autopsy_hero(mut out: std.bytes.Bytes, r: AuditReport) {
     let unpriced = 0u64
     for a in r.agents.view_of() { unpriced = unpriced.saturating_add(a.unpriced_requests) }
     let sub = std.text.Builder.new()
-    sub.push_str(if r.total_requests == 0u64 { "No agent logs on this computer yet" } else { "API-equivalent cost, not a subscription bill" })
+    sub.push_str(if audit_only_metadata(r) { "Spend unavailable in local session summaries" } else if r.total_requests == 0u64 { "No agent logs on this computer yet" } else { "API-equivalent cost, not a subscription bill" })
     if unpriced > 0u64 { sub.push_str(" · ${svg_count(unpriced)} requests have no price") }
-    if r.notes.len() > 0u64 { sub.push_str(" · some logs unreadable") }
+    for note in r.notes.view_of() { if note != ANTIGRAVITY_NOTE { sub.push_str(" · some logs unreadable"); break } }
     let line = sub.finish()
     svg_text(mut out, SVG_COL_X, 250u64, SvgFont { size: svg_fit_size(line, SVG_COL_W, 16u64), fill: "#cdb8b1" }, line)
 }
@@ -167,21 +169,22 @@ priv fn autopsy_agents(mut out: std.bytes.Bytes, r: AuditReport) {
     let x = SVG_COL_X + 20u64
     let end = x + AUTOPSY_PANEL_W
     autopsy_panel(mut out, SVG_COL_X, "AGENTS AUDITED", "share of spend")
-    let shown = std.num.min(r.agents.len(), 3u64)
+    let shown = std.num.min(r.agents.len(), 4u64)
+    let pitch = if shown == 4 { 46u64 } else { 60u64 }
     if shown == 0u64 { svg_text(mut out, x, AUTOPSY_PANEL_Y + 62u64, SvgFont { size: 14, fill: SVG_MUTED }, "None found yet") }
     for i in 0u64..shown {
         let a = r.agents[i]
-        let y = AUTOPSY_PANEL_Y + 60u64 + i * 60u64
+        let y = AUTOPSY_PANEL_Y + (if shown == 4 { 52u64 } else { 60u64 }) + i * pitch
         let on = a.requests > 0u64
         let usd = autopsy_amount(a.usd)
         let spend = if !on { "—" } else if usd == 0.0 && a.unpriced_requests > 0u64 { "unpriced" } else { autopsy_usd(usd) }
         let meta = if on {
             "${show_tenths(std.num.min(a.hit_tenths, 1000u64))}% cache hit · ${svg_count(a.requests)} requests · ${svg_count(a.sessions)} sessions"
-        } else { "No logs found" }
+        } else if a.sessions > 0 { "${svg_count(a.sessions)} sessions · metadata only" } else { "No logs found" }
         svg_text(mut out, x, y, SvgFont { size: 17, weight: 700, fill: if on { SVG_INK } else { SVG_MUTED } }, autopsy_agent_label(a.agent))
         svg_text(mut out, end, y, SvgFont { size: 18, weight: 700, fill: if on { SVG_INK } else { SVG_MUTED }, anchor: "end" }, spend)
         svg_text(mut out, x, y + 18u64, SvgFont { size: svg_fit_size(meta, AUTOPSY_PANEL_W, 12u64), fill: SVG_MUTED }, meta)
-        autopsy_meter(mut out, x, y + 27u64, autopsy_bar(usd, autopsy_amount(r.total_usd), AUTOPSY_PANEL_W), "url(#pulse)")
+        if on { autopsy_meter(mut out, x, y + (if shown == 4 { 23u64 } else { 27u64 }), autopsy_bar(usd, autopsy_amount(r.total_usd), AUTOPSY_PANEL_W), "url(#pulse)") }
     }
 }
 

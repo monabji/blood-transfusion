@@ -5,7 +5,7 @@ https://github.com/user-attachments/assets/d5a0cd22-d4d7-4c19-8b4f-f8a081b5e6dd
 [![License](https://img.shields.io/badge/license-Apache--2.0-f0283f?style=flat-square)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/monabji/blood-transfusion?style=flat-square&color=86d8a4)](https://github.com/monabji/blood-transfusion/releases)
 [![Written in Blood](https://img.shields.io/badge/written%20in-Blood%20v0.0.24-bd1a30?style=flat-square)](https://github.com/anomalyco/blood)
-[![Tests](https://img.shields.io/badge/tests-561%20passing-86d8a4?style=flat-square)](BENCHMARKS.md)
+[![Tests](https://img.shields.io/badge/tests-588%20passing-86d8a4?style=flat-square)](BENCHMARKS.md)
 
 **[Visit the website](https://monabji.github.io/blood-transfusion/)**
 
@@ -13,7 +13,7 @@ Every time you message a coding agent, it resends the whole conversation to the 
 
 Blood Transfusion runs on your computer and strips that clutter before the message leaves. It keeps your prompt cache working, so you keep the discount on repeated text.
 
-It is a free native program ([9.3 MB on Linux x86_64](docs/release-size.md)) written in [Blood](https://github.com/anomalyco/blood). It works with Claude Code, Codex, OpenCode, and Gemini.
+It is a free native program ([9.3 MB on Linux x86_64](docs/release-size.md)) written in [Blood](https://github.com/anomalyco/blood). It works with Claude Code, Codex, OpenCode, Antigravity (`agy`), and Gemini.
 
 ## Install
 
@@ -29,9 +29,10 @@ curl -fsSL https://raw.githubusercontent.com/monabji/blood-transfusion/main/inst
 ## Try it
 
 ```sh
-transfusion audit           # Check past usage offline
-transfusion run -- claude   # Proxy one Claude Code session
-transfusion                 # Open the terminal app
+transfusion audit             # Check past usage offline (incl. Antigravity metadata)
+transfusion run -- claude     # Proxy one Claude Code session
+transfusion run -- agy -p ... # Proxy one Antigravity session (Gemini API mode)
+transfusion                   # Open the terminal app (switch, modes, TTFT & stats)
 ```
 
 The first two commands leave your agent settings alone. In the terminal app you can connect agents, switch filtering on or off, watch requests, and see what you saved. The on/off switch uses systemd on Linux and launchd on macOS.

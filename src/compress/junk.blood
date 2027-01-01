@@ -737,7 +737,7 @@ priv fn json_kind_summary(raw: [u8]) -> str {
     }
 }
 
-/// False only when the first 3 non-empty lines all lack a gutter, in which case `detect_gutter`
+/// False only when the first 5 non-empty lines all lack a gutter, in which case `detect_gutter`
 /// always rejects. Lets large plain text skip building a line table.
 priv fn may_have_gutter(bytes: [u8]) -> bool {
     let plain: u64 = 0u64
@@ -753,7 +753,7 @@ priv fn may_have_gutter(bytes: [u8]) -> bool {
             return true
         }
         plain += 1u64
-        if plain == 3u64 {
+        if plain == 5u64 {
             return false
         }
     }

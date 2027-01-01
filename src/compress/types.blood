@@ -111,7 +111,7 @@ pub fn utf8_floor_boundary(bytes: [u8], max_bytes: u64) -> u64 {
 }
 
 /// Summary of whether a file-read output carries a consistent sequential line-number gutter.
-/// Allows up to 2 leading wrapper lines (e.g. OpenCode `<file>`) before `first_code_idx` and
+/// Allows up to 4 leading wrapper lines (e.g. OpenCode `<file>`) before `first_code_idx` and
 /// excludes trailing non-gutter lines (e.g. `<system-reminder>`) after `code_end_idx`.
 @derive(Copy)
 priv struct GutterInfo {
@@ -195,7 +195,50 @@ priv fn strip_line_gutter(line: [u8]) -> (Option<u64>, u64) {
     (Option.None, 0u64)
 }
 
-/// Detects whether the leading lines (allowing up to 2 wrapper lines such as `<file>`) of `bytes`
+priv fn is_read_wrapper_header(header: [u8]) -> bool {
+    bytes_starts_with(header, b"Read file ") || bytes_starts_with(header, b"<file>")
+        || bytes_starts_with(header, b"<file ") || bytes_starts_with(header, b"<path>")
+        || bytes_starts_with(header, b"<content>") || bytes_starts_with(header, b"File Path:")
+        || bytes_starts_with(header, b"Showing lines ")
+}
+
+priv fn read_header_number(line: [u8], mut i: u64) -> u64 {
+    let start = i
+    let n = 0u64
+    while i < line.len && line[i] >= 48u8 && line[i] <= 57u8 {
+        if i - start == 10u64 { return 0u64 }
+        n = n * 10u64 + (line[i] - 48u8).to_u64()
+        i += 1u64
+    }
+    n
+}
+
+/// A malformed range header is as unsafe as a known partial range.
+pub fn partial_read_header(bytes: [u8]) -> bool {
+    let pos = 0u64
+    let seen = 0u64
+    while pos < bytes.len && seen < 4u64 {
+        let end = std.bytes.find_byte(bytes, pos, bytes.len, 10u8)
+        let line = trim_ascii_slice(bytes[pos..end])
+        pos = end + 1u64
+        if line.len == 0u64 { continue }
+        seen += 1u64
+        if bytes_starts_with(line, b"Warning: truncated output") { return true }
+        if !bytes_starts_with(line, b"Showing lines ") { continue }
+        let i = 14u64
+        if read_header_number(line, mut i) != 1u64 { return true }
+        if match_exact_at(line, i, b"-") { i += 1u64 }
+        else if match_exact_at(line, i, b" to ") { i += 4u64 }
+        else { return true }
+        let last = read_header_number(line, mut i)
+        if last == 0u64 || !match_exact_at(line, i, b" of ") { return true }
+        i += 4u64
+        return last != read_header_number(line, mut i)
+    }
+    false
+}
+
+/// Detects whether the leading lines (allowing up to 4 wrapper lines such as `<file>`) of `bytes`
 /// carry a consistent sequential line-number gutter. Stops `code_end_idx` before trailing non-gutter
 /// metadata (such as `<system-reminder>` blocks).
 priv fn detect_gutter(bytes: [u8], spans: [LineSpan]) -> GutterInfo {
@@ -256,12 +299,11 @@ priv fn detect_gutter(bytes: [u8], spans: [LineSpan]) -> GutterInfo {
                 } else {
                     if gutter_lines == 0 && !read_wrapper {
                         let header = trim_ascii_slice(line)
-                        read_wrapper = bytes_starts_with(header, b"Read file ") || bytes_starts_with(header, b"<file")
-                            || bytes_starts_with(header, b"<path") || bytes_starts_with(header, b"<content>")
+                        read_wrapper = is_read_wrapper_header(header)
                     }
                     non_empty_before += 1u64
-                    // Allow up to 2 leading wrapper lines (e.g. OpenCode `<file>`).
-                    if non_empty_before > 2u64 {
+                    // Allow up to 4 leading wrapper lines (e.g. OpenCode `<file>`).
+                    if non_empty_before > 4u64 {
                         return GutterInfo { has_gutter: false, start_line: 1u64, first_code_idx: 0u64, code_end_idx: spans.len, code_line_count: spans.len }
                     }
                 }
@@ -451,8 +493,8 @@ priv fn path_ext_lower(path: str) -> str {
     std.text.from_utf8_lossy(b[dot_idx..b.len])
 }
 
-/// Pure file-read tool whitelist mirroring `src/cache/prefix.blood` (kept isolated per module boundary).
-priv fn is_file_read_tool_name(tool_name: str) -> bool {
+/// Positive identification for snapshot and slicing eligibility.
+pub fn verified_file_read(tool_name: str) -> bool {
     let lower = ascii_lower_str(tool_name)
     lower == "read"
         || lower == "read_file"
@@ -462,6 +504,10 @@ priv fn is_file_read_tool_name(tool_name: str) -> bool {
         || lower == "file_read"
         || lower == "open_file"
         || lower == "cat"
+}
+
+priv fn is_file_read_tool_name(lower: str) -> bool {
+    verified_file_read(lower)
         || lower == "str_replace_based_edit_tool"
         || lower == "str_replace_editor"
         || lower == "text_editor"
@@ -1173,7 +1219,7 @@ priv fn is_ws_only_str(s: str) -> bool {
 }
 
 /// Finds the first occurrence of `needle` in `hay` starting at `from`.
-priv fn find_subbytes(hay: [u8], from: u64, needle: [u8]) -> Option<u64> {
+pub fn find_subbytes(hay: [u8], from: u64, needle: [u8]) -> Option<u64> {
     if needle.len == 0u64 {
         return .Some(from)
     }

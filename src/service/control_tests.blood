@@ -9,13 +9,13 @@ test "switch settings survive a round trip and ignore junk" {
     assert !odd.on && !odd.all_providers && odd.mode == "safe" && odd.port == DEFAULT_PORT
 }
 
-test "switch links every agent and puts its file back" {
+test "switch restores each persistently linked agent" {
     let files: [str; 3] = [
         "{\n  \"hooks\": {},\n  \"env\": {\n    \"FOO\": \"1\"\n  }\n}\n",
         "model = \"gpt-6\"\n\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n",
         "{\n  \"mcp\": {\"servers\": []}\n}\n",
     ]
-    for i in 0..LINK_AGENTS {
+    for i in 0..files.len {
         assert link_state_of(i, files[i], 7777) == .Off
         let .Some(on) = link_edit(i, files[i], 7777, true) else { assert false; return }
         assert link_state_of(i, on, 7777) == .On && on.contains("http://127.0.0.1:7777")
@@ -290,5 +290,27 @@ test "systemd and launchd ownership checks reject foreign service units" {
         let special = launch_agent_text("/opt/a&b/transfusion", "/Users/a'b/<x>", "com.monabji.transfusion")
         assert special.contains("/opt/a&amp;b/transfusion")
         assert special.contains("/Users/a&apos;b/&lt;x&gt;")
+    }
+}
+
+test "Antigravity detects direct Gemini routing without ever editing settings" {
+    assert LINK_AGENTS == 4 && link_id(3) == "antigravity" && link_name(3) == "Antigravity"
+    let api = "{\"modelProvider\":\"gemini\", \"other\":true}\n"
+    assert link_state_of(3, api, 7777) == .SessionOnly
+    assert link_state_of(3, "{}", 7777) == .Account
+    assert link_state_of(3, "{\"modelProvider\":\"google\"}", 7777) == .Account
+    for bad in ["", "{", "[]", "{}{}", "{\"modelProvider\":2}", "{\"modelProvider\":\"gemini\",\"modelProvider\":\"google\"}"] {
+        assert link_state_of(3, bad, 7777) == .Unreadable
+    }
+    let url = "http://127.0.0.1:7777/up/google"
+    assert antigravity_route(7777, false, url) == .NeedsKey
+    assert antigravity_route(7777, true, "") == .SessionOnly
+    assert antigravity_route(7777, true, url) == .On
+    assert antigravity_route(7778, true, url) == .Custom
+    assert antigravity_route(7777, true, "https://enterprise.example") == .Custom
+    for original in [api, "{}", "{", "{\"auth\":{\"type\":\"oauth\"}}"] {
+        for on in [true, true, false, false] {
+            assert link_edit(3, original, 7777, on) == Option.Some(original.clone())
+        }
     }
 }

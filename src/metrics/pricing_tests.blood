@@ -407,3 +407,21 @@ test "free tiers have known zero cost and savings even on long prompts" {
     assert !is_free_tier_model("unknown-free-preview")
     assert is_unpriced_model_response(route, 200, "unknown-free-preview", 0.0, u)
 }
+
+test "Antigravity effort aliases retain exact base and long prompt pricing" {
+    for id in ["gemini-helium", "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-argon",
+        "claude-opus-5-5", "claude-sonnet-5-5", "gpt-6-luna", "gpt-6.3-astra"] {
+        assert lookup_model_pricing(id) is .Some(_)
+        for effort in ["none", "low", "medium", "high", "xhigh", "max"] {
+            let name = "$id-$effort"
+            assert lookup_model_pricing(name) == lookup_model_pricing(id)
+            assert lookup_request_pricing(name, UsageTokens { input: 500_000 }) == lookup_request_pricing(id, UsageTokens { input: 500_000 })
+        }
+    }
+    assert base_model_id("google/gemini-4-carbon-high-2026-12-30") == "gemini-4-carbon"
+    assert base_model_id("openrouter/google/gemini-helium-medium:tee") == "gemini-helium"
+    for id in ["gemini-4-neon-fast", "gemini-4-neon-high-max", "gemini-pro-orchestrator", "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator-high", "claude-sonnet-5-6-max", "private/gemini-helium-high", "gpt-6-luna-acme-low"] {
+        assert lookup_model_pricing(id) is .None
+    }
+}

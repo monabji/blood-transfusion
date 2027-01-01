@@ -75,6 +75,9 @@ pub fn switch_save(home: str, c: SwitchConf) -> bool needs { std.sys.Fs } {
 pub enum LinkState {
     /// The agent isn't on this computer.
     Missing,
+    Account,
+    NeedsKey,
+    SessionOnly,
     Off,
     On,
     /// The agent already uses another address, such as a company gateway. Left alone.
@@ -83,26 +86,60 @@ pub enum LinkState {
     Unreadable,
 }
 
-pub const LINK_AGENTS: u64 = 3
+pub const LINK_AGENTS: u64 = 4
 
-pub fn link_id(ix: u64) -> str { match ix { 0 => "claude", 1 => "codex", _ => "opencode" } }
+pub fn link_id(ix: u64) -> str { match ix { 0 => "claude", 1 => "codex", 2 => "opencode", 3 => "antigravity", _ => "" } }
 
-pub fn link_name(ix: u64) -> str { match ix { 0 => "Claude Code", 1 => "Codex", _ => "OpenCode" } }
+pub fn link_name(ix: u64) -> str { match ix { 0 => "Claude Code", 1 => "Codex", 2 => "OpenCode", 3 => "Antigravity", _ => "" } }
 
 priv fn link_dir(ix: u64) -> str needs { std.sys.Env } {
     let home = std.sys.Env.var_non_empty("HOME") ?? "."
     match ix {
         0 => std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? "$home/.claude",
         1 => std.sys.Env.var_non_empty("CODEX_HOME") ?? "$home/.codex",
-        _ => "${std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"}/opencode",
+        2 => "${std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"}/opencode",
+        3 => std.sys.Env.var_non_empty("ANTIGRAVITY_CLI_HOME") ?? "${std.sys.Env.var_non_empty("GEMINI_HOME") ?? "$home/.gemini"}/antigravity-cli",
+        _ => "",
     }
 }
 
 pub fn link_file(ix: u64) -> str needs { std.sys.Env } {
-    std.path.join(link_dir(ix), match ix { 0 => "settings.json", 1 => "config.toml", _ => "opencode.json" })
+    std.path.join(link_dir(ix), match ix { 0 => "settings.json", 1 => "config.toml", 2 => "opencode.json", 3 => "settings.json", _ => "" })
 }
 
-priv fn link_url(ix: u64, port: u16) -> str { if ix == 0 { "http://127.0.0.1:$port" } else { "http://127.0.0.1:$port/v1" } }
+priv fn link_url(ix: u64, port: u16) -> str {
+    match ix {
+        0 => "http://127.0.0.1:$port",
+        1 | 2 => "http://127.0.0.1:$port/v1",
+        3 => "http://127.0.0.1:$port/up/google",
+        _ => "",
+    }
+}
+
+/// Only direct Gemini mode honors the endpoint override. Skip all other settings, including auth.
+priv fn antigravity_provider(text: str) -> LinkState {
+    try {
+        let p = std.json.Pull.with_surrogates(text, .Reject)
+        p.enter_object()?
+        let seen = false
+        let state = LinkState.Account
+        while true {
+            let .Some(key) = p.next_field_key()? else { break }
+            if std.text.from_utf8_lossy(key) == "modelProvider" {
+                if seen { return .Unreadable }
+                seen = true
+                if p.read_str()? == "gemini" { state = .SessionOnly }
+            } else { p.skip_value()? }
+        }
+        if p.at_end() { state } else { LinkState.Unreadable }
+    } catch { std.json.Bad { .. } => .Unreadable }
+}
+
+priv fn antigravity_route(port: u16, has_key: bool, url: str) -> LinkState {
+    if !has_key { return .NeedsKey }
+    if url.len() == 0 { return .SessionOnly }
+    if url == link_url(3, port) { .On } else { .Custom }
+}
 
 /// OpenCode providers the switch points at the proxy, in the order they end up in `opencode.json`.
 priv const OPENCODE_PROVIDERS: [str; 7] = ["anthropic", "openai", "google", "opencode", "opencode-go", "deepseek", "openrouter"]
@@ -202,6 +239,8 @@ pub fn opencode_links(port: u16) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
 
 /// Reads how one agent's config text relates to our proxy.
 pub fn link_state_of(ix: u64, text: str, port: u16) -> LinkState {
+    if ix == 3 { return antigravity_provider(text) }
+    if ix >= LINK_AGENTS { return .Missing }
     let url = link_url(ix, port)
     if ix == 1 {
         let provider = toml_get(text, "model_provider") ?? "openai"
@@ -219,6 +258,7 @@ pub fn link_state_of(ix: u64, text: str, port: u16) -> LinkState {
             .Some(raw) => if raw == "\"$url\"" { LinkState.On } else { LinkState.Custom },
         }
     }
+    if ix != 2 { return .Unreadable }
     // `opencode` needs no login, so every link includes it. Without it the config is unlinked, or from a version that
     // linked only the first two, and turning on adds the rest. Other providers may keep an address of their own.
     match json_get(text, opencode_key("opencode")) {
@@ -230,6 +270,7 @@ pub fn link_state_of(ix: u64, text: str, port: u16) -> LinkState {
 /// The config text with our address added or removed, or `None` if it can't be edited safely. For OpenCode, `all` links
 /// every provider, and `found` names those with a login or key outside this file.
 priv fn link_edit(ix: u64, text: str, port: u16, on: bool, all: bool = false, found: Vec<str> = []) -> Option<str> {
+    if ix == 3 { return .Some(text.clone()) }
     let url = link_url(ix, port)
     if ix == 1 {
         if !on { return .Some(toml_unset(text, "openai_base_url", url)) }
@@ -240,6 +281,7 @@ priv fn link_edit(ix: u64, text: str, port: u16, on: bool, all: bool = false, fo
         if on { return json_set(base, ["env", "ANTHROPIC_BASE_URL"], url) }
         return .Some(json_unset(base, ["env", "ANTHROPIC_BASE_URL"]))
     }
+    if ix != 2 { return .None }
     let want: Vec<str> = if on { opencode_select(text, port, all, found) } else { [] }
     let out = base.clone()
     // Remove our address where it isn't wanted, such as from a version that linked all seven. Any other address stays.
@@ -260,9 +302,16 @@ priv fn link_read(path: str) -> Option<str> needs { std.sys.Fs } {
 }
 
 pub fn link_state(ix: u64, port: u16) -> LinkState needs { std.sys.Env, std.sys.Fs } {
-    let here = std.sys.which(link_id(ix), .BinaryOnly) is .Some(_) || (std.sys.Fs.exists(link_dir(ix)) ?? false)
+    if ix >= LINK_AGENTS { return .Missing }
+    let here = (ix == 3 && std.sys.which("agy", .BinaryOnly) is .Some(_))
+        || std.sys.which(link_id(ix), .BinaryOnly) is .Some(_) || (std.sys.Fs.exists(link_dir(ix)) ?? false)
     if !here { return .Missing }
-    match link_read(link_file(ix)) { .Some(text) => link_state_of(ix, text, port), .None => .Unreadable }
+    let path = link_file(ix)
+    if ix == 3 && !(std.sys.Fs.exists(path) ?? true) { return .Account }
+    let .Some(text) = link_read(path) else { return .Unreadable }
+    let state = link_state_of(ix, text, port)
+    if state != .SessionOnly { return state }
+    antigravity_route(port, std.sys.Env.var_non_empty("GEMINI_API_KEY") is .Some(_), std.sys.Env.var_non_empty("GOOGLE_GEMINI_BASE_URL") ?? "")
 }
 
 /// Whether a Codex config asks for a faster tier on every request. Fast mode uses twice the allowance or API price of
@@ -280,6 +329,9 @@ pub fn codex_fast() -> bool needs { std.sys.Env, std.sys.Fs } {
 
 /// Points one agent at the proxy or away from it. Returns whether the file now says what was asked.
 priv fn link_apply(ix: u64, port: u16, on: bool, all: bool = false) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    // The switch never owns Antigravity settings or the caller's environment.
+    if ix == 3 { return true }
+    if ix >= LINK_AGENTS { return false }
     let now = link_state(ix, port)
     // OpenCode has one address per provider. A custom one stays and doesn't stop the others from being edited.
     if now == .Missing || (now == .Custom && ix != 2) { return !on }
@@ -572,7 +624,7 @@ pub fn switch_on(home: str, mut c: SwitchConf) -> Result<(), str> needs {
     let ours = if live is .Some(st) { st.service == id } else { false }
     if !ours && !port_is_free(c.port) {
         // Something else has the port. Take our address back out before moving to another one.
-        for i in 0..LINK_AGENTS { let _ = link_apply(i, c.port, false) }
+        if unlink_agents(c.port) is .Some(path) { return .Err("Couldn't remove the old proxy address from $path.") }
         let port = c.port.to_u64()
         while port < 65_000 && !port_is_free(port.to_u16()) { port += 1 }
         c.port = port.to_u16()
@@ -643,13 +695,20 @@ pub fn switch_on(home: str, mut c: SwitchConf) -> Result<(), str> needs {
     let _ = switch_save(home, c)
     let failed = ""
     for i in 0..LINK_AGENTS {
-        if c.skip.contains(link_id(i)) { continue }
-        if link_state(i, c.port) == .Unreadable || !link_apply(i, c.port, true, c.all_providers) {
-            if link_state(i, c.port) == .Unreadable { failed = link_file(i) }
-        }
+        if i == 3 || c.skip.contains(link_id(i)) { continue }
+        let st = link_state(i, c.port)
+        if st == .Missing || (st == .Custom && i != 2) { continue }
+        if st == .Unreadable || !link_apply(i, c.port, true, c.all_providers) { failed = link_file(i) }
     }
     if failed.len() > 0 { return .Err("On, but $failed couldn't be edited safely and was left alone.") }
     .Ok(())
+}
+
+priv fn unlink_agents(port: u16) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    for i in 0..LINK_AGENTS {
+        if !link_apply(i, port, false) { return .Some(link_file(i)) }
+    }
+    .None
 }
 
 /// Turns filtering off. New sessions go straight to the provider. The proxy stays up for sessions
@@ -657,10 +716,8 @@ pub fn switch_on(home: str, mut c: SwitchConf) -> Result<(), str> needs {
 pub fn switch_off(home: str, mut c: SwitchConf, stop: bool) -> Result<(), str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc,
 } {
-    let stuck = ""
-    for i in 0..LINK_AGENTS { if !link_apply(i, c.port, false) { stuck = link_file(i) } }
     // An agent that still points at the proxy needs it running.
-    if stuck.len() > 0 { return .Err("Couldn't edit $stuck. Remove the 127.0.0.1:${c.port} address there by hand.") }
+    if unlink_agents(c.port) is .Some(stuck) { return .Err("Couldn't edit $stuck. Remove the 127.0.0.1:${c.port} address there by hand.") }
     c.on = false
     let id = service_name(home)
     if std.os.macos() {
@@ -690,6 +747,7 @@ pub fn switch_off(home: str, mut c: SwitchConf, stop: bool) -> Result<(), str> n
 
 /// Includes or leaves out one agent. Takes effect at once when the switch is on.
 pub fn switch_agent(home: str, mut c: SwitchConf, ix: u64, include: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if ix == 3 { return true }
     if c.on && !link_apply(ix, c.port, include, c.all_providers) { return false }
     let id = link_id(ix)
     c.skip.retain { s => s != id }

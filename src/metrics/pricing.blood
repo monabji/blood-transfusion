@@ -70,10 +70,27 @@ priv fn all_digits(b: [u8]) -> bool {
     b.len > 0
 }
 
-/// Model ID without its provider prefix and dated snapshot suffix (`-20251001` or `-2026-03-05`).
-/// Any other suffix stays, so an unlisted variant never takes the price of a listed model.
+/// Effort selects reasoning depth, not a billing tier. Never infer a rate for arbitrary variants.
+priv fn antigravity_effort_base(model: str) -> Option<str> {
+    let pair = std.text.rsplit_once(model, "-") ?? std.text.Pair { before: "", after: "" }
+    match pair.after {
+        "none" | "low" | "medium" | "high" | "xhigh" | "max" => {},
+        _ => return .None,
+    }
+    match pair.before {
+        "gemini-helium" | "gemini-4-neon" | "gemini-4-carbon" | "gemini-4-hydrogen" | "gemini-4-argon"
+        | "claude-opus-5-5" | "claude-sonnet-5-5" | "gpt-6-luna" | "gpt-6.3-astra" => .Some(pair.before),
+        _ => .None,
+    }
+}
+
+/// Strip only recognized provider, snapshot and effort qualifiers.
 priv fn base_model_id(model: str) -> str {
-    let m = normalize_model_name(model)
+    let id = undated_model_id(normalize_model_name(model))
+    antigravity_effort_base(id) ?? id
+}
+
+priv fn undated_model_id(m: str) -> str {
     let b: [u8] = m
     let n = b.len
     if n > 11 && b[n - 11] == 45u8 && b[n - 6] == 45u8 && b[n - 3] == 45u8
@@ -88,7 +105,7 @@ priv fn base_model_id(model: str) -> str {
     if m.starts_with("claude-3-") && m.ends_with("-latest") {
         return std.text.from_utf8_lossy(b[0..n - 7])
     }
-    m
+    m.clone()
 }
 
 /// Standard list price per million tokens for one exact model ID, dated snapshots included.

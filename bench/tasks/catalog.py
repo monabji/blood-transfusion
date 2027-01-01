@@ -3440,6 +3440,9 @@ def get_task(task_id: str) -> TaskSpec:
     if task_id.startswith("repo_"):
         from .repository import repository_task
         return repository_task(task_id)
+    if len(task_id) == 5 and task_id.startswith(("py_", "js_")):
+        from .astra_20 import get_task as astra_task
+        return astra_task(task_id)
     if task_id not in _TASKS_BY_ID:
         raise KeyError(f"Unknown task_id: {task_id}")
     return _TASKS_BY_ID[task_id]

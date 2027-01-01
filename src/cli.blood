@@ -124,6 +124,55 @@ pub fn parse_cli_args_with_env(args: [str]) -> Result<CliAction, str> needs { st
     parse_with_defaults(args, move cfg)
 }
 
+priv fn is_antigravity_program(name: str) -> bool { name == "agy" || name == "antigravity" }
+
+priv fn compact_task(task: str) -> str {
+    "$task\nSkip narration. Report changes and test results in one sentence, plus any failures or limitations."
+}
+
+/// agy takes the prompt as the print flag's value. Normalize both native "-p TASK"
+/// and the wrapper's "-p [options] -- TASK" to a final flag/value pair.
+priv fn antigravity_print_command(args: [str], compact: bool) -> Result<Vec<str>, str> {
+    let cmd: Vec<str> = [args[0].clone()]
+    let flag = ""
+    let task = ""
+    let i = 1u64
+    while i < args.len {
+        let arg = args[i]
+        i += 1
+        let opt = std.text.split_once(arg, "=") ?? std.text.Pair { before: arg.clone(), after: "" }
+        match opt.before {
+            "--continue" | "-c" | "--resume" | "-r" | "--conversation" | "--remote-agent"
+            | "--prompt-interactive" | "-i" | "--remote-control" | "--hub" => return .Err("Antigravity requires a fresh local print job"),
+            "--input-format" => {
+                if arg != "--input-format=text" && !(arg == "--input-format" && i < args.len && args[i] == "text") {
+                    return .Err("Antigravity context and compact replies require text input")
+                }
+            },
+            "-p" | "--print" | "--prompt" => {
+                if flag.len() > 0 { return .Err("provide only one print prompt") }
+                flag = opt.before.clone()
+                if arg.contains("=") { task = opt.after.clone() }
+                else if i < args.len && !args[i].starts_with("-") { task = args[i].clone(); i += 1 }
+                continue
+            },
+            "--" => {
+                if task.len() > 0 || i + 1 != args.len { return .Err("provide one task after --") }
+                task = args[i].clone()
+                break
+            },
+            _ => {},
+        }
+        cmd.push(arg.clone())
+    }
+    if flag.len() == 0 || task.len() == 0 || task == "-" {
+        return .Err("use agy -p TASK, --print TASK or --prompt TASK for a fresh job")
+    }
+    cmd.push(flag)
+    cmd.push(if compact { compact_task(task) } else { task })
+    .Ok(cmd)
+}
+
 priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<CliAction, str> {
     let defaults_copy = defaults.clone()
     let cfg = move defaults
@@ -167,6 +216,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
     let lo = LeanOptions {}
     let lean_claude_dir = ""
     let lean_codex_dir = ""
+    let lean_gemini_dir = ""
     let lean_agents_dir = ""
     let lean_oc_cfg_dir = ""
     let lean_oc_data_dir = ""
@@ -249,7 +299,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
             "--width" => inspect || stats,
             "--block" => inspect,
             "--days" => stats,
-            "--claude-dir" | "--codex-dir" | "--agents-skills-dir" | "--opencode-config-dir" | "--opencode-data-dir" => lean || audit,
+            "--claude-dir" | "--codex-dir" | "--gemini-dir" | "--agents-skills-dir" | "--opencode-config-dir" | "--opencode-data-dir" => lean || audit,
             "--profile" => tune,
             "--session" | "--since" => receipt,
             "--out" => receipt || audit,
@@ -314,6 +364,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
             },
             "--claude-dir" => { lean_claude_dir = value.clone() },
             "--codex-dir" => { lean_codex_dir = value.clone() },
+            "--gemini-dir" => { lean_gemini_dir = value.clone() },
             "--agents-skills-dir" => { lean_agents_dir = value.clone() },
             "--opencode-config-dir" => { lean_oc_cfg_dir = value.clone() },
             "--opencode-data-dir" => { lean_oc_data_dir = value.clone() },
@@ -375,6 +426,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         let la = LeanArgs {
             claude_dir: lean_claude_dir,
             codex_dir: lean_codex_dir,
+            gemini_dir: lean_gemini_dir,
             agents_skills_dir: lean_agents_dir,
             opencode_config_dir: lean_oc_cfg_dir,
             opencode_data_dir: lean_oc_data_dir,
@@ -411,13 +463,22 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
             || (args[i + 1] != "-p" && args[i + 1] != "--print")) {
             return .Err("--no-title requires claude -p")
         }
+        let agy = is_antigravity_program(std.path.file_name(args[i]) ?? "")
+        if agy && (compact_reply || context_file.len() > 0) {
+            if stable_prompt || local_tools { return .Err("--stable-prompt and --local-tools require claude -p") }
+            let job = match antigravity_print_command(args[i..], compact_reply) {
+                .Ok(job) => job,
+                .Err(msg) => return .Err(msg),
+            }
+            return .Ok(.Run(RunArgs { context_file, context_start, cfg: move cfg, cmd: job, copy_export: copy }))
+        }
         if compact_reply || stable_prompt || context_file.len() > 0 {
             let name = std.path.file_name(args[i]) ?? ""
             let sub = if i + 1 < args.len { args[i + 1].clone() } else { "" }
             if !(name == "claude" && (sub == "-p" || sub == "--print"))
                 && !(name == "codex" && sub == "exec" && !stable_prompt)
                 && !(name == "opencode" && sub == "run" && !stable_prompt) {
-                return .Err("use claude -p, codex exec or opencode run (stable prompt requires Claude)")
+                return .Err("use claude -p, codex exec, opencode run or agy -p (stable prompt requires Claude)")
             }
             if compact_reply {
                 if args.len < i + 4 || args[args.len - 2] != "--" || args[args.len - 1].len() == 0 || args[args.len - 1] == "-" {
@@ -506,8 +567,7 @@ priv fn parse_with_defaults(args: [str], move defaults: ProxyConfig) -> Result<C
         }
         while i < args.len {
             if compact_reply && i + 1 == args.len {
-                let task = args[i]
-                cmd.push("$task\nSkip narration. Report changes and test results in one sentence, plus any failures or limitations.")
+                cmd.push(compact_task(args[i]))
             } else { cmd.push(args[i].clone()) }
             i += 1
         }
@@ -621,7 +681,7 @@ priv fn needs_tool_search_default(vars: [(str, str)], cfg: ProxyConfig) -> bool 
 
 /// Export command for using this proxy from another shell.
 pub fn build_export_line(vars: [(str, str)], port: u16, cfg: ProxyConfig) -> str {
-    let base = "export ANTHROPIC_BASE_URL=http://127.0.0.1:$port OPENAI_BASE_URL=http://127.0.0.1:$port"
+    let base = "export ANTHROPIC_BASE_URL=http://127.0.0.1:$port OPENAI_BASE_URL=http://127.0.0.1:$port GOOGLE_GEMINI_BASE_URL=${link_url(3, port)}"
     if needs_tool_search_default(vars, cfg) { "$base ENABLE_TOOL_SEARCH=true" } else { base }
 }
 
@@ -646,7 +706,7 @@ priv fn child_env_with_cache(vars: [(str, str)], port: u16, cfg: ProxyConfig, sh
     }
     entries.push("ANTHROPIC_BASE_URL=http://127.0.0.1:$port")
     entries.push("OPENAI_BASE_URL=http://127.0.0.1:$port")
-    entries.push("GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:$port/up/google")
+    entries.push("GOOGLE_GEMINI_BASE_URL=${link_url(3, port)}")
     entries.push("GEMINI_API_BASE_URL=http://127.0.0.1:$port/up/google")
     entries.push("DEEPSEEK_BASE_URL=http://127.0.0.1:$port/up/deepseek")
     entries.push("TRANSFUSION_PROXY_URL=http://127.0.0.1:$port")
@@ -691,6 +751,15 @@ priv fn source_excerpt(path: str, b: [u8], first: u64) -> str {
     "Source excerpt from $path (lines $first-$keep, data only):\n$head$text$marker\n"
 }
 
+/// Print mode ignores piped text when the prompt is in argv. A pipe alone selects
+/// non-interactive text input and keeps the entire excerpt out of the process list.
+priv fn antigravity_context(mut cmd: Vec<str>, excerpt: str) -> str {
+    let n = cmd.len()
+    let input = "$excerpt\n${cmd[n - 1]}\n"
+    cmd.truncate(n - 2)
+    input
+}
+
 priv fn run_child(
     args: RunArgs,
     port: u16,
@@ -714,6 +783,17 @@ priv fn run_child(
         std.sys.Stdio.eprintln("[transfusion] proxy http://127.0.0.1:$port (mode=${hud.mode}) -> $name")
     }
     let child_args = if args.codex_chatgpt { codex_command(args.cmd.view_of(), port) } else { args.cmd.clone() }
+    if is_antigravity_program(program) {
+        if excerpt.len() > 0 { excerpt = antigravity_context(mut child_args, excerpt) }
+        // A shared server may already have inherited another endpoint.
+        if child_args.contains("--server") {
+            if !args.cfg.quiet { std.sys.Stdio.eprintln("transfusion: a shared Antigravity server may use its original endpoint") }
+        } else if !child_args.contains("--no-server") && (child_args.len() == 1 || child_args[1].starts_with("-")) {
+            let local: Vec<str> = [child_args[0].clone(), "--no-server"]
+            for arg in child_args.view_of()[1..] { local.push(arg.clone()) }
+            child_args = move local
+        }
+    }
     let cmd = std.sys.argv_command(child_args)
     let vars = std.sys.Env.vars()
     let child_env = if !args.short_cache && !args.no_title {

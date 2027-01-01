@@ -8,7 +8,7 @@ priv fn ui_test_state() -> UiState {
     s.motion = false
     s.now_ns = 9_000_000_000
     s.now_ms = 1_798_416_000_000
-    s.set_switch(SwitchConf { on: true, mode: "balanced" }, true, [LinkState.On, LinkState.On, LinkState.Custom])
+    s.set_switch(SwitchConf { on: true, mode: "balanced" }, true, [LinkState.On, LinkState.On, LinkState.Custom, LinkState.On])
     s.set_rows(demo_rows(s.now_ms))
     s.blocks = demo_blocks()
     s.effects.clear()
@@ -26,7 +26,7 @@ priv fn ui_test_key(mut s: UiState, code: u32, mods: u8 = 0) {
 
 priv fn ui_test_size(w: u16, h: u16) {
     let a = tui.TestApp.new<UiMsg>(w, h)
-    let want: [str; 4] = ["Transfusion is on", "Cache hit", "sonnet", "Saved per day"]
+    let want: [str; 4] = ["Transfusion is on", "Cache hit", "Model", "Saved per day"]
     for i in 0..4 {
         let s = ui_test_state()
         s.screen = ui_screen_at(i)
@@ -36,7 +36,18 @@ priv fn ui_test_size(w: u16, h: u16) {
         assert text.contains("ctrl+p commands")
         assert !text.contains("♥")
         if i == 0 {
-            for name in ["safe", "balanced", "aggressive", "Claude Code", "Codex", "OpenCode", "all time"] { assert text.contains(name) }
+            for name in ["safe", "balanced", "aggressive", "Claude Code", "Codex", "OpenCode", "Antigravity", "all time"] { assert text.contains(name) }
+        }
+        if i == 1 && w >= 112 {
+            assert text.contains("Median TTFT") && text.contains("Added delay")
+            let ttft_want = if s.report.today.ttft_med_ms > 0 { format_duration_ms(s.report.today.ttft_med_ms) } else { "--" }
+            assert text.contains(ttft_want)
+        }
+        if i == 2 {
+            assert text.contains(ui_model(s.rows[0].model)) && text.contains("Billed")
+            if w >= 80 {
+                assert text.contains("TTFT") && text.contains(format_duration_ms(clamp_pos_u64(s.rows[0].ttft_ms)))
+            }
         }
     }
     let s = ui_test_state()
@@ -92,6 +103,9 @@ test "UI Home arrows reach modes and agents" {
     for _i in 0..3 { ui_test_key(mut s, terminal.KEY_DOWN) }
     ui_test_key(mut s, ' ')
     assert !s.skipped[2] && s.effects.len() == 2 && s.toast.contains("left alone")
+    ui_test_key(mut s, terminal.KEY_DOWN)
+    ui_test_key(mut s, ' ')
+    assert !s.skipped[3] && s.effects.len() == 2 && s.toast.contains("GOOGLE_GEMINI_BASE_URL")
 }
 
 test "UI says when the proxy stopped answering" {
@@ -131,6 +145,11 @@ test "UI tabs and the switch respond to clicks" {
         if a.click(26, r.to_u16()) is .Some(ix) { if a.rt.msg_at(ix) is .Some(msg) { if msg is .Toggle { flips += 1 } } }
     }
     assert flips >= 3
+    let agy = false
+    for r in 0..40 {
+        if a.click(75, r.to_u16()) is .Some(ix) { if a.rt.msg_at(ix) is .Some(msg) { if msg is .ToggleAgent(3) { agy = true } } }
+    }
+    assert agy
 }
 
 test "UI palette filters commands and runs the chosen one" {
@@ -220,4 +239,48 @@ test "UI update button renders, clicks open the update dialog, and semver compar
     // Escape closes the dialog.
     ui_test_key(mut s, terminal.KEY_ESCAPE)
     assert s.overlay is .None
+}
+
+test "UI names all covered agents in order" {
+    let s = UiState.new(0)
+    assert s.links.len() == 4 && s.skipped.len() == 4 && s.agents().len() == 0
+    s.links[0] = .On
+    assert s.covered() == "Claude Code"
+    s.links[1] = .On
+    assert s.covered() == "Claude Code and Codex"
+    s.links[2] = .On
+    assert s.covered() == "Claude Code, Codex and OpenCode"
+    s.links[3] = .On
+    assert s.covered() == "Claude Code, Codex, OpenCode and Antigravity"
+}
+
+test "UI palette explains Antigravity without editing account settings" {
+    let a = tui.TestApp.new<UiMsg>(80, 24)
+    for state in [LinkState.Account, LinkState.NeedsKey, LinkState.SessionOnly] {
+        let s = ui_test_state()
+        s.links[3] = state
+        let text = ui_test_draw(mut a, mut s)
+        assert text.contains(if state == .Account { "Google account" } else if state == .NeedsKey { "API key needed" } else { "Gemini API ready" })
+        ui_test_key(mut s, 'p', terminal.MOD_CTRL)
+        for i in 0..11 { ui_test_key(mut s, "antigravity".byte(i).to_u32()) }
+        assert s.hits.len() == 1
+        ui_test_key(mut s, terminal.KEY_ENTER)
+        assert s.toast.contains("transfusion run -- agy") && !s.skipped[3] && s.effects.len() == 0
+    }
+}
+
+test "UI shows model families and effort in request details" {
+    assert ui_model("gemini-helium-medium") == "Gemini Helium"
+    assert ui_model_detail("gemini-helium-medium") == "Gemini Helium · medium"
+    assert ui_model("gemini-4-neon-high") == "Gemini Neon"
+    assert ui_model("gemini-4-carbon-low") == "Gemini Carbon"
+    assert ui_model("gemini-4-hydrogen") == "Gemini H2"
+    assert ui_model("gemini-4-argon") == "Gemini Argon"
+    assert ui_model("gpt-6-luna") == "GPT-6 Luna"
+    assert ui_model("gpt-6.3-astra") == "GPT-6.3 Astra"
+    assert ui_model("claude-sonnet-5-6") == "Sonnet 5.6"
+    assert ui_model("claude-opus-5-6") == "Opus 5.6"
+    assert ui_model("claude-haiku-5-5") == "Haiku 5.5"
+    let (model, _, _, _, route) = demo_model(8)
+    assert model == "gemini-helium-medium" && route == RouteKind.GoogleInteractions
 }

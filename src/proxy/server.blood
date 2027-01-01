@@ -722,6 +722,10 @@ pub fn handle_client_connection(
                         Option.None
                     }
                     cache_mu.with { mut st => st.lifetimes.now_ms = ts_ms }
+                    if gemini {
+                        meta_model = extract_gemini_model_from_target(target_path)
+                        meta_stream = target_is_gemini_stream(target_path)
+                    }
                     let pres = process_request_prefix_mode_with_policy(
                         route_info.route,
                         plain,
@@ -731,17 +735,13 @@ pub fn handle_client_connection(
                         store_policy,
                         cache_mu,
                         store_opt,
-                        .AdaptiveAndInject,
+                        .AdaptiveAndInject, meta_model,
                     )
                     new_stripped_bytes = pres.new_stripped_bytes
                     replayed_stripped_bytes = pres.replayed_stripped_bytes
                     pass_savings = pres.pass_savings
                     inspections = move pres.inspections
-                    if gemini {
-                        let meta = extract_request_meta_for_target(route_info.route, target_path, plain, "")
-                        meta_model = meta.model
-                        meta_stream = meta.stream
-                    } else {
+                    if !gemini {
                         meta_model = pres.model
                         meta_stream = pres.stream
                     }

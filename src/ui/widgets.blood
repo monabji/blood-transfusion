@@ -80,9 +80,42 @@ priv fn ui_age_ago(now_ms: i64, ts_ms: i64) -> str {
     if age == "now" { "just now" } else { "$age ago" }
 }
 
-/// `claude-sonnet-5-6` reads as `sonnet-5-6` where space is tight.
+/// Compact labels use the same exact aliases as pricing.
 pub fn ui_model(model: str) -> str {
-    if model.starts_with("claude-") { model[7..model.len()].clone() } else if model.len() == 0 { "unknown" } else { model.clone() }
+    match base_model_id(model) {
+        "gemini-helium" | "gemini-helium-latest" => "Gemini Helium",
+        "gemini-4-neon" => "Gemini Neon",
+        "gemini-4-carbon" => "Gemini Carbon",
+        "gemini-4-hydrogen" | "gemini-hydrogen-latest" => "Gemini H2",
+        "gemini-4-argon" => "Gemini Argon",
+        "gpt-6-luna" => "GPT-6 Luna",
+        "gpt-6.3-astra" => "GPT-6.3 Astra",
+        "claude-opus-5-6" | "claude-opus-5.6" => "Opus 5.6",
+        "claude-opus-5-5" | "claude-opus-5.5" => "Opus 5.5",
+        "claude-sonnet-5-6" | "claude-sonnet-5.6" => "Sonnet 5.6",
+        "claude-sonnet-5-5" | "claude-sonnet-5.5" => "Sonnet 5.5",
+        "claude-haiku-5-5" | "claude-haiku-5.5" => "Haiku 5.5",
+        "deepseek-v4.1-flash-free" => "Flash Free",
+        "muse-ember-1.1-free" => "Ember Free",
+        "" => "unknown",
+        _ => if model.starts_with("claude-") { model[7..model.len()].clone() } else { model.clone() },
+    }
+}
+
+priv fn ui_feed_model(model: str) -> str {
+    let name = ui_model(model)
+    match name {
+        "Gemini Helium" => "Helium",
+        "Gemini Carbon" => "Carbon",
+        "GPT-6.3 Astra" => "GPT 6.3",
+        _ => name,
+    }
+}
+
+priv fn ui_model_detail(model: str) -> str {
+    let id = normalize_model_name(model)
+    if antigravity_effort_base(id) is .Some(base) { return "${ui_model(model)} · ${id[base.len() + 1..id.len()]}" }
+    ui_model(model)
 }
 
 priv fn ui_plural(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }

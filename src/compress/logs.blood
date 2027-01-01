@@ -563,8 +563,6 @@ priv fn should_collapse_passing_or_progress(
                 return false
             }
             bytes_contains(trimmed, b" PASSED")
-                || bytes_contains(trimmed, b" SKIPPED")
-                || bytes_contains(trimmed, b" XFAIL")
                 || is_pytest_dot_progress_line(trimmed)
         },
         .PyUnittest => {
@@ -1348,7 +1346,7 @@ priv fn finish_log_text(header: [u8], orig: [u8], compacted: [u8], had_ansi_or_c
 /// Pure path-listing tools eligible ONLY for `compact_listing` (never test/warning/dup rules).
 priv fn is_listing_tool_name(tool_name: str) -> bool {
     let low_tool = ascii_lower_str(tool_name)
-    low_tool == "glob" || low_tool == "find_files" || low_tool == "list_dir"
+    low_tool == "list" || low_tool == "find_by_name" || low_tool == "glob" || low_tool == "find_files" || low_tool == "list_dir"
 }
 
 /// Tools whose output is a file or a search result, never a log.
@@ -1360,6 +1358,7 @@ priv fn is_read_or_search_tool(tool_name: str) -> bool {
         || low_tool == "ripgrep"
         || low_tool == "grep_search"
         || low_tool == "search_files"
+        || low_tool == "list" || low_tool == "find_by_name"
         || low_tool == "glob"
         || low_tool == "find_files"
         || low_tool == "list_dir"
@@ -1648,8 +1647,54 @@ priv fn flush_structured_run(mut out: std.bytes.Bytes, mut lines: u64, mut size:
     size = 0u64
 }
 
+priv fn pytest_failure_banner(line: [u8]) -> bool {
+    if line.len < 8u64 || line[0] != 61u8 || line[line.len - 1u64] != 61u8 { return false }
+    let start = 0u64
+    let end = line.len
+    while start < end && line[start] == 61u8 { start += 1u64 }
+    while end > start && line[end - 1u64] == 61u8 { end -= 1u64 }
+    let label = trim_ascii_slice(line[start..end])
+    label == b"FAILURES" || label == b"ERRORS"
+}
+
+/// Factor a shared directory out of adjacent paths, retaining every suffix in order.
+priv fn group_paths(raw: [u8], spans: [LineSpan]) -> Option<std.bytes.Bytes> {
+    if spans.len < 30u64 || bytes_contains(raw, b"diff --git ") || bytes_contains(raw, b"@@ ") { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let i = 0u64
+    while i < spans.len {
+        let sp = spans[i]
+        let first = raw[sp.start..sp.content_end]
+        let j = i + 1u64
+        let n = first.len
+        if classify_listing_line(first) is .Path(_) {
+            while j < spans.len {
+                let next = raw[spans[j].start..spans[j].content_end]
+                if !(classify_listing_line(next) is .Path(_)) { break }
+                let k = 0u64
+                while k < n && k < next.len && first[k] == next[k] { k += 1u64 }
+                while k > 0u64 && first[k - 1u64] != 47u8 { k -= 1u64 }
+                if k <= 2u64 { break }
+                n = k
+                j += 1u64
+            }
+        }
+        if j - i < 3u64 { out.push_bytes(raw[sp.start..spans[j - 1u64].end]) }
+        else {
+            out.push_bytes(first[0u64..n])
+            out.push_str(":\n")
+            for k in i..j {
+                out.push_str("  ")
+                out.push_bytes(raw[spans[k].start + n..spans[k].end])
+            }
+        }
+        i = j
+    }
+    if out.len() < raw.len { Option.Some(move out) } else { Option.None }
+}
+
 priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
-    if inp.has_explicit_range || inp.content.len() < 96u64 {
+    if inp.is_error || inp.has_explicit_range || inp.content.len() < 96u64 {
         return .None
     }
     if inp.meta_known && is_read_or_search_tool(inp.tool_name) {
@@ -1659,6 +1704,9 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
             if lspans.len() > 0u64 && !detect_gutter(raw_b, lspans.view_of()).has_gutter {
                 if compact_listing(raw_b, lspans.view_of()) is .Some(listing) {
                     return finish_log_text(b"", raw_b, listing.view_of(), false)
+                }
+                if group_paths(raw_b, lspans.view_of()) is .Some(grouped) {
+                    return finish_log_text(b"", raw_b, grouped.view_of(), false)
                 }
             }
         }
@@ -1753,10 +1801,10 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
         let tr: [u8] = work[ts..te]
 
         // Track pytest / unittest failure & error blocks so passing-like assertions inside diffs/tracebacks are preserved.
-        if kind == LogKind.Pytest {
-            if bytes_starts_with(tr, b"=== FAILURES ===") || bytes_starts_with(tr, b"=== ERRORS ===") {
+        if pytest_failure_banner(tr) || (kind != LogKind.PyUnittest && (in_pytest_fail || kind == LogKind.Pytest)) {
+            if pytest_failure_banner(tr) {
                 in_pytest_fail = true
-            } else if bytes_starts_with(tr, b"=== short test summary info ===")
+            } else if bytes_contains(tr, b"short test summary info")
                 || (bytes_starts_with(tr, b"===") && (bytes_contains(tr, b" passed") || bytes_contains(tr, b" failed") || bytes_contains(tr, b" error")))
             {
                 in_pytest_fail = false
@@ -1807,7 +1855,7 @@ priv fn compact_logs_opt(inp: CompressInput) -> Option<CompressOutcome> {
         }
 
         // Preserve patch/diff lines verbatim (zero collapsing, zero dedup, exact CRLF/EOF bytes).
-        if in_diff_hunk {
+        if in_diff_hunk || in_pytest_fail || bytes_contains(tr, b"SKIPPED") || bytes_contains(tr, b"XFAIL") {
             flush_omitted_pass(mut out, mut omitted_pass)
             flush_tp_frames(work, mut out, mut tp_buf)
             flush_consec_dup(work, mut out, last_span, mut last_count, mut has_last)

@@ -143,11 +143,10 @@ priv fn read_line_range(bytes: [u8]) -> (u64, u64) {
         } else {
             if gutter_lines == 0u64 && !read_wrapper {
                 let header = trim_ascii_slice(line)
-                read_wrapper = bytes_starts_with(header, b"Read file ") || bytes_starts_with(header, b"<file")
-                    || bytes_starts_with(header, b"<path") || bytes_starts_with(header, b"<content>")
+                read_wrapper = is_read_wrapper_header(header)
             }
             non_empty_before += 1u64
-            if non_empty_before > 2u64 {
+            if non_empty_before > 4u64 {
                 return (1u64, count_lines(bytes))
             }
         }
@@ -176,7 +175,7 @@ priv fn head_rules_out_gutter(bytes: [u8]) -> bool {
                 }
             } else {
                 non_empty += 1u64
-                if non_empty > 2u64 {
+                if non_empty > 4u64 {
                     return true
                 }
             }
@@ -511,6 +510,7 @@ priv fn dedup_file_read_opt(inp: CompressInput, prev: FileSnapshotRef) -> Option
     }
 
     let new_bytes: [u8] = inp.content
+    if partial_read_header(new_bytes) || partial_read_header(prev.content) { return .None }
 
     // Case A — Unchanged re-read: emit 1-line pointer referencing earlier turn.
     if prev.content_hash.len() > 0u64 && prev.content_hash == inp.content_hash {

@@ -45,6 +45,18 @@ pub struct UiDiffRow {
     pub changed: bool = false,
 }
 
+priv fn initial_links() -> Vec<LinkState> {
+    let out: Vec<LinkState> = []
+    for _i in 0..LINK_AGENTS { out.push(.Missing) }
+    out
+}
+
+priv fn initial_skipped() -> Vec<bool> {
+    let out: Vec<bool> = []
+    for _i in 0..LINK_AGENTS { out.push(false) }
+    out
+}
+
 pub struct UiState {
     pub screen: UiScreen = .Home,
     pub overlay: UiOverlay = .None,
@@ -57,8 +69,8 @@ pub struct UiState {
     pub switched_ns: u64 = 0,
     pub mode_ix: u64 = 0,
     pub port: u16 = DEFAULT_PORT,
-    pub links: Vec<LinkState> = [LinkState.Missing, LinkState.Missing, LinkState.Missing],
-    pub skipped: Vec<bool> = [false, false, false],
+    pub links: Vec<LinkState>,
+    pub skipped: Vec<bool>,
     pub codex_fast: bool = false,
     /// Highlighted Home item: the switch, then modes, then installed agents.
     pub home_ix: u64 = 0,
@@ -130,7 +142,10 @@ pub fn ui_commands() -> Vec<tui.CommandSpec> {
     let out: Vec<tui.CommandSpec> = []
     out.push(ui_command(CMD_MISC, "Switch", "Turn Transfusion on or off", "", "o"))
     for i in 0..UI_MODES { out.push(ui_command(CMD_MODE + i.to_u32(), "Mode", "Use ${ui_mode_name(i)} mode", ui_mode_about(i), "")) }
-    for i in 0..LINK_AGENTS { out.push(ui_command(CMD_AGENT + i.to_u32(), "Agents", "Include or skip ${link_name(i)}", "", "")) }
+    for i in 0..LINK_AGENTS {
+        let title = if i == 3 { "Antigravity session routing" } else { "Include or skip ${link_name(i)}" }
+        out.push(ui_command(CMD_AGENT + i.to_u32(), "Agents", title, "", ""))
+    }
     out.push(ui_command(CMD_GO, "Go to", "Home", "", "1"))
     out.push(ui_command(CMD_GO + 1, "Go to", "Vitals", "today, live", "2"))
     out.push(ui_command(CMD_GO + 2, "Go to", "Requests", "before and after", "3"))
@@ -172,7 +187,7 @@ pub fn ui_screen_index(s: UiScreen) -> u64 { match s { .Home => 0, .Vitals => 1,
 // ---------------------------------------------------------------------------
 
 pub fn UiState.new(now_ns: u64) -> UiState {
-    UiState { commands: ui_commands(), query: tui.TextInputState.single_line(), started_ns: now_ns, now_ns }
+    UiState { links: initial_links(), skipped: initial_skipped(), commands: ui_commands(), query: tui.TextInputState.single_line(), started_ns: now_ns, now_ns }
 }
 
 pub fn UiState.skin(s: UiState) -> UiSkin { ui_skin(s.skin_ix) }
@@ -211,8 +226,13 @@ pub fn UiState.set_switch(mut s: UiState, c: SwitchConf, up: bool, move links: V
     s.up = up
     s.port = c.port
     s.mode_ix = ui_mode_index(c.mode)
+    if links.len() < LINK_AGENTS {
+        links.reserve(LINK_AGENTS - links.len())
+        while links.len() < LINK_AGENTS { links.push(.Missing) }
+    }
+    if links.len() > LINK_AGENTS { links.truncate(LINK_AGENTS) }
     s.links = move links
-    for i in 0..LINK_AGENTS { s.skipped[i] = c.skip.contains(link_id(i)) }
+    for i in 0..LINK_AGENTS { s.skipped[i] = i != 3 && c.skip.contains(link_id(i)) }
 }
 
 /// Installed agents, in display order.
@@ -227,14 +247,14 @@ pub fn UiState.covered(s: UiState) -> str {
     let names: Vec<str> = []
     for i in 0..s.links.len() {
         let st = s.links[i]
-        if (st == .On || st == .Off) && !s.skipped[i] { names.push(link_name(i)) }
+        if !s.skipped[i] && (st == .On || (!s.on && st == .Off && i != 3)) { names.push(link_name(i)) }
     }
-    match names.len() {
-        0 => "",
-        1 => names[0].clone(),
-        2 => "${names[0]} and ${names[1]}",
-        _ => "${names[0]}, ${names[1]} and ${names[2]}",
+    let b = std.text.Builder.new()
+    for i in 0..names.len() {
+        if i > 0 { b.push_str(if i + 1 == names.len() { " and " } else { ", " }) }
+        b.push_str(names[i])
     }
+    b.finish()
 }
 
 /// Requests of the last two minutes for the pulse. Rows are newest first.
@@ -398,7 +418,12 @@ pub fn ui_update(mut s: UiState, msg: UiMsg) {
         .ToggleAgent(ix) => {
             if ix >= s.links.len() { return }
             let name = link_name(ix)
+            if ix == 3 && s.links[ix] == .On {
+                s.say("Gemini API connected. Unset GOOGLE_GEMINI_BASE_URL to disconnect.")
+                return
+            }
             match s.links[ix] {
+                .Account | .NeedsKey | .SessionOnly => s.say(link_state_text(s.links[ix])),
                 .Missing => s.warn("$name isn't installed."),
                 .Custom => s.warn("$name already uses its own address, so it was left alone."),
                 .Unreadable => s.warn("The $name config file can't be edited safely, so it was left alone."),

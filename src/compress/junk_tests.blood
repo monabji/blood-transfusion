@@ -468,3 +468,21 @@ test "junk compacts Codex-headed large JSON and guttered or Codex-headed CSV whi
     let g_out = guard_junk_blob(g_inp)
     assert g_out.changed && g_out.pass_name == "junk" && g_out.comp_text.contains("CSV")
 }
+
+test "junk compacts OpenCode and Antigravity wrapped large JSON arrays" {
+    let ob = std.bytes.Bytes.new()
+    ob.push_str("<path>/tmp/repo/fixtures/events.json</path>\n<type>file</type>\n<content>\n1: [\n")
+    let ln: u64 = 2u64
+    let i: u64 = 0u64
+    while i < 180u64 {
+        let comma = if i + 1u64 < 180u64 { "," } else { "" }
+        ob.push_str("$ln:   {\"id\":\"evt-$i\",\"action\":\"enter\",\"value\":$i,\"tag\":\"a\"}$comma\n")
+        ln += 1u64
+        i += 1u64
+    }
+    ob.push_str("$ln: ]\n</content>\n")
+    let o_raw = ob.into_str_lossy()
+    let o_out = guard_junk_blob(CompressInput { tool_name: "read", file_path: "fixtures/events.json", meta_known: true, content: o_raw.clone() })
+    assert o_out.changed && o_out.pass_name == "junk" && o_out.comp_text.contains("large JSON array compacted (180 elements")
+    assert o_out.comp_text.len() * 5u64 < o_raw.len()
+}

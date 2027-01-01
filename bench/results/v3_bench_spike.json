@@ -1,70 +1,70 @@
 {
-  "commit": "60911d3",
-  "date": "2026-12-29T19:02:19+00:00",
-  "binary_size_bytes": 11676120,
+  "commit": "9264647",
+  "date": "2026-12-31T23:27:43+00:00",
+  "binary_size_bytes": 9382360,
   "samples": {
     "bench-spike": {
-      "p50_us": 24,
-      "p95_us": 24,
-      "p99_us": 29
+      "p50_us": 27,
+      "p95_us": 28,
+      "p99_us": 31
     },
     "bench-phase2": {
-      "p50_us": 6,
-      "p95_us": 9,
-      "p99_us": 13
+      "p50_us": 10,
+      "p95_us": 11,
+      "p99_us": 15
     },
     "bench-phase3-logs": {
-      "p50_us": 97,
-      "p95_us": 110,
-      "p99_us": 173
+      "p50_us": 148,
+      "p95_us": 178,
+      "p99_us": 304
     },
     "bench-phase3-dedup": {
-      "p50_us": 75,
-      "p95_us": 79,
-      "p99_us": 100
+      "p50_us": 92,
+      "p95_us": 100,
+      "p99_us": 187
     },
     "bench-phase3-junk": {
-      "p50_us": 93,
-      "p95_us": 95,
-      "p99_us": 100
+      "p50_us": 103,
+      "p95_us": 105,
+      "p99_us": 112
     },
     "bench-phase3-slicer": {
-      "p50_us": 115,
-      "p95_us": 118,
-      "p99_us": 123
+      "p50_us": 122,
+      "p95_us": 128,
+      "p99_us": 383
     },
     "bench-phase3-tools": {
-      "p50_us": 337,
-      "p95_us": 349,
-      "p99_us": 357
+      "p50_us": 419,
+      "p95_us": 424,
+      "p99_us": 438
     },
     "bench-phase3-e2e": {
-      "p50_us": 4,
-      "p95_us": 4,
-      "p99_us": 6
+      "p50_us": 7,
+      "p95_us": 7,
+      "p99_us": 10
     },
     "bench-phase3-slicer-4500fn": {
-      "p50_us": 542,
-      "p95_us": 554,
-      "p99_us": 783
+      "p50_us": 614,
+      "p95_us": 634,
+      "p99_us": 856
     },
     "bench-phase3-cold-safe": {
-      "p50_us": 244,
-      "p95_us": 259,
-      "p99_us": 274
+      "p50_us": 289,
+      "p95_us": 296,
+      "p99_us": 335
     },
     "bench-phase3-cold-bal": {
-      "p50_us": 279,
-      "p95_us": 288,
-      "p99_us": 322
+      "p50_us": 290,
+      "p95_us": 296,
+      "p99_us": 309
     },
     "bench-stream-tap-1000-deltas": {
-      "p50_us": 11,
-      "p95_us": 12,
+      "p50_us": 12,
+      "p95_us": 13,
       "p99_us": 23
     },
     "bench-stream-tap-openai-1000-deltas": {
-      "p50_us": 14,
+      "p50_us": 13,
       "p95_us": 14,
       "p99_us": 19
     }

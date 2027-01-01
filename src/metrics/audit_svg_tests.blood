@@ -111,7 +111,7 @@ test "audit svg: every leak the audit can report has its own category" {
 test "audit svg: empty, clean and unpriced reports stay honest" {
     let empty = render_audit_svg(autopsy_t_empty(), LeanUsage {})
     assert svg_well_formed(empty) && svg_shows(empty, "$0.00") && svg_shows(empty, "NO LOGS FOUND") && !empty.contains("LEAKED")
-    assert std.text.count(empty, ">No logs found</text>") == 3u64 && svg_shows(empty, "Nothing to audit yet")
+    assert std.text.count(empty, ">No logs found</text>") == 4u64 && svg_shows(empty, "Nothing to audit yet")
 
     let clean = autopsy_t_report()
     clean.leaks = []
@@ -167,4 +167,14 @@ test "audit svg: the spend never reaches its badge, and extreme values stay vali
         let size = svg_fit_size(value, room, 104u64)
         assert size >= 48u64 && svg_mono_width(visible_width(value), size) <= room + 1u64
     }
+}
+
+test "audit svg: four rows distinguish Antigravity metadata from billed requests" {
+    let report = autopsy_t_report()
+    report.agents.push(autopsy_t_agent("Antigravity", 17, 0, 0.0, 0))
+    let svg = render_audit_svg(report, autopsy_t_usage())
+    assert svg_well_formed(svg) && svg_shows(svg, "Antigravity")
+    assert svg_shows(svg, "17 sessions · metadata only") && !svg.contains("No logs found")
+    report.agents[3].agent = "Antigravity-private"
+    assert !render_audit_svg(report, autopsy_t_usage()).contains("Antigravity-private")
 }

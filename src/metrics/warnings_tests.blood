@@ -158,3 +158,10 @@ test "warnings: active sessions get model advisories once per kind, most urgent 
     let old = [warn_test_row("g", "muse-ember-1.1-free", now - 4_000_000i64, 210_000i64, 0i64)]
     assert evaluate_active_session_warnings(old, now, false).map { w => w.kind } == [CostWarningKind.ReturningAfterHour]
 }
+
+test "Gemini Pro long prompt warnings do not apply to Antigravity models" {
+    for id in ["google/gemini-4-neon-high", "gemini-helium-medium", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-pro-orchestrator"] {
+        assert warn_model_context(id, 230_000) is .None
+    }
+    assert warn_model_context("google/gemini-3.1-pro-preview", 230_000) is .Some(_)
+}

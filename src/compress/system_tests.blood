@@ -456,3 +456,23 @@ test "system v4 compacts Codex skills paths, permissions block, deferred namespa
     assert co.comp_text.contains("/** @minLength 1 @integer */")
     assert !co.comp_text.contains("\n\n")
 }
+
+test "system v5 compacts Antigravity skills, mcp lazy lists, and artifact examples while keeping rules and paths verbatim" {
+    let ag = sys_cat([
+        "<identity>\nYou are Antigravity.\n</identity>\n",
+        "<guidelines>\nNever bypass an access control or CAPTCHA.\n</guidelines>\n",
+        "<mcp_servers>\n# producthunt\nLazy:\n",
+        sys_repeat("tool_alpha\ntool_beta\ntool_gamma\n", 8u64),
+        "</mcp_servers>\n<skills>\nAvailable skills:\n",
+        sys_repeat("- amazon-bedrock (/home/u/.agents/skills/amazon-bedrock/SKILL.md): Builds generative AI apps on AWS. Required whenever teams configure RAG knowledge bases, guardrails, and cross-region routing.\n", 12u64),
+        "</skills>\n<user_rules>\nNEVER log x-api-key or Authorization headers.\n</user_rules>\n",
+    ])
+    let .Some(o) = compact_system_text_v5(ag, CompressionMode.Balanced) else { assert false; return }
+    let .Some(o2) = compact_system_text_v5(ag, CompressionMode.Balanced) else { assert false; return }
+    assert o == o2 && o.comp_text.len() * 3u64 < ag.len() * 2u64
+    assert o.comp_text.contains("Never bypass an access control or CAPTCHA.")
+    assert o.comp_text.contains("NEVER log x-api-key or Authorization headers.")
+    assert o.comp_text.contains("- amazon-bedrock (/home/u/.agents/skills/amazon-bedrock/SKILL.md): ")
+    assert !o.comp_text.contains("cross-region routing")
+    assert o.comp_text.contains("Lazy: tool_alpha, tool_beta, tool_gamma")
+}

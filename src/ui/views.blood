@@ -183,6 +183,10 @@ priv fn home_sentence(s: UiState, w: u16) -> str {
     let who = s.covered()
     if s.busy { return if s.on { "Pointing your agents back at their providers" } else { "Starting the proxy and checking that it answers" } }
     if s.on && !s.up { return "The proxy stopped. Turn it off and on again." }
+    if who.len() == 0 && s.links[3] != .Missing { return "Select Antigravity for setup details" }
+    if who.len() > 31 || (w < 76 && who.len() > 22) {
+        return if s.on { "Filtering the connected agents below" } else { "Agents will run as usual" }
+    }
     if who.len() == 0 { return if s.agents().len() == 0 { "No supported agent found on this computer" } else { "No agent is included. Pick one below." } }
     if w < 76 { return if s.on { "Filtering $who" } else { "$who run as usual" } }
     if s.on { "New $who sessions are filtered" } else { "$who will run as usual" }
@@ -224,7 +228,8 @@ priv fn draw_home(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16, h: u16)
     let wide = box_w >= 72
     let pair = v.open_row(.{ width: .Fixed(box_w), gap: 2 })
     let inset: u8 = if roomy { 1 } else { 0 }
-    let modes = v.open_col(.{ background: k.panel, width: .Fill, padding: .{ top: 1, bottom: 1 } })
+    let edges: u8 = if h >= 20 { 1 } else { 0 }
+    let modes = v.open_col(.{ background: k.panel, width: .Fill, padding: .{ top: edges, bottom: edges } })
     draw_home_title(mut v, k, "How much to filter", inset)
     for i in 0..UI_MODES {
         let on = i == s.mode_ix
@@ -234,18 +239,22 @@ priv fn draw_home(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16, h: u16)
         )
     }
     v.end(move modes)
-    let agents = v.open_col(.{ background: k.panel, width: .Fill, height: .Fill, padding: .{ top: 1, bottom: 1 } })
+    let agents = v.open_col(.{ background: k.panel, width: .Fill, height: .Fill, padding: .{ top: edges, bottom: edges } })
     draw_home_title(mut v, k, "Agents", inset)
     let list = s.agents()
     for n in 0..list.len() {
         let i = list[n]
         let st = s.links[i]
         let on = !s.skipped[i] && (st == .On || st == .Off)
-        let note = if st == .Custom { "own address" } else if st == .Unreadable { "can't edit config" }
+        let note = if st == .Account { if wide { "Google account" } else { "Account" } }
+            else if st == .NeedsKey { if wide { "API key needed" } else { "Needs key" } }
+            else if st == .SessionOnly { if wide { "Gemini API ready" } else { "agy ready" } }
+            else if st == .Custom { if wide { "own address" } else { "custom" } }
+            else if st == .Unreadable { if wide { "can't read config" } else { "unreadable" } }
             else if s.skipped[i] { "skipped" } else if st == .On { "connected" } else if s.on { "not connected" } else { "ready" }
         let shown = if i == 1 && s.codex_fast { "$note, Fast uses 2x" } else { note.clone() }
         draw_home_row(
-            mut v, k, if on { "✓" } else { "·" }, link_name(i), if wide { shown } else { "" },
+            mut v, k, if on { "✓" } else { "·" }, link_name(i), if wide || i == 3 { shown } else { "" },
             if on { k.good } else { k.faint }, on, s.home_ix == 1 + UI_MODES + n, .ToggleAgent(i),
         )
     }
@@ -318,11 +327,11 @@ priv fn draw_reading(mut v: tui.View<UiMsg>, k: UiSkin, tall: bool, label: str, 
     v.end(move g)
 }
 
-/// The readings strip: money saved in large digits, then three supporting numbers.
+/// The readings strip: money saved in large digits, then usage and latency.
 priv fn draw_strip(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16, h: u16, title: str, t: StatsTotals) {
-    let strip = v.open_row(.{ background: k.panel, width: .Fill, padding: .{ top: 1, bottom: 1, left: 2, right: 2 }, gap: 2 })
+    let strip = v.open_row(.{ background: k.panel, width: .Fill, padding: .{ top: 1, bottom: 1, left: 2, right: 2 }, gap: if w < 112 { 1 } else { 2 } })
     let hero = ui_hero_text(s)
-    let big = v.open_col(.{ width: .Fixed(if w >= 100 { 32 } else { 24 }), clip: true })
+    let big = v.open_col(.{ width: .Fixed(if w >= 112 { 32 } else if w >= 90 { 21 } else { 24 }), clip: true })
     ui_txt(mut v, title, k.muted)
     let tall = h >= 28
     if tall { ui_gap_h(mut v, 1) }
@@ -339,10 +348,11 @@ priv fn draw_strip(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16, h: u16
     draw_reading(mut v, k, tall, "Removed", if prompt > 0 { format_pct_tenths(cut, prompt + cut) } else { "--" }, "${format_tokens_short(cut)}${if w >= 76 { " tokens" } else { "" }}", k.text)
     draw_reading(mut v, k, tall, "Cache hit", if prompt > 0 { format_pct_tenths(t.api_cache_read, prompt) } else { "--" }, "${format_tokens_short(t.api_cache_read)}${if w >= 76 { " reused" } else { "" }}", k.plasma)
     if w >= 76 {
-        draw_reading(mut v, k, tall, "Billed", mark_unpriced(format_usd_compact(t.cost_usd), t.cost_usd, t.unpriced_requests), "at API rates", k.text)
+        draw_reading(mut v, k, tall, "Billed", mark_unpriced(format_usd_compact(t.cost_usd), t.cost_usd, t.unpriced_requests), if w >= 112 { "at API rates" } else { "API rates" }, k.text)
     }
-    if w >= 100 {
+    if w >= 90 {
         draw_reading(mut v, k, tall, "Added delay", if t.proxy_p95_us > 0 { format_latency_us(t.proxy_p95_us) } else { "--" }, "95% under", k.text)
+        draw_reading(mut v, k, tall, "Median TTFT", if t.ttft_med_ms > 0 { format_duration_ms(t.ttft_med_ms) } else { "--" }, "first token", k.text)
     }
     v.end(move strip)
 }
@@ -440,7 +450,7 @@ priv fn draw_feed(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin, w: u16, h: u16)
         let r = s.rows[i].clone()
         let row = v.open_row(.{ width: .Fill, height: .Fixed(1), gap: 2, hover_background: k.raised })
         ui_cell(mut v, ui_age(s.now_ms, r.ts + r.total_ms), if i == 0 { k.accent_hi } else { k.faint }, 4, true)
-        ui_cell(mut v, ui_model(r.model), if i == 0 { k.text } else { k.muted }, 12)
+        ui_cell(mut v, ui_feed_model(r.model), if i == 0 { k.text } else { k.muted }, 12)
         if w >= 130 { draw_mix(mut v, k, r, 0, 16) }
         ui_gap_w(mut v)
         let cut = row_cut_tokens(r)
@@ -499,7 +509,9 @@ priv fn draw_requests(mut v: tui.View<UiMsg>, mut s: UiState, k: UiSkin, w: u16,
     let side = w >= 116
     let list_w = (if side { w - 4 - 2 - UI_DETAIL_WIDTH } else { w - 4 }).to_u64()
     // Everything but the bar: edge, age, mark, model, removed, cost and their gaps.
-    let bar = if list_w >= 64 { std.num.min<u64>(list_w - 51, 60) } else { 0u64 }
+    let speed = list_w >= 68
+    let fixed = if speed { 60u64 } else { 51u64 }
+    let bar = if list_w >= fixed + 13 { std.num.min<u64>(list_w - fixed, 60) } else { 0u64 }
     // Top bar 3, footer 2, page gap 1, panel padding 2, header and gap 2.
     let visible = std.num.max<u64>(h.to_u64().saturating_sub(10), 1)
     s.list_rows = visible
@@ -523,6 +535,7 @@ priv fn draw_requests(mut v: tui.View<UiMsg>, mut s: UiState, k: UiSkin, w: u16,
     }
     ui_gap_w(mut v)
     ui_cell(mut v, "Removed", k.faint, 8, true)
+    if speed { ui_cell(mut v, "TTFT", k.faint, 8, true) }
     ui_cell(mut v, "Billed", k.faint, 8, true)
     v.end(move head)
     ui_gap_h(mut v, 1)
@@ -541,6 +554,7 @@ priv fn draw_requests(mut v: tui.View<UiMsg>, mut s: UiState, k: UiSkin, w: u16,
         ui_gap_w(mut v)
         let cut = row_cut_tokens(r)
         ui_cell(mut v, if cut > 0 { "−${format_tokens_short(cut)}" } else { "" }, k.good, 8, true)
+        if speed { ui_cell(mut v, if r.ttft_ms > 0 { format_duration_ms(clamp_pos_u64(r.ttft_ms)) } else { "--" }, k.muted, 8, true) }
         ui_cell(mut v, format_usd_compact(r.cost_usd), if on { k.text } else { k.muted }, 8, true)
         v.end(move g)
         v.on_click(.Row(i))
@@ -593,7 +607,7 @@ const UI_DETAIL_WIDTH: u16 = 42
 priv fn draw_request_detail(mut v: tui.View<UiMsg>, s: UiState, k: UiSkin) {
     let r = s.rows[s.row_sel].clone()
     let g = v.open_col(.{ background: k.panel, padding: .{ top: 1, right: 2, bottom: 1, left: 2 }, width: .Fixed(UI_DETAIL_WIDTH), height: .Fill, clip: true })
-    ui_title(mut v, k, ui_model(r.model), ui_age_ago(s.now_ms, r.ts))
+    ui_title(mut v, k, ui_model_detail(r.model), ui_age_ago(s.now_ms, r.ts))
     ui_gap_h(mut v, 1)
     let fresh = clamp_pos_u64(r.api_input) + clamp_pos_u64(r.api_cache_write)
     draw_sample(mut v, k, clamp_pos_u64(r.api_cache_read), fresh, row_cut_tokens(r), UI_DETAIL_WIDTH.to_u64() - 4)
@@ -845,7 +859,7 @@ priv fn draw_help(mut v: tui.View<UiMsg>, k: UiSkin, w: u16, h: u16) {
     if h >= 23 {
         ui_gap_h(mut v, 1)
         let note = v.open_row(.{ padding: .{ left: 3, right: 3 }, width: .Fill })
-        v.text("Everything can be clicked too, and lists scroll with the wheel.", .{ foreground: k.faint, wrap: true, width: .Fill })
+        v.text("Antigravity uses Gemini API mode and GEMINI_API_KEY. Start with transfusion run -- agy.", .{ foreground: k.faint, wrap: true, width: .Fill })
         v.end(move note)
     }
     v.end(move g)

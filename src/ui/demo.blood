@@ -26,13 +26,16 @@ priv fn demo_model(ix: u64) -> (str, str, str, str, RouteKind) {
         4 => ("muse-ember-1.1-free", "opencode", "openai.responses", "/up/opencode/v1/responses", RouteKind.OpenAiResponses),
         5 => ("gpt-6.3-astra", "openai", "openai.responses", "/v1/responses", RouteKind.OpenAiResponses),
         6 => ("claude-haiku-5-5", "anthropic", "anthropic.messages", "/v1/messages", RouteKind.AnthropicMessages),
+        7 => ("gemini-4-neon", "google", "google.gemini", "/up/google/v1beta/models/gemini-4-neon:streamGenerateContent", RouteKind.GoogleGemini),
+        8 => ("gemini-helium-medium", "google", "google.interactions", "/up/google/v1beta/interactions", RouteKind.GoogleInteractions),
+        9 => ("gpt-6-luna", "openai", "openai.responses", "/v1/responses", RouteKind.OpenAiResponses),
         _ => ("claude-opus-5-6", "anthropic", "anthropic.messages", "/v1/messages", RouteKind.AnthropicMessages),
     }
 }
 
 /// One request `turn` steps into a session: a mostly cached prompt that grows as the agent works.
 pub fn demo_update(mut r: DemoRng, turn: u64, ts_ms: i64, mode: str) -> LiveRequestUpdate {
-    let (model, provider, route_str, path, route_kind) = demo_model(r.below(8))
+    let (model, provider, route_str, path, route_kind) = demo_model(r.below(11))
     let read = 14_000 + turn * 1_900 + r.below(4_000)
     let write = if route_kind == RouteKind.AnthropicMessages { 500 + r.below(3_200) } else { 0u64 }
     let input = 20 + r.below(400)

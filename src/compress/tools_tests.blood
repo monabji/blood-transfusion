@@ -625,3 +625,46 @@ test "BalancedV5 drops schema noise, strips Optional/Required, tightens MCP, and
     // Root schema description with prohibition is kept verbatim.
     assert s.contains("NEVER omit old_string.")
 }
+
+test "tools BalancedV6 protects Antigravity edit tools and minifies parametersJsonSchema" {
+    let raw = r####"[
+      {
+        "functionDeclarations": [
+          {
+            "name": "replace_file_content",
+            "description": "Use this tool to edit an existing file. Preserve exact whitespace and indentation. NEVER include line numbers in TargetContent. Replace matching lines cleanly across the target file.",
+            "parametersJsonSchema": {
+              "$schema": "http://json-schema.org/draft-07/schema#",
+              "type": "object",
+              "required": ["TargetFile", "TargetContent", "ReplacementContent"],
+              "properties": {
+                "TargetFile": {"type": "string", "description": "Required. The absolute path to the file on disk to modify when applying the replacement."},
+                "TargetContent": {"type": "string", "description": "Exact string to replace verbatim."},
+                "ReplacementContent": {"type": "string", "description": "Replacement text."}
+              }
+            }
+          },
+          {
+            "name": "read_file",
+            "description": "Read the contents of a file from disk across text, image, document, spreadsheet, audio, and video formats. Each read returns bounded slices and supports optional line ranges or page windows.\n\nExamples:\n- read_file('/a/b.py')\n- read_file('/c/d.py')\nMore verbose guidance explaining every detail of reading files across all operating systems and formats.",
+            "parametersJsonSchema": {
+              "type": "object",
+              "required": ["Path"],
+              "properties": {
+                "Path": {"type": "string", "description": "Optional. The absolute path of the file to read from the local workspace directory."}
+              }
+            }
+          }
+        ]
+      }
+    ]"####
+    let .Some(min) = minify_tools_json_balanced_v6(raw) else { assert false; return }
+    assert tools_round_trip(min)
+    let .Some(again) = minify_tools_json_balanced_v6(raw) else { assert false; return }
+    assert min == again && min.len() < raw.len()
+    let s = std.text.from_utf8_lossy(min)
+    assert s.contains("NEVER include line numbers in TargetContent.")
+    assert s.contains("\"required\":[\"TargetFile\",\"TargetContent\",\"ReplacementContent\"]")
+    assert !s.contains(r#"$schema"#)
+    assert !s.contains("Examples:")
+}

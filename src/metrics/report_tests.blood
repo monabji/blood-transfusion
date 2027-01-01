@@ -653,3 +653,13 @@ test "receipt retains signed cache and text dollars and the full model overflow 
     assert sum.saved_cache_usd == 1.25 && sum.saved_text_usd == 2.25
     assert sum.models.len() == 5u64 && sum.additional_models == 2u64
 }
+
+test "public Antigravity IDs include exact orchestrators and effort variants only" {
+    for id in ["gemini-pro-orchestrator", "gemini-pro-orchestrator-neon", "google/gemini-4-neon-xhigh",
+        "gemini-helium-medium", "claude-opus-5-5-max", "gpt-6.3-astra-low"] {
+        assert sanitize_generic_model_name(id) == id
+    }
+    for id in ["gemini-pro-orchestrator-private", "gemini-4-neon-secret", "https://private/gemini-helium-high", "private/gemini-helium-low"] {
+        assert sanitize_generic_model_name(id) == ""
+    }
+}

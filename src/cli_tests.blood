@@ -127,7 +127,7 @@ test "CLI child environment replaces proxy URLs and rejects malformed entries" {
 }
 
 test "CLI preserves native tool search only for the official Anthropic upstream" {
-    let base = "export ANTHROPIC_BASE_URL=http://127.0.0.1:4321 OPENAI_BASE_URL=http://127.0.0.1:4321"
+    let base = "export ANTHROPIC_BASE_URL=http://127.0.0.1:4321 OPENAI_BASE_URL=http://127.0.0.1:4321 GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:4321/up/google"
     let official = ProxyConfig {}
     let env = build_child_env([("PATH", "/bin")], 4321, official)
     assert env.len() == 8 && env[7] == "ENABLE_TOOL_SEARCH=true"
@@ -481,4 +481,36 @@ test "CLI audit rejects formats that exclude each other" {
     assert parse_cli_args(["audit", "--out"]) is .Err(_) && parse_cli_args(["audit", "--out="]) is .Err(_)
     assert parse_cli_args(["audit", "--since", "7d"]) is .Err(_) && parse_cli_args(["audit", "--md"]) is .Err(_)
     assert parse_cli_args(["lean", "--png"]) is .Err(_) && parse_cli_args(["lean", "--out", "x.png"]) is .Err(_)
+}
+
+test "Antigravity print jobs keep excerpts off argv and support compact prompts" {
+    for exe in ["agy", "/bin/antigravity"] {
+        for flag in ["-p", "--print", "--prompt"] {
+            let .Ok(.Run(a)) = parse_cli_args(["run", "--compact-reply", "--context-file=app.py", "--", exe.clone(), flag.clone(), "--model", "gemini-helium", "--", "review"]) else { assert false; return }
+            assert a.context_file == "app.py" && a.cmd[3] == flag && a.cmd[4].starts_with("review\nSkip narration.")
+            let cmd = a.cmd.clone()
+            let stdin = antigravity_context(mut cmd, "source")
+            assert stdin.starts_with("source\nreview\nSkip narration.") && cmd == [exe.clone(), "--model", "gemini-helium"]
+            let .Ok(.Run(b)) = parse_cli_args(["run", "--compact-reply", exe.clone(), flag.clone(), "fix"]) else { assert false; return }
+            assert b.cmd[2].starts_with("fix\nSkip narration.")
+        }
+    }
+    for opt in ["--continue", "-c", "--resume", "--resume=abc", "-r", "-r=abc", "--conversation", "--conversation=abc",
+        "--remote-agent", "--input-format=stream-json", "--prompt-interactive"] {
+        assert parse_cli_args(["run", "--compact-reply", "agy", "-p", opt.clone(), "--", "task"]) is .Err(_)
+        assert parse_cli_args(["run", "--context-file=x", "antigravity", "-p", "task", opt.clone()]) is .Err(_)
+    }
+    assert parse_cli_args(["run", "--context-file=x", "agy", "--input-format", "stream-json", "-p", "task"]) is .Err(_)
+    assert parse_cli_args(["run", "--context-file=x", "agy", "-p", "-"]) is .Err(_)
+    assert parse_cli_args(["run", "--stable-prompt", "agy", "-p", "task"]) is .Err(_)
+    assert parse_cli_args(["run", "--local-tools", "agy", "-p", "task"]) is .Err(_)
+    let env = build_child_env([("GOOGLE_GEMINI_BASE_URL", "old")], 7801, ProxyConfig {})
+    assert env.contains("GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:7801/up/google") && !env.contains("GOOGLE_GEMINI_BASE_URL=old")
+}
+
+test "audit and lean accept an isolated Gemini directory" {
+    let .Ok(.Lean(a)) = parse_cli_args(["lean", "--gemini-dir=/fixtures"]) else { assert false; return }
+    let .Ok(.Audit(b)) = parse_cli_args(["audit", "--gemini-dir", "/fixtures"]) else { assert false; return }
+    assert a.gemini_dir == "/fixtures" && b.scan.gemini_dir == a.gemini_dir
+    assert parse_cli_args(["run", "--gemini-dir=x", "agy"]) is .Err(_)
 }

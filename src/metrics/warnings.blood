@@ -196,7 +196,7 @@ priv fn warn_deepseek_fast(model: str, prompt: u64) -> CostWarning {
 /// The context advisory for a model with a size of its own, or `None` below it. It stands in for the general
 /// large-session one, so a session never gets both.
 priv fn warn_model_context(model: str, prompt: u64) -> Option<CostWarning> {
-    let m = ascii_to_lower(model)
+    let m = base_model_id(model)
     let size = "${format_tokens_short(prompt)} tok"
     let w = CostWarning { kind: .MuseOver200k, model: model.clone(), prompt_tokens: prompt, est_cost_usd: estimate_reread_usd(model, prompt) }
     if m.contains("muse-ember") && prompt >= WARN_MUSE_NEAR_TOKENS {
@@ -210,7 +210,7 @@ priv fn warn_model_context(model: str, prompt: u64) -> Option<CostWarning> {
         w.kind = .DeepSeekFreeNearCap
         w.headline = "DeepSeek v4.1 Flash Free nearing 200K context cap ($size)"
         w.advice = "Run /compact now to keep replies fast and avoid a forced compaction."
-    } else if (m.contains("gemini-3-pro") || m.contains("gemini-3.1-pro")) && prompt >= WARN_GEMINI_NEAR_TOKENS {
+    } else if (m == "gemini-3-pro" || m == "gemini-3.1-pro" || m == "gemini-3.1-pro-preview") && prompt >= WARN_GEMINI_NEAR_TOKENS {
         w.kind = .GeminiOver200k
         w.headline = if prompt > WARN_TIER_200K_TOKENS {
             "Gemini Pro crossed 200K ($size; input costs 2x)"

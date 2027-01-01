@@ -1049,6 +1049,51 @@ priv fn warm_write_log() needs { sql.Db } fails { sql.Error } {
     }?
 }
 
+priv enum DeferredWrite {
+    Telemetry(TelemetryEvent),
+    Snapshot(FileSnapshotRow),
+}
+
+/// Drain the ready queue before each advisory write, preserving FIFO for durable block operations.
+/// Bound the backlog under sustained producer load. No timer or extra channel wakeup on an idle queue.
+priv fn next_store_command(ch: std.sync.Channel<StoreCommand>, mut pending: std.VecDeque<DeferredWrite>) -> Option<StoreCommand> {
+    while pending.len() < 256u64 {
+        let cmd = if pending.is_empty() {
+            try { ch.recv()? } catch { std.sync.ChannelClosed {} => return .None }
+        } else {
+            let .Ok(ready) = ch.try_recv() else { break }
+            move ready
+        }
+        match move cmd {
+            .Telemetry(ev) => pending.push_back(DeferredWrite.Telemetry(move ev)),
+            .PutSnapshot(row) => pending.push_back(DeferredWrite.Snapshot(move row)),
+            other => return Option.Some(move other),
+        }
+    }
+    let .Some(write) = pending.pop_front() else { return .None }
+    match move write {
+        .Telemetry(ev) => Option.Some(StoreCommand.Telemetry(move ev)),
+        .Snapshot(row) => Option.Some(StoreCommand.PutSnapshot(move row)),
+    }
+}
+
+/// A snapshot query is a read barrier for all earlier snapshot writes.
+priv fn flush_pending_snapshots(mut pending: std.VecDeque<DeferredWrite>, quiet: bool) needs { sql.Db, std.sys.Stdio } {
+    let count = pending.len()
+    while count > 0u64 {
+        let .Some(write) = pending.pop_front() else { break }
+        match move write {
+            .Telemetry(ev) => pending.push_back(DeferredWrite.Telemetry(move ev)),
+            .Snapshot(row) => {
+                try { let _ = insert_file_snapshot(row)? } catch {
+                    e => { if !quiet { std.sys.Stdio.eprintln("[transfusion] snapshot write failed: $e") } }
+                }
+            },
+        }
+        count -= 1u64
+    }
+}
+
 /// Background single-writer SQLite store actor handling telemetry, prefix blocks, snapshots,
 /// and FIFO batched read-through queries. Sets `store_healthy` false if the DB fails to open.
 pub fn run_store_worker(
@@ -1063,13 +1108,9 @@ pub fn run_store_worker(
             init_telemetry_schema()?
             warm_write_log()?
             store_healthy.store(true, .Release)
+            let pending = std.VecDeque.new<DeferredWrite>()
             while true {
-                let cmd_opt: Option<StoreCommand> = try {
-                    Option.Some(ch.recv()?)
-                } catch {
-                    std.sync.ChannelClosed {} => Option.None
-                }
-                let .Some(cmd) = move cmd_opt else { break }
+                let .Some(cmd) = next_store_command(ch, mut pending) else { break }
                 match move cmd {
                     .Telemetry(ev) => {
                         let ok: bool = try {
@@ -1179,6 +1220,7 @@ pub fn run_store_worker(
                         std.sync.Sink.release(move reply)
                     },
                     .GetLatestSnapshot { session_id, file_path, reply } => {
+                        flush_pending_snapshots(mut pending, quiet)
                         let found: Option<FileSnapshotRow> = try {
                             lookup_latest_file_snapshot(session_id, file_path)?
                         } catch {
@@ -1193,6 +1235,7 @@ pub fn run_store_worker(
                         std.sync.Sink.release(move reply)
                     },
                     .GetLatestSnapshots { keys, reply } => {
+                        flush_pending_snapshots(mut pending, quiet)
                         let outcomes: Vec<SnapshotLookupOutcome> = Vec.with_capacity<SnapshotLookupOutcome>(keys.len())
                         let ki: u64 = 0u64
                         while ki < keys.len() {

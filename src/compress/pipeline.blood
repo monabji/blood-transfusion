@@ -22,8 +22,8 @@ pub const BALANCED_MIN_SLICE_SAVINGS: u64 = 16_384u64
 pub const NEAR_TIER_MIN_SLICE_SAVINGS: u64 = 4_096u64
 
 /// Smaller cuts are worthwhile for tests and targeted edits when they save at least 35%.
-pub const TEST_FILE_MIN_SLICE_SAVINGS: u64 = 3_072u64
-pub const ANCHORED_MIN_SLICE_SAVINGS: u64 = 4_096u64
+pub const TEST_FILE_MIN_SLICE_SAVINGS: u64 = 2_048u64
+pub const ANCHORED_MIN_SLICE_SAVINGS: u64 = 2_048u64
 
 /// The Balanced floor for new content in a request of about `prompt_tokens`, where every request above
 /// `tier_tokens` costs more (0 when the model has one price). Past the line nothing can bring the session back
@@ -61,6 +61,12 @@ pub fn run_compression_pipeline(
         return unchanged_outcome(inp.content)
     }
 
+    if inp.is_error {
+        return accept_opt(orig_len, compact_logs_opt(inp)) ?? unchanged_outcome(inp.content)
+    }
+    if inp.tool_name == "apply_patch" || (verified_file_read(inp.tool_name) && partial_read_header(inp.content)) {
+        return unchanged_outcome(inp.content)
+    }
     let ran_junk: bool = false
     // 1. Pass 2 (redundant file-read dedup / diff-on-reread) when a prior snapshot exists.
     if prev_snap is .Some(snap) {
@@ -98,6 +104,7 @@ pub fn run_compression_pipeline(
     }
 
     // 4. Pass 4 (query-aware line-number-preserving code slicer — Balanced / Aggressive only).
+    if !inp.meta_known || !verified_file_read(inp.tool_name) { return unchanged_outcome(inp.content) }
     if mode == CompressionMode.Balanced {
         let test_file = is_test_file_path(inp.file_path)
         let has_query = ctx.latest_user_prompt.len() > 0u64 || ctx.recent_error_text.len() > 0u64 || ctx.recent_tool_args.len() > 0u64

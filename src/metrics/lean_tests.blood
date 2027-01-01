@@ -577,3 +577,40 @@ test "audit: near-u64::MAX token counts in a corrupt log saturate and still rend
         assert render_audit_svg(report, lean.claude.usage).contains("</svg>")
     }
 }
+
+test "Antigravity aggregates summary counts without reading session content or inferring costs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/config/skills/example")?
+        std.sys.Fs.write_atomic("$root/config/skills/example/SKILL.md", "PRIVATE")?
+        std.sys.Fs.write_atomic("$root/config/mcp_config.json", r#"{"mcpServers":{"browser":{"args":["PRIVATE"],"env":{"KEY":"PRIVATE"}}},"other":{"PRIVATE":{}}}"#)?
+        let cli = "$root/antigravity-cli/conversation_summaries.db"
+        let desktop = "$root/antigravity/conversation_summaries.db"
+        let bare = scan_antigravity(root)
+        assert bare.mcps.len() == 1 && bare.mcps[0].name == "browser" && bare.mcps[0].status == "configured"
+        assert bare.skills_total == 1 && bare.unused_skills.len() == 0
+        assert !std.sys.Fs.exists(cli)? && !std.sys.Fs.exists(desktop)?
+        std.sys.Fs.make_dir_all("$root/antigravity-cli/conversations")?
+        std.sys.Fs.make_dir_all("$root/antigravity")?
+        std.sys.Fs.write_atomic("$root/antigravity-cli/conversations/ignored.db", "PRIVATE")?
+        lean_t_db(cli, ["CREATE TABLE conversation_summaries (title text, preview text)", "INSERT INTO conversation_summaries VALUES ('PRIVATE','PRIVATE'),('PRIVATE','PRIVATE')"])?
+        lean_t_db(desktop, ["CREATE TABLE conversation_summaries (step_count integer)", "INSERT INTO conversation_summaries VALUES (800)"])?
+        let rep = scan_lean_report(LeanDirs { gemini_dir: root.clone() })
+        let agy = rep.antigravity
+        assert agy.sessions == 3 && agy.requests == 0 && agy.total_usd == 0.0 && agy.note.contains("metadata only")
+        let audit = build_audit_report(rep, "", "", "")
+        assert audit.agents.len() == 4 && audit.leaks.len() == 0 && audit.total_requests == 0
+        let json = render_lean_json(rep)
+        assert json.contains("\"total_usd\":null") && json.contains("\"name\":\"browser\"")
+        assert render_audit_json(audit).contains("\"usd\":null")
+        for text in [render_lean_text(rep), json, render_audit_text(audit, false), render_audit_json(audit)] {
+            assert !text.contains("PRIVATE") && text.contains("metadata only")
+        }
+        std.sys.Fs.write_atomic(desktop, "invalid database")?
+        let partial = scan_antigravity(root)
+        assert partial.sessions == 2 && partial.note.contains("unreadable")
+        assert antigravity_mcp_names("{").len() == 0
+    }
+}

@@ -11,6 +11,7 @@ priv enum ToolRules {
     BalancedV3,
     BalancedV4,
     BalancedV5,
+    BalancedV6,
     Aggressive,
 }
 
@@ -30,6 +31,11 @@ priv fn tool_top_desc_cap(rules: ToolRules, profile: ToolProfile) -> u64 {
             .Mcp => 80u64,
             _ => 96u64,
         },
+        .BalancedV6 => match profile {
+            .Edit => 200u64,
+            .Mcp => 64u64,
+            _ => 80u64,
+        },
         .Aggressive => 100u64,
     }
 }
@@ -45,6 +51,11 @@ priv fn tool_prop_desc_cap(rules: ToolRules, profile: ToolProfile) -> u64 {
             .Edit => 72u64,
             .Mcp => 24u64,
             _ => 44u64,
+        },
+        .BalancedV6 => match profile {
+            .Edit => 72u64,
+            .Mcp => 24u64,
+            _ => 40u64,
         },
         .Aggressive => 50u64,
     }
@@ -306,7 +317,7 @@ priv fn is_droppable_schema_key(k: str, kind: std.json.Kind, rules: ToolRules) -
         return true
     }
     if rules == ToolRules.BalancedV4 && k == "examples" { return true }
-    if rules == ToolRules.BalancedV5 {
+    if rules == ToolRules.BalancedV5 || rules == ToolRules.BalancedV6 {
         return k == r#"$schema"# || k == "examples" || (k == "title" && kind is .Str)
     }
     if rules != ToolRules.Aggressive {
@@ -363,7 +374,7 @@ priv fn tool_is_mcp(name: str) -> bool {
 
 /// Look ahead only at direct fields on a copy of the cursor. Both descriptions and
 /// parameter schemas can precede the name and type. The writer still validates every key.
-priv fn tool_profile(cursor: std.json.Pull, detect_mcp: bool) -> ToolProfile fails { std.json.Bad } {
+priv fn tool_profile(cursor: std.json.Pull, rules: ToolRules) -> ToolProfile fails { std.json.Bad } {
     let scan = cursor
     let profile = ToolProfile.Ordinary
     let named = false
@@ -374,9 +385,11 @@ priv fn tool_profile(cursor: std.json.Pull, detect_mcp: bool) -> ToolProfile fai
         if key == "name" && scan.peek_kind()? is .Str {
             named = true
             let nm = scan.read_str()?
-            if tool_is_edit(nm) {
+            let lower = ascii_lower_str(nm)
+            if tool_is_edit(nm) || (rules == ToolRules.BalancedV6 && (lower == "replace_file_content"
+                || lower == "multi_replace_file_content" || lower == "write_to_file" || lower == "edit_file")) {
                 profile = ToolProfile.Edit
-            } else if detect_mcp && tool_is_mcp(nm) {
+            } else if (rules == ToolRules.BalancedV5 || rules == ToolRules.BalancedV6) && tool_is_mcp(nm) {
                 profile = ToolProfile.Mcp
             }
         } else if key == "type" && scan.peek_kind()? is .Str {
@@ -462,10 +475,10 @@ priv fn write_minified_json_value(
             let seen_keys: [str; 8] = ["", "", "", "", "", "", "", ""]
             let key_count: u64 = 0u64
             let seen_map: Option<std.Map<str, bool>> = .None
-            let v4_plus = rules == ToolRules.BalancedV4 || rules == ToolRules.BalancedV5
+            let v4_plus = rules == ToolRules.BalancedV6 || rules == ToolRules.BalancedV4 || rules == ToolRules.BalancedV5
             let profile = if v4_plus && (ctx == ToolSchemaCtx.ToolObj
                 || ctx == ToolSchemaCtx.ToolFuncObj || ctx == ToolSchemaCtx.FuncDecl) {
-                tool_profile(p, rules == ToolRules.BalancedV5)?
+                tool_profile(p, rules)?
             } else { inherited }
             let first: bool = true
             while true {
@@ -495,9 +508,9 @@ priv fn write_minified_json_value(
                     }
                     continue
                 }
-                // In v5, drop empty schema descriptions and redundant root schema descriptions
+                // In v5/v6, drop empty schema descriptions and redundant root schema descriptions
                 // (e.g. "Request message for SearchThreads RPC.") unless they carry a prohibition or @tag.
-                if rules == ToolRules.BalancedV5 && ctx == ToolSchemaCtx.SchemaObj
+                if (rules == ToolRules.BalancedV5 || rules == ToolRules.BalancedV6) && ctx == ToolSchemaCtx.SchemaObj
                     && key_str == "description" && p.peek_kind()? is .Str
                 {
                     let desc_s = p.read_str()?
@@ -527,7 +540,7 @@ priv fn write_minified_json_value(
                         child_ctx = ToolSchemaCtx.ToolFuncObj
                     } else if key_str == "functionDeclarations" && rules != ToolRules.LegacyV1 {
                         child_ctx = ToolSchemaCtx.FuncDeclArray
-                    } else if key_str == "input_schema" || key_str == "parameters" {
+                    } else if key_str == "input_schema" || key_str == "parameters" || (rules == ToolRules.BalancedV6 && key_str == "parametersJsonSchema") {
                         child_ctx = ToolSchemaCtx.SchemaObj
                     } else if key_str == "description" {
                         child_desc_cap = tool_top_desc_cap(rules, profile)
@@ -581,8 +594,8 @@ priv fn write_minified_json_value(
         .Str => {
             let s = p.read_str()?
             if desc_cap > 0u64 {
-                let min_s = if rules == ToolRules.BalancedV4 || rules == ToolRules.BalancedV5 {
-                    tool_description_v4_inner(move s, desc_cap, inherited, rules == ToolRules.BalancedV5, depth <= 3u64)
+                let min_s = if rules == ToolRules.BalancedV4 || rules == ToolRules.BalancedV5 || rules == ToolRules.BalancedV6 {
+                    tool_description_v4_inner(move s, desc_cap, inherited, rules == ToolRules.BalancedV5 || rules == ToolRules.BalancedV6, depth <= 3u64)
                 } else if rules == ToolRules.LegacyV1 {
                     compact_description_source("", move s, desc_cap)
                 } else {
@@ -830,4 +843,12 @@ priv fn minify_tool_addition_json_with_rules(raw_obj: [u8], rules: ToolRules) ->
         std.json.Bad { .. } => Option.None
     }
     out_opt
+}
+
+pub fn minify_tools_json_balanced_v6(tools_raw: [u8]) -> Option<Vec<u8>> {
+    minify_tools_json_with_rules(tools_raw, ToolRules.BalancedV6)
+}
+
+pub fn minify_tool_addition_json_balanced_v6(raw_obj: [u8]) -> Option<Vec<u8>> {
+    minify_tool_addition_json_with_rules(raw_obj, ToolRules.BalancedV6)
 }

@@ -480,11 +480,11 @@ priv fn usage_text() -> str {
                                      Show what broke the prompt cache, where, and what it cost
   transfusion stats [--days N] [--project NAME] [--json] [--width W]
   transfusion receipt [--markdown|--md|--svg|--png] [--out PATH] [--since today|7d|30d|all] [--session last] [--copy]
-  transfusion audit [--json]         Full cost audit across Claude Code, Codex and OpenCode
+  transfusion audit [--json] [--gemini-dir PATH]  Cost audit plus Antigravity session metadata
   transfusion audit --png|--svg [--out PATH] [--copy]
                                      The audit as an anonymized card that is safe to share
   transfusion tune [--apply|--undo] [--profile balanced|max] [--disable-unused-mcps] [--json]
-  transfusion lean [--json] [--claude-dir PATH] [--codex-dir PATH] [--opencode-config-dir PATH]
+  transfusion lean [--json] [--claude-dir PATH] [--codex-dir PATH] [--opencode-config-dir PATH] [--gemini-dir PATH]
   transfusion probe                  Check Anthropic and OpenAI connectivity
   transfusion bench replay (--corpus PATH | --from-db PATH) [--mode MODE] [--iters N] [--warmup N] [--out PATH]
   transfusion bench cache-check --trajectory PATH [--mode MODE] [--restart-turn N] [--out PATH]
@@ -514,10 +514,11 @@ Proxy options
   --codex-chatgpt           Run Codex via its ChatGPT login and the local Responses proxy.
   --no-title                Claude -p only. Skip automatic title requests and terminal status updates.
   --short-cache             Run only. Request a 5m Claude Code cache for short, continuous jobs.
-  --compact-reply          Request concise reporting for fresh claude -p, codex exec or opencode run jobs ending in -- TASK.
+  --compact-reply           Request concise reporting for fresh claude -p, codex exec or opencode run jobs ending in -- TASK.
+                            Also accepts agy -p TASK, --print TASK or --prompt TASK.
   --stable-prompt           Fresh claude -p jobs. Move dynamic system sections into user context.
   --context-start N         Start the file excerpt at line N (default 1).
-  --context-file PATH       Feed up to 80 lines (3500 bytes) to claude -p, codex exec or opencode run on stdin.
+  --context-file PATH       Feed up to 80 lines (3500 bytes) to claude -p, codex exec, opencode run or agy -p on stdin.
                             Only use with a trusted source file and a task supplied as an argument.
   --local-tools             New claude -p jobs only. Skip configured MCP and skills, limit built-ins
                             to Bash, Read, Edit, Write, Glob and Grep.
@@ -530,7 +531,10 @@ Common options
 
 Options accept --name value or --name=value. Environment defaults use TRANSFUSION_
 with PORT, MODE, DB, RECORD (1 or true), UPSTREAM, ANTHROPIC_UPSTREAM or OPENAI_UPSTREAM.
-Run passes every argument after CMD directly to the child and returns its exit code.
+Run returns the child exit code. Antigravity (agy) uses --no-server unless a server is specified.
+Use Gemini API mode (modelProvider set to gemini) and export GEMINI_API_KEY for direct routing.
+The switch leaves Antigravity sign-in and settings alone. Use transfusion run -- agy for a session.
+Audit and lean read Antigravity inventory under --gemini-dir (default GEMINI_HOME or ~/.gemini).
 
 The switch
   On starts the proxy as a user service (systemd on Linux, launchd on macOS) and adds its address to
@@ -549,6 +553,8 @@ Examples
   transfusion on --mode=balanced
   transfusion proxy --port=7800 --copy
   transfusion run -- claude --help
+  transfusion run --compact-reply -- agy -p "Explain this project"
+  transfusion run --context-file src/main.blood -- agy --print "Review this code"
   transfusion inspect last --block 1 --unified
   transfusion inspect --cache-diff --all
   transfusion stats --days 14 --json
@@ -611,7 +617,7 @@ priv fn audit_card_command(args: AuditArgs) -> u8 needs {
     let dirs = lean_dirs(args.scan)
     let lean = scan_lean_report(dirs)
     let usage = LeanUsage {}
-    for u in [lean.claude.usage, lean.codex.usage, lean.opencode.usage] {
+    for u in [lean.claude.usage, lean.codex.usage, lean.opencode.usage, lean.antigravity.usage] {
         usage.input = usage.input.saturating_add(u.input)
         usage.cache_read = usage.cache_read.saturating_add(u.cache_read)
         usage.cache_write = usage.cache_write.saturating_add(u.cache_write)

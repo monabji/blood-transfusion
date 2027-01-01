@@ -15,14 +15,16 @@ priv fn tune_t_opts(dir: str) -> TuneOptions {
 }
 
 priv fn tune_t_setup(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    for sub in ["claude", "codex", "opencode"] { std.sys.Fs.make_dir_all("$dir/$sub")? }
+    for sub in ["claude", "codex", "opencode", "antigravity-cli"] { std.sys.Fs.make_dir_all("$dir/$sub")? }
+    std.sys.Fs.write_atomic("$dir/antigravity-cli/settings.json", "{}")?
     std.sys.Fs.write_atomic("$dir/claude/settings.json", TUNE_T_CLAUDE)?
     std.sys.Fs.write_atomic("$dir/codex/config.toml", TUNE_T_CODEX)?
     std.sys.Fs.write_atomic("$dir/opencode/opencode.json", TUNE_T_OPEN)?
 }
 
 priv fn tune_t_original(dir: str) -> bool needs { std.sys.Fs } {
-    (std.sys.Fs.read_text("$dir/claude/settings.json") ?? "") == TUNE_T_CLAUDE
+    (std.sys.Fs.read_text("$dir/antigravity-cli/settings.json") ?? "") == "{}"
+        && (std.sys.Fs.read_text("$dir/claude/settings.json") ?? "") == TUNE_T_CLAUDE
         && (std.sys.Fs.read_text("$dir/codex/config.toml") ?? "") == TUNE_T_CODEX
         && (std.sys.Fs.read_text("$dir/opencode/opencode.json") ?? "") == TUNE_T_OPEN
 }
@@ -357,4 +359,11 @@ test "tune: Max uses the original global window for Sonnet" {
     let (small, _) = tune_t_claude(r#"{"autoCompactWindow":150000}"#, .Max)
     assert json_get(small, ["autoCompactWindow"]) == Option.Some("150000")
     assert sonnet.get(small) is .None
+}
+
+test "tune only recognizes the three original backup names" {
+    assert LINK_AGENTS == 4 && TUNE_AGENTS.len == 3
+    assert tune_backup_agent("opencode.json") == Option.Some(2u64)
+    assert tune_backup_agent("antigravity.json") is .None
+    assert tune_manifest_parse("antigravity.json\tedited\txyz\t/tmp/settings.json\n").len() == 0
 }

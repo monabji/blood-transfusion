@@ -2410,7 +2410,7 @@ priv fn slice_code_query_aware_detailed(inp: CompressInput, ctx: CompressContext
     let first_code_idx: u64 = if gutter.has_gutter { gutter.first_code_idx } else { 0u64 }
     let code_end_idx: u64 = if gutter.has_gutter { gutter.code_end_idx } else { spans.len() }
     let code_count: u64 = code_end_idx - first_code_idx
-    if code_count <= 250u64 {
+    if code_count < 160u64 {
         return .None
     }
 
@@ -2483,15 +2483,25 @@ priv fn slice_code_query_aware_detailed(inp: CompressInput, ctx: CompressContext
         hsi += 1u64
     }
     let any_relevant: bool = false
+    let anchored = false
     let si: u64 = 0u64
     while si < symbols.len() {
         let sc = score_symbol(symbols[si], bytes, spans.view_of(), line_nums.view_of(), q, mut hit_stamp, si + 1u64)
         symbols[si].score = sc
         if !symbols[si].is_container && sc >= RELEVANT_SCORE {
             any_relevant = true
+            if !anchored {
+                let sym = symbols[si]
+                anchored = score_name_terms(sym.name, q, 1u64, 0u64) > 0u64
+                for ln in q.ref_lines.view_of() {
+                    if ln >= line_nums[sym.sig_start] && ln <= line_nums[sym.body_end] { anchored = true }
+                }
+            }
         }
         si += 1u64
     }
+
+    if code_count <= 250u64 && !anchored && !is_test_file_path(inp.file_path) { return .None }
 
     // Always-kept windows: top header/imports and the file footer (exports, `main` guards).
     let hdr_keep_end: u64 = if first_code_idx + HEADER_KEEP_LINES < code_end_idx { first_code_idx + HEADER_KEEP_LINES } else { code_end_idx }
@@ -2742,7 +2752,7 @@ priv fn slice_code_query_aware_detailed(inp: CompressInput, ctx: CompressContext
             pass_name: "slicer",
             pass_ver: PIPELINE_PASS_VER,
             changed: true,
-        }, any_relevant))
+        }, anchored))
     }
     .None
 }
@@ -2753,7 +2763,7 @@ priv fn slice_code_query_aware_opt(inp: CompressInput, ctx: CompressContext) -> 
 }
 
 /// Pass 4 — Line-Number-Preserving Query-Aware Code Slicer (Balanced Mode).
-/// Triggers only on supported languages with `> 250` code lines and no explicit line range.
+/// Triggers only on supported languages with 160+ anchored/test lines or >250 other lines and no explicit line range.
 /// Keeps verbatim code + exact line numbers for relevant symbols, the same-file helpers they call,
 /// the file header and the file footer; runs of 4+ irrelevant symbols spanning 20+ lines share one marker.
 /// Fails open on unbalanced lexical/brace state, and emits O(R + S) line-numbered omission markers with qualified names.
