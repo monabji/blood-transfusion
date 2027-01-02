@@ -1,29 +1,59 @@
 https://github.com/user-attachments/assets/d5a0cd22-d4d7-4c19-8b4f-f8a081b5e6dd
 
-# Blood Transfusion
+<div align="center">
+
+<h1>Blood Transfusion</h1>
+
+<p>A local HTTP proxy that strips redundant tool outputs from coding agent requests while keeping prompt caches intact.</p>
 
 <p>
   <a href="https://github.com/monabji/blood-transfusion/releases"><img src="https://img.shields.io/github/v/release/monabji/blood-transfusion?style=flat-square&logo=github&labelColor=1f2328&color=86d8a4" alt="Release" height="20" /></a>
   <a href="https://github.com/monabji/blood-transfusion/stargazers"><img src="https://img.shields.io/github/stars/monabji/blood-transfusion?style=flat-square&logo=github&labelColor=1f2328&color=86d8a4" alt="GitHub Stars" height="20" /></a>
   <a href="https://github.com/monabji/blood-transfusion/releases"><img src="https://img.shields.io/github/downloads/monabji/blood-transfusion/total?style=flat-square&labelColor=1f2328&color=86d8a4" alt="Downloads" height="20" /></a>
-  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written%20in-Blood%20v0.0.24-bd1a30?style=flat-square&labelColor=1f2328" alt="Written in Blood v0.0.24" height="20" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-f0283f?style=flat-square&labelColor=1f2328" alt="License Apache-2.0" height="20" /></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-v0.0.24-bd1a30?style=flat-square&labelColor=1f2328" alt="Written in Blood v0.0.24" height="20" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/monabji/blood-transfusion?style=flat-square&labelColor=1f2328&color=f0283f" alt="License" height="20" /></a>
 </p>
 
 <p>
-  <a href="#install"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20WSL-3b424c?style=flat-square&labelColor=1f2328" alt="Platform: macOS, Linux, WSL" height="20" /></a>
-  <a href="docs/release-size.md"><img src="https://img.shields.io/badge/binary-9.3%20MB-f0283f?style=flat-square&labelColor=1f2328" alt="Binary size 9.3 MB" height="20" /></a>
-  <a href="BENCHMARKS.md"><img src="https://img.shields.io/badge/latency-0.3%20ms%20%2F%20200%20KB-86d8a4?style=flat-square&labelColor=1f2328" alt="0.3 ms latency on 200 KB payloads" height="20" /></a>
+  <a href="#install"><img src="https://img.shields.io/badge/install-macOS%20%7C%20Linux%20%7C%20WSL-3b424c?style=flat-square&labelColor=1f2328" alt="Install on macOS, Linux, or WSL" height="20" /></a>
+  <a href="#supported-agents"><img src="https://img.shields.io/badge/agents-5%20supported-3b424c?style=flat-square&labelColor=1f2328" alt="Supported agents" height="20" /></a>
+  <a href="#how-it-works"><img src="https://img.shields.io/badge/docs-how%20it%20works-3b424c?style=flat-square&labelColor=1f2328" alt="How it works" height="20" /></a>
   <a href="https://monabji.github.io/blood-transfusion/"><img src="https://img.shields.io/badge/website-live-bd1a30?style=flat-square&labelColor=1f2328" alt="Website" height="20" /></a>
-  <a href="https://madewithblood.com/p/monabji/blood-transfusion"><img src="https://img.shields.io/badge/listed%20on-Made%20with%20Blood-bd1a30?style=flat-square&labelColor=1f2328" alt="Listed on Made with Blood" height="20" /></a>
-  <a href="https://blood.so/project/monabji--blood-transfusion/?utm_source=github&utm_medium=badge"><img src="https://blood.so/badges/monabji--blood-transfusion.svg" alt="Listed on blood.so" height="20" /></a>
+  <a href="https://madewithblood.com/p/monabji/blood-transfusion"><img src="https://img.shields.io/badge/Made%20with%20Blood-listed-bd1a30?style=flat-square&labelColor=1f2328" alt="Listed on Made with Blood" height="20" /></a>
+  <a href="https://blood.so/project/monabji--blood-transfusion/?utm_source=github&utm_medium=badge"><img src="https://img.shields.io/badge/blood.so-listed-bd1a30?style=flat-square&labelColor=1f2328" alt="Listed on blood.so" height="20" /></a>
 </p>
+
+</div>
 
 Every time you message a coding agent, it resends the whole conversation to the AI. That includes old test logs, repeated file reads, and junk files, and you pay for all of it.
 
 Blood Transfusion runs on your computer and strips that clutter before the message leaves. It keeps your prompt cache working, so you keep the discount on repeated text.
 
-It is a free native program ([9.3 MB on Linux x86_64](docs/release-size.md)) written in [Blood](https://github.com/anomalyco/blood). It works with Claude Code, Codex, OpenCode, Antigravity (`agy`), and Gemini.
+```mermaid
+flowchart LR
+    A["Coding agent\nClaude, Codex, OpenCode, agy, Gemini"] -->|"~173 µs median"| B["Blood Transfusion\n127.0.0.1:7777\ntrims once and caches\n290 µs cold, 7 µs cached"]
+    B --> C["Provider API\nAnthropic, OpenAI, Gemini\nprompt cache preserved"]
+
+    classDef agent fill:#1f2328,stroke:#3b424c,stroke-width:1px,color:#e6edf3
+    classDef proxy fill:#bd1a30,stroke:#f0283f,stroke-width:2px,color:#ffffff
+    classDef api fill:#162b22,stroke:#86d8a4,stroke-width:1.5px,color:#d2f4e1
+
+    class A agent
+    class B proxy
+    class C api
+```
+
+It is a free native program ([9.3 MB on Linux x86_64](docs/release-size.md)) written in [Blood](https://github.com/anomalyco/blood).
+
+## Supported agents
+
+| Agent | One-line session command | Persistent switch |
+| --- | --- | --- |
+| Claude Code | `transfusion run -- claude` | Terminal app switch |
+| Codex | `transfusion run -- codex` | Terminal app switch |
+| OpenCode | `transfusion run -- opencode` | Terminal app switch |
+| Antigravity (`agy`) | `transfusion run -- agy -p "..."` | Session only (Gemini API mode) |
+| Gemini | `transfusion run -- <cmd>` | Session only (`GEMINI_API_KEY`) |
 
 ## Install
 
