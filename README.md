@@ -2,13 +2,22 @@ https://github.com/user-attachments/assets/d5a0cd22-d4d7-4c19-8b4f-f8a081b5e6dd
 
 # Blood Transfusion
 
-[![License](https://img.shields.io/badge/license-Apache--2.0-f0283f?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/monabji/blood-transfusion?style=flat-square&color=86d8a4)](https://github.com/monabji/blood-transfusion/releases)
-[![Written in Blood](https://img.shields.io/badge/written%20in-Blood%20v0.0.24-bd1a30?style=flat-square)](https://github.com/anomalyco/blood)
-[![Tests](https://img.shields.io/badge/tests-588%20passing-86d8a4?style=flat-square)](BENCHMARKS.md)
-[![Listed on blood.so](https://blood.so/badges/monabji--blood-transfusion.svg)](https://blood.so/project/monabji--blood-transfusion/?utm_source=github&utm_medium=badge)
+<p>
+  <a href="https://github.com/monabji/blood-transfusion/releases"><img src="https://img.shields.io/github/v/release/monabji/blood-transfusion?style=flat-square&logo=github&labelColor=1f2328&color=86d8a4" alt="Release" height="20" /></a>
+  <a href="https://github.com/monabji/blood-transfusion/stargazers"><img src="https://img.shields.io/github/stars/monabji/blood-transfusion?style=flat-square&logo=github&labelColor=1f2328&color=86d8a4" alt="GitHub Stars" height="20" /></a>
+  <a href="https://github.com/monabji/blood-transfusion/releases"><img src="https://img.shields.io/github/downloads/monabji/blood-transfusion/total?style=flat-square&labelColor=1f2328&color=86d8a4" alt="Downloads" height="20" /></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written%20in-Blood%20v0.0.24-bd1a30?style=flat-square&labelColor=1f2328" alt="Written in Blood v0.0.24" height="20" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-f0283f?style=flat-square&labelColor=1f2328" alt="License Apache-2.0" height="20" /></a>
+</p>
 
-**[Visit the website](https://monabji.github.io/blood-transfusion/)**
+<p>
+  <a href="#install"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20WSL-3b424c?style=flat-square&labelColor=1f2328" alt="Platform: macOS, Linux, WSL" height="20" /></a>
+  <a href="docs/release-size.md"><img src="https://img.shields.io/badge/binary-9.3%20MB-f0283f?style=flat-square&labelColor=1f2328" alt="Binary size 9.3 MB" height="20" /></a>
+  <a href="BENCHMARKS.md"><img src="https://img.shields.io/badge/latency-0.3%20ms%20%2F%20200%20KB-86d8a4?style=flat-square&labelColor=1f2328" alt="0.3 ms latency on 200 KB payloads" height="20" /></a>
+  <a href="https://monabji.github.io/blood-transfusion/"><img src="https://img.shields.io/badge/website-live-bd1a30?style=flat-square&labelColor=1f2328" alt="Website" height="20" /></a>
+  <a href="https://madewithblood.com/p/monabji/blood-transfusion"><img src="https://img.shields.io/badge/listed%20on-Made%20with%20Blood-bd1a30?style=flat-square&labelColor=1f2328" alt="Listed on Made with Blood" height="20" /></a>
+  <a href="https://blood.so/project/monabji--blood-transfusion/?utm_source=github&utm_medium=badge"><img src="https://blood.so/badges/monabji--blood-transfusion.svg" alt="Listed on blood.so" height="20" /></a>
+</p>
 
 Every time you message a coding agent, it resends the whole conversation to the AI. That includes old test logs, repeated file reads, and junk files, and you pay for all of it.
 
